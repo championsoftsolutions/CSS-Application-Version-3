@@ -1,0 +1,80 @@
+{
+      "TranDtls": {
+          "TaxSch": "GST",
+         "SupTyp": "{SUPTYP}",
+         "IgstOnIntra": "{IGSTONINTRA}",
+         "RegRev": "{REGREV}",
+         "EcmGstin": null
+      },
+      "DocDtls": {
+         "Typ": "{TYP}",
+         "No": "{NO}",
+         "Dt": "{DT}"
+      },
+      "SellerDtls": {
+         "Gstin": "33AAACW3775F036",
+         "LglNm": "{LGLNM}",
+         "TrdNm": "{TRDNM}",
+         "Pos": "{POS}",
+         "Addr1": "{ADDR1}",
+         "Addr2": "{ADDR2}",
+         "Loc": "{LOC}",
+         "Pin": "{PIN}",
+         "Stcd": "{STATE}",
+         "Ph": "{PH}",
+         "Em": null
+      },
+      "BuyerDtls": {
+         "Gstin": "{BGSTIN}",
+         "LglNm": "{BLGLNM}",
+         "TrdNm": "{BTRDNM}",
+         "Pos": "{BPOS}",
+         "Addr1": "{BADDR1}",
+         "Loc": "{BLOC}",
+         "Pin": "{BPIN}",
+         "Stcd": "{BSTATE}",
+         "Em": "{BEM}"
+      },
+      "DispDtls": null,
+      "ShipDtls": {
+         "Gstin": "{SHIPTO_GSTIN}",
+         "LglNm": "{SHIPTO_LGLNM}",
+         "TrdNm": "{SHIPTO_LGLNM}",
+         "Addr1": "{SHIPTO_ADDR1}",
+         "Addr2": "{SHIPTO_ADDR2}",
+         "Loc": "{SHIPTO_LOC}",
+         "Pin": "{SHIPTO_PIN}",
+         "Stcd": "{SHIPTO_STCD}"
+      },
+      "ItemList": [{"key":"details","data":
+         {
+            "SlNo": "{INVDETROW}",
+            "PrdDesc": "{CATG}",
+            "IsServc": "N",
+            "HsnCd": "{HSCODE}",
+            "Qty": "{PACKS}",
+            "Unit": "{UNIT}",
+            "UnitPrice": "{UNITPRICE}",
+            "TotAmt": "{TOTAMT}",
+            "Discount": "{DISCOUNT}",
+            "AssAmt": "{ASSAMT}",
+            "GstRt": "{GSTRT}",
+            "IgstAmt": "{IGST}",
+            "CgstAmt": 0,
+            "SgstAmt": 0,
+            "OthChrg": 0,
+            "TotItemVal": "{TOTITEMVAL}"
+         } }
+      ],
+      "ValDtls": {
+         "AssVal": "{ASSVAL}",
+         "IgstVal": "{IGST}",
+         "CgstVal": 0,
+         "SgstVal": 0,
+         "RndOffAmt": 0,
+         "discval": "{DISCAMT}",
+         "TotInvVal": "{TOTINVVAL}"
+      },
+      "PayDtls": null,
+      "ExpDtls": null
+   }

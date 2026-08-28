@@ -1,0 +1,32 @@
+{
+    "companytitle": "CHAMPION SOFT SOLUTIONS",
+    "companydescription": "<p style=\"text-transform:capitalize;font-size:12pt;font-family:RobotoCondensed;text-align:center;\"><span style=\"font-size:14pt;font-weight:bold;\"> Empowering Businesses with Enterprise Applications</span></p> <p style=\"text-transform:capitalize;color:#004355;font-size:12pt;font-family:RobotoCondensed;text-align:center;\"><span style=\"color:#E5097F;font-family:JockeyOne;letter-spacing:0.1rem; font-size:15pt;font-weight:bold;font-style:normal\">Accounts</span>  </p>",
+    "logoPath": "/app/clogo.png",
+    "allowMobile": true,
+    "allowDesktop": true,
+    "allowTablet": true,
+    "messages": [
+        "Welcome To CSS Accounts Application"
+    ],
+    "theme": {
+        "light": {
+            "primary": "#0070F2",
+            "secondary": ""
+        },
+        "dark": {},
+        "form": {
+            "font": "Calibri",
+            "fontSize": "14px",
+            "background": "#E5097F",
+            "color": "white"
+        },
+        "report": {
+            "font": "Calibri",
+            "fontSize": "14px",
+            "background": "#0070F2",
+            "color": "white"
+        }
+    },
+    "notifications": false,
+    "notificationsConfig": {}
+}

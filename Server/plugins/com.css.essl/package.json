@@ -1,0 +1,18 @@
+{
+  "name": "css-plugin-essl-biometric",
+  "version": "1.0.0",
+  "description": "ESSL biometric device attendance log download plugin for CSS Platform V3",
+  "main": "index.js",
+  "type": "commonjs",
+  "private": true,
+  "plugin": {
+    "id": "com.css.essl",
+    "name": "essl-biometric",
+    "title": "ESSL Biometric",
+    "type": "in-build",
+    "description": "Download and sync attendance logs from ESSL biometric devices"
+  },
+  "dependencies": {
+    "exceljs": "^4.4.0"
+  }
+}

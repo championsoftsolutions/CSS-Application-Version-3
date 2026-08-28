@@ -1,0 +1,101 @@
+*, *::before, *::after { box-sizing: border-box; margin: 0; padding: 0; }
+
+/* ── Shared tokens ─────────────────────────────────────────────────────────── */
+:root {
+  --primary:   #0747bd;
+  --accent:    #0747bd;
+  --accent2:   #ca0c45;
+  --success:   #22c55e;
+  --danger:    #ef4444;
+  --warn:      #f59e0b;
+  --font-head: 'Syne', sans-serif;
+  --font-body: 'Mulish', sans-serif;
+  --font-mono: 'JetBrains Mono', monospace;
+  --radius:    8px;
+}
+
+/* ── Light theme (default) ─────────────────────────────────────────────────── */
+:root, [data-theme="light"] {
+  --bg:      #f0f2f7;
+  --bg2:     #ffffff;
+  --bg3:     #f5f6fa;
+  --border:  #e2e6f0;
+  --border2: #c8d0e4;
+  --text:    #111827;
+  --text2:   #374151;
+  --text3:   #6b7280;
+  --shadow:  0 2px 12px rgba(0,0,0,.08);
+}
+
+/* ── Dark theme ────────────────────────────────────────────────────────────── */
+[data-theme="dark"] {
+  --bg:      #0d0f14;
+  --bg2:     #13161e;
+  --bg3:     #1a1e2a;
+  --border:  #252b3b;
+  --border2: #2f3850;
+  --text:    #e8ecf4;
+  --text2:   #8b95b0;
+  --text3:   #4a5270;
+  --shadow:  0 4px 24px rgba(0,0,0,.4);
+}
+
+html, body, #root { height: 100%; }
+
+body {
+  font-family: var(--font-body);
+  background: var(--bg);
+  color: var(--text);
+  font-size: 14px;
+  line-height: 1.6;
+  -webkit-font-smoothing: antialiased;
+}
+
+::-webkit-scrollbar { width: 6px; height: 6px; }
+::-webkit-scrollbar-track { background: var(--bg2); }
+::-webkit-scrollbar-thumb { background: var(--border2); border-radius: 3px; }
+
+/* ── Light theme specific overrides ────────────────────────────────────────── */
+[data-theme="light"] .nav-active,
+[data-theme="light"] nav a[aria-current] {
+  background: rgba(7,71,189,.08) !important;
+}
+
+/* Ghost button more visible in light */
+[data-theme="light"] button {
+  border-color: var(--border);
+}
+
+/* ── Transitions for smooth theme switching ── */
+body, aside, input, select, textarea, button, div {
+  transition: background-color .2s, border-color .2s, color .1s;
+}
+
+input, select, textarea {
+  font-family: var(--font-body);
+  font-size: 14px;
+  background: var(--bg3);
+  border: 1px solid var(--border);
+  color: var(--text);
+  border-radius: var(--radius);
+  padding: 10px 14px;
+  width: 100%;
+  outline: none;
+  transition: border-color .2s;
+}
+input:focus, select:focus, textarea:focus {
+  border-color: var(--accent);
+}
+input::placeholder { color: var(--text3); }
+
+button { font-family: var(--font-body); cursor: pointer; }
+
+@keyframes fadeIn {
+  from { opacity: 0; transform: translateY(8px); }
+  to   { opacity: 1; transform: translateY(0); }
+}
+@keyframes slideIn {
+  from { transform: translateX(-12px); opacity: 0; }
+  to   { transform: translateX(0);     opacity: 1; }
+}
+.animate-in { animation: fadeIn .25s ease forwards; }

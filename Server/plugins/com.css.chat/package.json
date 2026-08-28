@@ -1,0 +1,19 @@
+{
+  "name": "css-plugin-chat",
+  "version": "1.0.0",
+  "description": "WhatsApp-style real-time chat plugin for CSS Platform V3",
+  "main": "index.js",
+  "type": "commonjs",
+  "private": true,
+  "plugin": {
+    "id": "com.css.chat",
+    "name": "chat",
+    "title": "CSS Chat",
+    "type": "in-build",
+    "description": "WhatsApp-style real-time chat for CSS Platform V3 users"
+  },
+  "dependencies": {
+    "ws": "^8.18.0",
+    "jsonwebtoken": "^9.0.2"
+  }
+}

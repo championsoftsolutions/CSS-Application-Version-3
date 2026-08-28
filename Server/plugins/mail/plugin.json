@@ -1,0 +1,22 @@
+{
+  "id": "com.css.mail",
+  "name": "mail",
+  "title": "Mail Service",
+  "description": "Send E-Mail via the application SMTP settings",
+  "type": "in-build",
+  "actions": [
+    {
+      "action": "MAIL.SEND",
+      "param": {
+        "to": "user@example.com",
+        "cc": "",
+        "subject": "Subject",
+        "text": "Plain text body",
+        "html": "<p>HTML body</p>",
+        "attachments": [{ "filename": "file.pdf", "path": "/path/or/url" }]
+      }
+    },
+    { "action": "MAIL.TEST",   "param": { "to": "user@example.com" } },
+    { "action": "MAIL.VERIFY", "param": {} }
+  ]
+}

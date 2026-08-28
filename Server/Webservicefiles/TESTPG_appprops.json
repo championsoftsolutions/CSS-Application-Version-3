@@ -1,0 +1,38 @@
+{
+  "general": {
+    "applicationTitle": "TESTPG"
+  },
+  "parameters": [
+    {
+      "id": "p_1784955367542_9baem",
+      "name": "test",
+      "title": "test",
+      "type": "variable",
+      "valueType": "Value",
+      "value": "1",
+      "hidden": false
+    }
+  ],
+  "mail": {
+    "service": "Gmail / Google Workspace",
+    "secureConnection": false,
+    "rejectUnauthorized": false,
+    "username": "",
+    "password": "",
+    "host": "smtp.gmail.com",
+    "port": "587"
+  },
+  "others": {
+    "loginControl": false,
+    "loginStartTime": "",
+    "loginEndTime": "",
+    "idleSession": false,
+    "idleTimeout": "",
+    "idleTimeoutNotify": "",
+    "passwordResetDays": ""
+  },
+  "version": "2.0.0",
+  "company": {
+    "name": ""
+  }
+}

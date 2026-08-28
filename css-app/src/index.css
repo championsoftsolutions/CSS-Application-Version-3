@@ -1,0 +1,138 @@
+*, *::before, *::after { box-sizing: border-box; margin: 0; padding: 0; }
+
+:root {
+  --blue:       #0747bd;
+  --blue-light: #1a5fd4;
+  --blue-dim:   rgba(7, 71, 189, .15);
+  --red:        #ca0c45;
+  --red-dim:    rgba(202, 12, 69, .12);
+
+  --bg:         #07080d;
+  --bglogin:    #edf0f7;
+  --bg2:        #0e1018;
+  --bg3:        #141720;
+  --bg4:        #1b1f2e;
+  --border:     #1f2436;
+  --border2:    #2a3048;
+
+  --text:       #edf0f7;
+  --text2:      #8892aa;
+  --text3:      #3d4560;
+
+  --success:    #22c55e;
+  --danger:     #ef4444;
+
+  --font:       'Outfit', sans-serif;
+  --mono:       'JetBrains Mono', monospace;
+  --radius:     10px;
+  --shadow:     0 24px 64px rgba(0, 0, 0, .6);
+}
+
+html, body, #root { height: 100%; }
+
+body {
+  font-family: var(--font);
+  background: #f3f4f6;
+  color: #1a2a3a;
+  font-size: 14px;
+  -webkit-font-smoothing: antialiased;
+}
+
+input, select {
+  font-family: var(--font);
+  font-size: 14px;
+  background: #fff;
+  border: 1.5px solid #e5e7eb;
+  color: #1a2a3a;
+  border-radius: 4px;
+  padding: 6px 10px;
+  width: 100%;
+  outline: none;
+  transition: border-color .2s, box-shadow .2s;
+  appearance: none;
+}
+
+input:focus, select:focus {
+  border-color: var(--blue);
+  box-shadow: 0 0 0 3px var(--blue-dim);
+}
+
+input::placeholder { color: var(--text3); }
+
+::-webkit-scrollbar { width: 5px; }
+::-webkit-scrollbar-track { background: var(--bg2); }
+::-webkit-scrollbar-thumb { background: var(--border2); border-radius: 3px; }
+
+@keyframes fadeUp {
+  from { opacity: 0; transform: translateY(16px); }
+  to   { opacity: 1; transform: translateY(0); }
+}
+@keyframes float {
+  0%, 100% { transform: translateY(0px); }
+  50%       { transform: translateY(-8px); }
+}
+@keyframes spin { to { transform: rotate(360deg); } }
+@keyframes pulse-blue {
+  0%, 100% { box-shadow: 0 0 0 0 rgba(7,71,189,.4); }
+  50%       { box-shadow: 0 0 0 12px rgba(7,71,189,0); }
+}
+/* ── Global scrollbar styling ───────────────────────────────────────────────
+   Add this to your index.css or App.css
+   ──────────────────────────────────────────────────────────────────────── */
+
+/* Webkit browsers (Chrome, Edge, Safari) */
+::-webkit-scrollbar {
+  width: 10px;
+  height: 10px;
+}
+
+::-webkit-scrollbar-track {
+  background: #f0f2f5;
+  border-radius: 6px;
+}
+
+::-webkit-scrollbar-thumb {
+  background: #b0b8c8;
+  border-radius: 6px;
+  border: 2px solid #f0f2f5;   /* creates padding effect */
+}
+
+::-webkit-scrollbar-thumb:hover {
+  background: #7a8ba0;
+}
+
+::-webkit-scrollbar-corner {
+  background: #f0f2f5;
+}
+
+/* Grid-specific scrollbar (slightly more visible for data tables) */
+.css-grid-scroll::-webkit-scrollbar {
+  width: 10px;
+  height: 12px;    /* slightly taller horizontal scrollbar for grids */
+}
+
+.css-grid-scroll::-webkit-scrollbar-track {
+  background: #e8ecf0;
+  border-radius: 6px;
+}
+
+.css-grid-scroll::-webkit-scrollbar-thumb {
+  background: #8a9bb0;
+  border-radius: 6px;
+  border: 2px solid #e8ecf0;
+}
+
+.css-grid-scroll::-webkit-scrollbar-thumb:hover {
+  background: #5a7090;
+}
+
+/* Firefox */
+* {
+  scrollbar-width: thin;
+  scrollbar-color: #b0b8c8 #f0f2f5;
+}
+
+.css-grid-scroll {
+  scrollbar-width: thin;
+  scrollbar-color: #8a9bb0 #e8ecf0;
+}

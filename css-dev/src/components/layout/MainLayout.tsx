@@ -1,0 +1,291 @@
+import { useState } from 'react'
+import { Outlet, useNavigate, useLocation } from 'react-router-dom'
+import { useAuthStore } from '../../store/auth'
+import { Toaster } from 'react-hot-toast'
+
+const LOGO = (size: number) => (
+  <img src="/develop/css-logo.png" alt="CSS Logo" width={size} height={size} style={{ objectFit: 'contain', borderRadius: 4 }} />
+)
+
+const NAV = [
+  { path: '/home/forms',     icon: FormIcon,     label: 'Forms' },
+  { path: '/home/reports',   icon: ReportIcon,   label: 'Reports' },
+  { path: '/home/pages',     icon: PagesIcon,    label: 'Pages' },
+  { path: '/home/dashboard', icon: DashIcon,     label: 'Dashboard' },
+  { path: '/home/cview',     icon: CViewIcon,    label: 'cView' },
+  { path: '/home/menu',      icon: MenuIcon,     label: 'Menu Builder' },
+  { path: '/home/functions', icon: JSIcon,       label: 'JS Functions' },
+  { path: '/home/settings',  icon: SettingsIcon, label: 'Settings' },
+  // { path: '/home/parameters', icon: ParamsIcon,  label: 'App Parameters' },
+]
+
+function FormIcon() {
+  return (
+    <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round">
+      <rect x="3" y="3" width="18" height="18" rx="2"/>
+      <path d="M3 9h18M9 21V9"/>
+    </svg>
+  )
+}
+function ReportIcon() {
+  return (
+    <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round">
+      <path d="M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8z"/>
+      <polyline points="14 2 14 8 20 8"/>
+      <line x1="8" y1="13" x2="16" y2="13"/>
+      <line x1="8" y1="17" x2="16" y2="17"/>
+    </svg>
+  )
+}
+function CViewIcon() {
+  return (
+    <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round">
+      <rect x="2" y="2" width="9" height="9" rx="1"/><rect x="13" y="2" width="9" height="9" rx="1"/>
+      <rect x="2" y="13" width="9" height="9" rx="1"/><rect x="13" y="13" width="9" height="9" rx="1"/>
+      <path d="M6 6h.01M18 6h.01M6 18h.01M18 18h.01"/>
+    </svg>
+  )
+}
+function DashIcon() {
+  return (
+    <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round">
+      <rect x="3" y="3" width="7" height="7"/><rect x="14" y="3" width="7" height="7"/>
+      <rect x="14" y="14" width="7" height="7"/><rect x="3" y="14" width="7" height="7"/>
+    </svg>
+  )
+}
+function SettingsIcon() {
+  return (
+    <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round">
+      <circle cx="12" cy="12" r="3"/>
+      <path d="M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 0 1-2.83 2.83l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 0 1-4 0v-.09A1.65 1.65 0 0 0 9 19.4a1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 0 1-2.83-2.83l.06-.06A1.65 1.65 0 0 0 4.68 15a1.65 1.65 0 0 0-1.51-1H3a2 2 0 0 1 0-4h.09A1.65 1.65 0 0 0 4.6 9a1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 0 1 2.83-2.83l.06.06A1.65 1.65 0 0 0 9 4.68a1.65 1.65 0 0 0 1-1.51V3a2 2 0 0 1 4 0v.09a1.65 1.65 0 0 0 1 1.51 1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 0 1 2.83 2.83l-.06.06A1.65 1.65 0 0 0 19.4 9a1.65 1.65 0 0 0 1.51 1H21a2 2 0 0 1 0 4h-.09a1.65 1.65 0 0 0-1.51 1z"/>
+    </svg>
+  )
+}
+
+function JSIcon() {
+  return (
+    <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round">
+      <path d="M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8z"/>
+      <polyline points="14 2 14 8 20 8"/>
+      <path d="M10 13v4a1 1 0 0 0 1 1h2"/><path d="M16 13l-2 4 2 4"/>
+    </svg>
+  )
+}
+
+
+function ParamsIcon() {
+  return (
+    <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round">
+      <path d="M4 6h16M4 12h16M4 18h7"/>
+      <circle cx="19" cy="18" r="3"/>
+      <path d="M19 15v6"/>
+    </svg>
+  )
+}
+function MenuIcon() {
+  return (
+    <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round">
+      <line x1="3" y1="6" x2="21" y2="6"/>
+      <line x1="3" y1="12" x2="15" y2="12"/>
+      <line x1="3" y1="18" x2="18" y2="18"/>
+      <polyline points="17 9 20 12 17 15"/>
+    </svg>
+  )
+}
+
+function PagesIcon() {
+  return (
+    <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round">
+      <rect x="3" y="3" width="18" height="18" rx="2"/>
+      <line x1="3" y1="9" x2="21" y2="9"/>
+      <line x1="12" y1="9" x2="12" y2="21"/>
+    </svg>
+  )
+}
+
+export default function MainLayout() {
+  const { user, app, logout } = useAuthStore()
+  const navigate  = useNavigate()
+  const location  = useLocation()
+  const [collapsed, setCollapsed] = useState(false)
+
+  const handleLogout = () => { logout(); navigate('/login') }
+
+  const W = collapsed ? 56 : 220
+
+  return (
+    <div style={{ display: 'flex', height: '100vh', background: '#f0f2f7', fontFamily: "'Outfit', sans-serif" }}>
+
+      {/* ── Sidebar ──────────────────────────────────────────────────────── */}
+      <aside style={{
+        width: W, minHeight: '100vh', background: '#0d1a3a',
+        display: 'flex', flexDirection: 'column',
+        transition: 'width .2s ease', overflow: 'hidden',
+        flexShrink: 0, position: 'relative', zIndex: 100,
+        boxShadow: '2px 0 16px rgba(0,0,0,.25)',
+      }}>
+
+        {/* Logo */}
+        <div style={{
+          padding: collapsed ? '20px 14px' : '20px 20px',
+          borderBottom: '1px solid rgba(255,255,255,.08)',
+          display: 'flex', alignItems: 'center', gap: 10,
+          cursor: 'pointer', transition: 'padding .2s',
+        }} onClick={() => setCollapsed(c => !c)}>
+          {LOGO(28)}
+          {!collapsed && (
+            <div>
+              <div style={{ color: '#fff', fontWeight: 800, fontSize: 13, letterSpacing: '0.04em', lineHeight: 1.2 }}>
+                CSS Developer Studio
+              </div>
+              <div style={{ color: 'rgba(255,255,255,.4)', fontSize: 10, fontFamily: "'JetBrains Mono', monospace", letterSpacing: '0.06em' }}>
+                v3.1
+              </div>
+            </div>
+          )}
+        </div>
+
+        {/* App badge */}
+        {!collapsed && app && (
+          <div style={{
+            margin: '12px 12px 4px',
+            padding: '7px 12px', borderRadius: 7,
+            background: 'rgba(7,71,189,.25)',
+            border: '1px solid rgba(7,71,189,.4)',
+          }}>
+            <div style={{ fontSize: 9, color: 'rgba(255,255,255,.4)', letterSpacing: '0.1em', textTransform: 'uppercase', fontFamily: "'JetBrains Mono', monospace" }}>
+              Application
+            </div>
+            <div style={{ color: '#60a5fa', fontWeight: 700, fontSize: 13, marginTop: 2 }}>
+              {app}
+            </div>
+          </div>
+        )}
+
+        {/* Nav items */}
+        <nav style={{ flex: 1, padding: '12px 8px' }}>
+          {NAV.map(item => {
+            const active = location.pathname.startsWith(item.path)
+            return (
+              <button key={item.path}
+                onClick={() => navigate(item.path)}
+                title={collapsed ? item.label : undefined}
+                style={{
+                  width: '100%', display: 'flex', alignItems: 'center',
+                  gap: collapsed ? 0 : 12,
+                  justifyContent: collapsed ? 'center' : 'flex-start',
+                  padding: collapsed ? '11px 0' : '11px 12px',
+                  borderRadius: 8, border: 'none', cursor: 'pointer',
+                  marginBottom: 2,
+                  background: active
+                    ? 'linear-gradient(90deg, rgba(7,71,189,.6), rgba(7,71,189,.3))'
+                    : 'transparent',
+                  color: active ? '#fff' : 'rgba(255,255,255,.5)',
+                  borderLeft: active ? '3px solid #0747bd' : '3px solid transparent',
+                  fontFamily: "'Outfit', sans-serif",
+                  fontWeight: active ? 600 : 400, fontSize: 14,
+                  transition: 'all .15s',
+                }}
+                onMouseEnter={e => { if (!active) e.currentTarget.style.background = 'rgba(255,255,255,.06)'; e.currentTarget.style.color = '#fff' }}
+                onMouseLeave={e => { if (!active) { e.currentTarget.style.background = 'transparent'; e.currentTarget.style.color = 'rgba(255,255,255,.5)' } }}
+              >
+                <item.icon />
+                {!collapsed && item.label}
+              </button>
+            )
+          })}
+        </nav>
+
+        {/* User + logout */}
+        <div style={{ padding: '12px 8px', borderTop: '1px solid rgba(255,255,255,.08)' }}>
+          {!collapsed && (
+            <div style={{
+              display: 'flex', alignItems: 'center', gap: 10,
+              padding: '9px 12px', borderRadius: 8,
+              background: 'rgba(255,255,255,.05)', marginBottom: 8,
+            }}>
+              <div style={{
+                width: 30, height: 30, borderRadius: '50%', flexShrink: 0,
+                background: 'linear-gradient(135deg, #0747bd, #ca0c45)',
+                display: 'flex', alignItems: 'center', justifyContent: 'center',
+                fontWeight: 700, fontSize: 13, color: '#fff',
+              }}>
+                {user?.username?.[0]?.toUpperCase() || 'U'}
+              </div>
+              <div style={{ minWidth: 0 }}>
+                <div style={{ color: '#fff', fontWeight: 600, fontSize: 13, overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>
+                  {user?.username}
+                </div>
+                <div style={{ color: 'rgba(255,255,255,.4)', fontSize: 11, fontFamily: "'JetBrains Mono', monospace" }}>
+                  {user?.userrole}
+                </div>
+              </div>
+            </div>
+          )}
+          <button onClick={handleLogout}
+            title={collapsed ? 'Logout' : undefined}
+            style={{
+              width: '100%', padding: collapsed ? '9px 0' : '8px 12px',
+              borderRadius: 8, border: '1px solid rgba(202,12,69,.3)',
+              background: 'transparent', color: 'rgba(202,12,69,.8)',
+              cursor: 'pointer', fontSize: 12, fontWeight: 600,
+              fontFamily: "'Outfit', sans-serif",
+              display: 'flex', alignItems: 'center', justifyContent: collapsed ? 'center' : 'flex-start',
+              gap: 8, transition: 'all .15s',
+            }}
+            onMouseEnter={e => { e.currentTarget.style.background = 'rgba(202,12,69,.12)'; e.currentTarget.style.color = '#ca0c45' }}
+            onMouseLeave={e => { e.currentTarget.style.background = 'transparent'; e.currentTarget.style.color = 'rgba(202,12,69,.8)' }}
+          >
+            <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2">
+              <path d="M9 21H5a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h4"/>
+              <polyline points="16 17 21 12 16 7"/>
+              <line x1="21" y1="12" x2="9" y2="12"/>
+            </svg>
+            {!collapsed && 'Sign out'}
+          </button>
+        </div>
+      </aside>
+
+      {/* ── Main content ─────────────────────────────────────────────────── */}
+      <main style={{ flex: 1, overflow: 'auto', display: 'flex', flexDirection: 'column' }}>
+        {/* Topbar */}
+        <div style={{
+          height: 52, background: '#fff',
+          borderBottom: '1px solid #e5e8f0',
+          display: 'flex', alignItems: 'center',
+          padding: '0 24px', gap: 16,
+          boxShadow: '0 1px 4px rgba(0,0,0,.06)',
+          flexShrink: 0,
+        }}>
+          <div style={{ flex: 1, fontSize: 13, color: '#6b7280' }}>
+            {location.pathname.split('/').filter(Boolean).map((seg, i, arr) => (
+              <span key={i}>
+                <span style={{ color: i === arr.length - 1 ? '#0d1a3a' : '#9ca3af', fontWeight: i === arr.length - 1 ? 600 : 400, textTransform: 'capitalize' }}>
+                  {seg}
+                </span>
+                {i < arr.length - 1 && <span style={{ margin: '0 6px', color: '#d1d5db' }}>/</span>}
+              </span>
+            ))}
+          </div>
+          {app && (
+            <div style={{
+              padding: '4px 12px', borderRadius: 100,
+              background: 'rgba(7,71,189,.08)',
+              border: '1px solid rgba(7,71,189,.2)',
+              fontSize: 12, fontWeight: 600, color: '#0747bd',
+              fontFamily: "'JetBrains Mono', monospace",
+            }}>
+              {app}
+            </div>
+          )}
+        </div>
+
+        {/* Page content */}
+        <div style={{ flex: 1, padding: '28px 28px', overflow: 'auto' }}>
+          <Outlet />
+        </div>
+      </main>
+    </div>
+  )
+}

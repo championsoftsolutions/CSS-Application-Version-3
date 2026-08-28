@@ -1,0 +1,164 @@
+[
+  {
+    "schedule_id": 1,
+    "name": "Schedule Notification",
+    "app": "Garment",
+    "job_type": "notification",
+    "cron_expr": "every_5_minutes",
+    "config": {
+      "title": "Schedule Notification",
+      "message": "Total Order Count Is {cnt}",
+      "to_users": "*",
+      "msgSource": "query",
+      "querySQL": "select count(*) cnt from ordmas",
+      "linktype": "Report",
+      "linkvalue": "",
+      "link": "ordrep"
+    },
+    "enabled": false,
+    "last_run": "2026-06-12T06:31:41.022Z",
+    "last_status": "success",
+    "last_message": "Notified 2 users",
+    "next_run": "2026-06-12T06:36:41.021Z",
+    "created_at": "2026-06-12T05:13:25.783Z",
+    "updated_at": "2026-06-12T06:34:26.837Z"
+  },
+  {
+    "schedule_id": 3,
+    "name": "Email Scheduler",
+    "app": "Garment",
+    "job_type": "email",
+    "cron_expr": "every_5_minutes",
+    "config": {
+      "to": "saran.blr@gmail.com",
+      "subject": "Scheduler Emai {empname}",
+      "html": "Hi {empname} Welcome",
+      "msgSource": "query",
+      "querySQL": "select empname from empmas",
+      "text": "",
+      "eachRecord": true
+    },
+    "enabled": false,
+    "last_run": "2026-06-12T07:03:27.628Z",
+    "last_status": "success",
+    "last_message": "Email sent: 2 ok",
+    "next_run": "2026-06-12T07:08:27.627Z",
+    "created_at": "2026-06-12T05:17:43.082Z",
+    "updated_at": "2026-06-12T07:08:46.894Z"
+  },
+  {
+    "schedule_id": 4,
+    "name": "Chat Schedule",
+    "app": "Garment",
+    "job_type": "chat",
+    "cron_expr": "every_5_minutes",
+    "config": {
+      "sender": "admin",
+      "message": "Hi Vivek Chat",
+      "chatTarget": "direct",
+      "toUser": "vivek",
+      "roomId": 0
+    },
+    "enabled": false,
+    "last_run": "2026-06-12T05:59:17.065Z",
+    "last_status": "success",
+    "last_message": "Chat sent to room 2",
+    "next_run": "2026-06-12T06:04:17.065Z",
+    "created_at": "2026-06-12T05:47:31.363Z",
+    "updated_at": "2026-06-12T06:02:37.357Z"
+  },
+  {
+    "schedule_id": 5,
+    "name": "Report Schedule HTML",
+    "app": "Garment",
+    "job_type": "report",
+    "cron_expr": "every_5_minutes",
+    "config": {
+      "reportName": "ordrep",
+      "emailTo": "saran.blr@gmail.com",
+      "format": "HTML",
+      "emailSubject": "This This Attach Test Report"
+    },
+    "enabled": false,
+    "last_run": "2026-06-12T09:58:26.145Z",
+    "last_status": "success",
+    "last_message": "Report \"ordrep\" — 1 rows — Email sent to saran.blr@gmail.com",
+    "next_run": "2026-06-12T10:03:26.144Z",
+    "created_at": "2026-06-12T05:49:34.268Z",
+    "updated_at": "2026-06-12T09:59:01.844Z"
+  },
+  {
+    "schedule_id": 6,
+    "name": "Sales Summary",
+    "app": "POS",
+    "job_type": "script",
+    "cron_expr": "every_5_minutes",
+    "config": {
+      "script": "const data = await runQuery(`SELECT posaid,TO_CHAR(createdon, 'DD/MM/YYYY HH12.MI') AS createdon,branchname,docid,docdate,salestype,mobileno,custname,totqty,totmrp,totaldiscount,\nsalevalue,totrtvalue,totsalamt,cardval,walvalue,cashval,totrecval,prodcode,proddesc,colorname,sizes,qty,mrprate,bcode,taxper,sgstamt,cgstamt,assval,\nigstamt,empname,discount,selrate\nFROM\n( SELECT a.posaid,a.createdon,b.branchname,a.docid,a.docdate,a.salestype,a.mobileno,a.custname,a.totqty,a.totmrp,a.totaldiscount,a.salevalue,a.totrtvalue,\n        a.totsalamt,a.cardval,a.walvalue,a.cashval,a.totrecval,c.prodcode,c.proddesc,d.colorname,e.sizes,f.qty,f.mrprate,f.bcode,f.taxper,f.sgstamt,f.discount,f.selrate,\n        f.cgstamt,f.igstamt,f.assval,g.empname FROM posa a\nJOIN\n( SELECT br.branchid,br.branchcode,br.branchname FROM branch br JOIN userbranch ub ON br.branchid = ub.branch JOIN userlist ul\n ON ub.userlistid = ul.userlistid WHERE ul.uname = :uname AND ul.allbranch = 'No' UNION ALL\nSELECT br.branchid,br.branchcode,br.branchname FROM branch br WHERE EXISTS\n(SELECT 1 FROM userlist ul WHERE ul.uname = :uname AND ul.allbranch = 'Yes' ) AND br.branchid > 1 ) b\nON a.branch = b.branchid\nJOIN posb f ON a.posaid = f.posaid\nJOIN productmas c ON f.styleno = c.productmasid\nJOIN colormaster d ON f.color = d.colormasterid\nJOIN sizemaster e ON f.sizes = e.sizemasterid\nLEFT JOIN empmas g ON a.empname = g.empmasid\nWHERE\n        (b.branchname = :brname OR :brname = 'ALL')\n        AND a.docdate BETWEEN :sdate AND :edate\n        ) x\nWHERE\n    (prodcode = :style OR :style = 'ALL')\n    AND (colorname = :col OR :col = 'ALL')\nORDER BY\n    branchname,\n    docid `,{\n  \"uname\": \"admin\",\n  \"brname\": \"TBS030-MKP-AVINASHI\",\n  \"style\": \"ALL\",\n  \"col\": \"ALL\",\n  \"sdate\": \"2026-04-01\",\n  \"edate\": \"2026-06-12\"\n}) \n\n\nconst esc = (s) => String(s ?? '').replace(/[&<>]/g, c => ({ '&':'&amp;', '<':'&lt;', '>':'&gt;' }[c]))\nconst num = (n) => Number(n || 0).toLocaleString('en-IN')\n\nlet totQty = 0, totVal = 0\nconst body = data.map(r => {\n  totQty += Number(r.totqty || 0)\n  totVal += Number(r.salevalue || 0)\n  return `<tr>\n    <td>${esc(r.docid)}</td>\n    <td>${esc(r.docdate)}</td>\n    <td>${esc(r.barcodeno)}</td>\n    <td style=\"text-align:right\">${num(r.totqty)}</td>\n    <td style=\"text-align:right\">${num(r.salevalue)}</td>\n  </tr>`\n}).join('')\n\nconst html = `\n<table cellspacing=\"0\" cellpadding=\"6\" style=\"border-collapse:collapse;border:1px solid #ddd;font-family:Arial,sans-serif;font-size:13px\">\n  <thead>\n    <tr style=\"background:#ca0c45;color:#fff\">\n      <th align=\"left\">Doc ID</th>\n      <th align=\"left\">Doc Date</th>\n      <th align=\"left\">Barcode No</th>\n      <th align=\"right\">Tot Qty</th>\n      <th align=\"right\">Sale Value</th>\n    </tr>\n  </thead>\n  <tbody>${body}</tbody>\n  <tfoot>\n    <tr style=\"font-weight:bold;background:#f3f4f6\">\n      <td colspan=\"3\" align=\"right\">Total</td>\n      <td align=\"right\">${num(totQty)}</td>\n      <td align=\"right\">${num(totVal)}</td>\n    </tr>\n  </tfoot>\n</table>`\n\nconst r = await plugin('com.css.mail', 'MAIL.SEND', {\n  to: 'saran.blr@gmail.com',\n  subject: `Sales Register HTML Body `,\n  html\n})\nif (!r.status) console.log(r.message)\nelse return 'Mail sent'\n"
+    },
+    "enabled": false,
+    "last_run": "2026-06-12T12:39:42.293Z",
+    "last_status": "success",
+    "last_message": "Mail sent",
+    "next_run": "2026-06-12T12:44:42.292Z",
+    "created_at": "2026-06-12T07:25:50.125Z",
+    "updated_at": "2026-06-12T09:16:54.272Z"
+  },
+  {
+    "schedule_id": 7,
+    "name": "Mail Attach",
+    "app": "Garment",
+    "job_type": "script",
+    "cron_expr": "every_5_minutes",
+    "config": {
+      "script": "const shareUrl = await attachmentUrl('ordm', 10000000000089, 'ATPL.pdf')\n\nconst rows = await runQuery(`SELECT \n  j1.\"companyname\" AS company, t1.\"docdate\", t1.\"docid\",\n  j2.\"buyer\" AS buyer, j7.\"empname\" AS fabfollow, t1.\"totprodqty\"\n  FROM \"ordmas\" t1 \n  LEFT JOIN \"company\" j1 ON t1.\"company\" = j1.\"companyid\"\n  LEFT JOIN \"buymas\"  j2 ON t1.\"buyer\"   = j2.\"buymasid\"\n  LEFT JOIN \"empmas\"  j7 ON t1.\"fabfollow\" = j7.\"empmasid\"\n  ORDER BY t1.\"ordmasid\" DESC LIMIT 1`)\n\nconst row = rows[0]\nif (!row) return 'No data'\n\nconst r = await plugin('com.css.mail', 'MAIL.BUILD_HTML', {\n  title: 'Order Details',\n  greeting: 'Dear All,',\n  rows: [\n    { label: 'Company',       value: row.company },\n    { label: 'Order Date',    value: row.docdate },\n    { label: 'Order No',      value: row.docid },\n    { label: 'Fabric Follow', value: row.fabfollow },\n    { label: 'Buyer',         value: row.buyer },\n    { label: 'Order Qty',     value: row.totprodqty },\n  ],\n  attachments: [{ name: 'FI Approval Report', url: shareUrl }],\n  footer: 'This is a system-generated mail. Please do not reply.'\n})\n\nconst r1 = await plugin('com.css.mail', 'MAIL.SEND', {\n  to:      'saran.newgen@gmail.com,saran.blr@gmail.com',\n  subject: 'Order Details - ' + row.docid,\n  html:    r.data[0].html\n})\n\nif (!r1.status) log('Error:', r1.message)\nreturn r1.status ? 'Mail sent: ' + row.docid : r1.message"
+    },
+    "enabled": false,
+    "last_run": "2026-06-12T09:37:25.297Z",
+    "last_status": "success",
+    "last_message": "Mail sent: CSS/26-27/E/01",
+    "next_run": "2026-06-12T09:42:25.296Z",
+    "created_at": "2026-06-12T08:39:31.966Z",
+    "updated_at": "2026-06-12T09:37:55.931Z"
+  },
+  {
+    "schedule_id": 8,
+    "name": "Product Sch",
+    "app": "POS",
+    "job_type": "report",
+    "cron_expr": "every_5_minutes",
+    "config": {
+      "reportName": "promare",
+      "emailTo": "saran.blr@gmail.com,vivekaxxxxx45@gmail.com",
+      "emailSubject": "Product Master Register",
+      "htmlMode": "attach",
+      "emailHtml": "<p>Dear Team,</p>\n<p>Please find the product report below.</p>"
+    },
+    "enabled": false,
+    "last_run": "2026-06-15T05:45:27.225Z",
+    "last_status": "success",
+    "last_message": "Report \"promare\" — 877 rows — Sent: saran.blr@gmail.com, vivekaxxxxx45@gmail.com",
+    "next_run": "2026-06-23T05:44:51.795Z",
+    "created_at": "2026-06-12T10:06:05.309Z",
+    "updated_at": "2026-06-23T05:39:51.795Z"
+  },
+  {
+    "schedule_id": 9,
+    "name": "Schedule Not",
+    "app": "POS",
+    "job_type": "notification",
+    "cron_expr": "every_5_minutes",
+    "config": {
+      "title": "PO Pending Approval",
+      "to_users": "css,admin",
+      "message": "Yarn PO (BSS/26/0122) Approval Pending"
+    },
+    "enabled": false,
+    "last_run": "2026-06-15T12:52:32.776Z",
+    "last_status": "success",
+    "last_message": "Notified 2 users",
+    "next_run": "2026-06-15T12:57:32.775Z",
+    "created_at": "2026-06-15T09:53:15.732Z",
+    "updated_at": "2026-06-15T12:46:47.268Z"
+  }
+]

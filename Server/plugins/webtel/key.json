@@ -1,0 +1,17 @@
+{
+  "33AAACW3775F036": {
+    "GSTIN": "33AAACW3775F036",
+    "CDKey": "1000687",
+    "EFUserName": "29AAACW3775F000",
+    "EFPassword": "Admin!23..",
+    "EInvUserName": "33AAACW3775F036",
+    "EInvPassword": "Admin!23",
+    "host": "http://einvsandbox.webtel.in",
+    "GenIRN2": "/v1.03/GenIRN2",
+    "CanIRN": "/v1.03/CanIRN",
+    "GenEWaybyIRN": "/v1.03/GenEWaybyIRN",
+    "ewayHost": "http://ip.webtel.in/ewaygsp2/Sandbox/EWayBill/v1.3/GenEWB",
+    "GetQRImg": "0",
+    "GetSignedInvoice": "0"
+  }
+}

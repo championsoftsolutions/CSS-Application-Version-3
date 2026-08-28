@@ -1,0 +1,16 @@
+{
+  "name": "css-plugin-webtel",
+  "version": "1.0.0",
+  "description": "Generate E-Invoice (IRN) and E-Way Bill via Webtel",
+  "main": "index.js",
+  "type": "commonjs",
+  "private": true,
+  "plugin": {
+    "id": "com.webtel.eway",
+    "name": "webtel-eway",
+    "title": "Webtel Eway",
+    "type": "third-party",
+    "description": "Generate E-Invoice (IRN) and E-Way Bill via Webtel"
+  },
+  "dependencies": {}
+}

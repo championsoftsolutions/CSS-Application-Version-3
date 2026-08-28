@@ -1,0 +1,278 @@
+{
+  "Garment": [
+    {
+      "id": "d1",
+      "name": "Overview",
+      "color": "#0747bd",
+      "params": [
+        {
+          "key": "start_date",
+          "label": "From",
+          "type": "date",
+          "value": "2026-01-01"
+        },
+        {
+          "key": "end_date",
+          "label": "To",
+          "type": "date",
+          "value": "2026-06-13"
+        }
+      ],
+      "components": [
+        {
+          "id": "c1",
+          "type": "kpi",
+          "title": "Total Records",
+          "span": 3,
+          "sql": "SELECT 0 AS value, 0 AS delta",
+          "config": {
+            "prefix": "",
+            "suffix": "",
+            "format": "number",
+            "deltaLabel": "vs last period"
+          },
+          "data": {
+            "value": 0,
+            "delta": 0
+          },
+          "loading": false
+        },
+        {
+          "id": "c2",
+          "type": "kpi",
+          "title": "Active Users",
+          "span": 3,
+          "sql": "SELECT 0 AS value, 0 AS delta",
+          "config": {
+            "prefix": "",
+            "suffix": "",
+            "format": "number",
+            "deltaLabel": "vs last period"
+          },
+          "data": {
+            "value": 0,
+            "delta": 0
+          },
+          "loading": false
+        },
+        {
+          "id": "c3",
+          "type": "kpi",
+          "title": "Metric 3",
+          "span": 3,
+          "sql": "SELECT 0 AS value, 0 AS delta",
+          "config": {
+            "prefix": "",
+            "suffix": "",
+            "format": "number",
+            "deltaLabel": ""
+          },
+          "data": {
+            "value": 0,
+            "delta": 0
+          },
+          "loading": false
+        },
+        {
+          "id": "c4",
+          "type": "kpi",
+          "title": "Metric 4",
+          "span": 3,
+          "sql": "SELECT 0 AS value, 0 AS delta",
+          "config": {
+            "prefix": "",
+            "suffix": "",
+            "format": "number",
+            "deltaLabel": ""
+          },
+          "data": {
+            "value": 0,
+            "delta": 0
+          },
+          "loading": false
+        },
+        {
+          "id": "c5",
+          "type": "bar",
+          "title": "Sample Chart",
+          "span": 6,
+          "sql": "SELECT 'Item A' AS label, 100 AS value UNION SELECT 'Item B', 80 UNION SELECT 'Item C', 60",
+          "config": {
+            "color": "#0747bd",
+            "valuePrefix": ""
+          },
+          "data": {
+            "labels": [
+              "Item C",
+              "Item B",
+              "Item A"
+            ],
+            "values": [
+              60,
+              80,
+              100
+            ]
+          },
+          "loading": false
+        },
+        {
+          "id": "c6",
+          "type": "list",
+          "title": "Sample List",
+          "span": 6,
+          "sql": "SELECT 'Row 1' AS name, '100' AS val, 'Active' AS status UNION SELECT 'Row 2','80','Hold'",
+          "config": {},
+          "data": [
+            {
+              "name": "Row 1",
+              "value": "100",
+              "badge": "Active",
+              "btype": "green"
+            },
+            {
+              "name": "Row 2",
+              "value": "80",
+              "badge": "Hold",
+              "btype": "amber"
+            }
+          ],
+          "loading": false
+        }
+      ]
+    },
+    {
+      "id": "pwpyaqp",
+      "name": "Dashboard 1",
+      "color": "#88adf1",
+      "params": [],
+      "components": [
+        {
+          "id": "tjkkacp",
+          "type": "kpi",
+          "title": "Total Sales",
+          "span": 3,
+          "sql": "SELECT 0 AS value, 0 AS delta",
+          "config": {
+            "prefix": "A",
+            "suffix": "B",
+            "format": "number",
+            "deltaLabel": "C",
+            "color": "#bb074f"
+          },
+          "data": {
+            "value": 0,
+            "delta": 0
+          },
+          "loading": false
+        }
+      ]
+    }
+  ],
+  "POS": [
+    {
+      "id": "jv5tj76",
+      "name": "Sales Dashboards",
+      "color": "#0747bd",
+      "params": [
+        {
+          "key": "sdate",
+          "label": "Start Date",
+          "type": "date",
+          "value": "2026-04-01"
+        },
+        {
+          "key": "edate",
+          "label": "End Date",
+          "type": "date",
+          "value": "2026-06-13"
+        }
+      ],
+      "components": [
+        {
+          "id": "ht56i51",
+          "type": "kpi",
+          "title": "Total Sales",
+          "span": 3,
+          "sql": "SELECT  \n    COUNT(*) as \"prefix\",  ' / ' as \"value\" ,\n    TO_CHAR(COALESCE(SUM(totrecval), 0), 'FM999999999999999999999G99G99G999') AS \"suffix\",\n    TO_CHAR(CURRENT_DATE, 'DD-Mon-YY') AS \"desc\",'TBS030-MKP-AVINASHI' as brname,'ALL' as col,'1121' as style , :username unmae\nFROM posa ",
+          "config": {
+            "prefix": "",
+            "suffix": "",
+            "format": "number",
+            "deltaLabel": "",
+            "color": "#20b91d",
+            "cardBg": "#CB4355",
+            "valueColor": "#FFFFFF",
+            "subLabelColor": "#FFFFFF",
+            "hideDelta": false,
+            "hideSubLabel": false,
+            "hidden": false,
+            "titleColor": "#000000",
+            "titleBold": true,
+            "autoRefresh": true,
+            "refreshInterval": 3,
+            "linkType": "Report",
+            "actions": [
+              {
+                "id": "ojmgp9o",
+                "caption": "Test",
+                "linkType": "Screen",
+                "linkName": "stmas ",
+                "linkParam": ""
+              }
+            ],
+            "linkName": "asonsale",
+            "linkPopup": false,
+            "linkParam": "brname,col,style,sdate,edate,uname"
+          },
+          "data": {
+            "prefix": "4",
+            "value": " / ",
+            "suffix": "6,201",
+            "desc": "14-Jun-26",
+            "brname": "TBS030-MKP-AVINASHI",
+            "col": "ALL",
+            "style": "1121",
+            "delta": null
+          },
+          "loading": false
+        }
+      ]
+    },
+    {
+      "id": "xdie594",
+      "name": "Purchase Dashboards",
+      "color": "#bb0707",
+      "params": [
+        {
+          "key": "date",
+          "label": "Date",
+          "type": "date",
+          "value": "2026-06-13"
+        }
+      ],
+      "components": [
+        {
+          "id": "g1pfomt",
+          "type": "kpi",
+          "title": "Purchase",
+          "span": 3,
+          "sql": "SELECT 0 AS value, 0 AS delta",
+          "config": {
+            "prefix": "A",
+            "suffix": "",
+            "format": "number",
+            "deltaLabel": "C"
+          },
+          "data": {
+            "value": 0,
+            "delta": 0,
+            "desc": null,
+            "prefix": null,
+            "suffix": null
+          },
+          "loading": false
+        }
+      ]
+    }
+  ]
+}

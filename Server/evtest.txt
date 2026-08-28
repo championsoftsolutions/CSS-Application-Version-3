@@ -1,0 +1,9 @@
+JWT_SECRETHOME=3i_W1XZ6ydla8YgPPovZG7z7Z6DKFBkVItVu7yyhlrQpC9xL3gFaA4VpCqJZCYie
+JWT_EXPIRES_IN=7d
+
+
+# Export/Import encryption (AES-256-CBC)
+# Change this to a strong secret before production — keep the same value on all servers
+# EXPORT_SECRET=CSS-V3-Export-AES256-Secret-Key-2026!
+
+EXPORT_SECRETPOSEXPORT=3i_W1XZ6ydla8YgPPovZG7z7Z6DKFBkVItVu7yyhlrQpC9xL3gFaA4VpCqJZCYie

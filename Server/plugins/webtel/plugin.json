@@ -1,0 +1,15 @@
+{
+  "id": "com.webtel.eway",
+  "name": "webtel-eway",
+  "title": "Webtel Eway",
+  "description": "Generate E-Invoice (IRN) and E-Way Bill via Webtel",
+  "type": "third-party",
+  "actions": [
+    { "action": "EINVOICE.GENIRN",       "param": { "id": 0, "gstin": "33AAACW3775F036", "header": "einv_hdr", "details": "einv_dtl" } },
+    { "action": "EINVOICE.DOWNLOAD",     "param": { "id": 0, "gstin": "33AAACW3775F036", "header": "einv_hdr", "details": "einv_dtl" } },
+    { "action": "EINVOICE.CANCEL",       "param": { "irn": "", "gstin": "33AAACW3775F036", "reason": "1", "remarks": "" } },
+    { "action": "EINVOICE.GENEWAYBYIRN", "param": { "irn": "", "gstin": "33AAACW3775F036", "id": 0, "header": "einv_hdr", "details": "einv_dtl" } },
+    { "action": "EWAY.GENERATE",         "param": { "id": 0, "gstin": "33AAACW3775F036", "header": "eway_hdr" } },
+    { "action": "EWAY.DOWNLOAD",         "param": { "id": 0, "gstin": "33AAACW3775F036", "header": "eway_hdr" } }
+  ]
+}

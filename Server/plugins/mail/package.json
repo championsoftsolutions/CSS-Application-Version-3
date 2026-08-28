@@ -1,0 +1,18 @@
+{
+  "name": "css-plugin-mail",
+  "version": "1.0.0",
+  "description": "Mail Service plugin for CSS V3 (SMTP send via appprops.mail)",
+  "main": "index.js",
+  "type": "commonjs",
+  "private": true,
+  "plugin": {
+    "id": "com.css.mail",
+    "name": "mail",
+    "title": "Mail Service",
+    "type": "in-build",
+    "description": "Send E-Mail via the application SMTP settings"
+  },
+  "dependencies": {
+    "nodemailer": "^6.9.14"
+  }
+}

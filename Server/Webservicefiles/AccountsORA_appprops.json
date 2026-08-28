@@ -1,0 +1,65 @@
+{
+  "general": {
+    "applicationTitle": "AccountsORA"
+  },
+  "parameters": [
+    {
+      "id": "p_1785410204466_4l0yi",
+      "name": "login_company",
+      "title": "Company",
+      "type": "parameter",
+      "valueType": "Query",
+      "value": "select companyname from company where companyid>1 order by 1",
+      "hidden": false
+    },
+    {
+      "id": "p_1785410232777_94n2f",
+      "name": "login_branch",
+      "title": "Branch",
+      "type": "parameter",
+      "valueType": "Query",
+      "value": "select branchname from branch a,company a1 where A.COMPANYNAME=A1.COMPANYID and A1.COMPANYNAME=:login_company order by 1",
+      "hidden": false
+    },
+    {
+      "id": "p_1785410262145_on2d4",
+      "name": "login_branchid",
+      "title": "Branchid",
+      "type": "variable",
+      "valueType": "Query",
+      "value": "select branchid from branch where branchname=:login_branch",
+      "hidden": false
+    },
+    {
+      "id": "p_1785410282257_4sqma",
+      "name": "tds_control",
+      "title": "tds_control",
+      "type": "variable",
+      "valueType": "Query",
+      "value": "select tdsentry from adminsetup",
+      "hidden": false
+    }
+  ],
+  "mail": {
+    "service": "Gmail / Google Workspace",
+    "secureConnection": false,
+    "rejectUnauthorized": false,
+    "username": "",
+    "password": "",
+    "host": "smtp.gmail.com",
+    "port": "587"
+  },
+  "others": {
+    "loginControl": false,
+    "loginStartTime": "",
+    "loginEndTime": "",
+    "idleSession": false,
+    "idleTimeout": "",
+    "idleTimeoutNotify": "",
+    "passwordResetDays": ""
+  },
+  "version": "2.0.0",
+  "company": {
+    "name": ""
+  }
+}

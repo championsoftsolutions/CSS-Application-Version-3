@@ -1,0 +1,75 @@
+{
+  "id": "com.css.essl",
+  "name": "essl-biometric",
+  "title": "ESSL Biometric",
+  "description": "Download and sync attendance logs from ESSL biometric devices (TCP push, HTTP pull, and manual upload). Stores punches into the app DB and provides attendance summary queries.",
+  "type": "in-build",
+  "version": "1.0.0",
+  "actions": [
+    {
+      "action": "ESSL.INIT_DB",
+      "param": { "app": "" },
+      "description": "Create essl_devices and essl_attendance tables in the app DB"
+    },
+    {
+      "action": "ESSL.DEVICE_ADD",
+      "param": { "app": "", "device_id": "", "name": "", "location": "", "ip": "", "port": 4370, "comm_key": 0, "pull_mode": false },
+      "description": "Register a new biometric device"
+    },
+    {
+      "action": "ESSL.DEVICE_LIST",
+      "param": { "app": "" },
+      "description": "List all registered devices"
+    },
+    {
+      "action": "ESSL.DEVICE_DELETE",
+      "param": { "app": "", "device_id": "" },
+      "description": "Remove a device registration"
+    },
+    {
+      "action": "ESSL.PULL",
+      "param": { "app": "", "device_id": "", "from_date": "", "to_date": "" },
+      "description": "Pull attendance logs directly from a device over TCP (ZKTeco/ESSL protocol)"
+    },
+    {
+      "action": "ESSL.PULL_ALL",
+      "param": { "app": "", "from_date": "", "to_date": "" },
+      "description": "Pull attendance logs from ALL registered devices"
+    },
+    {
+      "action": "ESSL.UPLOAD",
+      "param": { "app": "", "device_id": "", "content": "", "filename": "" },
+      "description": "Parse and import an ESSL attendance log file (base64 or plain text: DAT/CSV/TXT)"
+    },
+    {
+      "action": "ESSL.SYNC_USERS",
+      "param": { "app": "", "device_id": "", "emp_table": "employees", "emp_id_col": "emp_code", "emp_name_col": "emp_name" },
+      "description": "Map device user IDs to employee master"
+    },
+    {
+      "action": "ESSL.ATTENDANCE",
+      "param": { "app": "", "from_date": "", "to_date": "", "emp_id": "", "device_id": "" },
+      "description": "Query stored attendance punches (filterable by date range, employee, device)"
+    },
+    {
+      "action": "ESSL.SUMMARY",
+      "param": { "app": "", "from_date": "", "to_date": "", "emp_id": "" },
+      "description": "Daily first-in / last-out summary per employee for a date range"
+    },
+    {
+      "action": "ESSL.DELETE_LOGS",
+      "param": { "app": "", "from_date": "", "to_date": "", "device_id": "" },
+      "description": "Delete raw attendance logs for a date/device range"
+    },
+    {
+      "action": "ESSL.START_LISTENER",
+      "param": { "app": "", "port": 4370 },
+      "description": "Start a TCP server to receive push logs from devices in real-time"
+    },
+    {
+      "action": "ESSL.STOP_LISTENER",
+      "param": { "app": "" },
+      "description": "Stop the TCP push listener"
+    }
+  ]
+}

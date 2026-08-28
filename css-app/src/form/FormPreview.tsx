@@ -1,0 +1,630 @@
+// ── FormPreview.tsx ───────────────────────────────────────────────────────────
+// Top-level form renderer. Mirrors old FormPreview → FormToolbar + FormSimulator.
+// No Formily. No @bss/* packages.
+
+import { useState, useEffect, useMemo, useRef, useCallback } from 'react'
+import { IFormMeta } from './service/FormService'
+import { FormServiceProvider, useFormState } from './service/FormContext'
+import toast from 'react-hot-toast'
+import { useAppService } from '../services/AppServiceContext'
+import FormToolbar from './components/FormToolbar'
+import DataContainerLayout from './layout/DataContainerLayout'
+import SearchDialog from './layout/SearchDialog'
+import { appService } from '../services/AppService'
+import DebugPanel from './components/DebugPanel'
+import ListViewMode from './layout/ListViewMode'
+import { acquireRecordLock, releaseRecordLock } from '../api'
+import { dpdpService } from '../services/DPDPService'
+
+// ── Public API: <FormPreview page={...} /> ─────────────────────────────────
+interface FormPreviewProps {
+  page: IFormMeta
+  openRecId?: number | string
+  initialValues?: Record<string, any>   // pre-fill fields on new form (lcate='open')
+  hideToolbarSave?: boolean             // hide Save button from form toolbar (popup mode)
+  onSaveClose?: () => void              // called after successful save (for popup Save & Close)
+  onValues?: (values: Record<string, any>) => void   // emit scalar field values on change (composite-page master)
+  onModifiedChange?: (modified: boolean) => void     // emit modified state for popup save button enable/disable
+}
+
+export default function FormPreview({ page, openRecId, initialValues, hideToolbarSave, onSaveClose, onValues, onModifiedChange }: FormPreviewProps) {
+  const appSvc = useAppService()
+
+  // Normalise the page object to IFormMeta — handles both v1.7 and older shapes
+  const schema: IFormMeta = useMemo(() => {
+    const s = normalise(page)
+    if (hideToolbarSave && s.buttons) s.buttons.showSave = false
+    return s
+  }, [page, hideToolbarSave])
+
+  // Resolve CRUD permissions for this screen
+  const screenPerms = useMemo(() => appSvc.getScreenPerms(schema.name), [appSvc, schema.name])
+
+  return (
+    <FormServiceProvider
+      key={schema.name}
+      schema={schema}
+      appName={appSvc.appName}
+      appVars={{ ...(appSvc.variables ?? {}), ...(appSvc.appFunctions ?? {}) }}
+      screenPerms={screenPerms}
+    >
+      <FormShell openRecId={openRecId} initialValues={initialValues} onSaveClose={onSaveClose} onValues={onValues} onModifiedChange={onModifiedChange} />
+    </FormServiceProvider>
+  )
+}
+
+// ── FormShell — inner component that can use useFormState ──────────────────
+function FormShell({ openRecId, initialValues, onSaveClose, onValues, onModifiedChange }: { openRecId?: number | string; initialValues?: Record<string,any>; onSaveClose?: () => void; onValues?: (values: Record<string, any>) => void; onModifiedChange?: (modified: boolean) => void }) {
+  const svc = useFormState()
+  const [searchOpen, setSearchOpen] = useState(false)
+  const [debugOpen, setDebugOpen] = useState(false)
+  const [navList,    setNavList]    = useState<number[]>([])
+  const [navIdx,     setNavIdx]     = useState(-1)
+  const [winWidth,   setWinWidth]   = useState(window.innerWidth)
+
+  // ── Record lock state ─────────────────────────────────────────────────────
+  // lockedByOther: set when the record we opened is already held by another user.
+  // In that state the form is forced into readonly mode and a banner is shown.
+  const [lockedByOther, setLockedByOther] = useState<string | null>(null)
+  // Use a ref for lock tracking to avoid stale-closure issues in callbacks.
+  // { formName, recId } when we hold a lock, null otherwise.
+  const currentLockRef = useRef<{ formName: string; recId: number } | null>(null)
+
+  const releaseLock = useCallback(async () => {
+    const lk = currentLockRef.current
+    if (!lk) return
+    currentLockRef.current = null
+    try {
+      await releaseRecordLock(svc.appName, lk.formName, lk.recId)
+    } catch { /* silent — server TTL will expire it */ }
+  }, [svc.appName])
+
+  const tryAcquireLock = useCallback(async (formName: string, recId: number) => {
+    // Release any previously held lock first (direct ref — no stale state)
+    const prev = currentLockRef.current
+    if (prev) {
+      try { await releaseRecordLock(svc.appName, prev.formName, prev.recId) } catch { }
+      currentLockRef.current = null
+    }
+    setLockedByOther(null)
+
+    try {
+      const res = await acquireRecordLock(svc.appName, formName, recId)
+      const data = res.data as any
+      if (data.locked) {
+        currentLockRef.current = { formName, recId }
+        setLockedByOther(null)
+      } else {
+        // Held by someone else → show banner; overlay blocks all interaction
+        setLockedByOther(data.lockedBy as string)
+      }
+    } catch {
+      // Lock service unavailable — open normally (graceful degradation)
+      setLockedByOther(null)
+    }
+  }, [svc])
+
+  useEffect(() => {
+    const h = () => setWinWidth(window.innerWidth)
+    window.addEventListener('resize', h)
+    return () => window.removeEventListener('resize', h)
+  }, [])
+
+  const [formLoading, setFormLoading] = useState(!!openRecId)
+  const initiated = useRef(false)
+  useEffect(() => {
+    if (initiated.current) return
+    initiated.current = true
+    if (openRecId) {
+      svc.openForm(Number(openRecId)).then(() => {
+        tryAcquireLock(svc.schema.name, Number(openRecId))
+        setFormLoading(false)
+        // DPDP: log VIEW of PII fields
+        dpdpService.logView(svc.schema, Number(openRecId))
+      }).catch(() => setFormLoading(false))
+    } else {
+      // Pass initialValues directly into newForm() so they are applied inside
+      // _initNew() AFTER the async _prefetchSvrValues() network call completes.
+      // The old approach (setTimeout 100ms + setFieldValue) lost a race with
+      // _prefetchSvrValues → _initNew() running after the timeout and overwriting
+      // the setFieldValue calls back to default values — causing NaN / blank fields
+      // on the second popup open (params applied, then wiped by late _initNew).
+      const extra: Record<string, any> = {}
+      if (initialValues) {
+        Object.entries(initialValues).forEach(([field, value]) => {
+          if (value !== undefined && value !== null && value !== '')
+            extra[field] = value
+        })
+      }
+      svc.newForm(extra)
+    }
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [])
+
+  // Emit svc.modified changes so popup can enable/disable Save buttons
+  useEffect(() => {
+    if (!onModifiedChange) return
+    // Subscribe to FormService changes and emit modified state
+    const unsub = svc.subscribe(() => {
+      onModifiedChange(svc.modified)
+    })
+    return unsub
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [svc, onModifiedChange])
+
+  // Release lock when the component unmounts (tab closed / navigated away)
+  useEffect(() => {
+    return () => { releaseLock() }
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [])
+
+  // Hidden save trigger — called by popup bottom bar "Save & Close" button
+  const handlePopupSave = async () => {
+    try {
+      await svc.saveForm()
+      if (onSaveClose) onSaveClose()
+    } catch (err: any) {
+      // Show validation errors and API errors to the user.
+      // Previously errors were silently swallowed — user had no feedback.
+      const msg = err?.message ?? String(err ?? 'Save failed')
+      if (msg && msg !== 'Save cancelled by action') {
+        toast.error(msg, { duration: 5000, position: 'top-center' })
+      }
+    }
+  }
+
+  // Hidden save-only trigger — called by popup bottom bar "Save" button.
+  // Saves without closing the popup so the user can continue editing.
+  const handlePopupSaveOnly = async () => {
+    try {
+      await svc.saveForm()
+      // Don't close — stay on form for further edits
+    } catch (err: any) {
+      const msg = err?.message ?? String(err ?? 'Save failed')
+      if (msg && msg !== 'Save cancelled by action') {
+        toast.error(msg, { duration: 5000, position: 'top-center' })
+      }
+    }
+  }
+
+  // Navigate to a sibling record by offset (-1 = prev, +1 = next)
+  const navigateBy = async (offset: -1 | 1) => {
+    const newIdx = navIdx + offset
+    if (newIdx < 0 || newIdx >= navList.length) return
+    await releaseLock()
+    await svc.openForm(navList[newIdx])
+    setNavIdx(newIdx)
+    tryAcquireLock(svc.schema.name, navList[newIdx])
+    dpdpService.logView(svc.schema, navList[newIdx])
+  }
+
+  // Called by ListViewMode when a row is clicked — receives the id + full ordered list
+  const handleListSelect = async (id: number, orderedIds: number[]) => {
+    setNavList(orderedIds)
+    setNavIdx(orderedIds.indexOf(id))
+    await releaseLock()
+    await svc.openForm(id)
+    svc.setFormMode('page')
+    tryAcquireLock(svc.schema.name, id)
+    dpdpService.logView(svc.schema, id)
+  }
+
+  // When the user creates a new form, release any existing record lock
+  const handleNewForm = useCallback(async () => {
+    await releaseLock()
+    setLockedByOther(null)
+  }, [releaseLock])
+
+  const canPrev = navIdx > 0
+  const canNext = navIdx >= 0 && navIdx < navList.length - 1
+
+  // Emit scalar field values upward whenever they change (Screen → Report master).
+  const valuesSnapshot: Record<string, any> = {}
+  if (onValues) {
+    for (const k in (svc.values || {})) {
+      const v = (svc.values as any)[k]
+      if (Array.isArray(v)) continue
+      valuesSnapshot[k] = v
+    }
+  }
+  const valuesKey = onValues ? JSON.stringify(valuesSnapshot) : ''
+  useEffect(() => { if (onValues) onValues(valuesSnapshot) /* eslint-disable-next-line react-hooks/exhaustive-deps */ }, [valuesKey])
+
+  // ── Lock banner colours ──────────────────────────────────────────────────
+  const lockBannerBg    = '#fff8e6'
+  const lockBannerBorder= '#f59e0b'
+  const lockBannerText  = '#92400e'
+
+  if (formLoading) return (
+    <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'center', height: '100%', flexDirection: 'column', gap: 12, color: '#6b7280' }}>
+      <div style={{ width: 32, height: 32, border: '3px solid #e5e7eb', borderTopColor: '#3b82f6', borderRadius: '50%', animation: 'spin 0.8s linear infinite' }} />
+      <span style={{ fontSize: 13 }}>Loading...</span>
+      <style>{`@keyframes spin { to { transform: rotate(360deg) } }`}</style>
+    </div>
+  )
+
+  return (
+    <div style={{ height: '100%', display: 'grid', gridTemplateRows: 'auto auto 1fr', overflow: 'auto' }}>
+      {/* Hidden button — triggered by popup bottom bar to invoke svc.saveForm() */}
+      {onSaveClose && (
+        <>
+          <button data-popup-form-save data-form-modified={svc.modified ? '1' : '0'} style={{ display: 'none' }} onClick={handlePopupSave} />
+          <button data-form-save-btn   data-form-modified={svc.modified ? '1' : '0'} style={{ display: 'none' }} onClick={handlePopupSaveOnly} />
+        </>
+      )}
+      <FormToolbar
+          onSearch={() => setSearchOpen(true)}
+          onListView={() => {
+            releaseLock()
+            setLockedByOther(null)
+            setNavList([])
+            setNavIdx(-1)
+          }}
+          onNew={handleNewForm}
+          lockedByOther={lockedByOther ?? undefined}
+          canPrev={svc.formMode === 'page' ? canPrev : undefined}
+          canNext={svc.formMode === 'page' ? canNext : undefined}
+          navIdx={svc.formMode === 'page' ? navIdx : undefined}
+          navTotal={svc.formMode === 'page' ? navList.length : undefined}
+          onPrev={() => navigateBy(-1)}
+          onNext={() => navigateBy(1)}
+        />
+
+      {/* ── Form-level loading overlay — triggered by form.setLoading(true) ── */}
+      {(svc as any).formLoading && (() => {
+        const loadingCaption = typeof (svc as any).formLoading === 'string'
+          ? (svc as any).formLoading
+          : 'Processing...'
+        return (
+          <div style={{
+            position: 'absolute', inset: 0, zIndex: 1200,
+            background: 'rgba(255,255,255,0.75)',
+            backdropFilter: 'blur(2px)',
+            display: 'flex', flexDirection: 'column',
+            alignItems: 'center', justifyContent: 'center',
+            gap: 14,
+          }}>
+            <div style={{
+              width: 44, height: 44,
+              border: '4px solid #e2e8f0',
+              borderTopColor: '#2563eb',
+              borderRadius: '50%',
+              animation: 'spin 0.75s linear infinite',
+            }} />
+            <span style={{
+              fontFamily: "'Outfit', sans-serif",
+              fontSize: 14, fontWeight: 500, color: '#374151',
+            }}>
+              {loadingCaption}
+            </span>
+            <style>{`@keyframes spin { to { transform: rotate(360deg) } }`}</style>
+          </div>
+        )
+      })()}
+
+      {/* ── Locked-by-another-user banner ── */}
+      {lockedByOther && svc.formMode === 'page' && (
+        <div style={{
+          display: 'flex', alignItems: 'center', gap: 10,
+          padding: '7px 16px',
+          background: lockBannerBg,
+          borderBottom: `2px solid ${lockBannerBorder}`,
+          fontFamily: "'Outfit', sans-serif",
+          fontSize: 13,
+          color: lockBannerText,
+          flexShrink: 0,
+        }}>
+          <span style={{ fontSize: 18, flexShrink: 0 }}>🔒</span>
+          <span>
+            This record is currently open by{' '}
+            <strong style={{ color: '#7c2d12' }}>{lockedByOther}</strong>.
+            {' '}You are viewing in <strong>read-only mode</strong>.
+          </span>
+        </div>
+      )}
+
+      {/* Content area */}
+      {svc.formMode === 'list' ? (
+        <div style={{ overflow: 'hidden', display: 'flex', flexDirection: 'column', minHeight: 0 }}>
+          <ListViewMode onSelect={handleListSelect} />
+        </div>
+      ) : (
+        <div style={{ position: 'relative', flex: 1, minHeight: 0, overflow: 'auto', display: 'flex', flexDirection: 'column' }}>
+          {/* ── Lock overlay — blocks all clicks/edits when another user holds the lock ── */}
+          {lockedByOther && (
+            <div style={{
+              position: 'absolute', inset: 0, zIndex: 999,
+              background: 'rgba(255,255,255,0.35)',
+              cursor: 'not-allowed',
+              pointerEvents: 'all',
+            }} />
+          )}
+          <div style={(() => {
+            const raw = (svc.schema as any)._rawStyles ?? svc.schema.styles
+            const s = parseStyles(raw, winWidth) ?? {}
+            const isGrid = 'gridTemplateAreas' in (s as any) || 'gridTemplateColumns' in (s as any) || 'gridTemplate' in (s as any)
+            const base: React.CSSProperties = {
+              overflow: 'auto',  // allow grid forms to scroll vertically so all DCs are reachable
+              display: 'flex', flexDirection: 'column', minHeight: 0, flex: 1,
+            }
+            if (!s || !Object.keys(s).length) return base
+            const { dcProps: _dcProps, ...cssOnly } = s as any
+            return { ...base, ...(isGrid ? { display: 'grid' } : {}), ...cssOnly }
+          })()}>
+            <DataContainerLayout />
+          </div>
+        </div>
+      )}
+
+      {searchOpen && <SearchDialog onClose={() => setSearchOpen(false)} />}
+      {debugOpen && <DebugPanel onClose={() => setDebugOpen(false)} />}
+
+      {/* Debug button — only when form.debug=true AND user.debug='T' */}
+      {!!svc?.schema?.debug && appService.variables?.['debug'] === 'T' && (
+        <button
+          onClick={() => setDebugOpen(p => !p)}
+          title="Debug Panel — runtime diagnostics"
+          style={{
+            position: 'fixed', bottom: 72, right: 18, zIndex: 1200,
+            width: 40, height: 40, borderRadius: '50%',
+            background: debugOpen ? '#1e40af' : '#1e293b',
+            border: '2px solid #334155',
+            color: '#60a5fa', fontSize: 16, cursor: 'pointer',
+            display: 'flex', alignItems: 'center', justifyContent: 'center',
+            boxShadow: '0 2px 8px rgba(0,0,0,.4)',
+          }}>
+          🔍
+        </button>
+      )}
+    </div>
+  )
+}
+
+// ── Normalise — handle version differences ────────────────────────────────
+// Parse a styles value — accepts JSON string or plain object
+// Strips nested selector keys (e.g. "> div") that are invalid as inline styles
+// Extracts "body" sub-key if present (group.styles pattern)
+// Handles desktop/mobile responsive keys: picks the right branch by winWidth
+function parseStyles(s: any, winWidth?: number): React.CSSProperties | undefined {
+  if (!s) return undefined
+  try {
+    const parsed = typeof s === 'string' ? JSON.parse(s) : s
+    if (!parsed || typeof parsed !== 'object') return undefined
+
+    // ── Responsive: { desktop: {...}, mobile: {...} } ──
+    if ('desktop' in parsed || 'mobile' in parsed || 'tablet' in parsed) {
+      const w = winWidth ?? window.innerWidth
+      const branch = w <= 900
+        ? (parsed.mobile ?? parsed.desktop ?? parsed)
+        : w <= 1200
+          ? (parsed.tablet ?? parsed.desktop ?? parsed)
+          : (parsed.desktop ?? parsed)
+      return parseStyles(branch, winWidth)
+    }
+
+    const source = (parsed.body && typeof parsed.body === 'object') ? parsed.body : parsed
+    const flat: Record<string, any> = {}
+    for (const [k, v] of Object.entries(source)) {
+      // Keep flat CSS values AND dcProps (nested object used by DataContainerLayout)
+      if (k === 'dcProps') { flat[k] = v; continue }
+      if (typeof v !== 'object' || Array.isArray(v)) flat[k] = v
+    }
+    return Object.keys(flat).length ? flat : undefined
+  } catch { return undefined }
+}
+
+function normalise(page: any): IFormMeta {
+  return {
+    name:         page.name     ?? '',
+    caption:      page.caption  ?? '',
+    version:      page.version  ?? '3.1',
+    layout:       page.layout   ?? 'default',
+    mobileLayout: page.mobileLayout,
+    tabletLayout: page.tabletLayout,
+    viewMode:     page.viewMode ?? 'page',
+    advancedMode: !!page.advancedMode,
+    saveCtrl:     page.saveCtrl ?? page.saveControl,
+    delCtrl:      page.delCtrl  ?? page.deleteControl,
+    readonlyCtrl: page.readonlyCtrl,
+    filterData:   page.filterData,
+    documents:    (page.documents ?? []).map(normaliseDoc),
+    action:       page.action   ?? [],
+    sdPost:       page.sdPost   ?? [],
+    sdMap:        page.sdMap    ?? [],
+    dcFillData:   page.dcFillData ?? page.fillData ?? [],
+    fillData:     (() => {
+      // Merge explicit fillData rules with rules derived from Fill-mode fields.
+      // A Fill field stores: fillSource (the Select field name) and fillTarget (the SQL column).
+      // We build an IFillData entry per source field, grouping all Fill fields that share the same source.
+      const explicit: any[] = page.fillData ?? []
+      const derived = new Map<string, any>()
+      for (const doc of page.documents ?? []) {
+        const dcName = doc.name ?? 'dc1'
+        for (const f of doc.fields ?? []) {
+          if (f.modeOfEntry !== 'Fill' || !f.fillSource || !f.fillTarget || !f.name) continue
+          const key = `${dcName}::${f.fillSource}`
+          if (!derived.has(key)) {
+            derived.set(key, {
+              sourceDcName: dcName,
+              sourceField: f.fillSource,
+              targetDcName: dcName,
+              fields: [],
+            })
+          }
+          derived.get(key).fields.push({ sourceColumn: f.fillTarget, targetField: f.name })
+        }
+      }
+      return [...explicit, ...Array.from(derived.values())]
+    })(),
+    variables:    page.variables ?? [],
+    prints:       page.prints   ?? [],
+    events:       page.events   ?? {},
+    auditLog:     !!page.auditLog,
+    dpdpAudit:    !!page.dpdpAudit,
+    debug:        !!page.debug,
+    buttons: {
+      showNew:        page.buttons?.showNew        ?? true,
+      showSave:       page.buttons?.showSave       ?? true,
+      showDelete:     page.buttons?.showDelete     ?? true,
+      showSearch:     page.buttons?.showSearch     ?? true,
+      showListView:   page.buttons?.showListView   ?? false,
+      showPrint:      page.buttons?.showPrint      ?? false,
+      showAttachment: page.buttons?.showAttachment ?? false,
+      showTask:       page.buttons?.showTask       ?? false,
+      showAudit:      !!page.buttons?.showAudit,
+    },
+    functions: page.functions,
+    styles: parseStyles(page.styles),
+    _rawStyles: page.styles,  // keep raw for responsive re-parse on resize
+    apiCalls: page.apiCalls,
+  }
+}
+
+function normaliseDoc(doc: any) {
+  return {
+    name:        doc.name,
+    caption:     doc.caption     ?? doc.name,
+    tableName:   doc.tableName   ?? doc.name,
+    asGrid:      !!doc.asGrid,
+    asPopGrid:   !!doc.asPopGrid,
+    asAutoOpen:  !!doc.asAutoOpen,
+    fields:      (doc.fields ?? []).map(normaliseField),
+    groups:      (doc.groups ?? []).map((g: any) => ({
+      ...g,
+      cols:        g.cols ?? 24,
+      // Do NOT inherit the desktop `cols` into mobile/tablet. Doing so forces the
+      // same column count at every breakpoint and overflows narrow screens.
+      // Left unset, HeaderDocumentView applies its responsive fallback
+      // (mobile -> 1 column, tablet -> ceil(cols / 2)).
+      mcols:       g.mcols,
+      tcols:       g.tcols,
+      // collapsible: default true for existing forms that pre-date this field.
+      // Explicitly false only when the designer has set it to false.
+      collapsible: g.collapsible !== false,
+    })),
+    noofCol:     doc.noofCol     ?? 2,
+    readonly:    !!doc.readonly,
+    hidden:      !!doc.hidden,
+    height:      doc.height      ?? 240,
+    showTitle:   doc.showTitle   ?? true,
+    showTotal:   doc.showTotal   ?? false,
+    allowNewRow: doc.allowNewRow ?? true,
+    allowDelRow: doc.allowDelRow ?? true,
+    allowEmpty:  doc.allowEmpty  ?? true,
+    allowChanges:doc.allowChanges ?? true,
+    rowControl:  doc.rowControl,
+    deleteControl: doc.deleteControl,
+    popOpenControl:doc.popOpenControl,
+    popOkControl:doc.popOkControl,
+    popFooter:doc.popFooter,
+    events:      doc.events      ?? {},
+    styles:      parseStyles(doc.styles),
+    uniqueFields: doc.uniqueFields,          // field names whose combination must be unique per row
+    popSRCDC:    doc.popSRCDC,
+    tableWidth:  doc.tableWidth,
+  }
+}
+
+function normaliseField(f: any) {
+  return {
+    key:          f.key          ?? f.name,
+    name:         f.name,
+    caption:      f.caption      ?? f.name,
+    fieldType:    f.fieldType    ?? 'character',
+    modeOfEntry:  f.modeOfEntry  ?? 'Input',
+    hidden:       !!f.hidden,
+    readonly:     !!f.readonly || (f.exprMode === 'expr' && f.isCalculated !== false),
+    saveControl:  f.saveControl  ?? true,
+    allowEmpty:   f.allowEmpty   ?? true,
+    allowDuplicate: f.allowDuplicate ?? true,
+    validation:   f.validation,
+    defaultValue: f.defaultValue,
+    multiLine:    !!f.multiLine,
+    textCase:     f.textCase,
+    isPassword:   !!f.isPassword,
+    tableName:    f.tableName    ?? '',
+    dcname:       f.dcname       ?? '',
+    tScreen:      f.tScreen      ?? '',
+    sql:          f.sql,
+    listConfig:   f.listConfig,
+    selectMode:   f.selectMode,
+    isReference:  f.isReference,
+    relations:    f.relations    ?? [],
+    relatedFields: f.relatedFields ?? [],
+    dateMode:     f.dateMode     ?? 'date',
+    dateFormat:   f.dateFormat,
+    colWith:      f.colWith,
+    mColWith:     f.mColWith,
+    tColWith:     f.tColWith,
+    colspan:      f.colspan,
+    row:          f.row,
+    group:        f.group,
+    color:        f.color,
+    exprMode:     f.exprMode,
+    amountCurrency: f.amountCurrency,
+    isCalculated:  f.isCalculated !== false,  // default true
+    expression:   f.expression,
+    listValue:    f.listValue,
+    liveSearch:   f.liveSearch,
+    autoSelect:   f.autoSelect,
+    allowSearch:  f.allowSearch,
+    allowClear:   f.allowClear,
+    isActionOnly: f.isActionOnly,
+    prefix:       f.prefix,
+    agNumLength:  f.agNumLength,
+    fieldWidth:   f.fieldWidth,
+    fieldDecimal: f.fieldDecimal,
+    seqColumn:    f.seqColumn,
+    sourceColumn: f.sourceColumn,
+    grandTotal:   f.grandTotal,
+    displayTotal: f.displayTotal,
+    imgUpload:    f.imgUpload,
+    camera:       f.camera,
+    imageMode:    f.imageMode,
+    radioGroupList: f.radioGroupList ?? [],
+    noLabel:      f.noLabel,
+    isQRReader:   f.isQRReader,
+    qrAlwaysOn:   f.qrAlwaysOn,
+    prettyStyle:  f.prettyStyle,
+    freeze:       f.freeze,
+    isImage:      f.isImage,
+    allowPos:     f.allowPos,
+    fillSource:   f.fillSource,
+    fillTarget:   f.fillTarget,
+    isPII:        !!f.isPII,
+    allowSubButton:      f.allowSubButton,
+    popDCName:           f.popDCName,
+    applyComma:          f.applyComma,
+    popevents :          f.popevents,
+    layoutOrientation:   f.layoutOrientation,
+    styles: (() => {
+      if (!f.styles) return undefined
+      // Support { label, control, wrapper } object — each value may be a CSS object
+      if (typeof f.styles === 'object' && !Array.isArray(f.styles)) {
+        const s = f.styles as any
+        // If it has label/control/wrapper keys → structured style
+        if (s.label || s.control || s.wrapper) {
+          return {
+            label:   parseStyles(s.label),
+            control: parseStyles(s.control),
+            wrapper: parseStyles(s.wrapper),
+          }
+        }
+        // Plain CSSProperties object used as wrapper fallback
+        return { wrapper: s }
+      }
+      // JSON string — try to parse then re-check
+      try {
+        const parsed = JSON.parse(f.styles as any)
+        if (parsed.label || parsed.control || parsed.wrapper) {
+          return {
+            label:   parseStyles(parsed.label),
+            control: parseStyles(parsed.control),
+            wrapper: parseStyles(parsed.wrapper),
+          }
+        }
+        return { wrapper: parsed }
+      } catch { return undefined }
+    })(),
+  }
+}

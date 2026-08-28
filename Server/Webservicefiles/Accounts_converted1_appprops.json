@@ -1,0 +1,67 @@
+{
+  "general": {
+    "applicationTitle": "Accounts:- {login_company}  {login_branch}"
+  },
+  "parameters": [
+    {
+      "id": "p_1782453581999_ykho1",
+      "name": "login_company",
+      "title": "Company",
+      "type": "parameter",
+      "valueType": "Query",
+      "value": "select companyname from company where companyid>1 order by 1",
+      "hidden": false
+    },
+    {
+      "id": "p_1782453612934_bv6mn",
+      "name": "login_branch",
+      "title": "Branch",
+      "type": "parameter",
+      "valueType": "Query",
+      "value": "select branchname from branch a,company a1 where A.COMPANYNAME=A1.COMPANYID and A1.COMPANYNAME=:login_company order by 1",
+      "hidden": false
+    },
+    {
+      "id": "p_1782453646067_rbxla",
+      "name": "login_branchid",
+      "title": "Branchid",
+      "type": "variable",
+      "valueType": "Query",
+      "value": "select branchid from branch where branchname=:login_branch",
+      "hidden": false
+    },
+    {
+      "id": "p_1783239906385_xx055",
+      "name": "tds_control",
+      "title": "TDS Contril",
+      "type": "variable",
+      "valueType": "Query",
+      "value": "select tdsentry from adminsetup",
+      "hidden": false
+    }
+  ],
+  "mail": {
+    "service": "Gmail / Google Workspace",
+    "secureConnection": false,
+    "rejectUnauthorized": false,
+    "username": "",
+    "password": "",
+    "host": "smtp.gmail.com",
+    "port": "587"
+  },
+  "others": {
+    "loginControl": false,
+    "loginStartTime": "",
+    "loginEndTime": "",
+    "idleSession": false,
+    "idleTimeout": "",
+    "idleTimeoutNotify": "",
+    "passwordResetDays": "",
+    "notifications": true,
+    "chat": true
+  },
+  "version": "2.0.0",
+  "company": {
+    "name": ""
+  }
+}

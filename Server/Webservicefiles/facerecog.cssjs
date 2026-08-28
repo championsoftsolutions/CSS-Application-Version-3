@@ -1,0 +1,225 @@
+// ============================================================
+//  CSS App — Face Recognition Logic Plugin
+//  File: facerecog.cssjs  (place in Webservicefiles/)
+//
+//  Provides two global async functions callable from
+//  EXPRESSION commands in any form:
+//
+//    registerFace(imageBase64, personId)
+//      → { ok: true }  or  { ok: false, error: '...' }
+//
+//    verifyFace(liveImageBase64, registeredImageBase64, threshold)
+//      → { match: true/false, confidence: 0-100, distance: 0.0-1.0 }
+//         or { match: false, error: '...' }
+//
+//  Both functions are async — use in an async EXPRESSION:
+//    const result = await verifyFace(livephoto, regphoto)
+//    if (!result.match) { alert('Face not matched'); return false }
+//
+//  Dependencies: face-api.js (auto-loaded from CDN on first call)
+//  Model CDN: vladmandic/face-api (more accurate than the original)
+// ============================================================
+
+(function (global) {
+
+  const MODEL_URL = 'https://cdn.jsdelivr.net/npm/@vladmandic/face-api/model';
+  const FACE_API_CDN = 'https://cdn.jsdelivr.net/npm/face-api.js@0.22.2/dist/face-api.min.js';
+
+  let _modelsLoaded = false;
+  let _loading = false;
+  let _loadPromise = null;
+
+  // ── Load face-api.js + models (once, cached) ──────────────
+  function _ensureLoaded() {
+    if (_modelsLoaded) return Promise.resolve();
+    if (_loadPromise)  return _loadPromise;
+
+    _loadPromise = new Promise((resolve, reject) => {
+      const loadModels = async () => {
+        try {
+          const fa = window.faceapi;
+          await fa.nets.ssdMobilenetv1.loadFromUri(MODEL_URL);
+          await fa.nets.faceLandmark68Net.loadFromUri(MODEL_URL);
+          await fa.nets.faceRecognitionNet.loadFromUri(MODEL_URL);
+          _modelsLoaded = true;
+          resolve();
+        } catch (e) {
+          _loadPromise = null;
+          reject(new Error('Failed to load face models: ' + e.message));
+        }
+      };
+
+      if (window.faceapi) {
+        loadModels();
+      } else {
+        const s = document.createElement('script');
+        s.src = FACE_API_CDN;
+        s.onload = loadModels;
+        s.onerror = () => reject(new Error('Failed to load face-api.js from CDN'));
+        document.head.appendChild(s);
+      }
+    });
+
+    return _loadPromise;
+  }
+
+  // ── Helper: load base64 image → HTMLImageElement ──────────
+  function _loadImage(base64) {
+    return new Promise((resolve, reject) => {
+      const img = new Image();
+      img.onload  = () => resolve(img);
+      img.onerror = () => reject(new Error('Failed to load image'));
+      img.src = base64;
+    });
+  }
+
+  // ── Helper: extract 128-d face descriptor from image ──────
+  async function _getDescriptor(base64) {
+    const img = await _loadImage(base64);
+    const detection = await window.faceapi
+      .detectSingleFace(img, new window.faceapi.SsdMobilenetv1Options({ minConfidence: 0.5 }))
+      .withFaceLandmarks()
+      .withFaceDescriptor();
+
+    if (!detection) return null;
+    return detection.descriptor; // Float32Array(128)
+  }
+
+  // ── registerFace ──────────────────────────────────────────
+  // Extracts face descriptor from a captured image and stores
+  // it in sessionStorage under the given personId key.
+  //
+  // Usage in EXPRESSION:
+  //   const r = await registerFace(photo, empid)
+  //   if (!r.ok) { alert(r.error); return false }
+  //   setStatus('Registered successfully')
+  //
+  // personId: unique key (employee ID, record PK, etc.)
+  // imageBase64: base64 data URL from camera/image field
+  // Returns: { ok: true, descriptor: Float32Array }
+  //       or { ok: false, error: string }
+  async function registerFace(imageBase64, personId) {
+    if (!imageBase64) return { ok: false, error: 'No image provided' };
+    if (!personId)    return { ok: false, error: 'No person ID provided' };
+
+    try {
+      await _ensureLoaded();
+      const descriptor = await _getDescriptor(imageBase64);
+
+      if (!descriptor) {
+        return { ok: false, error: 'No face detected in the registration image. Please retake.' };
+      }
+
+      // Store descriptor array in sessionStorage (survives tab, not browser restart)
+      // For DB persistence, save the Array to a form field and store in DB instead
+      const key = 'face_desc_' + String(personId);
+      sessionStorage.setItem(key, JSON.stringify(Array.from(descriptor)));
+
+      return { ok: true, descriptor };
+
+    } catch (e) {
+      return { ok: false, error: e.message };
+    }
+  }
+
+  // ── verifyFace ────────────────────────────────────────────
+  // Compares a live camera image against a registered image.
+  // Both are base64 data URLs.
+  //
+  // Usage in EXPRESSION:
+  //   const r = await verifyFace(livephoto, regphoto)
+  //   if (!r.match) {
+  //     alert('Face verification failed (' + r.confidence + '% match)')
+  //     return false
+  //   }
+  //   vverified = true
+  //
+  // liveBase64:       base64 from live camera capture
+  // registeredBase64: base64 from stored registration image
+  //                   OR pass the stored descriptor JSON string directly
+  // threshold:        match threshold 0-1 (default 0.55 — lower = stricter)
+  // Returns: { match: bool, confidence: 0-100, distance: float }
+  //       or { match: false, confidence: 0, error: string }
+  async function verifyFace(liveBase64, registeredBase64, threshold = 0.55) {
+    if (!liveBase64)       return { match: false, confidence: 0, error: 'No live image provided' };
+    if (!registeredBase64) return { match: false, confidence: 0, error: 'No registered image provided' };
+
+    try {
+      await _ensureLoaded();
+
+      // Extract live descriptor
+      const liveDescriptor = await _getDescriptor(liveBase64);
+      if (!liveDescriptor) {
+        return { match: false, confidence: 0, error: 'No face detected in live image. Look at the camera.' };
+      }
+
+      // Get registered descriptor — either from image or stored JSON
+      let regDescriptor;
+      if (registeredBase64.startsWith('[')) {
+        // Already a descriptor JSON array
+        regDescriptor = new Float32Array(JSON.parse(registeredBase64));
+      } else {
+        regDescriptor = await _getDescriptor(registeredBase64);
+        if (!regDescriptor) {
+          return { match: false, confidence: 0, error: 'No face detected in registration image.' };
+        }
+      }
+
+      // Euclidean distance between descriptors (face-api standard)
+      const distance   = window.faceapi.euclideanDistance(liveDescriptor, regDescriptor);
+      const confidence = Math.round((1 - distance) * 100);
+      const match      = distance <= threshold;
+
+      return { match, confidence, distance: Math.round(distance * 1000) / 1000 };
+
+    } catch (e) {
+      return { match: false, confidence: 0, error: e.message };
+    }
+  }
+
+  // ── verifyFaceById ────────────────────────────────────────
+  // Verify live image against a stored descriptor (registered
+  // via registerFace). Uses sessionStorage.
+  //
+  // Usage in EXPRESSION:
+  //   const r = await verifyFaceById(livephoto, empid)
+  //   if (!r.match) { alert('Not matched'); return false }
+  //
+  async function verifyFaceById(liveBase64, personId, threshold = 0.55) {
+    const key = 'face_desc_' + String(personId);
+    const stored = sessionStorage.getItem(key);
+    if (!stored) {
+      return { match: false, confidence: 0, error: 'No registered face found for ID: ' + personId + '. Please register first.' };
+    }
+    return verifyFace(liveBase64, stored, threshold);
+  }
+
+  // ── getDescriptorJSON ─────────────────────────────────────
+  // Extract face descriptor as JSON string from an image.
+  // Store this JSON in a DB field (character 2000+) to persist
+  // face data across sessions without needing the original photo.
+  //
+  // Usage in EXPRESSION (on Register button):
+  //   const json = await getFaceDescriptorJSON(regphoto)
+  //   if (!json) { alert('No face detected'); return false }
+  //   facedesc = json   // save to DB field named 'facedesc'
+  //
+  async function getFaceDescriptorJSON(imageBase64) {
+    if (!imageBase64) return null;
+    try {
+      await _ensureLoaded();
+      const descriptor = await _getDescriptor(imageBase64);
+      if (!descriptor) return null;
+      return JSON.stringify(Array.from(descriptor));
+    } catch {
+      return null;
+    }
+  }
+
+  // ── Expose globally ───────────────────────────────────────
+  global.registerFace          = registerFace;
+  global.verifyFace            = verifyFace;
+  global.verifyFaceById        = verifyFaceById;
+  global.getFaceDescriptorJSON = getFaceDescriptorJSON;
+
+})(window);

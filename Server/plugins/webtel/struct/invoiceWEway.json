@@ -1,0 +1,127 @@
+{
+    "TranDtls": {
+        "TaxSch": "{TAXSCH}",
+        "SupTyp": "{SUBTYP}",
+        "RegRev": "{REGREV}",
+        "EcmGstin": "{ECMGSTIN}",
+        "IgstOnIntra": "{IGSTONINTRA}"
+    },
+    "DocDtls": {
+        "Typ": "{TYP}",
+        "No": "{NO}",
+        "Dt": "{DT}"
+    },
+    "SellerDtls": {
+        "Gstin": "{SGSTIN}",
+        "LglNm": "{SLGLNM}",
+        "TrdNm": "{STRDNM}",
+        "Addr1": "{SADDR1}",
+        "Addr2": "{SADDR2}",
+        "Loc": "{SLOC}",
+        "Pin": "{SPIN}",
+        "Stcd": "{SSTCD}",
+        "Ph": "{SPH}",
+        "Em": "{SEM}"
+    },
+    "BuyerDtls": {
+        "Gstin": "{BGSTIN}",
+        "LglNm": "{BLGLNM}",
+        "TrdNm": "{BTRDNM}",
+        "Pos": "{BPOS}",
+        "Addr1": "{BADDR1}",
+        "Addr2": "{BADDR2}",
+        "Loc": "{BLOC}",
+        "Pin": "{BPIN}",
+        "Stcd": "{BSTCD}",
+        "Ph": "{BPH}",
+        "Em": "{BEM}"
+    },
+    "DispDtls": {
+        "Nm": "{DNM}",
+        "Addr1": "{DADDR1}",
+        "Addr2": "{DADDR2}",
+        "Loc": "{DLOC}",
+        "Pin": "{DPIN}",
+        "Stcd": "{DSTCD}"
+    },
+    "ShipDtls": {
+        "Gstin": "{GSTIN}",
+        "LglNm": "{LGLNM}",
+        "TrdNm": "{TRDNM}",
+        "Addr1": "{ADDR1}",
+        "Addr2": "{ADDR2}",
+        "Loc": "{LOC}",
+        "Pin": "{PIN}",
+        "Stcd": "{STCD}"
+    },
+    "ItemList": [
+        {
+            "key": "details",
+            "data": {
+                "SlNo": "{SLNO}",
+                "PrdDesc": "{PRDDESC}",
+                "IsServc": "{ISSERVC}",
+                "HsnCd": "{HSNCD}",
+                "Barcde": "{BARCDE}",
+                "Qty": "{QTY}",
+                "FreeQty": "{FREEQTY}",
+                "Unit": "{UNIT}",
+                "UnitPrice": "{UNITPRICE}",
+                "TotAmt": "{TOTAMT}",
+                "Discount": "{DISCOUNT}",
+                "PreTaxVal": "{PRETAXVAL}",
+                "AssAmt": "{ASSAMT}",
+                "GstRt": "{GSTRT}",
+                "IgstAmt": "{IGSTAMT}",
+                "CgstAmt": "{CGSTAMT}",
+                "SgstAmt": "{SGSTAMT}",
+                "CesRt": "{CESRT}",
+                "CesAmt": "{CESAMT}",
+                "CesNonAdvlAmt": "{CESNONADVLAMT}",
+                "StateCesRt": "{STATECESRT}",
+                "StateCesAmt": "{STATECESAMT}",
+                "StateCesNonAdvlAmt": "{STATECESNONADVLAMT}",
+                "OthChrg": "{OTHCHRG}",
+                "TotItemVal": "{TOTITEMVAL}",
+                "OrdLineRef": "{ORDLINEREF}",
+                "OrgCntry": "{ORGCNTRY}",
+                "PrdSlNo": "{PRDSLNO}",
+                "BchDtls": null
+            }
+        }
+    ],
+    "ValDtls": {
+        "AssVal": "{ASSVAL}",
+        "CgstVal": "{CGSTVAL}",
+        "SgstVal": "{SGSTVAL}",
+        "IgstVal": "{IGSTVAL}",
+        "CesVal": "{CESVAL}",
+        "StCesVal": "{STCESVAL}",
+        "Discount": "{DISCOUNT}",
+        "OthChrg": "{OTHCHRG}",
+        "RndOffAmt": "{RNDOFFAMT}",
+        "TotInvVal": "{TOTINVVAL}",
+        "TotInvValFc": "{TOTINVVALFC}"
+    },
+    "PayDtls": null,
+    "RefDtls": null,
+    "ExpDtls": {
+        "ShipBNo": "{SHIPBNO}",
+        "ShipBDt": "{SHIPBDT}",
+        "Port": "{PORT}",
+        "RefClm": "{REFCLM}",
+        "ForCur": "{FORCUR}",
+        "CntCode": "{CNTCODE}",
+        "ExpDuty": "{EXPDUTY}"
+    },
+    "EwbDtls": {
+        "Transid": "{TRANSID}",
+        "Transname": "{TRANSNAME}",
+        "Distance": "{DISTANCE}",
+        "Transdocno": "{TRANSDOCNO}",
+        "TransdocDt": "{TRANSDOCDT}",
+        "Vehno": "{VEHNO}",
+        "Vehtype": "{VEHTYPE}",
+        "TransMode": "{TRANSMODE}"
+    }
+}

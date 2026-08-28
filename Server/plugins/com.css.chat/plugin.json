@@ -1,0 +1,17 @@
+{
+  "id": "com.css.chat",
+  "name": "chat",
+  "title": "CSS Chat",
+  "description": "WhatsApp-style real-time chat for CSS Platform V3 users",
+  "type": "in-build",
+  "version": "1.0.0",
+  "actions": [
+    { "action": "CHAT.SEND",      "param": { "app": "", "roomId": 0, "sender": "", "message": "" } },
+    { "action": "CHAT.ROOMS",     "param": { "app": "", "username": "" } },
+    { "action": "CHAT.MESSAGES",  "param": { "app": "", "roomId": 0, "limit": 40 } },
+    { "action": "CHAT.DIRECT",    "param": { "app": "", "username": "", "peer": "" } },
+    { "action": "CHAT.READ",      "param": { "app": "", "roomId": 0, "username": "" } },
+    { "action": "CHAT.USERS",     "param": { "app": "", "exclude": "" } },
+    { "action": "CHAT.INIT_DB",   "param": { "app": "" } }
+  ]
+}

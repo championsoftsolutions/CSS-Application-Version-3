@@ -1,0 +1,32 @@
+{
+    "Push_Data_List": [
+    {
+    "Irn": "ab698a343e0c687f7f7b971d0dd6bfdf6d1e5e620be3350f3dd7eec1347d305d",
+    "TransMode": "1",
+    "Transid": "29AAACW3775F000",
+    "Transname": "",
+    "Distance": 0,
+    "Transdocno": "10765",
+    "TransdocDt": "20201031",
+    "Vehno": "DL041212",
+    "Vehtype": "R",
+    "ShipFrom_Nm": "",
+    "ShipFrom_Addr1": "",
+    "ShipFrom_Addr2": "",
+    "ShipFrom_Loc": "",
+    "ShipFrom_Pin": 0,
+    "ShipFrom_Stcd": "",
+    "ShipTo_Addr1": "Rajendra Place",
+    "ShipTo_Addr2": "",
+    "ShipTo_Loc": "Delhi",
+    "ShipTo_Pin": 110008,
+    "ShipTo_Stcd": "07",
+    "GSTIN": "29AAACW3775F000",
+    "CDKey": "1000687",
+    "EinvUserName": "29AAACW3775F000",
+    "EinvPassword": "Admin!23..",
+    "EFUserName": "29AAACW3775F000",
+    "EFPassword": "Admin!23.."
+    }
+    ]
+   }

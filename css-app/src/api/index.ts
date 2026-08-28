@@ -1,0 +1,137 @@
+import axios from 'axios'
+
+// ── apiInstance — mirrors Oracle's apiInstance ────────────────────────────────
+// Token is read from sessionStorage matching Oracle's sessionStorage.setItem("token",...)
+export const apiInstance = axios.create({ baseURL: '/' })
+
+apiInstance.interceptors.request.use(cfg => {
+  // Primary: sessionStorage (set at login)
+  // Fallback: Zustand persist store in localStorage (survives file-dialog focus loss)
+  let token = sessionStorage.getItem('css-app-token')
+  if (!token) {
+    try {
+      const stored = localStorage.getItem('css-app-runtime-auth')
+      if (stored) token = JSON.parse(stored)?.state?.token ?? null
+    } catch { /* ignore */ }
+  }
+  // Restore to sessionStorage if recovered from localStorage so future calls work
+  if (token && !sessionStorage.getItem('css-app-token')) {
+    sessionStorage.setItem('css-app-token', token)
+  }
+  if (token) cfg.headers.Authorization = `Bearer ${token}`
+
+  // CSRF protection — send cookie value as header for state-changing requests
+  // Server validates X-CSRF-Token === csrf_token cookie (double-submit pattern)
+  if (cfg.method && !['get','head','options'].includes(cfg.method.toLowerCase())) {
+    const csrfToken = document.cookie.split('; ').find(c => c.startsWith('csrf_token='))?.split('=')[1]
+    if (csrfToken) cfg.headers['X-CSRF-Token'] = csrfToken
+  }
+
+  return cfg
+})
+
+apiInstance.interceptors.response.use(
+  res => res,
+  err => {
+    if (err.response?.status === 403 && err.response?.data?.status === false) {
+      return Promise.resolve(err.response)
+    }
+    // Admin deactivated this user mid-session — force logout immediately
+    if (err.response?.status === 403 && err.response?.data?.code === 'USER_INACTIVE') {
+      const msg = err.response.data.message || 'Your account has been deactivated.'
+      alert(msg)
+      const lastApp = sessionStorage.getItem('css-app-appname')
+      sessionStorage.clear()
+      window.location.href = lastApp ? `/app/${lastApp}` : '/app/login'
+      return Promise.reject(err)
+    }
+    return Promise.reject(err)
+  }
+)
+
+// ── App list  (mirrors Oracle GET /app/application) ──────────────────────────
+export const getApps = () => apiInstance.get('/api/v3/app/apps/Application')
+
+// ── Login  (mirrors Oracle POST /:appname/login/buildusers) ──────────────────
+export const loginApp = (app: string, username: string, password: string) =>
+  apiInstance.post(`/api/app-users/${app}/login`, { username, password })
+
+// ── Logout  (removes the user's cssconnections row) ──────────────────────────
+export const logoutApp = (app: string) =>
+  apiInstance.post(`/api/app-users/${app}/logout`)
+
+// ── Menu list  (mirrors Oracle POST /:appname/login/appmenu) ─────────────────
+export const getMenuList = (app: string) =>
+  apiInstance.get(`/api/app-users/${app}/menu`)
+
+// ── Form datafile  (mirrors Oracle GET :appname/app/form/:name) ──────────────
+export const getFormData = (app: string, name: string) =>
+  apiInstance.get(`/api/app-users/${app}/forms/${name}`)
+
+// ── Report list ───────────────────────────────────────────────────────────────
+export const getReports = (app: string) =>
+  apiInstance.get(`/api/app-users/${app}/reports`)
+
+// ── Single report full data ───────────────────────────────────────────────────
+export const getReportData = (app: string, iviewId: number) =>
+  apiInstance.get(`/api/app-users/${app}/reports/${iviewId}`)
+
+// ── Execute DDL/DML — runs non-SELECT SQL (CREATE VIEW, INSERT, UPDATE etc.) ──
+export const executeSQL = (app: string, sql: string, params?: Record<string, any>) =>
+  apiInstance.post(`/api/app-users/${app}/execute`, { sql, params: params ?? {} })
+
+// ── App properties  (mirrors Oracle POST /app/appproperty/view) ───────────────
+export const getAppProps = (app: string) =>
+  apiInstance.get(`/api/v3/app/appprops/${app}`)
+
+// ── Query data — runs SELECT and returns actual rows (used by AppParameterModal)
+// In-flight dedup: identical requests that fire before the first one resolves share one Promise.
+// Keyed by app+sql+params so only truly identical requests are deduplicated.
+const _queryInflight = new Map<string, Promise<any>>()
+export const queryData = (app: string, sql: string, params?: Record<string, any>, paramTypes?: Record<string, string>, extra?: { search?: string; searchCols?: string[]; limit?: number }) => {
+  // Only dedup plain selects with no extra (live search etc must always fire)
+  if (!extra) {
+    const key = app + '|' + sql.trim() + '|' + JSON.stringify(params ?? {})
+    const inflight = _queryInflight.get(key)
+    if (inflight) return inflight
+    const promise = apiInstance.post(`/api/app-users/${app}/query`, { sql, params: params ?? {}, paramTypes: paramTypes ?? {} })
+    _queryInflight.set(key, promise)
+    promise.finally(() => setTimeout(() => _queryInflight.delete(key), 500))
+    return promise
+  }
+  return apiInstance.post(`/api/app-users/${app}/query`, { sql, params: params ?? {}, paramTypes: paramTypes ?? {}, ...extra })
+}
+
+// ── Session validity check — polled every 60s to detect kick/deactivation ────
+export const checkSession = (app: string) =>
+  apiInstance.get(`/api/app-users/${app}/session`)
+
+// ── Record locking ────────────────────────────────────────────────────────────
+// acquireRecordLock — try to get exclusive access; returns { locked, lockedBy?, lockedAt? }
+export const acquireRecordLock = (app: string, form: string, recId: number | string) =>
+  apiInstance.post(`/api/app-users/${app}/form/${form}/${recId}/lock`)
+
+// releaseRecordLock — give up lock when leaving the record
+export const releaseRecordLock = (app: string, form: string, recId: number | string) =>
+  apiInstance.delete(`/api/app-users/${app}/form/${form}/${recId}/lock`)
+
+// checkRecordLock — peek at lock without acquiring (list-view badge)
+export const checkRecordLock = (app: string, form: string, recId: number | string) =>
+  apiInstance.get(`/api/app-users/${app}/form/${form}/${recId}/lock`)
+
+// ── Select param — runs SELECT with named params, returns rows + meta ─────────
+export const selectparam = (app: string, sql: string, params?: Record<string, any>) =>
+  apiInstance.post(`/api/app-users/${app}/selectparam`, { sql, params: params ?? {} })
+// ── Dashboard Builder API ─────────────────────────────────────────────────────
+export const getDashboards     = (app: string) =>
+  apiInstance.get(`/api/dashboard/dashboards/${app}`)
+export const runDashboardQuery = (app: string, sql: string, params: Record<string, any>) =>
+  apiInstance.post(`/api/dashboard/query/${app}`, { sql, params, limit: 500 })
+// ── cView API ─────────────────────────────────────────────────────────────────
+export const getCViews   = (app: string, ids?: string) =>
+  apiInstance.get(`/api/dashboard/cviews/${app}${ids ? `?ids=${encodeURIComponent(ids)}` : ''}`)
+export const runCViewSQL = (app: string, sql: string, params: Record<string, any> = {}, limit = 5000) =>
+  apiInstance.post(`/api/dashboard/query/${app}`, { sql, params, limit })
+
+export const runCViewDML = (app: string, sql: string, params: Record<string, any> = {}) =>
+  apiInstance.post(`/api/dashboard/exec/${app}`, { sql, params })

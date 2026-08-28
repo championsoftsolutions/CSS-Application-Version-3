@@ -1,0 +1,754 @@
+[
+  {
+    "log_id": 1781241552294,
+    "schedule_id": 1,
+    "ran_at": "2026-06-12T05:19:12.294Z",
+    "status": "success",
+    "message": "Notified 1 users",
+    "duration_ms": 14
+  },
+  {
+    "log_id": 1781241732339,
+    "schedule_id": 2,
+    "ran_at": "2026-06-12T05:22:12.339Z",
+    "status": "error",
+    "message": "insert or update on table \"chat_message\" violates foreign key constraint \"chat_message_room_id_fkey\"",
+    "duration_ms": 31
+  },
+  {
+    "log_id": 1781241798560,
+    "schedule_id": 3,
+    "ran_at": "2026-06-12T05:23:18.560Z",
+    "status": "success",
+    "message": "Email sent to saran.blr@gmail.com",
+    "duration_ms": 6243
+  },
+  {
+    "log_id": 1781241852342,
+    "schedule_id": 1,
+    "ran_at": "2026-06-12T05:24:12.342Z",
+    "status": "success",
+    "message": "Notified 2 users",
+    "duration_ms": 14
+  },
+  {
+    "log_id": 1781242078055,
+    "schedule_id": 2,
+    "ran_at": "2026-06-12T05:27:58.055Z",
+    "status": "error",
+    "message": "relation \"Garment.chat_room\" does not exist",
+    "duration_ms": 17
+  },
+  {
+    "log_id": 1781242143624,
+    "schedule_id": 3,
+    "ran_at": "2026-06-12T05:29:03.624Z",
+    "status": "success",
+    "message": "Email sent to saran.blr@gmail.com",
+    "duration_ms": 5583
+  },
+  {
+    "log_id": 1781242198063,
+    "schedule_id": 1,
+    "ran_at": "2026-06-12T05:29:58.064Z",
+    "status": "success",
+    "message": "Notified 2 users",
+    "duration_ms": 16
+  },
+  {
+    "log_id": 1781242498096,
+    "schedule_id": 1,
+    "ran_at": "2026-06-12T05:34:58.096Z",
+    "status": "success",
+    "message": "Notified 2 users",
+    "duration_ms": 16
+  },
+  {
+    "log_id": 1781242498132,
+    "schedule_id": 2,
+    "ran_at": "2026-06-12T05:34:58.132Z",
+    "status": "error",
+    "message": "relation \"Garment.chat_room\" does not exist",
+    "duration_ms": 53
+  },
+  {
+    "log_id": 1781242813425,
+    "schedule_id": 1,
+    "ran_at": "2026-06-12T05:40:13.425Z",
+    "status": "success",
+    "message": "Notified 2 users",
+    "duration_ms": 14
+  },
+  {
+    "log_id": 1781242813456,
+    "schedule_id": 2,
+    "ran_at": "2026-06-12T05:40:13.456Z",
+    "status": "success",
+    "message": "Chat sent to room 1",
+    "duration_ms": 28
+  },
+  {
+    "log_id": 1781243126623,
+    "schedule_id": 1,
+    "ran_at": "2026-06-12T05:45:26.623Z",
+    "status": "success",
+    "message": "Notified 2 users",
+    "duration_ms": 18
+  },
+  {
+    "log_id": 1781243126646,
+    "schedule_id": 2,
+    "ran_at": "2026-06-12T05:45:26.646Z",
+    "status": "success",
+    "message": "Chat sent to room 1",
+    "duration_ms": 28
+  },
+  {
+    "log_id": 1781243486645,
+    "schedule_id": 1,
+    "ran_at": "2026-06-12T05:51:26.645Z",
+    "status": "success",
+    "message": "Notified 2 users",
+    "duration_ms": 17
+  },
+  {
+    "log_id": 1781243606641,
+    "schedule_id": 4,
+    "ran_at": "2026-06-12T05:53:26.641Z",
+    "status": "error",
+    "message": "Could not resolve direct room for admin",
+    "duration_ms": 10
+  },
+  {
+    "log_id": 1781243723906,
+    "schedule_id": 4,
+    "ran_at": "2026-06-12T05:55:23.906Z",
+    "status": "error",
+    "message": "Could not resolve direct room for vivek",
+    "duration_ms": 6
+  },
+  {
+    "log_id": 1781243726646,
+    "schedule_id": 5,
+    "ran_at": "2026-06-12T05:55:26.646Z",
+    "status": "success",
+    "message": "Report \"ordrep\" queued",
+    "duration_ms": 0
+  },
+  {
+    "log_id": 1781243822771,
+    "schedule_id": 5,
+    "ran_at": "2026-06-12T05:57:02.771Z",
+    "status": "success",
+    "message": "Report \"ordrep\" queued",
+    "duration_ms": 0
+  },
+  {
+    "log_id": 1781243957068,
+    "schedule_id": 4,
+    "ran_at": "2026-06-12T05:59:17.068Z",
+    "status": "success",
+    "message": "Chat sent to room 2",
+    "duration_ms": 14
+  },
+  {
+    "log_id": 1781244165140,
+    "schedule_id": 5,
+    "ran_at": "2026-06-12T06:02:45.140Z",
+    "status": "success",
+    "message": "Report \"ordrep\" queued",
+    "duration_ms": 0
+  },
+  {
+    "log_id": 1781244465168,
+    "schedule_id": 5,
+    "ran_at": "2026-06-12T06:07:45.168Z",
+    "status": "success",
+    "message": "Report \"ordrep\" queued",
+    "duration_ms": 0
+  },
+  {
+    "log_id": 1781244822828,
+    "schedule_id": 5,
+    "ran_at": "2026-06-12T06:13:42.828Z",
+    "status": "success",
+    "message": "Report \"ordrep\" queued",
+    "duration_ms": 0
+  },
+  {
+    "log_id": 1781244879721,
+    "schedule_id": 1,
+    "ran_at": "2026-06-12T06:14:39.721Z",
+    "status": "success",
+    "message": "Notified 2 users",
+    "duration_ms": 75
+  },
+  {
+    "log_id": 1781245149731,
+    "schedule_id": 1,
+    "ran_at": "2026-06-12T06:19:09.731Z",
+    "status": "success",
+    "message": "Notified 2 users",
+    "duration_ms": 23
+  },
+  {
+    "log_id": 1781245167361,
+    "schedule_id": 5,
+    "ran_at": "2026-06-12T06:19:27.361Z",
+    "status": "success",
+    "message": "Report \"ordrep\" queued",
+    "duration_ms": 0
+  },
+  {
+    "log_id": 1781245286440,
+    "schedule_id": 1,
+    "ran_at": "2026-06-12T06:21:26.440Z",
+    "status": "success",
+    "message": "Notified 2 users",
+    "duration_ms": 13
+  },
+  {
+    "log_id": 1781245329203,
+    "schedule_id": 6,
+    "ran_at": "2026-06-12T06:22:09.203Z",
+    "status": "success",
+    "message": "Refresh Page pushed",
+    "duration_ms": 0
+  },
+  {
+    "log_id": 1781245467402,
+    "schedule_id": 5,
+    "ran_at": "2026-06-12T06:24:27.402Z",
+    "status": "success",
+    "message": "Report \"ordrep\" queued",
+    "duration_ms": 0
+  },
+  {
+    "log_id": 1781245587435,
+    "schedule_id": 1,
+    "ran_at": "2026-06-12T06:26:27.435Z",
+    "status": "success",
+    "message": "Notified 2 users",
+    "duration_ms": 15
+  },
+  {
+    "log_id": 1781245647427,
+    "schedule_id": 6,
+    "ran_at": "2026-06-12T06:27:27.427Z",
+    "status": "success",
+    "message": "Refresh Page pushed",
+    "duration_ms": 0
+  },
+  {
+    "log_id": 1781245767440,
+    "schedule_id": 5,
+    "ran_at": "2026-06-12T06:29:27.440Z",
+    "status": "success",
+    "message": "Report \"ordrep\" queued",
+    "duration_ms": 0
+  },
+  {
+    "log_id": 1781245901029,
+    "schedule_id": 1,
+    "ran_at": "2026-06-12T06:31:41.029Z",
+    "status": "success",
+    "message": "Notified 2 users",
+    "duration_ms": 28
+  },
+  {
+    "log_id": 1781246021010,
+    "schedule_id": 6,
+    "ran_at": "2026-06-12T06:33:41.010Z",
+    "status": "success",
+    "message": "Refresh Data pushed",
+    "duration_ms": 0
+  },
+  {
+    "log_id": 1781246373073,
+    "schedule_id": 6,
+    "ran_at": "2026-06-12T06:39:33.073Z",
+    "status": "success",
+    "message": "Refresh Data pushed",
+    "duration_ms": 0
+  },
+  {
+    "log_id": 1781246384156,
+    "schedule_id": 3,
+    "ran_at": "2026-06-12T06:39:44.156Z",
+    "status": "success",
+    "message": "Email sent: 2 ok",
+    "duration_ms": 11084
+  },
+  {
+    "log_id": 1781246673103,
+    "schedule_id": 6,
+    "ran_at": "2026-06-12T06:44:33.103Z",
+    "status": "success",
+    "message": "Refresh Data pushed",
+    "duration_ms": 0
+  },
+  {
+    "log_id": 1781247381134,
+    "schedule_id": 3,
+    "ran_at": "2026-06-12T06:56:21.134Z",
+    "status": "success",
+    "message": "Email sent: 1 ok",
+    "duration_ms": 5151
+  },
+  {
+    "log_id": 1781247807630,
+    "schedule_id": 3,
+    "ran_at": "2026-06-12T07:03:27.630Z",
+    "status": "success",
+    "message": "Email sent: 2 ok",
+    "duration_ms": 11627
+  },
+  {
+    "log_id": 1781248173934,
+    "schedule_id": 6,
+    "ran_at": "2026-06-12T07:09:33.934Z",
+    "status": "error",
+    "message": "Script error: missing ) after argument list",
+    "duration_ms": 1
+  },
+  {
+    "log_id": 1781248201718,
+    "schedule_id": 6,
+    "ran_at": "2026-06-12T07:10:01.718Z",
+    "status": "error",
+    "message": "Script error: missing ) after argument list",
+    "duration_ms": 2
+  },
+  {
+    "log_id": 1781248261721,
+    "schedule_id": 6,
+    "ran_at": "2026-06-12T07:11:01.721Z",
+    "status": "error",
+    "message": "Script error: missing ) after argument list",
+    "duration_ms": 0
+  },
+  {
+    "log_id": 1781248321723,
+    "schedule_id": 6,
+    "ran_at": "2026-06-12T07:12:01.723Z",
+    "status": "error",
+    "message": "Script error: missing ) after argument list",
+    "duration_ms": 1
+  },
+  {
+    "log_id": 1781248381727,
+    "schedule_id": 6,
+    "ran_at": "2026-06-12T07:13:01.727Z",
+    "status": "error",
+    "message": "Script error: missing ) after argument list",
+    "duration_ms": 1
+  },
+  {
+    "log_id": 1781248441741,
+    "schedule_id": 6,
+    "ran_at": "2026-06-12T07:14:01.741Z",
+    "status": "error",
+    "message": "Script error: missing ) after argument list",
+    "duration_ms": 1
+  },
+  {
+    "log_id": 1781248501747,
+    "schedule_id": 6,
+    "ran_at": "2026-06-12T07:15:01.747Z",
+    "status": "error",
+    "message": "Script error: missing ) after argument list",
+    "duration_ms": 1
+  },
+  {
+    "log_id": 1781248526326,
+    "schedule_id": 6,
+    "ran_at": "2026-06-12T07:15:26.326Z",
+    "status": "success",
+    "message": "Script executed",
+    "duration_ms": 15
+  },
+  {
+    "log_id": 1781248681800,
+    "schedule_id": 6,
+    "ran_at": "2026-06-12T07:18:01.800Z",
+    "status": "error",
+    "message": "Script error: data.map is not a function",
+    "duration_ms": 15
+  },
+  {
+    "log_id": 1781248690761,
+    "schedule_id": 6,
+    "ran_at": "2026-06-12T07:18:10.761Z",
+    "status": "error",
+    "message": "Script error: data.map is not a function",
+    "duration_ms": 3
+  },
+  {
+    "log_id": 1781248693222,
+    "schedule_id": 6,
+    "ran_at": "2026-06-12T07:18:13.222Z",
+    "status": "error",
+    "message": "Script error: data.map is not a function",
+    "duration_ms": 2
+  },
+  {
+    "log_id": 1781248825188,
+    "schedule_id": 6,
+    "ran_at": "2026-06-12T07:20:25.188Z",
+    "status": "error",
+    "message": "Script error: Query values must be an array",
+    "duration_ms": 54
+  },
+  {
+    "log_id": 1781248997804,
+    "schedule_id": 6,
+    "ran_at": "2026-06-12T07:23:17.804Z",
+    "status": "success",
+    "message": "Mail sent",
+    "duration_ms": 3998
+  },
+  {
+    "log_id": 1781249048999,
+    "schedule_id": 6,
+    "ran_at": "2026-06-12T07:24:08.999Z",
+    "status": "success",
+    "message": "Mail sent",
+    "duration_ms": 5440
+  },
+  {
+    "log_id": 1781249175085,
+    "schedule_id": 6,
+    "ran_at": "2026-06-12T07:26:15.085Z",
+    "status": "success",
+    "message": "Mail sent",
+    "duration_ms": 5240
+  },
+  {
+    "log_id": 1781249527012,
+    "schedule_id": 6,
+    "ran_at": "2026-06-12T07:32:07.012Z",
+    "status": "success",
+    "message": "Mail sent",
+    "duration_ms": 3379
+  },
+  {
+    "log_id": 1781249881798,
+    "schedule_id": 6,
+    "ran_at": "2026-06-12T07:38:01.798Z",
+    "status": "success",
+    "message": "Mail sent",
+    "duration_ms": 5376
+  },
+  {
+    "log_id": 1781250239856,
+    "schedule_id": 6,
+    "ran_at": "2026-06-12T07:43:59.856Z",
+    "status": "success",
+    "message": "Mail sent",
+    "duration_ms": 3392
+  },
+  {
+    "log_id": 1781252526395,
+    "schedule_id": 6,
+    "ran_at": "2026-06-12T08:22:06.395Z",
+    "status": "success",
+    "message": "Mail sent",
+    "duration_ms": 4522
+  },
+  {
+    "log_id": 1781252887140,
+    "schedule_id": 6,
+    "ran_at": "2026-06-12T08:28:07.140Z",
+    "status": "success",
+    "message": "Mail sent",
+    "duration_ms": 5281
+  },
+  {
+    "log_id": 1781253587438,
+    "schedule_id": 7,
+    "ran_at": "2026-06-12T08:39:47.438Z",
+    "status": "error",
+    "message": "Script error: attachmentUrl is not defined",
+    "duration_ms": 10
+  },
+  {
+    "log_id": 1781256004084,
+    "schedule_id": 7,
+    "ran_at": "2026-06-12T09:20:04.084Z",
+    "status": "success",
+    "message": "Mail sent: CSS/26-27/E/01",
+    "duration_ms": 7366
+  },
+  {
+    "log_id": 1781256318838,
+    "schedule_id": 7,
+    "ran_at": "2026-06-12T09:25:18.838Z",
+    "status": "success",
+    "message": "Mail sent: CSS/26-27/E/01",
+    "duration_ms": 3818
+  },
+  {
+    "log_id": 1781256680466,
+    "schedule_id": 7,
+    "ran_at": "2026-06-12T09:31:20.466Z",
+    "status": "success",
+    "message": "Mail sent: CSS/26-27/E/01",
+    "duration_ms": 5396
+  },
+  {
+    "log_id": 1781256978627,
+    "schedule_id": 5,
+    "ran_at": "2026-06-12T09:36:18.627Z",
+    "status": "success",
+    "message": "Report \"ordrep\" — 1 rows — Email sent to saran.blr@gmail.com",
+    "duration_ms": 3907
+  },
+  {
+    "log_id": 1781257045299,
+    "schedule_id": 7,
+    "ran_at": "2026-06-12T09:37:25.299Z",
+    "status": "success",
+    "message": "Mail sent: CSS/26-27/E/01",
+    "duration_ms": 7432
+  },
+  {
+    "log_id": 1781257124235,
+    "schedule_id": 5,
+    "ran_at": "2026-06-12T09:38:44.235Z",
+    "status": "success",
+    "message": "Report \"ordrep\" — 1 rows — Email sent to saran.blr@gmail.com",
+    "duration_ms": 3740
+  },
+  {
+    "log_id": 1781257188833,
+    "schedule_id": 5,
+    "ran_at": "2026-06-12T09:39:48.833Z",
+    "status": "success",
+    "message": "Report \"ordrep\" — 1 rows — Email sent to saran.blr@gmail.com",
+    "duration_ms": 3399
+  },
+  {
+    "log_id": 1781257252744,
+    "schedule_id": 5,
+    "ran_at": "2026-06-12T09:40:52.744Z",
+    "status": "success",
+    "message": "Report \"ordrep\" — 1 rows — Email sent to saran.blr@gmail.com",
+    "duration_ms": 3282
+  },
+  {
+    "log_id": 1781257442988,
+    "schedule_id": 5,
+    "ran_at": "2026-06-12T09:44:02.988Z",
+    "status": "success",
+    "message": "Report \"ordrep\" — 1 rows — Email sent to saran.blr@gmail.com",
+    "duration_ms": 5608
+  },
+  {
+    "log_id": 1781257566999,
+    "schedule_id": 5,
+    "ran_at": "2026-06-12T09:46:06.999Z",
+    "status": "success",
+    "message": "Report \"ordrep\" — 1 rows — Email sent to saran.blr@gmail.com",
+    "duration_ms": 4463
+  },
+  {
+    "log_id": 1781257615529,
+    "schedule_id": 5,
+    "ran_at": "2026-06-12T09:46:55.529Z",
+    "status": "success",
+    "message": "Report \"ordrep\" — 1 rows — Email sent to saran.blr@gmail.com",
+    "duration_ms": 5312
+  },
+  {
+    "log_id": 1781257665088,
+    "schedule_id": 5,
+    "ran_at": "2026-06-12T09:47:45.088Z",
+    "status": "success",
+    "message": "Report \"ordrep\" — 1 rows — Email sent to saran.blr@gmail.com",
+    "duration_ms": 3172
+  },
+  {
+    "log_id": 1781257712407,
+    "schedule_id": 5,
+    "ran_at": "2026-06-12T09:48:32.407Z",
+    "status": "success",
+    "message": "Report \"ordrep\" — 1 rows — Email sent to saran.blr@gmail.com",
+    "duration_ms": 6066
+  },
+  {
+    "log_id": 1781258025328,
+    "schedule_id": 5,
+    "ran_at": "2026-06-12T09:53:45.328Z",
+    "status": "success",
+    "message": "Report \"ordrep\" — 1 rows — Email sent to saran.blr@gmail.com",
+    "duration_ms": 3706
+  },
+  {
+    "log_id": 1781258179197,
+    "schedule_id": 5,
+    "ran_at": "2026-06-12T09:56:19.197Z",
+    "status": "success",
+    "message": "Report \"ordrep\" — 1 rows — Email sent to saran.blr@gmail.com",
+    "duration_ms": 3841
+  },
+  {
+    "log_id": 1781258241818,
+    "schedule_id": 5,
+    "ran_at": "2026-06-12T09:57:21.818Z",
+    "status": "success",
+    "message": "Report \"ordrep\" — 1 rows — Email sent to saran.blr@gmail.com",
+    "duration_ms": 5311
+  },
+  {
+    "log_id": 1781258306147,
+    "schedule_id": 5,
+    "ran_at": "2026-06-12T09:58:26.147Z",
+    "status": "success",
+    "message": "Report \"ordrep\" — 1 rows — Email sent to saran.blr@gmail.com",
+    "duration_ms": 4009
+  },
+  {
+    "log_id": 1781258787575,
+    "schedule_id": 8,
+    "ran_at": "2026-06-12T10:06:27.575Z",
+    "status": "success",
+    "message": "Report \"promare\" — 877 rows — Email sent to saran.blr@gmail.com",
+    "duration_ms": 9650
+  },
+  {
+    "log_id": 1781258913927,
+    "schedule_id": 8,
+    "ran_at": "2026-06-12T10:08:33.927Z",
+    "status": "success",
+    "message": "Report \"promare\" — 877 rows — Email sent to saran.blr@gmail.com,viveka45@gmail.com",
+    "duration_ms": 11915
+  },
+  {
+    "log_id": 1781259236520,
+    "schedule_id": 8,
+    "ran_at": "2026-06-12T10:13:56.520Z",
+    "status": "success",
+    "message": "Report \"promare\" — 877 rows — Email sent to saran.blr@gmail.com,viveka45@gmail.com",
+    "duration_ms": 9767
+  },
+  {
+    "log_id": 1781259322701,
+    "schedule_id": 8,
+    "ran_at": "2026-06-12T10:15:22.701Z",
+    "status": "success",
+    "message": "Report \"promare\" — 877 rows — Email sent to saran.blr@gmail.com,viveka45@gmail.com",
+    "duration_ms": 13439
+  },
+  {
+    "log_id": 1781259518560,
+    "schedule_id": 8,
+    "ran_at": "2026-06-12T10:18:38.560Z",
+    "status": "success",
+    "message": "Report \"promare\" — 877 rows — Email sent to saran.blr@gmail.com,vivekaxxxxx45@gmail.com",
+    "duration_ms": 11618
+  },
+  {
+    "log_id": 1781259838507,
+    "schedule_id": 8,
+    "ran_at": "2026-06-12T10:23:58.507Z",
+    "status": "success",
+    "message": "Report \"promare\" — 877 rows — Email sent to saran.blr@gmail.com,vivekaxxxxx45@gmail.com",
+    "duration_ms": 11686
+  },
+  {
+    "log_id": 1781260198398,
+    "schedule_id": 8,
+    "ran_at": "2026-06-12T10:29:58.398Z",
+    "status": "success",
+    "message": "Report \"promare\" — 877 rows — Email sent to saran.blr@gmail.com,vivekaxxxxx45@gmail.com",
+    "duration_ms": 11541
+  },
+  {
+    "log_id": 1781260375067,
+    "schedule_id": 8,
+    "ran_at": "2026-06-12T10:32:55.067Z",
+    "status": "success",
+    "message": "Report \"promare\" — 877 rows — Sent: saran.blr@gmail.com, vivekaxxxxx45@gmail.com",
+    "duration_ms": 12112
+  },
+  {
+    "log_id": 1781265196072,
+    "schedule_id": 8,
+    "ran_at": "2026-06-12T11:53:16.072Z",
+    "status": "success",
+    "message": "Report \"promare\" — 877 rows — Sent: saran.blr@gmail.com, vivekaxxxxx45@gmail.com",
+    "duration_ms": 12429
+  },
+  {
+    "log_id": 1781265442262,
+    "schedule_id": 8,
+    "ran_at": "2026-06-12T11:57:22.262Z",
+    "status": "success",
+    "message": "Report \"promare\" — 877 rows — Sent: saran.blr@gmail.com, vivekaxxxxx45@gmail25.com",
+    "duration_ms": 13800
+  },
+  {
+    "log_id": 1781265581143,
+    "schedule_id": 8,
+    "ran_at": "2026-06-12T11:59:41.143Z",
+    "status": "success",
+    "message": "Report \"promare\" — 877 rows — Sent: saran.blr@gmail.com, vivekaxxxxx45@gmail25.com",
+    "duration_ms": 12062
+  },
+  {
+    "log_id": 1781265930906,
+    "schedule_id": 8,
+    "ran_at": "2026-06-12T12:05:30.906Z",
+    "status": "success",
+    "message": "Report \"promare\" — 877 rows — Sent: saran.blr@gmail.com, vivekaxxxxx45@gmail25.com",
+    "duration_ms": 13761
+  },
+  {
+    "log_id": 1781266077772,
+    "schedule_id": 8,
+    "ran_at": "2026-06-12T12:07:57.772Z",
+    "status": "success",
+    "message": "Report \"promare\" — 877 rows — Sent: saran.blr@gmail.com, vivekaxxxxx45@gmail25.com",
+    "duration_ms": 11884
+  },
+  {
+    "log_id": 1781267982306,
+    "schedule_id": 6,
+    "ran_at": "2026-06-12T12:39:42.306Z",
+    "status": "success",
+    "message": "Mail sent",
+    "duration_ms": 6149
+  },
+  {
+    "log_id": 1781502327243,
+    "schedule_id": 8,
+    "ran_at": "2026-06-15T05:45:27.243Z",
+    "status": "success",
+    "message": "Report \"promare\" — 877 rows — Sent: saran.blr@gmail.com, vivekaxxxxx45@gmail.com",
+    "duration_ms": 15258
+  },
+  {
+    "log_id": 1781517526304,
+    "schedule_id": 9,
+    "ran_at": "2026-06-15T09:58:46.304Z",
+    "status": "success",
+    "message": "Notified 1 users",
+    "duration_ms": 12
+  },
+  {
+    "log_id": 1781523832152,
+    "schedule_id": 9,
+    "ran_at": "2026-06-15T11:43:52.152Z",
+    "status": "success",
+    "message": "Notified 1 users",
+    "duration_ms": 5
+  },
+  {
+    "log_id": 1781527952804,
+    "schedule_id": 9,
+    "ran_at": "2026-06-15T12:52:32.804Z",
+    "status": "success",
+    "message": "Notified 2 users",
+    "duration_ms": 14
+  }
+]

@@ -1,0 +1,588 @@
+import React, { useState, useEffect, useCallback, useMemo, useRef } from 'react'
+import { useAppService } from '../services/AppServiceContext'
+import FormPreview from '../form/FormPreview'
+import ReportViewer, { type LinkClickInfo } from './ReportViewer'
+import toast from 'react-hot-toast'
+import { apiInstance } from '../api'
+
+// ── Renders a composite Page ───────────────────────────────────────────────────
+// v2 model: { version:2, page:{styles}, containers:[{ ...styles, components:[…] }] }
+//   component types: button | screen | report | text | image | input
+// Legacy model: { arrange:'tabs'|'rows'|'cols', panes:[{kind,name,title}] }
+
+type CompType = 'button' | 'screen' | 'report' | 'text' | 'image' | 'input' | 'row' | 'select'
+interface PageComp {
+  type: CompType; name: string; css?: string
+  label?: string; value?: string; src?: string
+  inputType?: string; placeholder?: string; screen?: string; report?: string
+  action?: string         // for type 'button' — script run on click
+  children?: PageComp[]
+}
+interface Container {
+  name: string; kind?: 'screen' | 'report' | 'plain' | 'html'
+  width?: string; height?: string; position?: string
+  justify?: string; align?: string; css?: string
+  screen?: string; report?: string; components?: PageComp[]
+  htmlContent?: string
+}
+interface PaneDef { kind: 'screen' | 'report'; name: string; title?: string }
+interface RelMap { target: string; source: string }
+interface Relation { name: string; master: string; detail: string; relateTo?: string; autoRefresh?: boolean; detailMode?: 'load' | 'new'; map?: RelMap[] }
+interface CompositeConfig {
+  version?: number; layout?: 'custom' | 'tab' | 'row' | 'column'; page?: any; containers?: Container[]
+  relations?: Relation[]
+  arrange?: 'tabs' | 'rows' | 'cols'; panes?: PaneDef[]
+}
+interface ScreenFeed { mode: 'load' | 'new'; params: Record<string, any>; key: number }
+// A screen/report dynamically placed into a (plain) container by a button action.
+interface Slot { kind: 'screen' | 'report'; name: string; mode: 'load' | 'new'; params: Record<string, any>; key: number }
+
+// CSS declarations string → React style object
+function cssToObj(css?: string): React.CSSProperties {
+  const out: any = {}
+  if (!css) return out
+  for (const decl of css.split(';')) {
+    const i = decl.indexOf(':')
+    if (i < 0) continue
+    const prop = decl.slice(0, i).trim()
+    const val  = decl.slice(i + 1).trim()
+    if (!prop || !val) continue
+    out[prop.replace(/-([a-z])/g, (_, c) => c.toUpperCase())] = val
+  }
+  return out
+}
+
+// Apply the page-style JSON object verbatim (kebab keys → camelCase for React).
+function pageStyle(p: any): React.CSSProperties {
+  const out: any = { minHeight: '100%', boxSizing: 'border-box' }
+  if (p && typeof p === 'object') {
+    for (const k of Object.keys(p)) {
+      const key = k.includes('-') ? k.replace(/-([a-z])/g, (_, c) => c.toUpperCase()) : k
+      out[key] = p[k]
+    }
+  }
+  return out
+}
+
+// ── A screen/report pane (loads its own schema, no global side effects) ───────
+function Pane({ kind, name, onCellClick, onLinkClick, feed, onValues, external }: { kind: 'screen' | 'report'; name: string; onCellClick?: (cname: string, row: any, isLink?: boolean) => boolean | void; onLinkClick?: (info: LinkClickInfo) => void; feed?: ScreenFeed; onValues?: (values: Record<string, any>) => void; external?: boolean }) {
+  const svc = useAppService()
+  const [page, setPage]       = useState<any>(null)
+  const [loading, setLoading] = useState(true)
+  const [err, setErr]         = useState(false)
+  useEffect(() => {
+    let alive = true
+    setLoading(true); setErr(false)
+    svc.loadPageData(name, kind === 'report' ? 'report' : 'screen')
+      .then((p: any) => { if (alive) { setPage(p); setLoading(false) } })
+      .catch(() => { if (alive) { setErr(true); setLoading(false) } })
+    return () => { alive = false }
+  }, [name, kind])
+  if (loading) return <div style={{ padding: 24, color: '#9ca3af', fontSize: 13 }}>Loading {name}…</div>
+  if (err || !page) return <div style={{ padding: 24, color: '#ca0c45', fontSize: 13 }}>Failed to load {kind} “{name}”</div>
+  if (kind === 'report') return <ReportViewer report={page} onCellClick={onCellClick} onLinkClick={onLinkClick} feedParams={feed?.params} feedSignal={feed?.key} external={external}
+    autoRun={!!(feed?.params && Object.keys(feed.params).length > 0)} />
+  // screen — apply relation feed (Load by id / New prefilled)
+  const params = feed?.params || {}
+  const openRecId = feed?.mode === 'load'
+    ? (params._recid ?? (Object.values(params)[0] as any) ?? undefined)
+    : undefined
+  const initialValues = feed?.mode === 'new' ? params : undefined
+  return <FormPreview key={feed?.key ?? 'base'} page={page} openRecId={openRecId} initialValues={initialValues} onValues={onValues} />
+}
+
+// ── One component inside a container ──────────────────────────────────────────
+function ComponentView({ m, onAction }: { m: PageComp; onAction?: (script: string) => void }) {
+  const css = cssToObj(m.css)
+  // eslint-disable-next-line react-hooks/rules-of-hooks
+  const _appSvc = useAppService()
+  switch (m.type) {
+    case 'select': {
+      // Resolve {variable} tokens in defaultValue from appVars/variables
+      const rawDefault = (m as any).defaultValue ?? ''
+      const resolvedDefault = rawDefault.replace(/\{([^}]+)\}/g, (_: string, key: string) =>
+        String((_appSvc as any)?.variables?.[key.trim()] ?? '')
+      )
+      // eslint-disable-next-line react-hooks/rules-of-hooks
+      const [selVal, setSelVal] = React.useState(resolvedDefault)
+      // eslint-disable-next-line react-hooks/rules-of-hooks
+      const [selOpts, setSelOpts] = React.useState<{value:string;label:string}[]>([])
+
+      // Extract :param names from SQL and build params object from variables
+      // This allows branch SQL like: WHERE companyname = :comp
+      // where :comp is set by another select component via __setVar__
+      const sql = (m as any).sql?.trim() ?? ''
+      const sqlParamNames: string[] = Array.from(new Set<string>(
+        (sql.match(/:([a-zA-Z_][a-zA-Z0-9_]*)/g) ?? []).map((p: string) => p.slice(1))
+      ))
+      // Build fresh params from variables on every render (varTick ensures re-render on change)
+      const sqlParams = Object.fromEntries(
+        sqlParamNames.map(k => [k, (_appSvc as any)?.variables?.[k] ?? ''])
+      )
+      const sqlParamsKey = JSON.stringify(sqlParams)
+
+      // Listen for variable changes so dependent selects re-fetch when :param source changes
+      // eslint-disable-next-line react-hooks/rules-of-hooks
+      // Start at 1 so the initial useEffect fetch always runs even before any event
+      const [varTick, setVarTick] = React.useState(1)
+      // eslint-disable-next-line react-hooks/rules-of-hooks
+      React.useEffect(() => {
+        if (!sqlParamNames.length) return
+        const handler = (e: Event) => {
+          const key = (e as CustomEvent).detail?.key
+          if (sqlParamNames.includes(key)) setVarTick(t => t + 1)
+        }
+        window.addEventListener('css-page-var-change', handler)
+        // Also trigger immediately in case params are already set (e.g. comp already has login_company)
+        const vars = (_appSvc as any)?.variables ?? {}
+        const allReady = sqlParamNames.every(k => vars[k] !== undefined && vars[k] !== '')
+        if (allReady) setVarTick(t => t + 1)
+        return () => window.removeEventListener('css-page-var-change', handler)
+      // eslint-disable-next-line react-hooks/exhaustive-deps
+      }, [sqlParamNames.join(',')])
+
+      // eslint-disable-next-line react-hooks/rules-of-hooks
+      React.useEffect(() => {
+        if (!sql) return
+        // Skip if any required param is still empty
+        const hasEmpty = sqlParamNames.some(k => !sqlParams[k] && sqlParams[k] !== 0)
+        if (hasEmpty) return
+        const appName = (_appSvc as any)?.appName ?? ''
+        apiInstance.post(`/api/app-users/${appName}/query`, { sql, params: sqlParams })
+          .then(res => {
+            const rows: any[] = res.data?.rows ?? []
+            if (!rows.length) { setSelOpts([]); return }
+            const keys = Object.keys(rows[0])
+            const opts = rows.map(r => ({ value: String(r[keys[0]] ?? ''), label: String(r[keys[1]] ?? r[keys[0]] ?? '') }))
+            setSelOpts(opts)
+            // Auto-select resolved default or first option
+            setSelVal((prev: string) => {
+              const defResolved = rawDefault.replace(/\{([^}]+)\}/g, (_2: string, key: string) =>
+                String((_appSvc as any)?.variables?.[key.trim()] ?? '')
+              )
+              const chosen = (defResolved && opts.some(o => o.value === defResolved || o.label === defResolved))
+                ? defResolved : (prev || opts[0]?.value || '')
+              // Immediately store in variables and notify dependent selects
+              if (chosen) {
+                if (!(_appSvc as any).variables) (_appSvc as any).variables = {}
+                ;(_appSvc as any).variables[m.name] = chosen
+                window.dispatchEvent(new CustomEvent('css-page-var-change', { detail: { key: m.name, value: chosen } }))
+              }
+              return chosen
+            })
+          }).catch(() => {})
+      // eslint-disable-next-line react-hooks/exhaustive-deps
+      }, [sql, sqlParamsKey, (_appSvc as any)?.appName, varTick])
+      // eslint-disable-next-line react-hooks/rules-of-hooks
+      React.useEffect(() => { if (onAction) onAction?.(`__setVar__${m.name}__${JSON.stringify(selVal)}`) }, [selVal])
+      return (
+        <div style={{ display: 'flex', flexDirection: 'column', gap: 3, flex: '0 0 auto', minWidth: 120, ...css }}>
+          {(m as any).placeholder && <span style={{ fontSize: 11, fontWeight: 600, color: '#6b7280' }}>{(m as any).placeholder}</span>}
+          <select value={selVal} onChange={e => {
+              const v = e.target.value
+              setSelVal(v)
+              if (!(_appSvc as any).variables) (_appSvc as any).variables = {}
+              ;(_appSvc as any).variables[m.name] = v
+              window.dispatchEvent(new CustomEvent('css-page-var-change', { detail: { key: m.name, value: v } }))
+            }}
+            style={{ height: 34, padding: '0 8px', border: '1px solid #d1d5db', borderRadius: 6, fontSize: 13, outline: 'none', background: '#fff', minWidth: 120 }}>
+            {selOpts.map(o => <option key={o.value} value={o.value}>{o.label}</option>)}
+          </select>
+        </div>
+      )
+    }
+    case 'button':
+      return <button onClick={() => { if (m.action?.trim()) onAction?.(m.action) }}
+        style={{ padding: '0 16px', height: 34, borderRadius: 6, border: '1px solid #0747bd', background: '#0747bd', color: '#fff', fontSize: 13, fontWeight: 600, cursor: 'pointer', whiteSpace: 'nowrap', ...css }}>{m.label || m.name}</button>
+    case 'text':
+      return <div style={{ fontSize: 14, color: '#374151', lineHeight: '34px', ...css }}>{m.value}</div>
+    case 'image':
+      return m.src ? <img src={m.src} alt={m.name} style={{ maxWidth: '100%', ...css }} /> : null
+    case 'input': {
+      // eslint-disable-next-line react-hooks/rules-of-hooks
+      // Date inputs default to today if no defaultValue set
+      // defaultValue 'today()' is a special token that resolves to current date
+      const todayISO = new Date().toISOString().slice(0, 10)
+      const rawDefault = (m as any).defaultValue ?? ''
+      const resolvedDefault = rawDefault === 'today()' ? todayISO
+        : rawDefault === 'yesterday()' ? new Date(Date.now() - 86400000).toISOString().slice(0, 10)
+        : rawDefault === 'tomorrow()' ? new Date(Date.now() + 86400000).toISOString().slice(0, 10)
+        : rawDefault
+      const initVal = resolvedDefault || (m.inputType === 'date' ? todayISO : '')
+      const [val, setVal] = React.useState(initVal)
+      // Store value in svc.variables so button actions can read it via getVar(name)
+      React.useEffect(() => { if (onAction) onAction?.(`__setVar__${m.name}__${JSON.stringify(val)}`) }, [val])
+      return (
+        <div style={{ display: 'flex', flexDirection: 'column', gap: 3, minWidth: 120, flex: '0 0 auto', ...css }}>
+          {m.placeholder && <span style={{ fontSize: 11, fontWeight: 600, color: '#6b7280' }}>{m.placeholder}</span>}
+          <input
+            type={m.inputType || 'text'}
+            placeholder={m.inputType === 'date' ? '' : (m.placeholder || '')}
+            value={val}
+            onChange={e => setVal(e.target.value)}
+            style={{ padding: '0 10px', height: 34, border: '1px solid #d1d5db', borderRadius: 6, fontSize: 13, outline: 'none', width: 'auto', minWidth: 120, boxSizing: 'border-box' as const }} />
+        </div>
+      )
+    }
+    case 'row':
+      return (
+        <div style={{ display: 'flex', flexDirection: 'row', gap: 8, alignItems: 'flex-end', flexWrap: 'wrap', width: '100%', ...css }}>
+          {(m.children || []).map((ch, i) => <ComponentView key={i} m={ch} onAction={onAction} />)}
+        </div>
+      )
+    case 'screen':
+      return m.screen
+        ? <div style={{ flex: '1 1 auto', minHeight: 320, width: '100%', display: 'flex', flexDirection: 'column', overflow: 'auto', ...css }}><Pane kind="screen" name={m.screen} /></div>
+        : null
+    case 'report':
+      return m.report
+        ? <div style={{ flex: '1 1 auto', minHeight: 320, width: '100%', display: 'flex', flexDirection: 'column', overflow: 'auto', ...css }}><Pane kind="report" name={m.report} /></div>
+        : null
+    default:
+      return null
+  }
+}
+
+// ── One container (div) ───────────────────────────────────────────────────────
+function ContainerView({ c, extra, onCellClick, onLink, feed, onAction, slot, onValues, external }: { c: Container; extra?: React.CSSProperties; onCellClick?: (cname: string, row: any, isLink?: boolean) => boolean | void; onLink?: (info: LinkClickInfo) => void; feed?: ScreenFeed; onAction?: (script: string) => void; slot?: Slot; onValues?: (values: Record<string, any>) => void; external?: boolean }) {
+  const hasFixedH = !!(c.height && c.height.trim() && c.height.trim() !== 'auto')
+  const style: React.CSSProperties = {
+    display: 'flex', flexDirection: 'column', gap: 8, boxSizing: 'border-box',
+    width: c.width || '100%',
+    height: c.height && c.height.trim() ? c.height : undefined,
+    minHeight: hasFixedH ? 0 : undefined,   // let an explicit % height actually apply
+    overflow: hasFixedH ? 'hidden' : undefined,
+    flexShrink: hasFixedH ? 0 : undefined,  // keep its size in a flex row/column
+    position: (c.position as any) || 'static',
+    justifyContent: c.justify || 'flex-start',
+    alignItems: c.align || 'stretch',
+    ...(extra || {}),       // layout-driven (grid-area / flex)
+    ...cssToObj(c.css),     // container CSS overrides everything
+  }
+  // Pane fills the container. Only impose a minimum height when the container
+  // height is auto (otherwise the 320 min would override an explicit % height).
+  const paneWrap: React.CSSProperties = {
+    flex: 1, minHeight: hasFixedH ? 0 : 320, width: '100%',
+    display: 'flex', flexDirection: 'column', overflow: 'auto',
+  }
+  // A screen/report dynamically placed here by a button action (openScreen/openReport/openIn with a target).
+  const slotPane = slot ? (
+    <div key={`slot-${slot.key}`} style={paneWrap}>
+      {slot.kind === 'report'
+        ? <Pane kind="report" name={slot.name} onCellClick={onCellClick} onLinkClick={onLink} feed={{ mode: 'load', params: slot.params, key: slot.key }} />
+        : <Pane kind="screen" name={slot.name} feed={{ mode: slot.mode, params: slot.params, key: slot.key }} />}
+    </div>
+  ) : null
+
+  let body: React.ReactNode
+  if (c.kind === 'html') {
+    const html = c.htmlContent || ''
+    const isFullHtml = /<(!DOCTYPE|html|script)/i.test(html)
+    body = isFullHtml
+      ? <iframe srcDoc={html} style={{ width: '100%', height: '100%', flex: 1, minHeight: 0, border: 'none', display: 'block' }} sandbox="allow-scripts allow-same-origin allow-popups allow-forms" title={c.name} />
+      : <div style={{ fontSize: 13, color: '#374151', lineHeight: 1.6, overflow: 'auto', flex: 1 }} dangerouslySetInnerHTML={{ __html: html }} />
+  } else if (c.kind === 'screen') {
+    body = slot ? slotPane : (c.screen?.trim() ? <div style={paneWrap}><Pane kind="screen" name={c.screen.trim()} feed={feed} onValues={onValues} /></div> : null)
+  } else if (c.kind === 'report') {
+    body = slot ? slotPane : (c.report?.trim() ? <div style={paneWrap}><Pane kind="report" name={c.report.trim()} onCellClick={onCellClick} onLinkClick={onLink} feed={feed} external={external} /></div> : null)
+  } else {
+    // plain container — its components, plus any dynamically-placed screen/report
+    body = <>{(c.components || []).map((m, i) => <ComponentView key={i} m={m} onAction={onAction} />)}{slotPane}</>
+  }
+  return <div style={style}>{body}</div>
+}
+const ContainerViewMemo = React.memo(ContainerView)
+
+export default function CompositePage({ config, onExternalLink }: { config: CompositeConfig; onExternalLink?: (info: LinkClickInfo) => void }) {
+  // ── v2 page-builder model ──
+  if (Array.isArray(config?.containers)) return <V2Page config={config} onExternalLink={onExternalLink} />
+  // ── legacy { arrange, panes } model ──
+  return <LegacyComposite config={config} />
+}
+
+function V2Page({ config, onExternalLink }: { config: CompositeConfig; onExternalLink?: (info: LinkClickInfo) => void }) {
+  const containers = config.containers!
+  const relations = Array.isArray(config.relations) ? config.relations : []
+
+  // Detail feeds: master row-click → mapped params → detail screen Load/New.
+  const [feeds, setFeeds] = useState<Record<string, ScreenFeed>>({})
+  // Dynamic slots: a button action can place a screen/report into a named container.
+  const [slots, setSlots] = useState<Record<string, Slot>>({})
+
+  // Keep the row handler in a ref so per-container callbacks stay stable
+  // (changing feeds must NOT change the master report's handler, or the
+  // master would re-render/flicker on every click).
+  const relRef = useRef(relations); relRef.current = relations
+  const onMasterCell = useCallback((masterName: string, cname: string, row: any, isLink?: boolean): boolean => {
+    let consumed = false
+    setFeeds(prev => {
+      const next = { ...prev }
+      relRef.current.forEach(rel => {
+        if (rel.master !== masterName) return
+        if (rel.relateTo) {
+          // Explicit column → fire only on that column (link cell or plain), and
+          // consume the click so the column's own link doesn't also run.
+          if (rel.relateTo !== cname) return
+          consumed = true
+        } else {
+          // Empty relateTo = any row click; don't hijack link cells (let links work)
+          if (isLink) return
+        }
+        const params: Record<string, any> = {}
+        ;(rel.map || []).forEach(m => {
+          const src = (m.source || '').trim()
+          const col = src.startsWith(':') ? src.slice(1) : src
+          params[(m.target || '').trim()] = row?.[col] ?? row?.[src] ?? ''
+        })
+        next[rel.detail] = { mode: rel.detailMode === 'new' ? 'new' : 'load', params, key: Date.now() }
+      })
+      return next
+    })
+    return consumed
+  }, [])
+
+  const masterNames = useMemo(() => new Set(relations.map(r => r.master)), [relations])
+  const detailNames = useMemo(() => new Set(relations.map(r => r.detail)), [relations])
+  const layout = config.layout || 'column'
+
+  // Screen → Report relation: when the master screen's field values change (and
+  // Auto refresh is on), map them to the report's params and (re)run the report.
+  const valueTimers = useRef<Record<string, any>>({})
+  const valueHandlers = useMemo(() => {
+    const h: Record<string, (values: Record<string, any>) => void> = {}
+    containers.forEach(c => {
+      if (c.kind !== 'screen') return
+      if (!relRef.current.some(r => r.master === c.name)) return
+      h[c.name] = (values: Record<string, any>) => {
+        clearTimeout(valueTimers.current[c.name])
+        valueTimers.current[c.name] = setTimeout(() => {
+          setFeeds(prev => {
+            const next = { ...prev }
+            relRef.current.forEach(rel => {
+              if (rel.master !== c.name || rel.autoRefresh === false) return
+              const params: Record<string, any> = {}
+              ;(rel.map || []).forEach(m => {
+                let src = (m.source || '').trim()
+                if (src.startsWith(':')) src = src.slice(1)
+                // optional .label / .value suffix picks which part of an FK option to send
+                let part: 'label' | 'value' | '' = ''
+                if (src.endsWith('.label')) { part = 'label'; src = src.slice(0, -6) }
+                else if (src.endsWith('.value')) { part = 'value'; src = src.slice(0, -6) }
+                let v = values?.[src]
+                if (v && typeof v === 'object') v = part === 'label' ? (v.label ?? v.value) : (v.value ?? v.label)
+                params[(m.target || '').trim()] = v ?? ''
+              })
+              next[rel.detail] = { mode: 'load', params, key: Date.now() }
+            })
+            return next
+          })
+        }, 400)
+      }
+    })
+    return h
+  }, [containers])
+
+  // A report column-link that opens a screen present on THIS page loads into
+  // that screen container (used for links NOT consumed by a Related-To relation).
+  const screenContainers = useMemo(() => containers.filter(c => c.kind === 'screen'), [containers])
+  const extRef = useRef(onExternalLink); extRef.current = onExternalLink
+  // Shared link router: a report column-link that opens a screen present on THIS
+  // page loads into that screen container; otherwise it opens the normal way
+  // (popup / tab) via Home. Used by both report containers and reports placed
+  // into a plain container by an action (openReport(...,'row2')).
+  const routeLink = useCallback((info: LinkClickInfo) => {
+    if ((info.ltype || '') === 'screen') {
+      const want = (info.name || '').trim().toLowerCase()
+      const target = screenContainers.find(s => (s.screen || '').trim().toLowerCase() === want)
+      if (target) {
+        setFeeds(prev => ({ ...prev, [target.name]: { mode: info.lcate === 'load' ? 'load' : 'new', params: info.params || {}, key: Date.now() } }))
+        return
+      }
+    }
+    extRef.current?.(info)
+  }, [screenContainers])
+  const linkHandlers = useMemo(() => {
+    const h: Record<string, (info: LinkClickInfo) => void> = {}
+    containers.forEach(c => { if (c.kind === 'report') h[c.name] = routeLink })
+    return h
+  }, [containers, routeLink])
+
+  // ── Button Action runtime ──────────────────────────────────────────────────
+  const svc = useAppService()
+  const runAction = useCallback((script: string) => {
+    if (!script || !script.trim()) return
+    // Internal: input/select components store their value via __setVar__name__value
+    if (script.startsWith('__setVar__')) {
+      const parts = script.split('__').filter(Boolean)
+      if (parts.length >= 3) {
+        const k = parts[1]; const v = JSON.parse(parts.slice(2).join('__'))
+        if (!svc.variables) svc.variables = {}
+        svc.variables[k] = v
+        // Dispatch event so dependent selects (with :param SQL) know to re-fetch
+        window.dispatchEvent(new CustomEvent('css-page-var-change', { detail: { key: k, value: v } }))
+      }
+      return
+    }
+    const norm = (n: any) => String(n ?? '').trim()
+    const open = (ltype: string, name: any, params: any, openType: 'Tab' | 'Popup') =>
+      extRef.current?.({ ltype, name: norm(name), lcate: 'open', openType, popUp: openType === 'Popup', refOnClose: false, params: params || {} } as LinkClickInfo)
+    // place a screen/report INTO a named container on this page (else fall back to a Tab)
+    const place = (target: any, kind: 'screen' | 'report', name: any, params: any) => {
+      const want = norm(target).toLowerCase()
+      const c = containers.find(c => c.name.trim().toLowerCase() === want)
+      if (!c) { open(kind, name, params, 'Tab'); return }
+      setSlots(prev => ({ ...prev, [c.name]: { kind, name: norm(name), mode: params && params._recid != null ? 'load' : 'new', params: params || {}, key: Date.now() } }))
+    }
+    const ctx: Record<string, any> = {
+      // open a screen — into a target container if given; else into a matching on-page
+      // screen container; else open as a Tab
+      openScreen: (name: any, params?: any, target?: any) => {
+        if (target) { place(target, 'screen', name, params); return }
+        const want = norm(name).toLowerCase()
+        const t = containers.find(c => c.kind === 'screen' && (c.screen || '').trim().toLowerCase() === want)
+        if (t) { setFeeds(prev => ({ ...prev, [t.name]: { mode: params && (params._recid != null) ? 'load' : 'new', params: params || {}, key: Date.now() } })); return }
+        open('screen', name, params, 'Tab')
+      },
+      openReport: (name: any, params?: any, target?: any) => { if (target) { place(target, 'report', name, params); return } open('report', name, params, 'Tab') },
+      // place anything into a named container: openIn('row2','cityma',{...})  (kind defaults to screen)
+      openIn:       (target: any, name: any, params?: any, kind?: string) => place(target, kind === 'report' ? 'report' : 'screen', name, params),
+      openInReport: (target: any, name: any, params?: any) => place(target, 'report', name, params),
+      openInScreen: (target: any, name: any, params?: any) => place(target, 'screen', name, params),
+      navigate:   (name: any, params?: any) => open('screen', name, params, 'Tab'),
+      popUp:      (name: any, params?: any, ltype?: string) => open(ltype || 'screen', name, params, 'Popup'),
+      api: async (url: string, opts?: any) => { try { const r = await fetch(url, opts); return await r.json() } catch (e) { console.error('[page action api]', e); return null } },
+      setVar: (k: string, v: any) => { if (!svc.variables) svc.variables = {}; svc.variables[k] = v },
+      getVar: (k: string) => svc.variables?.[k],
+      svc, toast,
+      alert: (m: any) => window.alert(String(m)),
+      console,
+    }
+    try {
+      // eslint-disable-next-line no-new-func
+      const fn = new Function(...Object.keys(ctx), script)
+      fn(...Object.values(ctx))
+    } catch (e: any) {
+      console.error('[page action]', e)
+      toast.error('Action error: ' + (e?.message || e))
+    }
+  }, [containers, svc])
+
+  // Stable per-container onRowSelect handlers + layout extras (don't change with feeds)
+  const handlers = useMemo(() => {
+    const h: Record<string, (cname: string, row: any, isLink?: boolean) => boolean | void> = {}
+    containers.forEach(c => { if (masterNames.has(c.name)) h[c.name] = (cname: string, row: any, isLink?: boolean) => onMasterCell(c.name, cname, row, isLink) })
+    return h
+  }, [containers, masterNames, onMasterCell])
+  const extras = useMemo(() => {
+    const e: Record<string, React.CSSProperties> = {}
+    containers.forEach(c => {
+      e[c.name] = layout === 'custom' ? { gridArea: c.name }
+        : layout === 'column' ? { flex: '1 1 0', minWidth: 0 }
+        : { width: '100%' }
+    })
+    return e
+  }, [containers, layout])
+
+  const renderContainer = useCallback((c: Container) => (
+    <ContainerViewMemo c={c} extra={extras[c.name]} onCellClick={handlers[c.name]} onLink={linkHandlers[c.name] || routeLink} feed={feeds[c.name]} onAction={runAction} slot={slots[c.name]} onValues={valueHandlers[c.name]} external={detailNames.has(c.name)} />
+  ), [extras, handlers, linkHandlers, routeLink, feeds, runAction, slots, valueHandlers, detailNames])
+
+  if (containers.length === 0)
+    return <div style={{ flex: 1, padding: 24, color: '#9ca3af', fontSize: 13 }}>This page has no containers.</div>
+
+  const root = pageStyle(config.page)
+  if (layout === 'tab') return <TabbedContainers containers={containers} root={root} render={renderContainer} />
+
+  // custom / row / column → one flow container
+  const wrap: React.CSSProperties = { ...root, height: (root as any).height || '100%' }
+  if (layout === 'custom') {
+    if (wrap.display !== 'grid' && wrap.display !== 'inline-grid') wrap.display = 'grid'
+  } else if (layout === 'row') {
+    wrap.display = 'flex'; wrap.flexDirection = 'column'
+  } else {
+    wrap.display = 'flex'; wrap.flexDirection = 'row'
+  }
+
+  return (
+    <div style={{ flex: 1, overflow: 'auto', height: '100%' }}>
+      <div style={wrap}>
+        {containers.map((c, i) => <React.Fragment key={i}>{renderContainer(c)}</React.Fragment>)}
+      </div>
+    </div>
+  )
+}
+
+// Tab layout: one tab per container, lazy-mounted and kept mounted.
+function TabbedContainers({ containers, root, render }: { containers: Container[]; root: React.CSSProperties; render: (c: Container) => React.ReactNode }) {
+  const [active, setActive] = useState(0)
+  const [visited, setVisited] = useState<Set<number>>(() => new Set([0]))
+  return (
+    <div style={{ flex: 1, display: 'flex', flexDirection: 'column', overflow: 'hidden', height: '100%' }}>
+      <div style={{ display: 'flex', borderBottom: '1px solid #e5e7eb', background: '#fafafa', flexShrink: 0, overflowX: 'auto' }}>
+        {containers.map((c, i) => (
+          <button key={i} onClick={() => { setActive(i); setVisited(s => new Set(s).add(i)) }}
+            style={{ padding: '9px 16px', border: 'none', background: 'none', cursor: 'pointer', fontSize: 13, whiteSpace: 'nowrap',
+              fontWeight: active === i ? 600 : 400, color: active === i ? '#0747bd' : '#374151',
+              borderBottom: active === i ? '2px solid #0747bd' : '2px solid transparent' }}>
+            {c.name}
+          </button>
+        ))}
+      </div>
+      <div style={{ flex: 1, overflow: 'auto' }}>
+        <div style={root}>
+          {containers.map((c, i) => (
+            <div key={i} style={{ display: active === i ? 'block' : 'none' }}>
+              {visited.has(i) && render(c)}
+            </div>
+          ))}
+        </div>
+      </div>
+    </div>
+  )
+}
+
+function LegacyComposite({ config }: { config: CompositeConfig }) {
+  const panes   = Array.isArray(config?.panes) ? config!.panes! : []
+  const arrange = config?.arrange === 'rows' || config?.arrange === 'cols' ? config.arrange : 'tabs'
+  const [active, setActive] = useState(0)
+  const [visited, setVisited] = useState<Set<number>>(() => new Set([0]))
+
+  if (panes.length === 0) return <div style={{ flex: 1, padding: 24, color: '#9ca3af', fontSize: 13 }}>This page has no panes.</div>
+
+  if (arrange === 'tabs') {
+    return (
+      <div style={{ flex: 1, display: 'flex', flexDirection: 'column', overflow: 'hidden', height: '100%' }}>
+        <div style={{ display: 'flex', borderBottom: '1px solid #e5e7eb', background: '#fafafa', flexShrink: 0, overflowX: 'auto' }}>
+          {panes.map((p, i) => (
+            <button key={i} onClick={() => { setActive(i); setVisited(s => new Set(s).add(i)) }}
+              style={{ padding: '9px 16px', border: 'none', background: 'none', cursor: 'pointer', fontSize: 13, whiteSpace: 'nowrap',
+                fontWeight: active === i ? 600 : 400, color: active === i ? '#0747bd' : '#374151',
+                borderBottom: active === i ? '2px solid #0747bd' : '2px solid transparent' }}>
+              {p.title || p.name}
+            </button>
+          ))}
+        </div>
+        <div style={{ flex: 1, overflow: 'hidden', display: 'flex', flexDirection: 'column' }}>
+          {panes.map((p, i) => (
+            <div key={i} style={{ display: active === i ? 'flex' : 'none', flex: 1, flexDirection: 'column', overflow: 'auto' }}>
+              {visited.has(i) && <Pane kind={p.kind === 'report' ? 'report' : 'screen'} name={p.name} />}
+            </div>
+          ))}
+        </div>
+      </div>
+    )
+  }
+  return (
+    <div style={{ flex: 1, display: 'flex', height: '100%', flexDirection: arrange === 'cols' ? 'row' : 'column', overflow: 'auto' }}>
+      {panes.map((p, i) => (
+        <div key={i} style={{ flex: 1, display: 'flex', flexDirection: 'column', overflow: 'auto',
+          minHeight: arrange === 'rows' ? 280 : undefined, minWidth: arrange === 'cols' ? 320 : undefined,
+          borderBottom: arrange === 'rows' && i < panes.length - 1 ? '1px solid #e5e7eb' : undefined,
+          borderRight:  arrange === 'cols' && i < panes.length - 1 ? '1px solid #e5e7eb' : undefined }}>
+          {p.title && <div style={{ padding: '6px 12px', fontSize: 11, fontWeight: 700, textTransform: 'uppercase', letterSpacing: '.05em', color: '#6b7280', background: '#f9fafb', borderBottom: '1px solid #f0f0f0', flexShrink: 0 }}>{p.title}</div>}
+          <Pane kind={p.kind === 'report' ? 'report' : 'screen'} name={p.name} />
+        </div>
+      ))}
+    </div>
+  )
+}

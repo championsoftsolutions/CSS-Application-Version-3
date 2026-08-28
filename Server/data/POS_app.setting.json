@@ -1,0 +1,32 @@
+{
+    "companytitle": "CHAMPION SOFT SOLUTIONS(POS)",
+    "companydescription": "<p style=\"text-transform:capitalize;color:#004355;font-size:12pt;font-family:RobotoCondensed;text-align:center;\">We at &nbsp<span style=\"color:#E5097F;font-family:JockeyOne;letter-spacing:0.2rem; font-size:13pt;font-weight:bold;font-style:normal\">TWIN BIRDS</span> are committed to give you only the best of Clothing.   Feel,&nbsp &nbspWear and Fly with US.</p>",
+    "logoPath": "/app/clogo1.png",
+    "allowMobile": true,
+    "allowDesktop": true,
+    "allowTablet": true,
+    "messages": [
+        "Welcome To CSS {appname} Application"
+    ],
+    "theme": {
+        "light": {
+            "primary": "#E5097F",
+            "secondary": ""
+        },
+        "dark": {},
+        "form": {
+            "font": "Calibri",
+            "fontSize": "14px",
+            "background": "#E5097F",
+            "color": "white"
+        },
+        "report": {
+            "font": "Calibri",
+            "fontSize": "14px",
+            "background": "#E5097F",
+            "color": "white"
+        }
+    },
+    "notifications": false,
+    "notificationsConfig": {}
+}

@@ -1,0 +1,144 @@
+*,
+*::before,
+*::after {
+  box-sizing: border-box;
+  margin: 0;
+  padding: 0;
+}
+
+:root {
+  /* Brand */
+  --blue: #0747bd;
+  --blue-light: #1a5fd4;
+  --blue-dim: rgba(7, 71, 189, .15);
+  --red: #ca0c45;
+  --red-dim: rgba(202, 12, 69, .12);
+
+  /* Surface */
+  --bg: #07080d;
+  --bglogin: #edf0f7;
+  --bg2: #0e1018;
+  --bg3: #141720;
+  --bg4: #1b1f2e;
+  --border: #1f2436;
+  --border2: #2a3048;
+
+  /* Text */
+  --text: #edf0f7;
+  --text2: #8892aa;
+  --text3: #3d4560;
+
+  /* Semantic */
+  --success: #22c55e;
+  --danger: #ef4444;
+
+  /* Fonts */
+  --font: 'Outfit', sans-serif;
+  --mono: 'JetBrains Mono', monospace;
+
+  --radius: 10px;
+  --shadow: 0 24px 64px rgba(0, 0, 0, .6);
+}
+
+html,
+body,
+#root {
+  height: 100%;
+}
+
+body {
+  font-family: var(--font);
+  background: var(--bg);
+  color: var(--text);
+  font-size: 14px;
+  -webkit-font-smoothing: antialiased;
+}
+
+input,
+select {
+  font-family: var(--font);
+  font-size: 14px;
+  background: var(--bg3);
+  border: 1.5px solid var(--border);
+  color: var(--text);
+  border-radius: var(--radius);
+  padding: 12px 16px;
+  width: 100%;
+  outline: none;
+  transition: border-color .2s, box-shadow .2s;
+  appearance: none;
+}
+
+input:focus,
+select:focus {
+  border-color: var(--blue);
+  box-shadow: 0 0 0 3px var(--blue-dim);
+}
+
+input::placeholder {
+  color: var(--text3);
+}
+
+/* Scrollbar */
+::-webkit-scrollbar {
+  width: 5px;
+}
+
+::-webkit-scrollbar-track {
+  background: var(--bg2);
+}
+
+::-webkit-scrollbar-thumb {
+  background: var(--border2);
+  border-radius: 3px;
+}
+
+@keyframes fadeUp {
+  from {
+    opacity: 0;
+    transform: translateY(16px);
+  }
+
+  to {
+    opacity: 1;
+    transform: translateY(0);
+  }
+}
+
+@keyframes float {
+
+  0%,
+  100% {
+    transform: translateY(0px) rotate(0deg);
+  }
+
+  33% {
+    transform: translateY(-8px) rotate(1deg);
+  }
+
+  66% {
+    transform: translateY(-4px) rotate(-1deg);
+  }
+}
+
+@keyframes shimmer {
+  0% {
+    background-position: -200% center;
+  }
+
+  100% {
+    background-position: 200% center;
+  }
+}
+
+@keyframes pulse-blue {
+
+  0%,
+  100% {
+    box-shadow: 0 0 0 0 rgba(7, 71, 189, .4);
+  }
+
+  50% {
+    box-shadow: 0 0 0 12px rgba(7, 71, 189, 0);
+  }
+}

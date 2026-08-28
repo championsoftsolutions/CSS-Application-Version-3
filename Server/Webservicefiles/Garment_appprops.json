@@ -1,0 +1,49 @@
+{
+  "general": {
+    "applicationTitle": ""
+  },
+  "parameters": [
+    {
+      "id": "p_1783420339122_z9scm",
+      "name": "IO_Caption",
+      "title": "",
+      "type": "variable",
+      "valueType": "Value",
+      "value": "CO  Number",
+      "hidden": false
+    },
+    {
+      "id": "p_1783510067226_e2hpv",
+      "name": "login_company",
+      "title": "Company",
+      "type": "parameter",
+      "valueType": "Query",
+      "value": "select a1.companyname from userlist a,company a1 where a.lcompany=a1.companyid and a.uname= :username and a1.companyname!='ALL'\nunion\nselect a1.companyname from company a1 where  1=(select lcompany from userlist where uname= :username ) and companyid>1\norder by 1",
+      "hidden": true
+    }
+  ],
+  "mail": {
+    "service": "Gmail / Google Workspace",
+    "secureConnection": false,
+    "rejectUnauthorized": false,
+    "username": "pingme000@gmail.com",
+    "password": "fkomkrncjoqdndrx",
+    "host": "smtp.gmail.com",
+    "port": "587"
+  },
+  "others": {
+    "loginControl": false,
+    "loginStartTime": "08:00",
+    "loginEndTime": "22:21",
+    "idleSession": false,
+    "idleTimeout": "10",
+    "idleTimeoutNotify": "2",
+    "passwordResetDays": "10",
+    "notifications": true,
+    "chat": true
+  },
+  "version": "2.0.0",
+  "company": {
+    "name": ""
+  }
+}
