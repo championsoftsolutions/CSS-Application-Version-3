@@ -305,7 +305,7 @@ const ROW_EXPR_BUILTINS: Record<string, any> = {
   lower(s: string): string { return String(s ?? '').toLowerCase() },
 }
 
-function evalRowExpr(expression: string, row: Record<string, any>): any {
+function evalRowExpr(expression: string, row: Record<string, any>, allRows?: any[]): any {
   if (!expression) return null
   try {
     // Numeric fields → coerce to number; other fields → pass as-is
@@ -314,7 +314,22 @@ function evalRowExpr(expression: string, row: Record<string, any>): any {
       const v = row[k]
       rowValues[k] = (v === null || v === undefined || v === '') ? 0 : (isNaN(Number(v)) ? v : Number(v))
     }
-    const merged = { ...ROW_EXPR_BUILTINS, ...rowValues }
+    // getRowValue(fieldName, rowIndex) — reads another row's field value
+    // e.g. getRowValue('kdia', $rowIndex - 1)
+    const getRowValue = (fieldName: string, idx: number): any => {
+      if (!allRows || idx < 0 || idx >= allRows.length) return 0
+      const r = allRows[idx]
+      if (!r) return 0
+      const v = r[fieldName]
+      if (v === null || v === undefined || v === '') return 0
+      if (typeof v === 'object' && !Array.isArray(v) && 'value' in v) {
+        const num = Number(v.value)
+        return isNaN(num) ? (v.label ?? v.value ?? 0) : num
+      }
+      const num = Number(v)
+      return isNaN(num) ? v : num
+    }
+    const merged: Record<string, any> = { ...ROW_EXPR_BUILTINS, getRowValue, ...rowValues }
     const keys = Object.keys(merged)
     const vals = keys.map(k => merged[k])
     // eslint-disable-next-line no-new-func
@@ -353,7 +368,8 @@ function applyRowExpressions(
   isNewRow = false,
   dcProxies: Record<string, any> = {},
   userModifiedKeys: Set<string> = new Set(),
-  rowIdx: number = 0
+  rowIdx: number = 0,
+  allRows?: any[],   // all grid rows — for getRowValue($rowIndex - 1) expressions
 ): Record<string, any> {
   const exprFields = fields.filter(f => f.exprMode === 'expr' && f.expression)
   if (!exprFields.length) return row
@@ -389,7 +405,7 @@ function applyRowExpressions(
       // Merge formValues (header fields) into scope so cross-dc exprs resolve
       // $rowIndex and dc proxies are injected so expressions like
       // dc2.sumWhereTill(..., (row,i) => i >= $rowIndex) work correctly
-      const result = evalRowExpr(f.expression!, { ...formValues, ...updated, ...dcProxies, $rowIndex: rowIdx })
+      const result = evalRowExpr(f.expression!, { ...formValues, ...updated, ...dcProxies, $rowIndex: rowIdx }, allRows)
       if (result !== null && result !== undefined) {
         const rounded = (f.fieldType === 'numeric' && typeof result === 'number')
           ? parseFloat(result.toFixed(f.fieldDecimal ?? 2))
@@ -790,7 +806,7 @@ export default function GridDocumentView({ doc, style }: Props) {
           .filter((k: string) => k.startsWith(rowPrefix))
           .map((k: string) => k.slice(rowPrefix.length))
       )
-      return applyRowExpressions(updated, doc.fields, svc.values, false, _getDCProxies(svc), modifiedInRow, rowIdx)
+      return applyRowExpressions(updated, doc.fields, svc.values, false, _getDCProxies(svc), modifiedInRow, rowIdx, rows)
     })
     svc.setGridRows(doc.tableName, next, fieldName, rowIdx)
 
@@ -889,7 +905,7 @@ export default function GridDocumentView({ doc, style }: Props) {
           .filter((k: string) => k.startsWith(rowPrefix))
           .map((k: string) => k.slice(rowPrefix.length))
       )
-      return applyRowExpressions(updated, doc.fields, svc.values, false, _getDCProxies(svc), modifiedInRow, rowIdx)
+      return applyRowExpressions(updated, doc.fields, svc.values, false, _getDCProxies(svc), modifiedInRow, rowIdx, rows)
     })
     svc.setGridRows(doc.tableName, next, fieldName, rowIdx)
     // intentionally NO runSchemeActions(17) here

@@ -17,6 +17,7 @@ import Connections  from './pages/Connections'
 import Plugins      from './pages/plugins'
 import ExportPage   from './pages/export'
 import ConvertPage  from './pages/convert'
+import OracleMigrate from './pages/OracleMigrate'
 import OldApp       from './pages/OldApp'
 import Security     from './components/layout/Security'
 import LicenceSettings from './pages/LicMgr'
@@ -142,6 +143,7 @@ export default function App() {
           <Route path="/plugins"       element={<Plugins />} />
           <Route path="/export"        element={<ExportPage />} />
           <Route path="/convert"       element={<ConvertPage />} />
+          <Route path="/oracle-migrate" element={<OracleMigrate />} />
           <Route path="/oldapp"        element={<OldApp />} />
           <Route path="/scheduler"      element={<SuperAdminOnly><SchedulerPage /></SuperAdminOnly>} />
           <Route path="/chatbot"         element={<SuperAdminOnly><ChatbotPage /></SuperAdminOnly>} />

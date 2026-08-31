@@ -3363,7 +3363,11 @@ export class FormService {
     Object.defineProperties(proxy, {
       value: {
         get() {
-          const v = svc.values[fieldName]
+          // Grid field: rowData[fieldName] wins over svc.values[fieldName]
+          // svc.values[fieldName] is undefined for grid-only fields (pcol, aopcol etc.)
+          // rowData is passed when buildFieldProxy is called with grid row context.
+          const raw = rowData?.[fieldName]
+          const v = (raw !== undefined && raw !== null) ? raw : svc.values[fieldName]
           if (v && typeof v === 'object' && !Array.isArray(v) && 'value' in v) {
             // isReference fields: return full case-insensitive option object
             // so scripts can access extra columns: merchmgr.value.empname
@@ -5029,19 +5033,25 @@ export class FormService {
         rowExtras[fieldDoc.name] = rowDCProxy
         rowExtras[`$${fieldDoc.name}`] = rowDCProxy
 
+        // Raw primitive values — bare name AND _ prefix — BEFORE field proxies.
+        // This ensures onFieldInit scripts can use bare field names as raw DB IDs:
+        //   e.g. `if (pcol) { _filter(ds, pcol) }` — pcol = numeric DB ID, not proxy.
+        // $pcol proxy is still available for .loadDatasource() / .setValue().
+        for (const [k, v] of Object.entries(currentRow)) {
+          const raw = (v && typeof v === 'object' && 'value' in v) ? (v as any).value : v
+          rowExtras[k]       = raw   // bare name = raw primitive (for _filter / if checks)
+          rowExtras[`_${k}`] = (v && typeof v === 'object' && 'label' in v) ? (v as any).label : v
+        }
+
         // Build full field proxies (with row context + loadDatasource) for ALL grid fields.
         // This replaces the old buildGridFieldProxy which lacked setDataSource/loadDatasource.
         // $natofpay.loadDatasource() will now receive currentRow so :partycat resolves.
+        // Only $ prefix gets the proxy — bare name keeps the raw primitive above.
         for (const gf of (fieldDoc.fields ?? [])) {
           if (!gf.name) continue
           const gProxy = self.buildFieldProxy(gf.name, currentRow)
-          rowExtras[gf.name] = gProxy
-          rowExtras[`$${gf.name}`] = gProxy
-        }
-
-        // Raw primitive values prefixed with _ for direct access without proxy overhead
-        for (const [k, v] of Object.entries(currentRow)) {
-          rowExtras[`_${k}`] = (v && typeof v === 'object' && 'label' in v) ? (v as any).label : v
+          rowExtras[`$${gf.name}`] = gProxy   // $pcol = proxy (loadDatasource / setValue)
+          // bare name rowExtras[gf.name] already set to raw primitive above — do NOT overwrite
         }
 
         rowExtras['rowIndex'] = rowIdx

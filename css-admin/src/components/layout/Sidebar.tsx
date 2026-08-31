@@ -17,6 +17,7 @@ const allNav = [
   { to: '/scheduler',    icon: '⏱', label: 'Scheduler',       roles: ['superadmin'] },
   { to: '/export',       icon: '⬇', label: 'Export / Import', roles: ['superadmin'] },
   { to: '/convert',      icon: '🔄', label: 'Convert Database', roles: ['superadmin'] },
+  { to: '/oracle-migrate', icon: '🔶', label: 'Oracle Migration',   roles: ['superadmin'] },
   { to: '/oldapp',       icon: '🔁', label: 'Old Application',  roles: ['superadmin'] },
   { to: '/dpdp-report',      icon: '🛡️', label: 'DPDP Report',       roles: ['admin','superadmin'] },
   { to: '/punching-machine', icon: '🖐', label: 'Punching Machine',   roles: ['admin','superadmin'] },

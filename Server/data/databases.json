@@ -67,15 +67,6 @@
          "linked": true
       },
       {
-         "lable": "LocalAsset",
-         "server": "localhost",
-         "service": "postgres",
-         "user": "pgasset",
-         "password": "",
-         "status": "ok",
-         "dbtype": "postgres"
-      },
-      {
          "lable": "BSSGarment",
          "server": "bss.access3.in",
          "service": "xe",
@@ -93,6 +84,16 @@
          "password": "",
          "status": "ok",
          "dbtype": "postgres"
+      },
+      {
+         "lable": "GarmentORA",
+         "server": "localhost",
+         "service": "xe",
+         "user": "garmentord",
+         "password": "",
+         "status": "ok",
+         "dbtype": "oracle",
+         "port": "1521"
       }
    ],
    "database": [
@@ -132,11 +133,6 @@
          "connectString": "host=bss.access3.in port=5432 dbname=postgres"
       },
       {
-         "user": "pgasset",
-         "password": "csslog",
-         "connectString": "host=localhost port=5432 dbname=postgres"
-      },
-      {
          "user": "cssgar",
          "password": "log",
          "connectString": "host=bss.access3.in port=1521 dbname=xe"
@@ -145,6 +141,11 @@
          "user": "pggarment",
          "password": "csslog",
          "connectString": "host=localhost port=5432 dbname=postgres"
+      },
+      {
+         "user": "garmentord",
+         "password": "log",
+         "connectString": "host=localhost port=1521 dbname=xe"
       }
    ]
 }

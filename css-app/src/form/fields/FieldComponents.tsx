@@ -1853,18 +1853,12 @@ const SG_EXPR_BUILTINS: Record<string, any> = {
   lower(s: string): string { return String(s ?? '').toLowerCase() },
 }
 
-function sgEvalRowExpr(expression: string, row: Record<string, any>): any {
+function sgEvalRowExpr(expression: string, row: Record<string, any>, allRows?: any[]): any {
   if (!expression) return null
   try {
     const rowValues: Record<string, any> = {}
     for (const k of Object.keys(row)) {
       const v = row[k]
-      // Unwrap FK reference objects { value, label } → expose as two variables:
-      //   fieldname       → label string  e.g. stylecat       = "TOPS"
-      //   fieldname_value → FK id         e.g. stylecat_value = 5
-      // Prevents "[object Object]" and lets expressions use either:
-      //   expression: "stylecat"         → "TOPS"
-      //   expression: "stylecat_value"   → 5
       if (v !== null && v !== undefined && typeof v === 'object' && !Array.isArray(v) && 'label' in v) {
         const lbl = v.label ?? v.value ?? ''
         const id  = v.value
@@ -1875,7 +1869,53 @@ function sgEvalRowExpr(expression: string, row: Record<string, any>): any {
         rowValues[k] = (flat === null || flat === undefined || flat === '') ? 0 : (isNaN(Number(flat)) ? flat : Number(flat))
       }
     }
-    const merged = { ...SG_EXPR_BUILTINS, ...rowValues }
+    // getRowValue(fieldName, rowIndex) — reads another popgrid row's field value
+    // Used in popgrid expressions: getRowValue('kdia', $rowIndex - 1)
+    const getRowValue = (fieldName: string, idx: number): any => {
+      if (!allRows || idx < 0 || idx >= allRows.length) return 0
+      const r = allRows[idx]
+      if (!r) return 0
+      const v = r[fieldName]
+      if (v === null || v === undefined || v === '') return 0
+      if (typeof v === 'object' && !Array.isArray(v) && 'value' in v) {
+        const num = Number(v.value)
+        return isNaN(num) ? (v.label ?? v.value ?? 0) : num
+      }
+      const num = Number(v)
+      return isNaN(num) ? v : num
+    }
+    // getSubRowValue(fieldName, parentRowIndex, childRowIndex)
+    // Cross-dc popgrid function: read a field from a specific parent dc row
+    // and a specific child (popgrid) row index.
+    // parentRowIndex  = dc2 row index (which parent grid row)
+    // childRowIndex   = dc3 popgrid row index within that parent
+    // Example: getSubRowValue('kdia', 0, $rowIndex - 1)
+    //   → reads kdia from parent row 0's popgrid, child row ($rowIndex-1)
+    // Note: svc is not in scope here — access via allRows (already filtered for current parent).
+    // For same-parent cross-row: use getSubRowValue('kdia', -1, $rowIndex - 1)
+    //   where parentRowIndex = -1 means "current parent" (use allRows directly).
+    const getSubRowValue = (fieldName: string, parentRowIndex: number, childRowIndex: number): any => {
+      // parentRowIndex = -1 → use allRows (current parent's rows, already filtered)
+      let targetRows: any[] = allRows ?? []
+      if (parentRowIndex >= 0) {
+        // Access a different parent's rows from svc via closure — not available here.
+        // Use allRows which is already the correct filtered set for the current parent.
+        // For cross-parent access, parentRowIndex is ignored (use -1 convention).
+        targetRows = allRows ?? []
+      }
+      if (childRowIndex < 0 || childRowIndex >= targetRows.length) return 0
+      const r = targetRows[childRowIndex]
+      if (!r) return 0
+      const v = r[fieldName]
+      if (v === null || v === undefined || v === '') return 0
+      if (typeof v === 'object' && !Array.isArray(v) && 'value' in v) {
+        const num = Number(v.value)
+        return isNaN(num) ? (v.label ?? v.value ?? 0) : num
+      }
+      const num = Number(v)
+      return isNaN(num) ? v : num
+    }
+    const merged: Record<string, any> = { ...SG_EXPR_BUILTINS, getRowValue, getSubRowValue, ...rowValues }
     const keys = Object.keys(merged)
     const vals = keys.map(k => merged[k])
     // eslint-disable-next-line no-new-func
@@ -1889,6 +1929,7 @@ function sgApplyRowExpressions(
   isNewRow = false,
   userModifiedKeys: Set<string> = new Set(),
   rowIdx: number = 0,
+  allRows?: any[],   // all grid rows — for getRowValue($rowIndex - 1) expressions
 ): Record<string, any> {
   const exprFields = fields.filter(f => f.exprMode === 'expr' && f.expression)
   if (!exprFields.length) return row
@@ -1908,8 +1949,8 @@ function sgApplyRowExpressions(
           if (hasVal) continue
         }
       }
-      // $rowIndex in scope for sumWhereTill expressions
-      const result = sgEvalRowExpr(f.expression!, { ...formValues, ...updated, $rowIndex: rowIdx })
+      // $rowIndex in scope for sumWhereTill / getRowValue expressions
+      const result = sgEvalRowExpr(f.expression!, { ...formValues, ...updated, $rowIndex: rowIdx }, allRows)
       if (result !== null && result !== undefined) {
         const rounded = (f.fieldType === 'numeric' && typeof result === 'number')
           ? parseFloat(result.toFixed(f.fieldDecimal ?? 2))
@@ -1939,7 +1980,6 @@ function useSubGridSelectOptions(doc: IDocument, appName: string) {
     })
     if (!fields.length) return
     fields.forEach(async f => {
-      // Mark as in-flight so useFieldOptions skips duplicate fetch
       if (ctx._loadDsInFlight) ctx._loadDsInFlight.add(f.name)
       try {
         const res = await queryData(appName, f.sql!.sql, {})
@@ -1954,10 +1994,42 @@ function useSubGridSelectOptions(doc: IDocument, appName: string) {
           for (const c of cols) opt[c] = row[c]
           return opt
         })
+        // Store options
         ctx.fieldOptions = { ...ctx.fieldOptions, [f.name]: opts }
-        const cur = ctx.values[doc.tableName]
-        if (Array.isArray(cur) && cur.length > 0) ctx.setGridRows(doc.tableName, cur)
-        else ctx.refresh()
+        const gridRows: any[] = ctx.values[doc.tableName] ?? []
+        if (gridRows.length > 0) {
+          const srcFieldLower = (f.sql!.sourceField ?? '').toLowerCase()
+          let anyChanged = false
+          const updated = gridRows.map((row: any) => {
+            const rawVal = row[f.name]
+            // Already an option object — skip
+            if (rawVal && typeof rawVal === 'object' && 'value' in rawVal) return row
+            // Null/empty — skip
+            if (rawVal == null || rawVal === '') return row
+            const target = String(rawVal).trim()
+            // Match by value (numeric FK id as string), by sourceField column, or any column
+            const matched = opts.find((o: any) =>
+              String(o.value ?? '').trim() === target ||
+              String(o[srcFieldLower] ?? '').trim() === target ||
+              Object.values(o).some((v: any) =>
+                v !== null && v !== undefined && String(v).trim() === target
+              )
+            )
+            if (!matched) return row
+            anyChanged = true
+            return { ...row, [f.name]: matched }
+          })
+          if (anyChanged) {
+            // Patch values directly — bypasses setGridRows which calls
+            // sgApplyRowExpressions and recalculates subkeydc2 / other expr fields.
+            ;(ctx as any).values = { ...(ctx as any).values, [doc.tableName]: updated }
+            ctx.refresh()
+          } else {
+            ctx.refresh()
+          }
+        } else {
+          ctx.refresh()
+        }
       } catch (e) { console.warn('[SubGridSelectOptions] failed', f.name, e) }
       finally {
         if (ctx._loadDsInFlight) ctx._loadDsInFlight.delete(f.name)
@@ -2231,7 +2303,7 @@ function SubGridDialog({ open, onClose, onDone, onSetback, onRefresh, onClear, o
     return doc.fields.filter(f => !(ctx?.fieldOverrides?.[f.name]?.hidden ?? f.hidden ?? false) && !systemFieldNames.has(f.name))
   })()
 
-  const setCell = useCallback((rowIdx: number, fieldName: string, val: any) => {
+  const setCell = useCallback((rowIdx: number, fieldName: string, val: any, isFinal = true) => {
     const targetRow = rows[rowIdx]
     const absIdx = allPopRows.findIndex(r => r === targetRow)
     if (absIdx < 0) return
@@ -2247,30 +2319,43 @@ function SubGridDialog({ open, onClose, onDone, onSetback, onRefresh, onClear, o
     )
     const parentScope = { ...svc.values, ...(rowData ?? {}) }
 
-    const applyRow = (r: any, i: number, modKeys: Set<string>) => {
-      let updated = { ...r }
-      if (i === absIdx) {
-        updated = { ...updated, [fieldName]: val }
-        // Fill logic
-        if (val && typeof val === 'object' && !Array.isArray(val)) {
-          doc.fields.filter(f => f.modeOfEntry === 'Fill' && f.fillSource === fieldName && f.fillTarget)
-            .forEach(ff => {
-              const colVal = ff.fillTarget! in val ? (val as any)[ff.fillTarget!]
-                : Object.entries(val).find(([k]) => k.toLowerCase() === ff.fillTarget!.toLowerCase())?.[1]
-              if (colVal !== undefined) updated = { ...updated, [ff.name]: colVal }
-            })
-        } else if (val === null || val === undefined) {
-          doc.fields.filter(f => f.modeOfEntry === 'Fill' && f.fillSource === fieldName)
-            .forEach(ff => { updated = { ...updated, [ff.name]: null } })
+    // Build next first (all popRows with the changed value applied),
+    // then derive nextRows (filtered for this parent) so getRowValue reads
+    // already-updated rows rather than the stale `rows` render snapshot.
+    let next: any[]
+
+    const buildApplyRow = (currentNext: any[]) => {
+      // nextRows = filtered view of currentNext for this parent
+      const nextRows = subKey != null && subKey !== ''
+        ? currentNext.filter(r => r[subNoField] === subKey)
+        : currentNext
+
+      return (r: any, i: number, modKeys: Set<string>, filteredIdx: number) => {
+        let updated = { ...r }
+        if (i === absIdx) {
+          updated = { ...updated, [fieldName]: val }
+          if (val && typeof val === 'object' && !Array.isArray(val)) {
+            doc.fields.filter(f => f.modeOfEntry === 'Fill' && f.fillSource === fieldName && f.fillTarget)
+              .forEach(ff => {
+                const colVal = ff.fillTarget! in val ? (val as any)[ff.fillTarget!]
+                  : Object.entries(val).find(([k]) => k.toLowerCase() === ff.fillTarget!.toLowerCase())?.[1]
+                if (colVal !== undefined) updated = { ...updated, [ff.name]: colVal }
+              })
+          } else if (val === null || val === undefined) {
+            doc.fields.filter(f => f.modeOfEntry === 'Fill' && f.fillSource === fieldName)
+              .forEach(ff => { updated = { ...updated, [ff.name]: null } })
+          }
         }
+        // Pass nextRows (includes updated row 0 kdia=25) so getRowValue reads fresh values
+        return sgApplyRowExpressions(updated, doc.fields, parentScope, false, modKeys, filteredIdx, nextRows)
       }
-      return sgApplyRowExpressions(updated, doc.fields, parentScope, false, modKeys, i)
     }
 
-    let next: any[]
     if (hasSumWhere) {
-      // Sequential: re-eval all rows top-to-bottom so sumWhereTill sees fresh values
       next = [...allPopRows]
+      // First pass: apply the changed value
+      next[absIdx] = { ...next[absIdx], [fieldName]: val }
+      // Sequential re-eval so sumWhereTill and getRowValue see updated rows
       for (let i = 0; i < next.length; i++) {
         const rowKey = `${doc.tableName}.${i}.`
         const modKeys = new Set<string>(
@@ -2278,16 +2363,37 @@ function SubGridDialog({ open, onClose, onDone, onSetback, onRefresh, onClear, o
             .filter((k: string) => k.startsWith(rowKey))
             .map((k: string) => k.slice(rowKey.length))
         )
-        next[i] = applyRow(next[i], i, modKeys)
+        const filteredIdx = rows.findIndex(r => r === allPopRows[i])
+        const applyRow = buildApplyRow(next)
+        next[i] = applyRow(next[i], i, modKeys, filteredIdx >= 0 ? filteredIdx : i)
       }
     } else {
+      // Apply changed value first so sibling rows see updated kdia/fdia via getSubRowValue
+      const partialNext = allPopRows.map((r, i) =>
+        i === absIdx ? { ...r, [fieldName]: val } : r
+      )
       const rowKey = `${doc.tableName}.${absIdx}.`
       const modKeys = new Set<string>(
         [...((svc as any).userModifiedFields ?? new Set<string>())]
           .filter((k: string) => k.startsWith(rowKey))
           .map((k: string) => k.slice(rowKey.length))
       )
-      next = allPopRows.map((r, i) => i === absIdx ? applyRow(r, i, modKeys) : r)
+      const applyRow = buildApplyRow(partialNext)
+      // Re-eval ALL rows only when value is final (onBlur) so that intermediate
+      // keystrokes (e.g. typing "3" before "35") don't cascade to sibling rows.
+      next = partialNext.map((r, i) => {
+        const fIdx = rows.findIndex(row => row === allPopRows[i])
+        const visibleIdx = fIdx >= 0 ? fIdx : i
+        if (i === absIdx) return applyRow(r, i, modKeys, rowIdx)
+        if (!isFinal) return r   // typing in progress — skip sibling re-eval
+        const sibRowKey = `${doc.tableName}.${i}.`
+        const sibModKeys = new Set<string>(
+          [...((svc as any).userModifiedFields ?? new Set<string>())]
+            .filter((k: string) => k.startsWith(sibRowKey))
+            .map((k: string) => k.slice(sibRowKey.length))
+        )
+        return buildApplyRow(partialNext)(r, i, sibModKeys, visibleIdx)
+      })
     }
 
     svc.setGridRows(doc.tableName, next, fieldName, rowIdx)
@@ -2525,7 +2631,16 @@ function SubGridDialog({ open, onClose, onDone, onSetback, onRefresh, onClear, o
                                 ? parseFloat(Number(row[f.name]).toFixed(f.fieldDecimal ?? 2))
                                 : row[f.name]
                             }
-                            onChange={(name, val) => setCell(ri, name, val)}
+                            onChange={(name, val) => {
+                              // isFinal=false during typing — skips sibling row re-eval.
+                              // isFinal=true fires after 600ms idle so sibling rows update
+                              // once with the final value (e.g. "35" not intermediate "3").
+                              setCell(ri, name, val, false)
+                              clearTimeout((window as any).__setCellFinal)
+                              ;(window as any).__setCellFinal = setTimeout(() => {
+                                setCell(ri, name, val, true)
+                              }, 600)
+                            }}
                             disabled={isDisabled || !!(rowOverride?.fieldOverrides?.[f.name]?.readonly)}
                             readOnly={!!(rowOverride?.fieldOverrides?.[f.name]?.readonly)}
                             appName={svc.appName}

@@ -71,6 +71,7 @@ router.post('/testconnection', authenticate, async (req, res) => {
       const connStr  = `${server}:${p}/${service}`
       const conn     = await oracledb.getConnection({ user, password, connectString: connStr })
       await conn.execute('SELECT 1 FROM DUAL')
+
       await conn.close()
 
     } else if (dt === 'mssql') {
@@ -105,9 +106,11 @@ router.post('/testconnection', authenticate, async (req, res) => {
 router.get('/list', authenticate, (req, res) => {
   try {
     const dbData = JSON.parse(fs.readFileSync(fname, 'utf8'))
-    const apps = Array.isArray(dbData)
-      ? dbData.map(d => ({ lable: d.lable, user: d.user, dbtype: d.dbtype || 'postgres' }))
-      : Object.keys(dbData).map(k => ({ lable: k, user: dbData[k].user, dbtype: dbData[k].dbtype || 'postgres' }))
+    // databases.json format: { display: [{lable, user, dbtype, server, ...}], database: [...] }
+    const displayArr = dbData.display ?? dbData
+    const apps = Array.isArray(displayArr)
+      ? displayArr.map(d => ({ lable: d.lable, user: d.user, dbtype: d.dbtype || 'postgres', server: d.server || '' }))
+      : Object.keys(displayArr).map(k => ({ lable: k, user: displayArr[k].user, dbtype: displayArr[k].dbtype || 'postgres' }))
     return res.json({ apps })
   } catch (err) {
     return res.status(500).json({ apps: [], message: err.message })
@@ -980,6 +983,986 @@ router.post('/grant-shared-views/:lable', authenticate, async (req, res) => {
     res.status(500).json({ success: false, message: err.message });
   }
 });
+
+
+/**
+ * POST /api/v3/app/queryoldiviews
+ * List all views from old Oracle IVIEWS table
+ */
+router.post('/queryoldiviews', authenticate, async (req, res) => {
+  const { dbtype = 'oracle', server, port, service, user, password } = req.body
+  try {
+    let rows = []
+    if (dbtype.toLowerCase() === 'oracle') {
+      const oracledb = require('oracledb')
+      oracledb.outFormat = oracledb.OUT_FORMAT_OBJECT
+      const cs   = server && service ? `${server}:${port||1521}/${service}` : server
+      const conn = await oracledb.getConnection({ user, password, connectString: cs })
+      const r    = await conn.execute(`SELECT RNAME, RCAPTION FROM IVIEWS ORDER BY RCAPTION`)
+      rows = r.rows ?? []; await conn.close()
+    } else {
+      return res.status(400).json({ success: false, message: 'Only Oracle supported for IVIEWS migration' })
+    }
+    const normalised = rows.map(r => {
+      const out = {}
+      for (const [k,v] of Object.entries(r)) out[k.toLowerCase()] = v
+      return out
+    })
+    return res.json({ success: true, rows: normalised })
+  } catch(err) {
+    return res.status(200).json({ success: false, rows: [], message: err.message })
+  }
+})
+
+/**
+ * POST /api/v3/app/previewoldiview
+ * Fetch full IVIEWS record for a given rname and convert to CSS cView schema
+ */
+router.post('/previewoldiview', authenticate, async (req, res) => {
+  const { dbtype = 'oracle', server, port, service, user, password, rname } = req.body
+  if (!rname) return res.status(400).json({ success: false, message: 'rname required' })
+  try {
+    let row = null
+    if (dbtype.toLowerCase() === 'oracle') {
+      const oracledb = require('oracledb')
+      oracledb.outFormat = oracledb.OUT_FORMAT_OBJECT
+      const cs   = server && service ? `${server}:${port||1521}/${service}` : server
+      const conn = await oracledb.getConnection({ user, password, connectString: cs })
+      const r    = await conn.execute(
+        `SELECT * FROM IVIEWS WHERE TRIM(RNAME) = :rname AND ROWNUM <= 1`,
+        { rname: rname.trim() }
+      )
+      if (r.rows?.length) {
+        row = {}
+        for (const [k,v] of Object.entries(r.rows[0])) row[k.toLowerCase()] = v
+      }
+      await conn.close()
+    }
+    if (!row) return res.json({ success: false, message: 'View not found' })
+
+    // Parse COLUMNNAME JSON / text into CSS cView columnname format
+    let columndata = []
+    try { columndata = JSON.parse(row.columnname || '[]') } catch { columndata = [] }
+
+    // Build minimal CSS cView (cssiviews) schema
+    const cviewSchema = {
+      rname:     row.rname,
+      rcaption:  row.rcaption,
+      sqldata:   row.sqldata   || '',
+      columnname: row.columnname || '[]',
+      paramdata:  row.paramdata  || '[]',
+      groupdata:  row.groupdata  || '[]',
+      actiondata: row.actiondata || '[]',
+      taskdata:   row.taskdata   || '[]',
+      summarydata: row.summarydata || '[]',
+      props:      row.props      || '{}',
+      grandtotal: row.grandtotal === 'T' || row.grandtotal === true,
+      hiddencbox: row.hiddencbox === 'T' || row.hiddencbox === true,
+    }
+
+    return res.json({ success: true, row, cviewSchema })
+  } catch(err) {
+    return res.status(200).json({ success: false, message: err.message })
+  }
+})
+
+/**
+ * POST /api/v3/app/importoldiview
+ * Save an old IVIEWS record as a new cssiviews row in the target CSS app
+ */
+router.post('/importoldiview', authenticate, async (req, res) => {
+  const { dbtype = 'oracle', server, port, service, user, password, rname, targetApp } = req.body
+  if (!rname || !targetApp) return res.status(400).json({ success: false, message: 'rname and targetApp required' })
+  try {
+    // 1. Fetch from old Oracle DB
+    let row = null
+    if (dbtype.toLowerCase() === 'oracle') {
+      const oracledb = require('oracledb')
+      oracledb.outFormat = oracledb.OUT_FORMAT_OBJECT
+      const cs   = server && service ? `${server}:${port||1521}/${service}` : server
+      const conn = await oracledb.getConnection({ user, password, connectString: cs })
+      const r    = await conn.execute(
+        `SELECT * FROM IVIEWS WHERE TRIM(RNAME) = :rname AND ROWNUM <= 1`,
+        { rname: rname.trim() }
+      )
+      if (r.rows?.length) {
+        row = {}
+        for (const [k,v] of Object.entries(r.rows[0])) row[k.toLowerCase()] = v
+      }
+      await conn.close()
+    }
+    if (!row) return res.json({ success: false, message: 'View not found in source DB' })
+
+    // 2. Save to target CSS app cssiviews
+    const { getAdapter } = require('../services/db')
+    const targetAdapter   = await getAdapter(targetApp)
+    const dt = targetAdapter.constructor.name.toLowerCase()
+
+    // Check if already exists
+    const existCheck = dt.includes('oracle')
+      ? `SELECT rname FROM cssiviews WHERE TRIM(rname) = :b1 AND ROWNUM <= 1`
+      : `SELECT rname FROM cssiviews WHERE TRIM(rname) = $1 LIMIT 1`
+    const existRows = await targetAdapter.query(existCheck, [row.rname?.trim()])
+    if (existRows.rows?.length) {
+      // Update existing
+      const upd = dt.includes('oracle')
+        ? `UPDATE cssiviews SET rcaption=:b1, sqldata=:b2, columnname=:b3, paramdata=:b4, groupdata=:b5, actiondata=:b6, taskdata=:b7, summarydata=:b8, props=:b9, grandtotal=:b10, hiddencbox=:b11, updateon=SYSDATE WHERE TRIM(rname)=:b12`
+        : `UPDATE cssiviews SET rcaption=$1, sqldata=$2, columnname=$3, paramdata=$4, groupdata=$5, actiondata=$6, taskdata=$7, summarydata=$8, props=$9, grandtotal=$10, hiddencbox=$11, updateon=NOW() WHERE TRIM(rname)=$12`
+      await targetAdapter.query(upd, [
+        row.rcaption, row.sqldata, row.columnname, row.paramdata,
+        row.groupdata, row.actiondata, row.taskdata, row.summarydata, row.props,
+        row.grandtotal === 'T' || row.grandtotal === true,
+        row.hiddencbox === 'T' || row.hiddencbox === true,
+        row.rname?.trim(),
+      ])
+      return res.json({ success: true, message: `View "${row.rcaption}" updated in ${targetApp}`, action: 'updated' })
+    } else {
+      // Insert new
+      const ins = dt.includes('oracle')
+        ? `INSERT INTO cssiviews (rname, rcaption, sqldata, columnname, paramdata, groupdata, actiondata, taskdata, summarydata, props, grandtotal, hiddencbox, createdon) VALUES (:b1,:b2,:b3,:b4,:b5,:b6,:b7,:b8,:b9,:b10,:b11,:b12,SYSDATE)`
+        : `INSERT INTO cssiviews (rname, rcaption, sqldata, columnname, paramdata, groupdata, actiondata, taskdata, summarydata, props, grandtotal, hiddencbox, createdon) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,NOW())`
+      await targetAdapter.query(ins, [
+        row.rname, row.rcaption, row.sqldata, row.columnname, row.paramdata,
+        row.groupdata, row.actiondata, row.taskdata, row.summarydata, row.props,
+        row.grandtotal === 'T' || row.grandtotal === true,
+        row.hiddencbox === 'T' || row.hiddencbox === true,
+      ])
+      return res.json({ success: true, message: `View "${row.rcaption}" imported to ${targetApp}`, action: 'created' })
+    }
+  } catch(err) {
+    console.error('[importoldiview]', err)
+    return res.status(500).json({ success: false, message: err.message })
+  }
+})
+
+
+
+// ── TSTRUCTS PROPS parser ────────────────────────────────────────────────────
+// PROPS = 4-byte LE length + zlib-compressed XML
+// XML format:
+//   <root name="..." caption="...">
+//     <dc1 cat="dc"><a1>name</a1><a2>caption</a2><a5>tableName</a5><a6>asgrid</a6>...</dc1>
+//     <fieldname cat="field"><a1>name</a1><a2>caption</a2><a3>type</a3>
+//       <a4>width</a4><a5>decimal</a5><a6>modeOfEntry</a6>
+//       <a7>...<a22>...<l>SQL line 1</l><l>SQL line 2</l></a22>...</a7>
+//       <a8>hidden</a8><a9>readonly</a9><a10>allowempty</a10>
+//     </fieldname>
+//     <dc2 cat="dc">...</dc2>
+//     <nextfield cat="field">...</nextfield>
+//   </root>
+// Fields appear AFTER their DC in document order — sequential grouping.
+
+
+// Clean old-app expression syntax → CSS-app syntax
+function cleanExpr(expr) {
+  if (!expr) return expr
+  return expr
+    .replace(/&amp;/g,  '&&')
+    .replace(/&gt;/g,   '>')
+    .replace(/&lt;/g,   '<')
+    .replace(/&nbsp;/g, ' ')
+    .replace(/&apos;/g, "'")
+    .replace(/&quot;/g, '"')
+    .replace(/\{([^{}]*)\}/g, (_, v) => {
+      if (v.trim() === 'T' || v.trim() === 't') return 'true'
+      if (v.trim() === 'F' || v.trim() === 'f') return 'false'
+      return `'${v}'`
+    })
+    .replace(/\biif\b/gi, 'if')
+    .replace(/([^><!=#])=(?!=|>)/g, '$1===')
+}
+
+// Convert old-app iif(cond,{T},{error}) validator → CSS ternary format
+function convertValidator(raw, idx) {
+  let expr = raw
+    .replace(/&amp;/g, '&&').replace(/&gt;/g, '>').replace(/&lt;/g, '<').replace(/&nbsp;/g, ' ')
+  expr = expr.replace(/\{([^{}]*)\}/g, (_, v) => {
+    if (v.trim()==='T'||v.trim()==='t') return 'true'
+    if (v.trim()==='F'||v.trim()==='f') return 'false'
+    return `'${v}'`
+  })
+  expr = expr.replace(/\biif\b/gi, 'if')
+  expr = expr.replace(/([^><!=#])=(?!=|>)/g, '$1===')
+  const m1 = expr.match(/^if\(([\\s\\S]+),\s*true,\s*'([\\s\\S]+)'\)\s*$/)
+  if (m1) return { id:`validation${idx+1}`,name:`validation${idx+1}`,triggerType:'onBlur',expression:`${m1[1].trim()} ? true : "${m1[2]}"`,message:'' }
+  const m2 = expr.match(/^if\(([\\s\\S]+),\s*'([\\s\\S]+)',\s*true\)\s*$/)
+  if (m2) return { id:`validation${idx+1}`,name:`validation${idx+1}`,triggerType:'onBlur',expression:`!(${m2[1].trim()}) ? true : "${m2[2]}"`,message:'' }
+  return { id:`validation${idx+1}`,name:`validation${idx+1}`,triggerType:'onBlur',expression:expr,message:'' }
+}
+
+// Parse SELECT column names/aliases from a SQL string
+function parseSqlFields(sql) {
+  const sel = sql.match(/SELECT\s+([\s\S]*?)\s+FROM\b/i)
+  if (!sel) return []
+  const colsStr = sel[1]
+  const parts = []
+  let depth = 0, cur = ''
+  for (const ch of colsStr) {
+    if (ch === '(') { depth++; cur += ch }
+    else if (ch === ')') { depth--; cur += ch }
+    else if (ch === ',' && depth === 0) { parts.push(cur.trim()); cur = '' }
+    else cur += ch
+  }
+  if (cur.trim()) parts.push(cur.trim())
+  return parts.map(col => {
+    col = col.trim()
+    const words = col.split(/\s+/)
+    if (words.length >= 2) return words[words.length - 1].toUpperCase()
+    return col.split('.').pop().replace(/[^A-Z0-9_]/gi, '').toUpperCase()
+  }).filter(Boolean)
+}
+
+// ── BLOB reader: RAWTOHEX(DBMS_LOB.SUBSTR) in chunks (works in Thin mode) ────
+async function readOracleBlob(conn, screenName, blobNo, blobSize) {
+  const totalSize = Number(blobSize)
+  if (!Number.isFinite(totalSize) || totalSize <= 0) throw new Error(`Invalid BLOB size: ${blobSize}`)
+  const chunkSize = 1900
+  const chunks = []
+  for (let offset = 1; offset <= totalSize; offset += chunkSize) {
+    const amount = Math.min(chunkSize, totalSize - offset + 1)
+    const result = await conn.execute(
+      `SELECT RAWTOHEX(DBMS_LOB.SUBSTR(PROPS,:amount,:offset)) AS HEXDATA FROM TSTRUCTS WHERE TRIM(NAME)=:name AND BLOBNO=:blobno`,
+      { amount, offset, name: screenName.trim(), blobno: blobNo }
+    )
+    const row = result.rows?.[0]
+    let hex = row?.HEXDATA ?? row?.hexdata
+    if (!hex) throw new Error(`Empty BLOB chunk at offset ${offset}`)
+    if (Buffer.isBuffer(hex)) hex = hex.toString('ascii')
+    else hex = String(hex)
+    hex = hex.replace(/\s+/g, '')
+    if (hex.length % 2 !== 0) throw new Error(`Invalid HEX data at offset ${offset}`)
+    chunks.push(Buffer.from(hex, 'hex'))
+  }
+  const buffer = Buffer.concat(chunks)
+  console.log('[readOracleBlob] Oracle size=', totalSize, 'Node size=', buffer.length)
+  if (buffer.length !== totalSize) throw new Error(`BLOB size mismatch. Oracle=${totalSize}, Node=${buffer.length}`)
+  return buffer
+}
+
+// ── parseTstructsProps helpers ────────────────────────────────────────────────
+function tryParseJsonBuffer(buf) {
+  if (!Buffer.isBuffer(buf)) return null
+  for (const enc of ['utf8', 'utf16le']) {
+    let text = buf.toString(enc)
+    if (!text) continue
+    text = text.replace(/^\uFEFF/, '')
+    const objectPos = text.indexOf('{'), arrayPos = text.indexOf('[')
+    let start = -1
+    if (objectPos >= 0 && arrayPos >= 0) start = Math.min(objectPos, arrayPos)
+    else if (objectPos >= 0) start = objectPos
+    else if (arrayPos >= 0) start = arrayPos
+    if (start < 0) continue
+    const jsonText = text.slice(start).trim()
+    try { return JSON.parse(jsonText) } catch {}
+    const end = Math.max(jsonText.lastIndexOf('}'), jsonText.lastIndexOf(']'))
+    if (end >= 0) { try { return JSON.parse(jsonText.slice(0, end + 1)) } catch {} }
+  }
+  return null
+}
+
+function findZlibPositions(buf) {
+  const positions = []
+  for (let i = 0; i < buf.length - 1; i++) {
+    const cmf = buf[i], flg = buf[i + 1]
+    if (cmf !== 0x78) continue
+    if (((cmf * 256 + flg) % 31) !== 0) continue
+    positions.push(i)
+  }
+  return positions
+}
+
+function tryDecompressAt(buf, offset) {
+  const compressed = buf.slice(offset)
+  console.log('[parseTstructsProps] trying zlib offset=', offset, 'length=', compressed.length)
+  try {
+    const output = require('zlib').inflateSync(compressed)
+    console.log('[parseTstructsProps] inflate SUCCESS offset=', offset, 'output=', output.length)
+    return { output, method: 'inflate', offset }
+  } catch (err) {
+    console.log('[parseTstructsProps] inflate failed: offset=', offset, 'error=', err.message)
+  }
+  try {
+    const output = require('zlib').inflateRawSync(compressed)
+    console.log('[parseTstructsProps] inflateRaw SUCCESS offset=', offset, 'output=', output.length)
+    return { output, method: 'inflateRaw', offset }
+  } catch (err) {
+    console.log('[parseTstructsProps] inflateRaw failed: offset=', offset, 'error=', err.message)
+  }
+  return null
+}
+
+
+// ── XML → CSS scheme parser ───────────────────────────────────────────────────
+function parseXmlToScheme(xml) {
+  if (!xml || !xml.includes('cat=')) return null
+  const get = (body, n) => {
+    const open = '<a' + n + '>', close = '</a' + n + '>'
+    const s = body.indexOf(open); if (s < 0) return ''
+    const e = body.indexOf(close, s); if (e < 0) return ''
+    return body.slice(s + open.length, e).trim()
+  }
+  const documents = []
+  let currentDoc = null
+  let pos = 0
+  while (pos < xml.length) {
+    const catIdx = xml.indexOf(' cat="', pos)
+    if (catIdx < 0) break
+    const catEnd = xml.indexOf('"', catIdx + 6)
+    if (catEnd < 0) break
+    const catVal = xml.slice(catIdx + 6, catEnd)
+    if (catVal !== 'dc' && catVal !== 'field') { pos = catIdx + 6; continue }
+    const tagStart = xml.lastIndexOf('<', catIdx)
+    if (tagStart < 0) { pos = catIdx + 6; continue }
+    const tagNameMatch = xml.slice(tagStart + 1, catIdx).match(/^(\w+)/)
+    if (!tagNameMatch) { pos = catIdx + 6; continue }
+    const tagName = tagNameMatch[1]
+    const bodyStart = xml.indexOf('>', catIdx) + 1
+    const closeTag = '</' + tagName + '>'
+    const bodyEnd = xml.indexOf(closeTag, bodyStart)
+    if (bodyEnd < 0) { pos = catIdx + 6; continue }
+    const body = xml.slice(bodyStart, bodyEnd)
+    pos = bodyEnd + closeTag.length
+    if (catVal === 'dc') {
+      const asGridVal = get(body, '6').toLowerCase()
+      currentDoc = { name: get(body,'1')||tagName, caption: get(body,'2')||tagName, tableName: get(body,'5').toLowerCase(), asGrid: asGridVal==='true'||asGridVal==='t', asPopGrid:false, allowNewRow:true, allowDelRow:true, showTotal:false, fields:[] }
+      // Generate default layout group containing all fields
+      const groupId = `g_${Math.floor(Math.random()*90000)+10000}`
+      currentDoc.groups = [{
+        id: groupId, title: 'Default Group', showTitle: false,
+        collapsible: true, type: 'group', cols: 4, styles: '', items: []
+      }]
+      documents.push(currentDoc)
+    } else if (catVal === 'field' && currentDoc) {
+      const name = get(body,'1')||tagName, caption = get(body,'2')||name
+      const rawType = get(body,'3').toLowerCase(), width = parseInt(get(body,'4'))||100, decimal = parseInt(get(body,'5'))||0
+      const rawMode = get(body,'6').toLowerCase(), hidden = get(body,'8').toLowerCase()==='true'
+      // a9=readonly: 'accept'/'calculate' fields may have readonly=true in old app
+      // but in CSS-app they should be editable (accept=user input, calculate=auto-compute)
+      const rdOnlyRaw = get(body,'9').toLowerCase()==='true'
+      const rdonly = rdOnlyRaw && rawMode !== 'accept' && rawMode !== 'calculate'
+      const allowEmpty = get(body,'10').toLowerCase()!=='false', allowDup = get(body,'11').toLowerCase()==='true', saveCtrl = get(body,'12').toLowerCase()!=='false'
+      const defVal = get(body,'13'), valExpr = get(body,'14'), isRef67 = get(body,'67').toLowerCase()==='true'
+      const fieldType = rawType==='numeric'?'numeric':rawType==='date'||rawType==='date/time'?'date':rawType==='datetime'?'datetime':rawType==='binary'?'binary':'character'
+      const modeOfEntry = rawMode==='select'?'Select':(rawMode==='calculate'||rawMode==='accept')?'Input':rawMode==='fill'?'Fill':rawMode==='switch'?'Switch':rawMode==='image'?'Image':'Input'
+      let sqlStr='',fireSql=false,autoSelect=false,sourceTable='',sourceField='',selectStype='sql',fillFromA27='',fillColA28=''
+      const a7s=body.indexOf('<a7>'),a7e=body.indexOf('</a7>',a7s)
+      if(a7s>=0&&a7e>=0){
+        const a7body=body.slice(a7s,a7e)
+        const a22m=a7body.match(/<a22([^>]*)>/)
+        if(a22m){const attrs=a22m[1];const fsM=attrs.match(/firesql="([^"]*)"/i);fireSql=fsM?fsM[1].toLowerCase()==='true':false}
+        const lines=[];let lp=0
+        while(true){const ls=a7body.indexOf('<l>',lp);if(ls<0)break;const le=a7body.indexOf('</l>',ls);if(le<0)break;const line=a7body.slice(ls+3,le).trim();if(line)lines.push(line);lp=le+4}
+        sqlStr=lines.join(' ')
+        const a23s=a7body.indexOf('<a23>'),a23e=a7body.indexOf('</a23>',a23s)
+        if(a23s>=0&&a23e>=0)autoSelect=a7body.slice(a23s+5,a23e).trim().toLowerCase()==='true'
+        const a26m=a7body.match(/<a26([^>]*)>([^<]*)<\/a26>/)
+        if(a26m){const a26a=a26m[1];const tblM=a26a.match(/table="([^"]*)"/);const stypeM=a26a.match(/stype="([^"]*)"/);sourceTable=tblM?tblM[1]:'';selectStype=stypeM?stypeM[1]:'sql';if(sourceTable)sourceField=sourceTable+'id'}
+        const a27s=a7body.indexOf('<a27>'),a27e=a7body.indexOf('</a27>',a27s)
+        const a28s=a7body.indexOf('<a28>'),a28e=a7body.indexOf('</a28>',a28s)
+        if(a27s>=0&&a27e>=0)fillFromA27=a7body.slice(a27s+5,a27e).trim()
+        if(a28s>=0&&a28e>=0)fillColA28=a7body.slice(a28s+5,a28e).trim()
+      }
+      const fieldId = Math.floor(Math.random()*90000)+10000
+      const field = { key:`f_${fieldId}`,id:fieldId+1,name,caption,fieldType,fieldWidth:width,fieldDecimal:decimal,modeOfEntry,defaultValue:fieldType==='numeric'?0:'',hidden,readonly:rdonly,allowEmpty,allowDuplicate:allowDup,allowPos:false,validation:'',isNew:true,multiLine:false,wrap:false,camera:false,imgUpload:false,liveDate:false,liveSearch:false,radioGroupList:[],tableName:currentDoc.tableName||'',dcname:currentDoc.name||'',tScreen:'',saveControl:saveCtrl,selectMode:'list',relations:[],relatedFields:[],sql:{sql:'',sourceField:'',sourceFieldTSID:'',dispalyCaption:'',popUpheight:400,popUpwidth:600,sourceTable:'',searchFields:[],displayField:[],fields:[],autoSelect:false,params:[],autoref:false,allowNull:true},events:{},popevents:{},status:'new',colWith:1,isReference:false,isCalculated:false }
+      if(defVal){field.exprMode='expr';field.expression=cleanExpr(defVal);field.isCalculated=rawMode==='calculate'}else{field.exprMode='none'}
+      if(valExpr){const ve=convertValidator(valExpr,0);ve.triggerType='onBlur';field.validation=[ve]}
+      if(autoSelect){field.autoSelect=true;field.sql.autoSelect=true}
+      if(rawMode==='fill'){if(fillFromA27){
+        field.fillSource=fillFromA27;field.fillTarget=fillColA28||name.toUpperCase();field.isCalculated=true
+        // type:'fl' — Fill field relation (used by FormService)
+        field.relations.push({id:0,srcForm:currentDoc.name,srcField:name,srcFieldId:field.id,mapField:fillFromA27,mapForm:currentDoc.name,mapFieldId:'',srcDC:'',mapDC:'',type:'fl'})
+      }}
+      if(rawMode==='select'&&fillColA28){field._fillTargetNames=fillColA28.split(',').map(s=>s.trim()).filter(Boolean)}
+      if(rawMode==='select'){
+        if(selectStype==='list'&&sqlStr){field.selectMode='list';field.listValue=sqlStr.trim().split(/\s+/).join(',')}
+        else if(sqlStr||sourceTable){field.selectMode='sql';field.sql.sql=sqlStr;field.sql.sourceTable=sourceTable;field.sql.sourceField=sourceField;field.sql.autoSelect=autoSelect;field.sql.allowNull=allowEmpty;const sqlFields=parseSqlFields(sqlStr);if(sqlFields.length)field.sql.fields=sqlFields;const pm=[...sqlStr.matchAll(/:([a-zA-Z_][a-zA-Z0-9_]*)/g)];field.sql.params=[...new Set(pm.map(p=>p[1]))];field.sql.params.forEach(p=>{field.relations.push({id:0,srcForm:currentDoc.name,srcField:name,srcFieldId:field.id,mapField:p,mapForm:currentDoc.name,mapFieldId:'',srcDC:'',mapDC:'',type:'xp'})})}
+        if(autoSelect)field.autoSelect=true
+      }else if(sqlStr){field.sql.sql=sqlStr;field.sql.allowNull=allowEmpty;const pm=[...sqlStr.matchAll(/:([a-zA-Z_][a-zA-Z0-9_]*)/g)];field.sql.params=[...new Set(pm.map(p=>p[1]))];if(rawMode==='accept'||rawMode==='input')field.exprMode='sql'}
+      field.isReference=rawMode==='select'&&!!sourceField
+      if(field.isReference)field.allowClear=true
+      // a59 is Purpose tab only — skip
+      // Store _fillTargetNames for cleanup
+      if(rawMode==='select'&&field._fillTargetNames){}
+      currentDoc.fields.push(field)
+      // Add to default group items
+      if (currentDoc.groups?.[0]) {
+        currentDoc.groups[0].items.push({
+          id: field.key, name: field.name,
+          type: field.fieldType === 'binary' ? 'switch' : field.modeOfEntry === 'Select' ? 'select' : 'text',
+          field
+        })
+      }
+    }
+  }
+  if(!documents.length)return null
+  // Cleanup temp props
+  for(const doc of documents){for(const f of doc.fields)delete f._fillTargetNames}
+  const rootM=xml.match(/<root\s+([^>]*)>/)
+  const rootAttr=(k)=>{const m=(rootM?rootM[1]:'').match(new RegExp(k+'="([^"]*)"'));return m?m[1]:''}
+  return {
+    name: rootAttr('name'), caption: rootAttr('caption'),
+    version: '1.0.0', tscId: 0, layout: '', viewMode: '', filterData: '',
+    mparent: '', isSaveAs: false, advancedMode: false,
+    documents,
+    relations: [], action: [], tables: documents.map(d => ({ tableName: d.tableName, isGrid: d.asGrid, fields: d.fields })),
+    sdPost: '', sdMap: '', fillData: [], buttons: [], variables: [], prints: [],
+    events: {}, dcfillData: [], createdby: '', createdon: '', updateby: '', updateon: '', styles: {}
+  }
+}
+
+// ── TSTRUCTS PROPS parser ─────────────────────────────────────────────────────
+function parseTstructsProps(blob) {
+  const buf = Buffer.isBuffer(blob) ? blob : Buffer.from(blob)
+  console.log('[parseTstructsProps] length=', buf.length, 'first64=', buf.slice(0,64).toString('hex'))
+
+  // Try direct JSON
+  const directJson = tryParseJsonBuffer(buf)
+  if (directJson !== null) {
+    console.log('[parseTstructsProps] direct JSON SUCCESS')
+    return { propsJson: directJson, method: 'direct-json', error: null }
+  }
+
+  // Find zlib positions
+  const zlibPositions = findZlibPositions(buf)
+  console.log('[parseTstructsProps] zlib positions=', zlibPositions)
+  const candidates = []
+  // Standard format: 4-byte LE size header then zlib
+  if (buf.length >= 6) candidates.push(4)
+  for (const p of zlibPositions) { if (!candidates.includes(p)) candidates.push(p) }
+
+  for (const offset of candidates) {
+    const result = tryDecompressAt(buf, offset)
+    if (!result) continue
+    const xml = result.output.toString('utf8')
+    console.log('[parseTstructsProps] xml first50=', xml.slice(0,50))
+    // Parse XML to CSS scheme
+    const scheme = parseXmlToScheme(xml)
+    if (scheme) {
+      console.log('[parseTstructsProps] XML parse SUCCESS docs=', scheme.documents.length)
+      return { propsJson: scheme, method: result.method, offset, error: null }
+    }
+    // Try JSON in decompressed data
+    const json = tryParseJsonBuffer(result.output)
+    if (json) return { propsJson: json, method: result.method, offset, error: null }
+  }
+
+  console.log('[parseTstructsProps] No valid zlib stream found')
+  return { propsJson: null, method: null, offset: null, outputLength: 0, error: 'No valid zlib stream / JSON found' }
+}
+
+
+// ── Fallback: AXPDC/AXPFLDS join → CSS scheme (for corrupt PROPS blobs) ───────
+function axpRowsToScheme(rows, screenName) {
+  if (!rows || !rows.length) return null
+  const documents = []
+  const dcMap = {}
+
+  for (const r of rows) {
+    const dcname    = (r.DNAME    ?? r.dname    ?? '').toLowerCase()
+    const tableName = (r.TABLENAME ?? r.tablename ?? '').toLowerCase()
+    const isGrid    = (r.ASGRID   ?? r.asgrid    ?? 'F') === 'T'
+    const dcCaption = r.DCCAPTION ?? r.dccaption ?? dcname
+
+    if (!dcMap[dcname]) {
+      const gId = `g_${Math.floor(Math.random()*90000)+10000}`
+      const doc = { name: dcname, caption: dcCaption, tableName, asGrid: isGrid, asPopGrid: false, allowNewRow: true, allowDelRow: true, showTotal: false, fields: [],
+        groups: [{ id: gId, title: 'Default Group', showTitle: false, collapsible: true, type: 'group', cols: 4, styles: '', items: [] }] }
+      dcMap[dcname] = doc
+      documents.push(doc)
+    }
+
+    const fname      = (r.FNAME        ?? r.fname        ?? '').toLowerCase()
+    const caption    = r.FLDCAPTION    ?? r.fldcaption   ?? fname
+    const rawType    = (r.DATATYPE     ?? r.datatype     ?? 'character').toLowerCase()
+    const width      = parseInt(r.DATAWIDTH    ?? r.datawidth    ?? 100) || 100
+    const decimal    = parseInt(r.FLDDECIMAL   ?? r.flddecimal   ?? 0)   || 0
+    const rawMode    = (r.MODEOFENTRY  ?? r.modeofentry  ?? 'input').toLowerCase()
+    const hidden     = (r.HIDDEN       ?? r.hidden       ?? 'F') === 'T'
+    // accept/calculate mode fields should not be readonly in CSS-app (user can input)
+    const rdOnlyRaw  = (r.READONLY     ?? r.readonly     ?? 'F') === 'T'
+    const rdonly     = rdOnlyRaw && rawMode !== 'accept' && rawMode !== 'calculate'
+    const allowEmpty = (r.ALLOWEMPTY   ?? r.allowempty   ?? 'T') !== 'F'
+    const allowDup   = (r.ALLOWDUPLICATE ?? r.allowduplicate ?? 'T') === 'T'  // default: allow duplicates
+    const saveCtrl   = (r.SAVEVALUE    ?? r.savevalue    ?? 'T') !== 'F'
+    const isRef      = (r.ISREFERENCE  ?? r.isreference  ?? 'F') === 'T'
+    const listVals   = r.LISTVALUES    ?? r.listvalues   ?? ''
+    const sqlStr     = (r.FLDSQL ?? r.fldsql ?? '').trim().replace(/^[\r\n\s]+$/, '')
+    const srcTable   = (r.SOURCETABLE ?? r.sourcetable ?? '').toLowerCase()
+    const exprRaw    = r.EXPRESSION    ?? r.expression   ?? ''
+    const valExprRaw = r.VALEXPR       ?? r.valexpr      ?? ''
+    // LINKFIELD = which Select triggers this Fill field (fillSource on Fill fields)
+    // SRCFLD = which column to copy (fillTarget on Fill fields)
+    // On Select field rows, these describe what it fills INTO other fields — skip on Select
+    const fillSource = rawMode === 'fill' ? (r.FILLSOURCE ?? r.fillsource ?? '') : ''
+    const fillTarget = rawMode === 'fill' ? (r.FILLTARGET ?? r.filltarget ?? '') : ''
+    const applyComma = (r.APPLYCOMMA   ?? r.applycomma   ?? 'F') === 'T'
+    const onlyPos    = (r.ONLYPOSITIVE ?? r.onlypositive ?? 'F') === 'T'
+
+    const fieldType   = rawType === 'numeric' ? 'numeric' : rawType === 'date' ? 'date' : rawType === 'datetime' ? 'datetime' : 'character'
+    const modeOfEntry = rawMode === 'select' ? 'Select' : rawMode === 'fill' ? 'Fill' : rawMode === 'switch' ? 'Switch' : 'Input'
+
+    // selectMode
+    const selectMode = listVals ? 'list' : sqlStr ? 'sql' : 'list'
+
+    // expression (AXPFLDS.EXPRESSION = calculate/default expression)
+    const exprMode  = exprRaw ? 'expr' : sqlStr && rawMode === 'input' ? 'sql' : 'none'
+    const isCalc    = rawMode === 'calculate'  // only calculate mode = always recompute
+
+    // sourceField = sourceTable + 'id'
+    const sourceField = srcTable ? (srcTable + 'id').toUpperCase() : ''
+
+    const fieldId = Math.floor(Math.random() * 90000) + 10000
+    const field = {
+      key: `f_${fieldId}`, id: fieldId + 1, name: fname, caption,
+      fieldType, fieldWidth: width, fieldDecimal: decimal, modeOfEntry,
+      defaultValue: fieldType === 'numeric' ? 0 : '',
+      hidden, readonly: rdonly, allowEmpty, allowDuplicate: allowDup,
+      allowPos: false, validation: '', isNew: true, multiLine: false,
+      wrap: false, camera: false, imgUpload: false, liveDate: false,
+      liveSearch: false, radioGroupList: [],
+      tableName: dcMap[dcname].tableName, dcname, tScreen: screenName || '',
+      saveControl: saveCtrl, selectMode,
+      relations: [], relatedFields: [],
+      sql: {
+        sql: sqlStr.trim(), sourceField, sourceFieldTSID: '', dispalyCaption: '',
+        popUpheight: 400, popUpwidth: 600, sourceTable: srcTable,
+        searchFields: [], displayField: [], fields: parseSqlFields(sqlStr),
+        autoSelect: false, params: [], autoref: false, allowNull: allowEmpty
+      },
+      events: {}, popevents: {}, status: 'new', colWith: 1,
+      isReference: isRef, isCalculated: isCalc, exprMode,
+    }
+
+    // expression (EXPRESSION col = compute expression for any mode)
+    if (exprRaw) {
+      field.expression   = cleanExpr(exprRaw)
+      field.exprMode     = 'expr'
+      field.isCalculated = isCalc  // only 'calculate' mode = true
+    }
+
+    // validation from VALEXPR
+    if (valExprRaw) {
+      const ve = convertValidator(valExprRaw, 0)
+      ve.triggerType = 'onBlur'
+      field.validation = [ve]
+    }
+
+    // fillSource / fillTarget (LINKFIELD / SRCFLD)
+    if (fillSource) field.fillSource = fillSource
+    if (fillTarget) field.fillTarget = fillTarget
+    if (fillSource || fillTarget) {
+      field.isCalculated = true  // Fill fields are auto-populated
+      // type:'fl' — Fill field relation (used by FormService to cascade fill)
+      if (fillSource) field.relations.push({ id:0, srcForm:dcname, srcField:fname, srcFieldId:field.id, mapField:fillSource, mapForm:dcname, mapFieldId:'', srcDC:'', mapDC:'', type:'fl' })
+    }
+
+    // applyComma / onlyPositive
+    if (onlyPos)    field.allowPos = true  // onlyPositive → allowPos in CSS-app
+
+    // listValue
+    if (listVals) field.listValue = listVals.replace(/\s+/g, ',')
+
+    // sql params
+    if (sqlStr) {
+      const pm = [...sqlStr.matchAll(/:([a-zA-Z_][a-zA-Z0-9_]*)/g)]
+      field.sql.params = [...new Set(pm.map(p => p[1]))]
+      // type:'svr' — SQL re-executes when param field changes
+      field.sql.params.forEach(p => {
+        field.relations.push({ id:0, srcForm:dcname, srcField:fname, srcFieldId:field.id, mapField:p, mapForm:dcname, mapFieldId:'', srcDC:'', mapDC:'', type:'svr' })
+      })
+    }
+
+    dcMap[dcname].fields.push(field)
+    if (dcMap[dcname].groups?.[0]) {
+      dcMap[dcname].groups[0].items.push({
+        id: field.key, name: field.name,
+        type: field.fieldType === 'binary' ? 'switch' : field.modeOfEntry === 'Select' ? 'select' : 'text',
+        field
+      })
+    }
+  }
+
+  const firstRow = rows[0]
+  return {
+    name: (firstRow?.FORMNAME ?? firstRow?.formname ?? screenName),
+    caption: (firstRow?.CAPTION ?? firstRow?.caption ?? screenName),
+    version: '1.0.0', tscId: 0, layout: '', viewMode: '', filterData: '',
+    mparent: '', isSaveAs: false, advancedMode: false,
+    documents,
+    relations: [], action: [], tables: documents.map(d => ({ tableName: d.tableName, isGrid: d.asGrid, fields: d.fields })),
+    sdPost: '', sdMap: '', fillData: [], buttons: [], variables: [], prints: [],
+    events: {}, dcfillData: [], createdby: '', createdon: '', updateby: '', updateon: '', styles: {}
+  }
+}
+
+/**
+ * POST /api/v3/app/previewtstructs
+ * Read TSTRUCTS.PROPS (BLOB) for a screen — returns raw props buffer
+ * as base64 + screen list ordered by CREATEDON.
+ * NEW route — does NOT touch previewoldscreen (used by css-dev).
+ */
+router.post('/previewtstructs', authenticate, async (req, res) => {
+  const { dbtype = 'oracle', server, port, service, user, password, screenName } = req.body
+  try {
+    const oracledb = require('oracledb')
+    oracledb.outFormat = oracledb.OUT_FORMAT_OBJECT
+    // Fetch all BLOBs as Buffer automatically (no size limit from oracledb side)
+    oracledb.fetchAsBuffer = [oracledb.BLOB]
+    const cs   = server && service ? `${server}:${port || 1521}/${service}` : server
+    const conn = await oracledb.getConnection({ user, password, connectString: cs })
+    // Set stmtCacheSize=0 to avoid any caching issues with LOB reads
+
+
+    if (screenName) {
+      // Single screen — fetch PROPS BLOB via Lob stream
+      const r = await conn.execute(
+        `SELECT NAME, CAPTION, BLOBNO, DBMS_LOB.GETLENGTH(PROPS) AS BLOBSIZE, PROPS FROM TSTRUCTS WHERE TRIM(NAME) = :nm ORDER BY BLOBNO DESC`,
+        { nm: screenName.trim() },
+
+      )
+      const rows = r.rows ?? []
+      if (!rows.length) { await conn.close(); return res.json({ success: false, message: 'Screen not found' }) }
+      console.log('[previewtstructs] found', rows.length, 'rows for', screenName)
+      const row = rows[0]
+      console.log('[previewtstructs] row0 keys:', Object.keys(row))
+      console.log('[previewtstructs] PROPS type:', typeof row.PROPS, row.PROPS?.constructor?.name, 'BLOBSIZE=', row.BLOBSIZE ?? row.blobsize)
+
+      // Read BLOB via Lob stream (NJS-119 fix — cannot cast BLOB to VARCHAR directly)
+      // Try each BLOBNO (DESC order) using RAWTOHEX(DBMS_LOB.SUBSTR) — works in Thin mode
+      let propsJson = null
+      for (const tryRow of rows) {
+        const blobSize = tryRow.BLOBSIZE ?? tryRow.blobsize ?? 0
+        const blobNo   = tryRow.BLOBNO   ?? tryRow.blobno
+        console.log('[previewtstructs] trying BLOBNO=', blobNo, 'blobSize=', blobSize)
+        if (!blobSize || blobSize <= 0) continue
+        try {
+          const rawBuf = await readOracleBlob(conn, screenName, blobNo, blobSize)
+          // Sanity check: 4-byte LE header tells us expected uncompressed size
+          // If stored blob is smaller than a reasonable compressed ratio, it's truncated
+          if (rawBuf.length >= 6) {
+            const expectedUncompressed = rawBuf.readUInt32LE(0)
+            const magic = rawBuf[4] === 0x78
+            if (magic && expectedUncompressed > rawBuf.length * 20) {
+              console.warn('[previewtstructs] BLOBNO=', blobNo, 'likely truncated: header says', expectedUncompressed, 'bytes uncompressed but only', rawBuf.length, 'bytes stored')
+              continue  // skip truncated blob
+            }
+          }
+          const result = parseTstructsProps(rawBuf)
+          if (result?.propsJson) { propsJson = result.propsJson; break }
+        } catch(e) {
+          console.warn('[previewtstructs] BLOBNO=', blobNo, 'failed:', e.message)
+        }
+      }
+
+      // Fallback: if PROPS blob corrupt/truncated, use AXPDC/AXPFLDS join
+      if (!propsJson) {
+        console.log('[previewtstructs] PROPS failed — trying AXPDC/AXPFLDS fallback')
+        try {
+          const fbR = await conn.execute(
+            `SELECT DISTINCT A.NAME FORMNAME, A.CAPTION,
+             A1.DCNO, A1.DNAME, A1.TABLENAME, A1.ASGRID, A1.CAPTION DCCAPTION,
+             A2.FNAME, A2.CAPTION FLDCAPTION, A2.DATATYPE, A2.DATAWIDTH, A2.FLDDECIMAL,
+             CASE WHEN A2.MODEOFENTRY IN ('calculate','accept') THEN 'input' ELSE A2.MODEOFENTRY END MODEOFENTRY,
+             A2.HIDDEN, A2.READONLY, NVL(A2.ALLOWEMPTY,'T') ALLOWEMPTY,
+             A2.ALLOWDUPLICATE, A2.APPLYCOMMA, A2.ONLYPOSITIVE, A2.SAVEVALUE,
+             DBMS_LOB.SUBSTR(A2.LISTVALUES,4000,1) LISTVALUES,
+             DBMS_LOB.SUBSTR(A2.FLDSQL,4000,1) FLDSQL,
+             A2.SRCKEY ISREFERENCE,
+             CASE WHEN A2.SRCKEY='T' THEN A2.SRCTF END SOURCETABLE,
+             A2.EXPRESSION, A2.VALEXPR,
+             A2.LINKFIELD FILLSOURCE, A2.SRCFLD FILLTARGET,
+             A2.ORDNO
+             FROM TSTRUCTS A, AXPDC A1, AXPFLDS A2
+             WHERE A.NAME=A1.TSTRUCT AND A1.TSTRUCT=A2.TSTRUCT AND A1.DNAME=A2.DCNAME AND A.NAME=:sname
+             ORDER BY A1.DCNO, A2.ORDNO`,
+            { sname: screenName.trim() }
+          )
+          if (fbR.rows?.length) {
+            propsJson = axpRowsToScheme(fbR.rows, screenName)
+            console.log('[previewtstructs] AXPFLDS fallback OK, fields=', fbR.rows.length)
+          }
+        } catch(fbErr) {
+          console.warn('[previewtstructs] AXPFLDS fallback failed:', fbErr.message)
+        }
+      }
+
+      await conn.close()
+
+      return res.json({
+        success: true,
+        name:        row.NAME    ?? row.name,
+        caption:     row.CAPTION ?? row.caption,
+        propsJson,
+        propsError: !propsJson ? `PROPS blob could not be parsed — AXPFLDS fallback also failed` : null,
+      })
+
+    } else {
+      // No screenName — return full list ordered by CREATEDON
+      const r = await conn.execute(
+        `SELECT NAME, CAPTION, MAX(CREATEDON) AS CREATEDON FROM TSTRUCTS GROUP BY NAME, CAPTION ORDER BY CREATEDON`
+      )
+      await conn.close()
+      const rows = (r.rows ?? []).map(row => ({
+        name:      row.NAME      ?? row.name      ?? '',
+        caption:   row.CAPTION   ?? row.caption   ?? '',
+        createdon: row.CREATEDON ?? row.createdon ?? '',
+      }))
+      return res.json({ success: true, rows })
+    }
+
+  } catch (err) {
+    console.error('[previewtstructs]', err.message)
+    return res.status(200).json({ success: false, message: err.message })
+  }
+})
+
+
+/**
+ * POST /api/v3/app/saveschemefromprops
+ * Save a parsed CSS scheme (from previewtstructs propsJson) to a target CSS app
+ */
+router.post('/saveschemefromprops', authenticate, async (req, res) => {
+  const { lable, scheme } = req.body
+  if (!lable)  return res.status(400).json({ success: false, message: 'lable required' })
+  if (!scheme) return res.status(400).json({ success: false, message: 'scheme required' })
+
+  try {
+    const { getAdapter } = require('../services/db')
+    const adapter  = await getAdapter(lable)
+    const dbt      = adapter.constructor.name.toLowerCase()
+    const isOracle = dbt.includes('oracle')
+    const user     = req.user?.username || 'admin'
+    const formName = (scheme.name || '').trim().toLowerCase()
+    const caption  = (scheme.caption || formName).trim()
+    const layout   = scheme.layout || 'default'
+    const documents = scheme.documents || []
+    const datafile = JSON.stringify({ ...scheme, caption, name: formName })
+    const now      = isOracle ? 'SYSDATE' : 'NOW()'
+
+    const documentCount = documents.length
+    const fieldCount    = documents.reduce((s, d) => s + (d.fields || []).length, 0)
+
+    // 1. cssforms upsert
+    const exists = await adapter.query(
+      isOracle ? `SELECT name FROM cssforms WHERE TRIM(name)=:b1 AND ROWNUM<=1`
+               : `SELECT name FROM cssforms WHERE TRIM(name)=$1 LIMIT 1`,
+      [formName]
+    )
+    if (exists.rows?.length) {
+      await adapter.query(
+        isOracle ? `UPDATE cssforms SET caption=:b1,layout=:b2,datafile=:b3,updateby=:b4,updateon=${now} WHERE TRIM(name)=:b5`
+                 : `UPDATE cssforms SET caption=$1,layout=$2,datafile=$3,updateby=$4,updateon=${now} WHERE TRIM(name)=$5`,
+        [caption, layout, datafile, user, formName]
+      )
+    } else {
+      await adapter.query(
+        isOracle ? `INSERT INTO cssforms(name,caption,layout,datafile,createdby,createdon,updateby,updateon) VALUES(:b1,:b2,:b3,:b4,:b5,${now},:b5,${now})`
+                 : `INSERT INTO cssforms(name,caption,layout,datafile,createdby,createdon,updateby,updateon) VALUES($1,$2,$3,$4,$5,${now},$5,${now})`,
+        [formName, caption, layout, datafile, user]
+      )
+    }
+
+    // 2. Delete old cssdocuments + cssdcfields
+    await adapter.query(isOracle ? `DELETE FROM cssdcfields  WHERE TRIM(tscreen)=:b1` : `DELETE FROM cssdcfields  WHERE TRIM(tscreen)=$1`, [formName]).catch(()=>{})
+    await adapter.query(isOracle ? `DELETE FROM cssdocuments WHERE TRIM(tscreen)=:b1` : `DELETE FROM cssdocuments WHERE TRIM(tscreen)=$1`, [formName]).catch(()=>{})
+
+    // 3. Get tscid
+    const tscRow = await adapter.query(
+      isOracle ? `SELECT tscid FROM cssforms WHERE TRIM(name)=:b1 AND ROWNUM<=1`
+               : `SELECT tscid FROM cssforms WHERE TRIM(name)=$1 LIMIT 1`,
+      [formName]
+    )
+    const tscid = tscRow.rows?.[0]?.TSCID ?? tscRow.rows?.[0]?.tscid ?? 0
+
+    // Update datafile with tscId so css-dev PUT route can identify the form
+    const datafileWithId = JSON.stringify({ ...scheme, caption, name: formName, tscId: tscid, layout })
+    await adapter.query(
+      isOracle ? `UPDATE cssforms SET datafile=:b1 WHERE TRIM(name)=:b2`
+               : `UPDATE cssforms SET datafile=$1 WHERE TRIM(name)=$2`,
+      [datafileWithId, formName]
+    ).catch(() => {})
+
+    // 4. Insert cssdocuments + cssdcfields
+    for (let di = 0; di < documents.length; di++) {
+      const doc = documents[di]
+      const docName = (doc.name || '').trim()
+      const dcInsQ = isOracle
+          ? `INSERT INTO cssdocuments(tscreen,name,caption,tablename,asgrid,allowchanges,allowempty,allownewrow,allowdelrow,popup,dcno) VALUES(:b1,:b2,:b3,:b4,:b5,:b6,:b7,:b8,:b9,:b10,:b11)`
+          : `INSERT INTO cssdocuments(tscreen,name,caption,tablename,asgrid,allowchanges,allowempty,allownewrow,allowdelrow,popup,dcno) VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11)`
+      await adapter.query(dcInsQ,
+        [formName, docName, doc.caption||docName, (doc.tableName||'').toLowerCase(), isOracle?(doc.asGrid?'T':'F'):!!doc.asGrid, isOracle?'T':true, isOracle?'T':true, isOracle?(doc.allowNewRow!==false?'T':'F'):doc.allowNewRow!==false, isOracle?(doc.allowDelRow!==false?'T':'F'):doc.allowDelRow!==false, isOracle?(doc.asPopGrid?'T':'F'):!!doc.asPopGrid, di+1]
+      )
+      const docRow = await adapter.query(
+        isOracle ? `SELECT tsdocid FROM cssdocuments WHERE TRIM(tscreen)=:b1 AND TRIM(name)=:b2 AND ROWNUM<=1`
+                 : `SELECT tsdocid FROM cssdocuments WHERE TRIM(tscreen)=$1 AND TRIM(name)=$2 LIMIT 1`,
+        [formName, docName]
+      )
+      const tsdocid = docRow.rows?.[0]?.TSDOCID ?? docRow.rows?.[0]?.tsdocid ?? 0
+      const fields = doc.fields || []
+      for (let fi = 0; fi < fields.length; fi++) {
+        const f = fields[fi]
+        const fldInsQ = isOracle
+            ? `INSERT INTO cssdcfields(name,caption,tscreen,dcname,modeofentry,fieldtype,fieldwidth,fielddecimal,allowduplicate,allowempty,savecontrol,formid,documenttsdocid,tablename) VALUES(:b1,:b2,:b3,:b4,:b5,:b6,:b7,:b8,:b9,:b10,:b11,:b12,:b13,:b14)`
+            : `INSERT INTO cssdcfields(name,caption,tscreen,dcname,modeofentry,fieldtype,fieldwidth,fielddecimal,allowduplicate,allowempty,savecontrol,formid,documenttsdocid,tablename) VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14)`
+        await adapter.query(fldInsQ,
+          [f.name, f.caption||f.name, formName, docName, f.modeOfEntry||'Input', f.fieldType||'character', f.fieldWidth||100, f.fieldDecimal||0, isOracle?(f.allowDuplicate!==false?'T':'F'):f.allowDuplicate!==false, isOracle?(f.allowEmpty!==false?'T':'F'):f.allowEmpty!==false, isOracle?(f.saveControl!==false?'T':'F'):f.saveControl!==false, String(tscid), tsdocid, (f.tableName||doc.tableName||'').toLowerCase()]
+        ).catch(e => console.warn('[saveschemefromprops] cssdcfields:', e.message))
+      }
+    }
+
+    // 5. Create form tables with default columns (recid/audit cols)
+    const tables = scheme.tables || documents.map(d => ({ tableName: d.tableName, isGrid: d.asGrid, fields: d.fields }))
+    const masterDoc   = documents.find(d => !d.asGrid) || documents[0]
+    const masterTable = masterDoc?.tableName || formName
+
+    const oraType = (f) => {
+      if (f.fieldType === 'numeric') return `NUMBER(${f.fieldWidth||18},${f.fieldDecimal||0})`
+      if (f.fieldType === 'date' || f.fieldType === 'datetime') return 'DATE'
+      if (f.fieldType === 'binary') return 'VARCHAR2(1)'
+      return `VARCHAR2(${f.fieldWidth||100})`
+    }
+    const pgType = (f) => {
+      if (f.fieldType === 'numeric') return `NUMERIC(${f.fieldWidth||18},${f.fieldDecimal||0})`
+      if (f.fieldType === 'date') return 'DATE'
+      if (f.fieldType === 'datetime') return 'TIMESTAMP'
+      if (f.fieldType === 'binary') return 'VARCHAR(1)'
+      return `VARCHAR(${f.fieldWidth||100})`
+    }
+
+    for (const tbl of tables) {
+      if (!tbl.tableName) continue
+      try {
+        const tblName  = (tbl.tableName || '').toLowerCase()
+        const isGrid   = !!tbl.isGrid
+        const dbFields = (tbl.fields || []).filter(f => f.saveControl !== false && f.name !== 'recid')
+        if (!dbFields.length) continue
+        const U = (s) => String(s).toUpperCase()
+
+        // Check if table exists
+        const tblCheck = isOracle
+          ? await adapter.query(`SELECT table_name FROM user_tables WHERE UPPER(table_name)=UPPER(:b1)`, [tblName]).catch(()=>({rows:[]}))
+          : await adapter.query(`SELECT table_name FROM information_schema.tables WHERE table_name=$1 AND table_schema=current_schema()`, [tblName]).catch(()=>({rows:[]}))
+
+        if (!tblCheck.rows?.length) {
+          // ── CREATE TABLE ───────────────────────────────────────────────────
+          if (isOracle) {
+            const oraColDef = (f) => {
+              // isReference fields store FK integer ID regardless of fieldType
+              const t = f.isReference && f.sql?.sourceField ? 'NUMBER(19)' : oraType(f)
+              const notNull = f.allowEmpty === false ? ' NOT NULL' : ''
+              return `${U(f.name)} ${t}${notNull}`
+            }
+            const oraGridCols = isGrid ? [
+              `${U(masterTable)}ID NUMBER(19)`, `SOURCEDETID NUMBER(19)`,
+              `TABLE_ROW NUMBER(10)`, `SRCDC VARCHAR2(6)`
+            ] : []
+            const oraAuditCols = isGrid ? [] : [
+              `TSID VARCHAR2(6)`, `CANCEL VARCHAR2(1)`, `SOURCEID NUMBER(19)`,
+              `MAPNAME VARCHAR2(25)`, `POSTNAME VARCHAR2(25)`, `USERNAME VARCHAR2(25)`,
+              `CREATEDBY VARCHAR2(60)`, `CREATEDON TIMESTAMP DEFAULT SYSDATE`,
+              `UPDATEBY VARCHAR2(60)`, `UPDATEON TIMESTAMP DEFAULT SYSDATE`
+            ]
+            const oraCols = [
+              `${U(tblName)}ID NUMBER(19) DEFAULT CSS_RECID_SEQ.NEXTVAL PRIMARY KEY`,
+              ...dbFields.map(oraColDef),
+              ...oraGridCols, ...oraAuditCols
+            ].join(', ')
+            await adapter.query(
+              `BEGIN EXECUTE IMMEDIATE q'[CREATE TABLE ${U(tblName)} (${oraCols})]'; EXCEPTION WHEN OTHERS THEN IF SQLCODE=-955 THEN NULL; ELSE RAISE; END IF; END;`, []
+            ).catch(e => console.warn('[saveschemefromprops] CREATE TABLE', tblName, e.message))
+          } else {
+            const colDef = (f) => {
+              const t = f.isReference && f.sql?.sourceField ? 'BIGINT' : pgType(f)
+              const notNull = f.allowEmpty === false ? ' NOT NULL' : ''
+              return `"${f.name}" ${t}${notNull}`
+            }
+            const gridCols = isGrid ? [
+              `"${masterTable}id" BIGINT`, `"sourcedetid" BIGINT`,
+              `"table_row" INTEGER`, `"srcdc" VARCHAR(6)`
+            ] : []
+            const auditCols = isGrid ? [] : [
+              `"tsid" VARCHAR(6)`, `"cancel" VARCHAR(1)`, `"sourceid" BIGINT`,
+              `"mapname" VARCHAR(25)`, `"postname" VARCHAR(25)`, `"username" VARCHAR(25)`,
+              `"createdby" VARCHAR(60)`, `"createdon" TIMESTAMP DEFAULT NOW()`,
+              `"updateby" VARCHAR(60)`, `"updateon" TIMESTAMP DEFAULT NOW()`
+            ]
+            const cols = [
+              `"${tblName}id" BIGINT DEFAULT nextval('css_recid_seq') PRIMARY KEY`,
+              ...dbFields.map(colDef), ...gridCols, ...auditCols
+            ].join(', ')
+            await adapter.query(`CREATE TABLE IF NOT EXISTS "${tblName}" (${cols})`, [])
+              .catch(e => console.warn('[saveschemefromprops] CREATE TABLE', tblName, e.message))
+          }
+          console.log('[saveschemefromprops] CREATE TABLE', tblName, 'isGrid=', isGrid)
+
+          // ── Grid FK → master table ─────────────────────────────────────────
+          if (isGrid && masterTable && masterTable !== tblName) {
+            const fkName = `CSS_FK_${tblName}_${masterTable}`.toUpperCase().substring(0, 30)
+            const fkTbl  = isOracle ? U(tblName) : `"${tblName}"`
+            const fkRef  = isOracle ? U(masterTable) : `"${masterTable}"`
+            const fkCol  = isOracle ? `${U(masterTable)}ID` : `"${masterTable}id"`
+            const fkCon  = isOracle ? fkName : `"${fkName.toLowerCase()}"`
+            await adapter.query(
+              `ALTER TABLE ${fkTbl} ADD CONSTRAINT ${fkCon} FOREIGN KEY (${fkCol}) REFERENCES ${fkRef} (${fkCol})`, []
+            ).catch(e => console.warn('[saveschemefromprops] FK skipped:', e.message))
+          }
+        }
+
+        // ── UNIQUE + FK constraints for reference fields (always apply) ──────
+        for (const f of dbFields) {
+          // UNIQUE constraint
+          if (f.allowDuplicate === false && !isGrid) {
+            const uqName = `CSS_U_${formName}_${f.name}`.toUpperCase().substring(0, 30)
+            const uqTbl  = isOracle ? U(tblName) : `"${tblName}"`
+            const uqCol  = isOracle ? U(f.name)  : `"${f.name}"`
+            const uqCon  = isOracle ? uqName : `"${uqName.toLowerCase()}"`
+            await adapter.query(
+              `ALTER TABLE ${uqTbl} ADD CONSTRAINT ${uqCon} UNIQUE (${uqCol})`, []
+            ).catch(() => {})
+          }
+          // FK for reference (Select) fields — column stores FK integer ID
+          if (f.isReference && f.sql?.sourceTable) {
+            const refTbl  = (f.sql.sourceTable || '').toLowerCase()
+            // sourceField = PK column of referenced table (e.g. EXPORTMASID)
+            const refPkCol = f.sql.sourceField
+              ? (isOracle ? f.sql.sourceField.toUpperCase() : f.sql.sourceField.toLowerCase())
+              : (isOracle ? U(refTbl)+'ID' : refTbl+'id')
+            const fkName2 = `CSS_FK_${tblName}_${f.name}`.toUpperCase().substring(0, 30)
+            const fkTbl2  = isOracle ? U(tblName) : `"${tblName}"`
+            const fkRef2  = isOracle ? U(refTbl)  : `"${refTbl}"`
+            const fkCol2  = isOracle ? U(f.name)  : `"${f.name}"`
+            const fkCon2  = isOracle ? fkName2    : `"${fkName2.toLowerCase()}"`
+            await adapter.query(
+              `ALTER TABLE ${fkTbl2} ADD CONSTRAINT ${fkCon2} FOREIGN KEY (${fkCol2}) REFERENCES ${fkRef2} (${refPkCol})`, []
+            ).catch(e => console.warn('[saveschemefromprops] ref FK skipped:', f.name, '->', refTbl, e.message))
+          }
+        }
+      } catch(te) { console.warn('[saveschemefromprops] table error:', te.message) }
+    }
+
+    // 6. csspages - register form as a page
+    try {
+      const pgCheck = isOracle
+        ? await adapter.query(`SELECT name FROM csspages WHERE TRIM(name)=:b1 AND ROWNUM<=1`, [`page${formName}`]).catch(()=>({rows:[]}))
+        : await adapter.query(`SELECT name FROM csspages WHERE TRIM(name)=$1 LIMIT 1`, [`page${formName}`]).catch(()=>({rows:[]}))
+      if (!pgCheck.rows?.length) {
+        const pgOrd = (await adapter.query(isOracle ? `SELECT NVL(MAX(pageord),0)+1 AS ORD FROM csspages` : `SELECT COALESCE(MAX(pageord),0)+1 AS ord FROM csspages`).catch(()=>({rows:[{ORD:1,ord:1}]}))).rows?.[0]
+        const pgOrdVal = pgOrd?.ORD ?? pgOrd?.ord ?? 1
+        await adapter.query(
+          isOracle
+            ? `INSERT INTO csspages(name,caption,visible,type,parent,levelno,pageord,createdby,createdon,updateby,updateon,pagetype,pagecat) VALUES(:b1,:b2,'T','p',NULL,:b3,:b4,:b5,SYSDATE,:b5,SYSDATE,'Screen',:b6)`
+            : `INSERT INTO csspages(name,caption,visible,type,parent,levelno,pageord,createdby,createdon,updateby,updateon,pagetype,pagecat) VALUES($1,$2,'T','p',NULL,$3,$4,$5,NOW(),$5,NOW(),'Screen',$6)`,
+          [`page${formName}`, caption, 1, pgOrdVal, user, formName]
+        ).catch(e => console.warn('[saveschemefromprops] csspages:', e.message))
+      }
+    } catch(pe) { console.warn('[saveschemefromprops] csspages error:', pe.message) }
+
+    return res.json({ success: true, action: exists.rows?.length ? 'updated' : 'created', formName, documentCount, fieldCount, message: `Form "${caption}" saved to "${lable}" (${documentCount} DCs, ${fieldCount} fields)` })
+  } catch (err) {
+    console.error('[saveschemefromprops]', err.message)
+    return res.status(500).json({ success: false, message: err.message })
+  }
+})
 
 module.exports = router;
 
