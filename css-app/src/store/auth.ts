@@ -5,7 +5,8 @@ interface AuthState {
   token:   string | null
   user:    any    | null
   app:     string | null
-  setAuth: (token: string, user: any, app: string) => void
+  isQRLogin: boolean
+  setAuth: (token: string, user: any, app: string, qrLogin?: boolean) => void
   logout:  () => void
 }
 
@@ -25,8 +26,9 @@ export const useAuthStore = create<AuthState>()(
       token:   null,
       user:    null,
       app:     null,
-      setAuth: (token, user, app) => {
-        set({ token, user, app })
+      isQRLogin: false,
+      setAuth: (token, user, app, qrLogin = false) => {
+        set({ token, user, app, isQRLogin: qrLogin })
         syncWindowCss(user, app)
         window.dispatchEvent(new Event('css:login'))
       },

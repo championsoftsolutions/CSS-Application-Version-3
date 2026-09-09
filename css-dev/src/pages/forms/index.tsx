@@ -66,9 +66,13 @@ export default function FormsPage() {
   const [bssSearch,        setBssSearch]        = useState('')
   const [bssSelected,      setBssSelected]      = useState('')
   const [bssPreview,       setBssPreview]       = useState<any[]>([])
+  const [bssMinimized,    setBssMinimized]    = useState(false)
+  const [bssMaximized,    setBssMaximized]    = useState(false)
   const [bssLoadingScreens,setBssLoadingScreens]= useState(false)
   const [bssLoadingPreview,setBssLoadingPreview]= useState(false)
   const [bssSaving,        setBssSaving]        = useState(false)
+  const [bssScheme,        setBssScheme]        = useState<any>(null)
+  const [bssViewMode,      setBssViewMode]      = useState<'fields'|'json'>('fields')
 
   // Import (new version) file ref
   const importInputRef = useRef<HTMLInputElement>(null)
@@ -204,12 +208,13 @@ export default function FormsPage() {
       })
       if (!data.success) { toast.error(data.message || 'Conversion failed'); return }
       const scheme = data.scheme
+      setBssScheme(scheme)
       // Open directly in Form Designer — no DB save needed
       setDesignerData(scheme)
       setDesignerForm({ name: scheme.name, caption: scheme.caption })
       setDesignerOpen(true)
       setBssOpen(false); bssReset()
-      toast.success(`✓ "${scheme.caption}" opened in designer — ${data.documentCount} DCs, ${data.fieldCount} fields`)
+      toast.success(`✓ "${scheme.caption}" opened in designer`)
     } catch (err:any) { toast.error(err.message || 'Import failed') }
     finally { setBssSaving(false) }
   }
@@ -693,9 +698,15 @@ export default function FormsPage() {
 
       {/* ── BSS Oracle Import Modal ── */}
       {bssOpen && (
-        <div style={{ position:'fixed', inset:0, zIndex:4000, background:'rgba(0,0,0,.45)', display:'flex', alignItems:'center', justifyContent:'center' }}
-          onClick={e => { if (e.target===e.currentTarget) { setBssOpen(false); bssReset() } }}>
-          <div style={{ background:'#fff', borderRadius:14, width:'90vw', maxWidth:960, maxHeight:'90vh', display:'flex', flexDirection:'column', overflow:'hidden', boxShadow:'0 20px 60px rgba(0,0,0,.3)', fontFamily:"'Outfit',sans-serif" }}>
+        <div style={{ position:'fixed', inset:0, zIndex:4000, background: bssMaximized ? 'rgba(0,0,0,.45)' : 'rgba(0,0,0,.45)', display:'flex', alignItems: bssMinimized ? 'flex-end' : 'center', justifyContent: bssMinimized ? 'flex-start' : 'center', pointerEvents: bssMinimized ? 'none' : 'auto' }}>
+          <div style={{ background:'#fff', borderRadius: bssMaximized ? 0 : bssMinimized ? '8px 8px 0 0' : 14,
+            width: bssMaximized ? '100vw' : bssMinimized ? 320 : '92vw',
+            maxWidth: bssMaximized ? '100vw' : 1200,
+            height: bssMaximized ? '100vh' : bssMinimized ? 'auto' : '92vh',
+            maxHeight: bssMaximized ? '100vh' : '92vh',
+            display:'flex', flexDirection:'column', overflow:'hidden',
+            boxShadow:'0 20px 60px rgba(0,0,0,.3)', fontFamily:"'Outfit',sans-serif",
+            pointerEvents: 'auto', transition: 'width .2s, height .2s' }}>
 
             {/* Header */}
             <div style={{ padding:'16px 20px', borderBottom:'1px solid #e5e7eb', display:'flex', alignItems:'center', gap:12 }}>
@@ -704,11 +715,20 @@ export default function FormsPage() {
                 <div style={{ fontWeight:800, fontSize:16, color:'#111827' }}>BSS Oracle Import</div>
                 <div style={{ fontSize:11, color:'#9ca3af' }}>Connect to an Oracle BSS database and convert screens to CSS-Dev format</div>
               </div>
-              <button onClick={() => { setBssOpen(false); bssReset() }}
-                style={{ marginLeft:'auto', background:'none', border:'none', fontSize:20, cursor:'pointer', color:'#6b7280' }}>✕</button>
+              <div style={{ marginLeft:'auto', display:'flex', gap:4, alignItems:'center' }}>
+                <button onClick={() => { setBssMinimized(m => !m); setBssMaximized(false) }}
+                  style={{ background:'#f3f4f6', border:'none', borderRadius:6, width:28, height:28, cursor:'pointer', fontSize:14, display:'flex', alignItems:'center', justifyContent:'center' }}
+                  title={bssMinimized ? 'Restore' : 'Minimize'}>{ bssMinimized ? '⬆' : '⬇'}</button>
+                <button onClick={() => { setBssMaximized(m => !m); setBssMinimized(false) }}
+                  style={{ background:'#f3f4f6', border:'none', borderRadius:6, width:28, height:28, cursor:'pointer', fontSize:14, display:'flex', alignItems:'center', justifyContent:'center' }}
+                  title={bssMaximized ? 'Restore' : 'Maximize'}>{bssMaximized ? '⊡' : '⊞'}</button>
+                <button onClick={() => { setBssOpen(false); bssReset(); setBssMinimized(false); setBssMaximized(false) }}
+                  style={{ background:'#fee2e2', border:'none', borderRadius:6, width:28, height:28, cursor:'pointer', fontSize:14, display:'flex', alignItems:'center', justifyContent:'center', color:'#dc2626' }}>✕</button>
+              </div>
             </div>
 
             {/* Body — left panel + right panel */}
+            {!bssMinimized && (
             <div style={{ flex:1, display:'flex', overflow:'hidden' }}>
 
               {/* Left: Connection + screen list */}
@@ -784,7 +804,37 @@ export default function FormsPage() {
                   </div>
                 )}
                 {bssLoadingPreview && <div style={{ color:'#6b7280', fontSize:13 }}>⏳ Loading structure...</div>}
-                {bssSelected && !bssLoadingPreview && bssPreview.length > 0 && (() => {
+                {/* View mode toggle */}
+                {bssSelected && !bssLoadingPreview && bssPreview.length > 0 && (
+                  <div style={{ display:'flex', gap:6, marginBottom:10 }}>
+                    <button onClick={() => setBssViewMode('fields')}
+                      style={{ padding:'4px 12px', borderRadius:6, border:'none', cursor:'pointer', fontSize:11, fontWeight:700, background: bssViewMode==='fields'?'#0747bd':'#f3f4f6', color: bssViewMode==='fields'?'#fff':'#374151' }}>
+                      📋 Fields
+                    </button>
+                    <button onClick={() => { setBssViewMode('json'); if (!bssScheme) handleBssImport() }}
+                      style={{ padding:'4px 12px', borderRadius:6, border:'none', cursor:'pointer', fontSize:11, fontWeight:700, background: bssViewMode==='json'?'#059669':'#f3f4f6', color: bssViewMode==='json'?'#fff':'#374151' }}>
+                      { } CSS-Dev JSON
+                    </button>
+                    {bssScheme && bssViewMode==='json' && (
+                      <button onClick={() => {
+                        const blob = new Blob([JSON.stringify(bssScheme, null, 2)], { type:'application/json' })
+                        const a = document.createElement('a'); a.href = URL.createObjectURL(blob)
+                        a.download = `${bssSelected}.json`; a.click()
+                      }} style={{ padding:'4px 10px', borderRadius:6, border:'1px solid #059669', background:'transparent', color:'#059669', cursor:'pointer', fontSize:11, fontWeight:600 }}>⬇ Download</button>
+                    )}
+                  </div>
+                )}
+
+                {/* JSON View */}
+                {bssSelected && !bssLoadingPreview && bssViewMode==='json' && bssScheme && (
+                  <div style={{ flex:1, overflow:'auto', background:'#1e1e2e', borderRadius:8, padding:12 }}>
+                    <pre style={{ margin:0, fontSize:10, color:'#cdd6f4', fontFamily:'monospace', whiteSpace:'pre-wrap', wordBreak:'break-all' }}>
+                      {JSON.stringify(bssScheme, null, 2)}
+                    </pre>
+                  </div>
+                )}
+
+                {bssSelected && !bssLoadingPreview && bssPreview.length > 0 && bssViewMode==='fields' && (() => {
                   const dcGroups: Record<string, any[]> = {}
                   bssPreview.forEach(r => {
                     const dc = r.dname || 'dc1'
@@ -814,7 +864,7 @@ export default function FormsPage() {
                             <table style={{ width:'100%', borderCollapse:'collapse', fontSize:11 }}>
                               <thead>
                                 <tr style={{ background:'#f3f4f6' }}>
-                                  {['#','Field','Caption','Type','W','Mode','SQL/List'].map(h => (
+                                  {['#','Field','Caption','Type','W','Dec','Mode','Hidden','RO','Req','Expr','Fill','Ref','SQL/List/Source'].map(h => (
                                     <th key={h} style={{ padding:'5px 8px', textAlign:'left', fontWeight:600, color:'#6b7280', borderBottom:'1px solid #e5e7eb', whiteSpace:'nowrap' }}>{h}</th>
                                   ))}
                                 </tr>
@@ -825,13 +875,20 @@ export default function FormsPage() {
                                   const mc = mode==='select'?{bg:'#dbeafe',c:'#1d4ed8'}:mode==='input'?{bg:'#f3f4f6',c:'#374151'}:{bg:'#fef9c3',c:'#854d0e'}
                                   return (
                                     <tr key={fi} style={{ borderBottom:'1px solid #f3f4f6', background:fi%2===0?'#fff':'#f9fafb' }}>
-                                      <td style={{ padding:'4px 8px', color:'#9ca3af', textAlign:'right' }}>{fi+1}</td>
-                                      <td style={{ padding:'4px 8px', fontFamily:'monospace', color:'#2563eb', fontWeight:600, whiteSpace:'nowrap' }}>{f.fname}</td>
-                                      <td style={{ padding:'4px 8px' }}>{f.fldcaption}</td>
-                                      <td style={{ padding:'4px 8px', color:'#6b7280' }}>{f.datatype}</td>
-                                      <td style={{ padding:'4px 8px', color:'#6b7280', textAlign:'right' }}>{f.datawidth}</td>
-                                      <td style={{ padding:'4px 8px' }}><span style={{ fontSize:10, padding:'1px 6px', borderRadius:4, background:mc.bg, color:mc.c, fontWeight:600 }}>{mode}</span></td>
-                                      <td style={{ padding:'4px 8px', fontFamily:'monospace', fontSize:10, color:'#6b7280', maxWidth:220, overflow:'hidden', textOverflow:'ellipsis', whiteSpace:'nowrap' }}>{f.fldsql||f.listvalues||'—'}</td>
+                                      <td style={{ padding:'3px 6px', color:'#9ca3af', textAlign:'right', fontSize:10 }}>{fi+1}</td>
+                                      <td style={{ padding:'3px 6px', fontFamily:'monospace', color:'#2563eb', fontWeight:600, whiteSpace:'nowrap', fontSize:11 }}>{f.fname}</td>
+                                      <td style={{ padding:'3px 6px', fontSize:11 }}>{f.fldcaption}</td>
+                                      <td style={{ padding:'3px 6px', color:'#6b7280', fontSize:10 }}>{f.datatype}</td>
+                                      <td style={{ padding:'3px 6px', color:'#6b7280', textAlign:'right', fontSize:10 }}>{f.datawidth}</td>
+                                      <td style={{ padding:'3px 6px', color:'#6b7280', textAlign:'right', fontSize:10 }}>{f.flddecimal||'—'}</td>
+                                      <td style={{ padding:'3px 6px' }}><span style={{ fontSize:9, padding:'1px 5px', borderRadius:4, background:mc.bg, color:mc.c, fontWeight:600 }}>{mode}</span></td>
+                                      <td style={{ padding:'3px 6px', textAlign:'center', fontSize:10 }}>{f.hidden==='T'?<span style={{color:'#dc2626'}}>●</span>:<span style={{color:'#d1d5db'}}>○</span>}</td>
+                                      <td style={{ padding:'3px 6px', textAlign:'center', fontSize:10 }}>{f.readonly==='T'?<span style={{color:'#d97706'}}>●</span>:<span style={{color:'#d1d5db'}}>○</span>}</td>
+                                      <td style={{ padding:'3px 6px', textAlign:'center', fontSize:10 }}>{f.allowempty==='F'?<span style={{color:'#dc2626'}}>●</span>:<span style={{color:'#d1d5db'}}>○</span>}</td>
+                                      <td style={{ padding:'3px 6px', fontSize:10, color:'#7c3aed', maxWidth:100, overflow:'hidden', textOverflow:'ellipsis', whiteSpace:'nowrap' }}>{f.expression||'—'}</td>
+                                      <td style={{ padding:'3px 6px', fontSize:10, color:'#854d0e', whiteSpace:'nowrap' }}>{f.fillsource?`${f.fillsource}→${f.filltarget||''}`:f.filltarget||'—'}</td>
+                                      <td style={{ padding:'3px 6px', textAlign:'center', fontSize:10 }}>{f.isreference==='T'?<span style={{color:'#0891b2'}}>●</span>:<span style={{color:'#d1d5db'}}>○</span>}</td>
+                                      <td style={{ padding:'3px 6px', fontFamily:'monospace', fontSize:9, color:'#6b7280', maxWidth:200, overflow:'hidden', textOverflow:'ellipsis', whiteSpace:'nowrap' }}>{f.fldsql||f.listvalues||f.sourcefield||'—'}</td>
                                     </tr>
                                   )
                                 })}
@@ -845,7 +902,7 @@ export default function FormsPage() {
                 })()}
               </div>
             </div>
-
+            )}
             {/* Footer */}
             <div style={{ padding:'12px 20px', borderTop:'1px solid #e5e7eb', display:'flex', alignItems:'center', gap:10 }}>
               <div style={{ fontSize:12, color:'#6b7280' }}>

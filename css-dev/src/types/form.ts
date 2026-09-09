@@ -144,6 +144,7 @@ export interface IField {
   textCase?: 'upper' | 'lower' | 'title'
   wrap: boolean
   camera: boolean
+  cameraFacing?: 'front' | 'back' | 'both'
   attachPath: string | undefined
   dateFormat?: string
   allowClear?: boolean
@@ -164,8 +165,14 @@ export interface IField {
   agNumLength?: number
   prefix: string | undefined
   radioGroupList: string[]
-  sourceColumn?: string
-  seqColumn?: string
+  sourceColumn?: string          // Field mode: field name
+  seqColumn?: string             // Field mode: field name
+  agSourceType?: 'Field' | 'Expression' | 'SQL'   // Single type for both source and sequence
+  agSourceExpr?: string
+  agSeqExpr?:    string
+  agSeparator?:  string
+  agSourceSQL?:  string
+  agSeqSQL?:     string
   trueCaption?: string
   tableName: string
   dcname: string
@@ -202,6 +209,7 @@ export interface IField {
   exprMode?: 'none' | 'expr' | 'sql' | 'amountinwords'
   amountCurrency?: string
   isCalculated?: boolean  // true (default): field is readonly, value = expr output. false: expr is default only, user can override
+  recalcOnLoad?: boolean  // true: always recalculate expression on record open, ignore stored DB value
   status?: 'new' | 'drop' | 'alter' | 'none' | 'modify'
   dateMode?: 'date' | 'time' | 'datetime' | 'none'
   inputType?: 'text' | 'time' | 'week' | 'month'
@@ -262,6 +270,7 @@ export interface IFillMap {
   tScreen: string; fdName: string; srcField: string; tarField: string
   caption: string; footer: 'sum' | 'count' | 'average' | 'none'
   hidden?: boolean  // hides the target field after fill; default false
+  dataFor?: 'label' | 'value'  // for Select fields: match by label or value; default 'label'
 }
 
 export interface IFillData {

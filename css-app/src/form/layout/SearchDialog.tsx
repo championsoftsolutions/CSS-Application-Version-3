@@ -30,7 +30,10 @@ interface ColDef {
   hidden?: boolean
 }
 
-function getPrimary() { return appService.profile?.theme?.light?.primary || '#0d5eaa' }
+function getPrimary() {
+  const cssVar = getComputedStyle(document.documentElement).getPropertyValue('--css-primary').trim()
+  return cssVar || (window as any).__cssAppPrimary || appService.profile?.theme?.light?.primary || '#0d5eaa'
+}
 
 function buildSearchQuery(schema: any, appVars: Record<string, any> = {}): { sql: string; cols: ColDef[]; filterParams: string[]; headerColNames: string[] } {
   const resolveC = (c: string) => !c?.includes('{') ? c : c.replace(/\{([^}]+)\}/g, (_: string, k: string) => { const v = appVars[k]; return v != null ? String(v) : `{${k}}` })
@@ -285,9 +288,10 @@ export default function SearchDialog({ onClose }: Props) {
   const [colMenuPos, setColMenuPos] = useState<{ top: number; left: number } | null>(null)
 
   // ── Window: drag, resize, minimize, maximize, freeze ────────────────────
-  const DEFAULT_W = Math.min(window.innerWidth * 0.85, 1200)
-  const DEFAULT_H = Math.min(window.innerHeight * 0.88, 700)
-  const [winPos,  setWinPos]  = useState({ x: (window.innerWidth  - DEFAULT_W) / 2, y: (window.innerHeight - DEFAULT_H) / 2 })
+  const _isMobileInit = window.innerWidth <= 900
+  const DEFAULT_W = _isMobileInit ? window.innerWidth : Math.min(window.innerWidth * 0.85, 1200)
+  const DEFAULT_H = _isMobileInit ? window.innerHeight : Math.min(window.innerHeight * 0.88, 700)
+  const [winPos,  setWinPos]  = useState({ x: _isMobileInit ? 0 : (window.innerWidth  - DEFAULT_W) / 2, y: _isMobileInit ? 0 : (window.innerHeight - DEFAULT_H) / 2 })
   const [winSize, setWinSize] = useState({ w: DEFAULT_W, h: DEFAULT_H })
   const [minimized,  setMinimized]  = useState(false)
   const [maximized,  setMaximized]  = useState(false)
@@ -573,7 +577,7 @@ export default function SearchDialog({ onClose }: Props) {
         width: maximized ? '100vw' : winSize.w, height: minimized ? 'auto' : (maximized ? '100vh' : winSize.h),
         background: '#fff', display: 'flex', flexDirection: 'column',
         fontFamily: 'Outfit, sans-serif',
-        borderRadius: maximized ? 0 : 8,
+        borderRadius: (maximized || isMobile) ? 0 : 8,
         overflow: minimized ? 'hidden' : 'hidden',
         boxShadow: '0 24px 64px rgba(0,0,0,.35)',
         border: '1px solid #e5e7eb',
@@ -590,18 +594,18 @@ export default function SearchDialog({ onClose }: Props) {
             cursor: maximized ? 'default' : 'move', flexShrink: 0, userSelect: 'none' }}>
           <span style={{ fontSize: 13, fontWeight: 700, color: '#fff' }}>🔍 Search — {schema.caption}</span>
           <div style={{ display: 'flex', gap: 4, alignItems: 'center' }}>
-            {/* Minimize */}
-            <button onMouseDown={e => e.stopPropagation()} onClick={() => setMinimized(p => !p)}
+            {/* Minimize — hidden on mobile */}
+            {!isMobile && <button onMouseDown={e => e.stopPropagation()} onClick={() => setMinimized(p => !p)}
               title={minimized ? 'Restore' : 'Minimize'}
               style={{ width: 24, height: 24, borderRadius: 4, border: 'none', background: 'rgba(255,255,255,0.2)', color: '#fff', cursor: 'pointer', fontSize: 14, display: 'flex', alignItems: 'center', justifyContent: 'center', fontWeight: 700 }}>
               {minimized ? '▲' : '▬'}
-            </button>
-            {/* Maximize */}
-            <button onMouseDown={e => e.stopPropagation()} onClick={toggleMaximize}
+            </button>}
+            {/* Maximize — hidden on mobile (already fullscreen) */}
+            {!isMobile && <button onMouseDown={e => e.stopPropagation()} onClick={toggleMaximize}
               title={maximized ? 'Restore' : 'Maximize'}
               style={{ width: 24, height: 24, borderRadius: 4, border: 'none', background: 'rgba(255,255,255,0.2)', color: '#fff', cursor: 'pointer', fontSize: 13, display: 'flex', alignItems: 'center', justifyContent: 'center' }}>
               {maximized ? '❐' : '⛶'}
-            </button>
+            </button>}
             {/* Close */}
             <button onMouseDown={e => e.stopPropagation()} onClick={onClose}
               title="Close"

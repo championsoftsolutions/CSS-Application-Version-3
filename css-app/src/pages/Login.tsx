@@ -115,6 +115,26 @@ navigate('/home')
       setProfile(p)
       setLicenseValid(p.licence)
       setLicenseMsg(p.licenceMSG || '')
+      // Apply form font/fontSize settings as CSS variables
+      const formSettings = (p as any).form ?? (p as any).theme?.form
+      if (formSettings) {
+        if (formSettings.font) document.documentElement.style.setProperty('--css-form-font', formSettings.font)
+        if (formSettings.fontSize) document.documentElement.style.setProperty('--css-form-fontsize', formSettings.fontSize)
+        if (formSettings.color) document.documentElement.style.setProperty('--css-form-color', formSettings.color)
+        if (formSettings.background) document.documentElement.style.setProperty('--css-form-bg', formSettings.background)
+        // Text size → separate CSS variable (applied to labels)
+        if (formSettings.textSize) {
+          const sizeMap: Record<string, string> = { Small: '11px', Normal: '12px', Large: '14px' }
+          const sz = sizeMap[formSettings.textSize]
+          if (sz) document.documentElement.style.setProperty('--css-form-label-fontsize', sz)
+        }
+        // Text weight
+        if (formSettings.fontWeight) {
+          const weightMap: Record<string, string> = { Regular: '400', Bolder: '600', Boldest: '700' }
+          const fw = weightMap[formSettings.fontWeight] ?? formSettings.fontWeight
+          document.documentElement.style.setProperty('--css-form-fontweight', fw)
+        }
+      }
     })
 
     appService.getAppList()
@@ -223,7 +243,20 @@ navigate('/home')
         }
         setAuth(token, user, selectedApp)
         toast.success(`Welcome, ${appService.currentUser}!`)
-        navigate('/home')
+        // Default page — navigate to specific form/report/cview/dashboard if set
+        const dp = String((appService.variables as any)?.defaultpage ?? '').trim()
+        if (dp) {
+          const [type, ...rest] = dp.split(':')
+          const name = rest.join(':').trim()
+          const typeMap: Record<string, string> = { form: 'form', report: 'report', cview: 'cview', dashboard: 'dashboard' }
+          if (name && typeMap[type?.toLowerCase()]) {
+            navigate('/home', { state: { defaultPage: { type: type.toLowerCase(), name } } })
+          } else {
+            navigate('/home')
+          }
+        } else {
+          navigate('/home')
+        }
       } else {
         toast.error(typeof result === 'string' ? result : 'Login failed')
       }

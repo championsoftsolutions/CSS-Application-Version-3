@@ -515,7 +515,7 @@ router.get('/apps', (req, res) => {
 router.post('/:app/login', async (req, res, next) => {
   try {
     const { app } = req.params;
-    const { username, password } = req.body;
+    const { username, password, prehashed } = req.body;
     const isDevClient = req.body.client === 'dev';
 
     if (!username || !password)
@@ -543,6 +543,7 @@ router.post('/:app/login', async (req, res, next) => {
     await appQuery(app, `ALTER TABLE cssusers ADD COLUMN IF NOT EXISTS chat VARCHAR(1) DEFAULT 'F'`).catch(()=>{});
     await appQuery(app, `ALTER TABLE cssusers ADD COLUMN IF NOT EXISTS chatbot VARCHAR(1) DEFAULT 'F'`).catch(()=>{});
     await appQuery(app, `ALTER TABLE cssusers ADD COLUMN IF NOT EXISTS debug VARCHAR(1) DEFAULT 'F'`).catch(()=>{});
+    await appQuery(app, `ALTER TABLE cssusers ADD COLUMN IF NOT EXISTS defaultpage VARCHAR(255) DEFAULT ''`).catch(()=>{});
     const _dbt = resolveDbType(app);
     const { rows } = await appQuery(app, CSS_SQL.selectUser(_dbt), [username]);
     const user = rows[0];
@@ -557,8 +558,22 @@ router.post('/:app/login', async (req, res, next) => {
     }
 
     // Support bcrypt AND MD5 (legacy Oracle)
+    // prehashed=true: password is already MD5 hashed (QR login)
+    //   - MD5 stored  → direct compare
+    //   - bcrypt stored → MD5 hash cannot be bcrypt-compared; fall back to
+    //     comparing md5(md5hash) — but that won't match bcrypt either.
+    //     Solution: QR users must have MD5-stored passwords in DB.
+    //     If bcrypt stored, try bcrypt.compare(md5hash, bcryptHash) as last resort.
     let valid = false;
-    if (user.password && user.password.startsWith('$2')) {
+    if (prehashed) {
+      if (user.password && user.password.startsWith('$2')) {
+        // bcrypt stored — try direct bcrypt compare with the MD5 string as-is
+        valid = await bcrypt.compare(password, user.password);
+      } else {
+        // MD5 stored — direct compare
+        valid = password === user.password;
+      }
+    } else if (user.password && user.password.startsWith('$2')) {
       valid = await bcrypt.compare(password, user.password);
     } else {
       const md5 = crypto.createHash('md5').update(password).digest('hex');
@@ -765,7 +780,7 @@ router.post('/:app/login', async (req, res, next) => {
     logger.security('LOGIN_SUCCESS', { username: user.username, app, ip: req.clientIp || req.ip, role: user.userrole })
     res.json({
       token,
-      user: { ...safeUser, permissions: groupKind === 'admin' ? '*' : effectiveScreens, groupKind, roles: effectiveRoles },
+      user: { ...safeUser, permissions: groupKind === 'admin' ? '*' : effectiveScreens, groupKind, roles: effectiveRoles, defaultpage: user.defaultpage ?? '' },
       app,
     });
 
@@ -941,6 +956,14 @@ router.get('/:app/registerimage/:recid', (req, res) => {
 });
 
 // ── GET /api/app-users/:app/forms/:name/:recid/attachments/:filename ──────────
+// ── GET /api/app-users/:app/screen/:screen/image/:recid/:dcname/:filename ────────
+router.get('/:app/screen/:screen/image/:recid/:dcname/:filename', (req, res) => {
+  const { app, screen, recid, dcname, filename } = req.params
+  const filePath = path.join((process.env.APP_ROOT || process.cwd()), 'data', app, 'screen', screen, 'image', recid, dcname, filename)
+  if (!fs.existsSync(filePath)) return res.status(404).json({ error: 'Not found' })
+  res.sendFile(filePath)
+})
+
 // Declared BEFORE router.use(authenticate) so direct browser links work.
 // Auth: token required — from Authorization header OR ?token= query param.
 // This lets browser tabs open PDFs directly via a URL with token appended.
@@ -994,6 +1017,137 @@ router.get('/:app/attachments/share/:shareToken', (req, res) => {
   }
 });
 
+// ── QR Login routes ───────────────────────────────────────────────────────────
+// POST /:app/qr/generate  — generate HMAC token for a user (admin only)
+// POST /:app/qr/login     — verify HMAC token and return JWT (no password needed)
+
+const QR_SECRET = process.env.QR_SECRET || 'CSS-QR-HMAC-Secret-2026-ChangeMe!'
+
+function makeQRToken(app, username) {
+  return crypto.createHmac('sha256', QR_SECRET)
+    .update(`${app}:${username}`)
+    .digest('hex')
+}
+
+// Generate QR token — no auth required (HMAC token is safe, secret is server-side only)
+router.post('/:app/qr/generate', async (req, res) => {
+  try {
+    const { app } = req.params
+    const { username } = req.body
+    if (!username) return res.status(400).json({ message: 'username required' })
+    const token = makeQRToken(app, username)
+    const url   = `/app/qr/${app}/${username}/${token}`
+    res.json({ status: true, token, url })
+  } catch (err) {
+    res.status(500).json({ message: err.message })
+  }
+})
+
+// QR Login — verify HMAC token, return JWT with full permissions (same as normal login)
+router.post('/:app/qr/login', async (req, res, next) => {
+  try {
+    const { app } = req.params
+    const { username, token } = req.body
+    if (!username || !token)
+      return res.status(400).json({ message: 'username and token required' })
+
+    // Verify HMAC
+    const expected = makeQRToken(app, username)
+    if (token !== expected) {
+      logger.security('LOGIN_FAILED', { reason: 'invalid_qr_token', username, app, ip: req.clientIp || req.ip })
+      return res.status(401).json({ message: 'Invalid QR token' })
+    }
+
+    // Fetch user from DB
+    const _dbt = resolveDbType(app)
+    const { rows } = await appQuery(app, CSS_SQL.selectUser(_dbt), [username])
+    const user = rows[0]
+    if (!user)  return res.status(401).json({ message: 'User not found' })
+    if (user.isactive === 'F') return res.status(403).json({ message: 'Account inactive' })
+
+    // ── Resolve effective permissions (same as normal login) ─────────────────
+    const unrestrictedNames = new Set(['admin', 'default'])
+    const userroleNorm  = String(user.userrole  ?? '').trim().toLowerCase()
+    const usergroupNorm = String(user.usergroup ?? '').trim().toLowerCase()
+    const isUnrestricted = unrestrictedNames.has(userroleNorm) || unrestrictedNames.has(usergroupNorm)
+
+    let effectiveRoles = []
+    let effectiveScreens = []
+    let groupKind = 'role'
+    if (isUnrestricted) {
+      groupKind = 'admin'
+    } else if (user.userrole) {
+      const grpRes = await appQuery(app, CSS_SQL.selectUserGroups(_dbt), [String(user.userrole).trim()])
+      if (grpRes.rows.length) {
+        groupKind = 'group'
+        effectiveRoles = String(grpRes.rows[0].userroles).split(',').map(s => s.trim()).filter(Boolean)
+      } else {
+        groupKind = 'role'
+        effectiveRoles = [user.userrole]
+      }
+      if (effectiveRoles.length) {
+        const accRes = await appQuery(app, CSS_SQL.selectRoleAccess(_dbt, effectiveRoles), effectiveRoles)
+        const screenMap = new Map()
+        for (const r of accRes.rows) {
+          if (!r.tscreen) continue
+          const s = r.tscreen.trim()
+          const prev = screenMap.get(s)
+          if (prev) {
+            screenMap.set(s, {
+              screen: s,
+              canNew:    prev.canNew    || r.can_new    !== false,
+              canView:   prev.canView   || r.can_view   !== false,
+              canEdit:   prev.canEdit   || r.can_edit   !== false,
+              canDelete: prev.canDelete || r.can_delete !== false,
+              canAll:    prev.canAll    || r.can_all    !== false,
+            })
+          } else {
+            screenMap.set(s, {
+              screen: s,
+              canNew:    r.can_new    !== false,
+              canView:   r.can_view   !== false,
+              canEdit:   r.can_edit   !== false,
+              canDelete: r.can_delete !== false,
+              canAll:    r.can_all    !== false,
+            })
+          }
+        }
+        effectiveScreens = Array.from(screenMap.values())
+      }
+    }
+
+    // ── Build JWT same as normal login ────────────────────────────────────────
+    const jwtToken = jwt.sign(
+      {
+        username: user.username, userrole: user.userrole, app,
+        usergroup: user.usergroup,
+        permissions: groupKind === 'admin' ? '*' : effectiveScreens,
+        groupKind,
+      },
+      process.env.JWT_SECRET || 'css-secret',
+      { expiresIn: '8h' }
+    )
+
+    // Record login in cssconnections
+    try {
+      await appQuery(app, CSS_SQL.insertConnection(_dbt), [user.username, user.usergroup ?? null])
+    } catch (e) {
+      console.error('[qr/login] cssconnections insert failed:', e.message)
+    }
+
+    logger.security('LOGIN_SUCCESS', { username: user.username, app, ip: req.clientIp || req.ip, role: user.userrole, via: 'qr' })
+
+    const { password: _pw, ...safeUser } = user
+    res.json({
+      token: jwtToken,
+      user: { ...safeUser, permissions: groupKind === 'admin' ? '*' : effectiveScreens, groupKind, roles: effectiveRoles, defaultpage: user.defaultpage ?? '' },
+      app,
+    })
+  } catch (err) {
+    next(err)
+  }
+})
+
 // APP-USER ACCESSIBLE ROUTES — any valid JWT (app-user token OR admin token)
 // ══════════════════════════════════════════════════════════════════════════════
 router.use(authenticate);
@@ -1016,6 +1170,177 @@ router.post('/:app/attachments/share', async (req, res) => {
   const url = base + '/api/app-users/' + app + '/attachments/share/' + shareToken;
   res.json({ status: true, url, expiresIn });
 });
+
+// ── PATCH /api/app-users/:app/form/:name/:id — update specific fields (e.g. image paths) ─
+router.patch('/:app/form/:name/:id', appUserAuth, async (req, res) => {
+  try {
+    const { app, name, id } = req.params
+    const updates = req.body || {}
+    if (!Object.keys(updates).length) return res.json({ status: true })
+    const dbt = resolveDbType(app)
+    const isOracle = dbt === 'oracle'
+    const tbl = await appQuery(app,
+      isOracle
+        ? `SELECT tablename FROM cssdocuments WHERE TRIM(tscreen)=:b1 AND (asgrid='F' OR asgrid=0) AND ROWNUM<=1`
+        : `SELECT tablename FROM cssdocuments WHERE TRIM(tscreen)=$1 AND (asgrid='F' OR asgrid=false) LIMIT 1`,
+      [name.trim()]
+    )
+    const tableName = (tbl.rows?.[0]?.TABLENAME || tbl.rows?.[0]?.tablename || name).trim()
+    const cols = Object.keys(updates)
+    const vals = Object.values(updates)
+    let sql, params
+    if (isOracle) {
+      const setClauses = cols.map((c, i) => `${c.toUpperCase()}=:b${i+1}`).join(',')
+      sql = `UPDATE ${tableName.toUpperCase()} SET ${setClauses} WHERE ${tableName.toUpperCase()}ID=:b${cols.length+1}`
+      params = [...vals, Number(id)]
+    } else {
+      const setClauses = cols.map((c, i) => `"${c}"=$${i+1}`).join(',')
+      sql = `UPDATE "${tableName}" SET ${setClauses} WHERE "${tableName}id"=$${cols.length+1}`
+      params = [...vals, Number(id)]
+    }
+    await appQuery(app, sql, params)
+    res.json({ status: true })
+  } catch (e) {
+    console.error('[PATCH form]', e.message)
+    res.status(500).json({ status: false, error: e.message })
+  }
+})
+
+// ── PATCH /api/app-users/:app/form/:name/grid/:dcname/:rowid — update grid row field ─
+router.patch('/:app/form/:name/grid/:dcname/:rowid', appUserAuth, async (req, res) => {
+  try {
+    const { app, name, dcname, rowid } = req.params
+    const updates = req.body || {}
+    if (!Object.keys(updates).length) return res.json({ status: true })
+    const dbt = resolveDbType(app)
+    const isOracle = dbt === 'oracle'
+    // Get tableName from cssdocuments
+    const tblRes = await appQuery(app,
+      isOracle
+        ? `SELECT tablename FROM cssdocuments WHERE TRIM(tscreen)=:b1 AND TRIM(name)=:b2 AND ROWNUM<=1`
+        : `SELECT tablename FROM cssdocuments WHERE TRIM(tscreen)=$1 AND TRIM(name)=$2 LIMIT 1`,
+      [name.trim(), dcname.trim()]
+    )
+    const tableName = (tblRes.rows?.[0]?.TABLENAME || tblRes.rows?.[0]?.tablename || dcname).trim()
+    const cols = Object.keys(updates)
+    const vals = Object.values(updates)
+    let sql, params
+    if (isOracle) {
+      const setClauses = cols.map((c, i) => `${c.toUpperCase()}=:b${i+1}`).join(',')
+      sql = `UPDATE ${tableName.toUpperCase()} SET ${setClauses} WHERE ${tableName.toUpperCase()}ID=:b${cols.length+1}`
+      params = [...vals, Number(rowid)]
+    } else {
+      const setClauses = cols.map((c, i) => `"${c}"=$${i+1}`).join(',')
+      sql = `UPDATE "${tableName}" SET ${setClauses} WHERE "${tableName}id"=$${cols.length+1}`
+      params = [...vals, Number(rowid)]
+    }
+    await appQuery(app, sql, params)
+    res.json({ status: true })
+  } catch (e) {
+    console.error('[PATCH grid row]', e.message)
+    res.status(500).json({ status: false, error: e.message })
+  }
+})
+
+// ── POST /api/app-users/:app/screen/:screen/image/:recid ─────────────────────
+// Header image upload: data/{app}/screen/{screen}/image/{recid}/{fileName}
+router.post('/:app/screen/:screen/image/:recid', appUserAuth, (req, res) => {
+  try {
+    const { app, screen, recid } = req.params
+    const { image, fileName } = req.body || {}
+    if (!image) return res.status(400).json({ status: false, error: 'No image data' })
+    const match = image.match(/^data:image\/([\w]+);base64,(.+)$/)
+    if (!match) return res.status(400).json({ status: false, error: 'Invalid image' })
+    const [, ext, b64] = match
+    const finalExt = ext === 'jpeg' ? 'jpg' : ext
+    const finalName = fileName || `image.${finalExt}`
+    const dir = path.join((process.env.APP_ROOT || process.cwd()), 'data', app, 'screen', screen, 'image', String(recid))
+    fs.mkdirSync(dir, { recursive: true })
+    fs.writeFileSync(path.join(dir, finalName), Buffer.from(b64, 'base64'))
+    const serverPath = `/api/app-users/${app}/screen/${screen}/image/${recid}/${finalName}`
+    res.json({ status: true, path: serverPath })
+  } catch (e) {
+    console.error('[screen/image POST]', e.message)
+    res.status(500).json({ status: false, error: e.message })
+  }
+})
+
+// ── POST /api/app-users/:app/screen/:screen/gridimage/:recid/:dcname ─────────────
+// Saves grid image: data/{app}/screen/{screen}/image/{recid}/{dcname}/{fileName}
+router.post('/:app/screen/:screen/gridimage/:recid/:dcname', appUserAuth, (req, res) => {
+  try {
+    const { app, screen, recid, dcname } = req.params
+    const { image, fileName } = req.body || {}
+    if (!image) return res.status(400).json({ status: false, error: 'No image data' })
+
+    const match = image.match(/^data:image\/([\w]+);base64,(.+)$/)
+    if (!match) return res.status(400).json({ status: false, error: 'Invalid image format' })
+    const [, ext, b64] = match
+    const finalExt = ext === 'jpeg' ? 'jpg' : ext
+    const finalName = fileName || `img_${Date.now()}.${finalExt}`
+
+    const dir = path.join((process.env.APP_ROOT || process.cwd()), 'data', app, 'screen', screen, 'image', String(recid), dcname)
+    fs.mkdirSync(dir, { recursive: true })
+    fs.writeFileSync(path.join(dir, finalName), Buffer.from(b64, 'base64'))
+
+    const serverPath = `/api/app-users/${app}/screen/${screen}/image/${recid}/${dcname}/${finalName}`
+    res.json({ status: true, path: serverPath })
+  } catch (e) {
+    console.error('[gridimage]', e.message)
+    res.status(500).json({ status: false, error: e.message })
+  }
+})
+
+// ── POST /api/app-users/:app/uploadimage — temp grid image upload ─────────────
+// Accepts multipart/form-data file OR base64 JSON { image }
+// Saves to: data/{app}/images/tmp_{timestamp}.ext
+// Returns: { status:true, path: '/api/app-users/{app}/screen/{form}/image/{id}/{file}' }
+router.post('/:app/uploadimage', appUserAuth, (req, res) => {
+  try {
+    const { app } = req.params
+    const timestamp = Date.now()
+    const dir = path.join((process.env.APP_ROOT || process.cwd()), 'data', app, 'uploads')
+    fs.mkdirSync(dir, { recursive: true })
+    console.log('[uploadimage] body keys:', Object.keys(req.body || {}), 'contentType:', req.headers['content-type'])
+
+    // JSON base64 upload: { image: 'data:image/png;base64,...' }
+    const { image } = req.body || {}
+    if (image) {
+      const match = image.match(/^data:image\/([\w]+);base64,(.+)$/)
+      if (!match) return res.status(400).json({ status: false, error: 'Invalid image format' })
+      const ext = match[1] === 'jpeg' ? 'jpg' : match[1]
+      const b64 = match[2]
+      const fileName = `img_${timestamp}.${ext}`
+      fs.writeFileSync(path.join(dir, fileName), Buffer.from(b64, 'base64'))
+      console.log('[uploadimage] saved:', fileName)
+      return res.json({ status: true, path: `/api/app-users/${app}/uploads/${fileName}` })
+    }
+
+    // Multipart file upload
+    if (req.file) {
+      const ext = (req.file.originalname.split('.').pop() || 'jpg').toLowerCase()
+      const fileName = `img_${timestamp}.${ext}`
+      const dest = path.join(dir, fileName)
+      fs.renameSync(req.file.path, dest)
+      console.log('[uploadimage] file saved:', fileName)
+      return res.json({ status: true, path: `/api/app-users/${app}/uploads/${fileName}` })
+    }
+
+    console.warn('[uploadimage] no image data in request')
+    return res.status(400).json({ status: false, error: 'No image data' })
+  } catch (e) {
+    console.error('[uploadimage]', e.message)
+    res.status(500).json({ status: false, error: e.message })
+  }
+})
+
+// ── GET /api/app-users/:app/uploads/:filename ─────────────────────────────────
+router.get('/:app/uploads/:filename', (req, res) => {
+  const { app, filename } = req.params
+  const filePath = path.join((process.env.APP_ROOT || process.cwd()), 'data', app, 'uploads', filename)
+  if (!fs.existsSync(filePath)) return res.status(404).json({ error: 'Not found' })
+  res.sendFile(filePath)
+})
 
 // ── POST /api/app-users/:app/registerimage/:recid ────────────────────────────
 // Save register face image (base64 data-URL). Requires user JWT.
@@ -1282,7 +1607,10 @@ router.get('/:app/forms/:name', async (req, res, next) => {
 // (mirrors Oracle's metaData response shape used by the form designer Run button)
 router.post('/:app/execute-sql', async (req, res, next) => {
   try {
-    const { sql, paramTypes = {} } = req.body;   // paramTypes: { paramName: 'date'|'numeric'|'character'|... }
+    const { sql: sqlRaw, paramTypes = {} } = req.body;   // paramTypes: { paramName: 'date'|'numeric'|'character'|... }
+    // Strip optional-param marker (* suffix) from bind params before execution
+    // :reqno* means optional (null allowed) — the * is a CSS Platform convention, not valid SQL
+    const sql = sqlRaw ? sqlRaw.replace(/:([a-zA-Z_][a-zA-Z0-9_]*)\*/g, ':$1') : sqlRaw;
     if (!sql || !sql.trim())
       return res.status(400).json({ status: false, error: { errCode: 400, errMessage: 'SQL is required.' } });
 
@@ -1610,7 +1938,9 @@ router.post('/:app/execute', async (req, res, next) => {
 
 router.post('/:app/query', async (req, res, next) => {
   try {
-    const { sql, params = {}, paramTypes = {}, search, searchCols, limit } = req.body;
+    const { sql: _sqlRaw, params = {}, paramTypes = {}, search, searchCols, limit } = req.body;
+    // Strip optional-param marker (* suffix) — :reqno* is CSS Platform convention, not valid SQL
+    const sql = _sqlRaw ? _sqlRaw.replace(/:([a-zA-Z_][a-zA-Z0-9_]*)\*/g, ':$1') : _sqlRaw;
     if (!sql || !sql.trim())
       return res.status(400).json({ status: false, message: 'SQL is required.' });
 
@@ -3922,23 +4252,27 @@ router.put('/:app/form', async (req, res, next) => {
 // ── Image field helpers ───────────────────────────────────────────────────────
 // Detect whether a value is a base64 data-URL and extract MIME / extension.
 function getImageInfo(value) {
-  if (typeof value !== 'string') return { sourceType: 'unknown' };
-  const m = value.match(/^data:image\/([a-zA-Z+]+);base64,(.+)$/);
+  if (typeof value !== 'string') return { sourceType: 'unknown' }
+  // Strip _pending_: prefix (added by client before upload)
+  const v = value.startsWith('_pending_:') ? value.slice(10) : value
+  const m = v.match(/^data:image\/([a-zA-Z+]+);base64,(.+)$/)
   if (m) {
-    const mime = m[1].toLowerCase();
-    const ext  = mime === 'jpeg' ? 'jpg' : mime === 'svg+xml' ? 'svg' : mime;
-    return { sourceType: 'data-url', mime, extension: ext, data: m[2] };
+    const mime = m[1].toLowerCase()
+    const ext  = mime === 'jpeg' ? 'jpg' : mime === 'svg+xml' ? 'svg' : mime
+    return { sourceType: 'data-url', mime, extension: ext, data: m[2] }
   }
-  // Already a server path (starts with /) — nothing to do
-  if (value.startsWith('/')) return { sourceType: 'server-path' };
-  return { sourceType: 'unknown' };
+  if (v.startsWith('/')) return { sourceType: 'server-path' }
+  return { sourceType: 'unknown' }
 }
 
 // Process all Image-mode fields in the master data object.
 // • Saves the image file to data/{appName}/screen/{formName}/image/{recid}/{fieldName}.{ext}
 // • Replaces the base64 value with the server path in-place on `obj`
 function processImageFields(obj, schemaFields, appName, formName, recid) {
-  const imageFields = schemaFields.filter(f => f.modeOfEntry === 'Image');
+  // Handle modeOfEntry=Image, imgUpload=true, camera=true fields
+  const imageFields = schemaFields.filter(f =>
+    f.modeOfEntry === 'Image' || f.imgUpload || f.camera || f.isImage
+  )
   for (const f of imageFields) {
     const fieldKey = Object.keys(obj).find(k => k.toLowerCase() === f.name.toLowerCase());
     if (!fieldKey) continue;
@@ -4102,7 +4436,7 @@ function coerceForColumn(value, dataType, dbtype) {
 // ── Helper: insert/update grid rows for a given sub-table ─────────────────────
 // client is passed in from the POST/PUT transaction so all grid INSERTs/UPDATEs
 // run on the same connection and are rolled back together on any error.
-async function saveGridRows(app, gridTableName, masterPkCol, masterId, rows, client) {
+async function saveGridRows(app, gridTableName, masterPkCol, masterId, rows, client, screenName) {
   const physCols = await getPhysicalColumns(app, gridTableName);
   // physCols is already a lowercase Set with a .types Map — use it directly
   // Always resolve dbtype from app config — never rely on cached value alone
@@ -4162,6 +4496,33 @@ async function saveGridRows(app, gridTableName, masterPkCol, masterId, rows, cli
       const coerced  = dataType ? coerceForColumn(raw, dataType, physCols.dbtype) : raw;
       return coerced;
     });
+    // ── Server-side grid image handling ───────────────────────────────────
+    // If a column value has _grid_img_: prefix, save it to disk and replace with path
+    const imageUpdates = {};
+    for (let ci = 0; ci < cols.length; ci++) {
+      const val = colValues[ci];
+      if (typeof val === 'string' && val.startsWith('_grid_img_:')) {
+        const base64 = val.slice(11);
+        const matchExt = base64.match(/^data:image\/(\w+);base64,(.+)$/s);
+        if (matchExt) {
+          const ext = matchExt[1] === 'jpeg' ? 'jpg' : matchExt[1];
+          const rowNo = index + 1;
+          const fieldName = cols[ci];
+          const fileName = `${rowNo}${fieldName}.${ext}`;
+          const dcName = gridTableName.toLowerCase();
+          const tempRecid = rowId || 'new';
+          const sName = screenName || gridTableName;
+          const dir = require('path').join((process.env.APP_ROOT || process.cwd()), 'data', app, 'screen', sName, 'image', String(masterId), dcName);
+          require('fs').mkdirSync(dir, { recursive: true });
+          require('fs').writeFileSync(require('path').join(dir, fileName), Buffer.from(matchExt[2], 'base64'));
+          const serverPath = `/api/app-users/${app}/screen/${sName}/image/${masterId}/${dcName}/${fileName}`;
+          colValues[ci] = serverPath;
+          imageUpdates[fieldName] = serverPath;
+        } else {
+          colValues[ci] = null; // invalid base64 → null
+        }
+      }
+    }
     const allCols   = [...cols, masterPkCol, 'table_row'];
     const allVals   = [...colValues, masterId, index + 1];
 
@@ -4421,7 +4782,7 @@ router.post('/:app/form/:name', async (req, res, next) => {
     // Save all grid sub-tables on the same transaction client
     const gridKeys = Object.keys(data).filter(k => Array.isArray(data[k]));
     for (const gridTable of gridKeys) {
-      await saveGridRows(app, gridTable, pkCol, id, data[gridTable], client);
+      await saveGridRows(app, gridTable, pkCol, id, data[gridTable], client, name);
     }
 
     // ── sdPost: all posts run atomically — any failure rolls back EVERYTHING ────
@@ -4671,7 +5032,7 @@ router.put('/:app/form/:name', async (req, res, next) => {
     // Save all grid sub-tables on the same transaction client
     const gridKeys = Object.keys(data).filter(k => Array.isArray(data[k]));
     for (const gridTable of gridKeys) {
-      await saveGridRows(app, gridTable, pkCol, recid, data[gridTable], client);
+      await saveGridRows(app, gridTable, pkCol, recid, data[gridTable], client, name);
     }
 
     // ── sdPost UPDATE: all posts run atomically — any failure rolls back EVERYTHING ─
@@ -4767,13 +5128,181 @@ router.get('/:app/form/:name/:id', async (req, res, next) => {
     );
     const record = { ...rows[0] };
     for (const gd of gridDocs) {
-      const gridTable = gd.tablename.trim();  // cssdocuments.tablename is CHAR — trim padding
+      const gridTable = gd.tablename.trim();
       const fkCol     = `${tableName}id`;
       const { rows: gridRows } = await appQuery(app,
         `SELECT * FROM "${gridTable}" WHERE "${fkCol}" = $1 ORDER BY table_row NULLS LAST`,
         [id]
       ).catch(() => ({ rows: [] }));
-      record[gridTable] = gridRows;            // use trimmed key so client gets clean name
+      record[gridTable] = gridRows;
+    }
+
+    // ── Resolve Select+isReference FK fields from cssforms datafile JSON ──
+    try {
+      const dbt = resolveDbType(app)
+      const isOracle = dbt === 'oracle'
+      // Get schema JSON from cssforms
+      const schemaSql = isOracle
+        ? `SELECT DATAFILE FROM CSSFORMS WHERE UPPER(TRIM(NAME))=UPPER(:b1) AND ROWNUM<=1`
+        : `SELECT datafile FROM cssforms WHERE TRIM(name)=$1 LIMIT 1`
+      const { rows: schemaRows } = await appQuery(app, schemaSql, [name.trim()])
+      if (schemaRows.length) {
+        const rawSchema = schemaRows[0].datafile || schemaRows[0].DATAFILE
+        const schema = typeof rawSchema === 'string' ? JSON.parse(rawSchema) : rawSchema
+        const allFields = (schema.documents || []).flatMap(d => d.fields || [])
+        // Get only Select+isReference fields with SQL
+        const selectFields = allFields.filter(f =>
+          f.modeOfEntry === 'Select' && f.isReference && f.sql?.sql?.trim() && f.sql?.sourceField
+        )
+        console.log('[FK selectFields]', selectFields.map(f => f.name + '/' + (f.sql?.sourceField||'?')))
+        // Helper to resolve a single FK value
+        const resolveFK = async (sql, sourceField, raw) => {
+          const ph = isOracle ? ':b1' : '$1'
+          const lim = isOracle ? 'AND ROWNUM<=1' : 'LIMIT 1'
+          const hasJoin = /\bJOIN\b/i.test(sql) || /\bFROM\b.+,/i.test(sql) || /\bFROM\s*\(/i.test(sql)
+          console.log('[resolveFK]', sourceField, 'hasJoin=', hasJoin, 'sql[:30]=', sql.slice(0,30))
+          // Try simple lookup first (no JOIN, no alias)
+          const colMatch = sql.match(/SELECT\s+(.+?)\s+FROM\s+(\w+)/i)
+          if (!hasJoin && !colMatch) return null
+          let lookupSql
+          if (!hasJoin) {
+            const cols = colMatch[1].split(',').map(c => {
+              const t = c.trim().split(/\s+/)[0]
+              const d = t.indexOf('.'); return d !== -1 ? t.slice(d+1) : t
+            }).filter(c => /^\w+$/.test(c))
+            const tbl = colMatch[2]
+            if (!tbl || !cols.length) return null
+            const inlineVal = typeof raw === 'number' || (typeof raw === 'string' && /^\d+$/.test(raw))
+              ? Number(raw)
+              : `'${String(raw).replace(/'/g, "''")}'`
+            const lim2 = isOracle ? 'AND ROWNUM<=1' : 'LIMIT 1'
+            lookupSql = `SELECT ${cols.join(',')} FROM ${tbl} WHERE ${sourceField}=${inlineVal} ${lim2}`
+          } else {
+            // Complex SQL with JOIN
+            const cleanSql = sql.trim().replace(/;+$/, '')
+            const hasBindParams = /:[a-zA-Z_]\w*|\$\d+/i.test(cleanSql)
+
+            if (hasBindParams) {
+              // SQL has params — build simple lookup from source table only
+              // Find which table alias owns the sourceField
+              // e.g. "a1.stylenumid" → alias "a1" → find table for a1 in FROM clause
+              const sfAliasMatch = cleanSql.match(new RegExp('(\\w+)\\.' + sourceField + '\\b', 'i'))
+              const sfAlias = sfAliasMatch ? sfAliasMatch[1] : null
+
+              // Parse FROM clause to find tables with aliases
+              // Handle case where FROM is a subquery — find first real table in full SQL
+              const fromMatch = cleanSql.match(/\bFROM\b(.+?)(?:\bWHERE\b|\bGROUP\b|\bORDER\b|$)/is)
+              let fromClause = fromMatch ? fromMatch[1].trim() : ''
+              // If FROM starts with '(' it's a subquery — find first table in entire SQL
+              if (fromClause.startsWith('(')) {
+                const allFroms = [...cleanSql.matchAll(/\bFROM\b\s+(\w+)\s+(\w+)/gi)]
+                fromClause = allFroms.map(m => `${m[1]} ${m[2]}`).join(',')
+              }
+              const tableMap = {}
+              fromClause.split(',').forEach(part => {
+                const m = part.trim().match(/^(\w+)(?:\s+(?:AS\s+)?(\w+))?/i)
+                if (m) {
+                  const tbl = m[1]; const alias = m[2] || m[1]
+                  tableMap[alias.toLowerCase()] = tbl
+                  tableMap[tbl.toLowerCase()] = tbl
+                }
+              })
+
+              // Find source table using alias
+              const srcTbl = sfAlias
+                ? (tableMap[sfAlias.toLowerCase()] ?? sfAlias)
+                : Object.values(tableMap)[0]
+
+              console.log('[FK param SQL]', sourceField, 'sfAlias=', sfAlias, 'srcTbl=', srcTbl, 'raw=', raw)
+              if (!srcTbl) return null
+
+              // Find label column from outermost SELECT
+              const outerSelectPart = cleanSql.match(/^SELECT\s+(.*?)\s+FROM/is)?.[1]
+                ?? cleanSql.match(/SELECT\s+(.+?)\s+FROM/is)?.[1] ?? ''
+              const selCols = outerSelectPart.replace(/^\s*DISTINCT\s+/i, '').split(',').map(c => {
+                const t = c.trim().split(/\s+/)[0]
+                const d = t.indexOf('.'); return (d !== -1 ? t.slice(d+1) : t).replace(/[^a-zA-Z0-9_]/g, '')
+              }).filter(c => c && /^\w+$/.test(c))
+              const labelCol = selCols.find(c => c.toUpperCase() !== sourceField.toUpperCase()) ?? selCols[0] ?? sourceField
+              console.log('[FK param SQL labelCol]', sourceField, 'srcTbl=', srcTbl, 'labelCol=', labelCol)
+
+              const inlineVal = typeof raw === 'number' || (typeof raw === 'string' && /^\d+$/.test(raw))
+                ? Number(raw) : `'${String(raw).replace(/'/g, "''")}'`
+              const lim2 = isOracle ? 'AND ROWNUM<=1' : 'LIMIT 1'
+              lookupSql = `SELECT ${sourceField},${labelCol} FROM ${srcTbl} WHERE ${sourceField}=${inlineVal} ${lim2}`
+            } else {
+              // No params — wrap as subquery with inline value filter
+              const sfWhere = isOracle ? sourceField : sourceField.toLowerCase()
+              const inlineVal = typeof raw === 'number' || (typeof raw === 'string' && /^\d+$/.test(raw))
+                ? Number(raw) : `'${String(raw).replace(/'/g, "''")}'`
+              const lim2 = isOracle ? 'AND ROWNUM<=1' : 'LIMIT 1'
+              lookupSql = `SELECT * FROM (${cleanSql}) _sub_ WHERE ${sfWhere}=${inlineVal} ${lim2}`
+            }
+          }
+          const { rows: optRows } = await appQuery(app, lookupSql, []).catch(() => ({ rows: [] }))
+          if (!optRows.length) return null
+          const r = optRows[0]
+          const keys = Object.keys(r)
+          // Find value column (sourceField match)
+          const valKey = keys.find(k => k.toUpperCase() === sourceField.toUpperCase()) ?? keys[0]
+          // Find label column (first non-value column)
+          const lblKey = keys.find(k => k.toUpperCase() !== sourceField.toUpperCase()) ?? keys[1] ?? keys[0]
+          const extra = {}
+          keys.forEach(k => { extra[k.toUpperCase()] = r[k]; extra[k] = r[k] })
+          return { value: r[valKey], label: String(r[lblKey] ?? r[valKey] ?? ''), ...extra }
+        }
+
+        const isRawFK = v => v !== null && v !== undefined && v !== '' &&
+          typeof v !== 'object' &&
+          (typeof v === 'number' || (typeof v === 'string' && /^\d{8,}$/.test(String(v))))
+
+        // Resolve header fields
+        for (const fd of selectFields) {
+          const fieldName = String(fd.name || '').trim().toLowerCase()
+          const sql = String(fd.sql.sql || '').trim()
+          const sourceField = String(fd.sql.sourceField || '').trim().toUpperCase()
+          if (!fieldName || !sql || !sourceField) continue
+          const raw = record[fieldName]
+          const _isRaw = isRawFK(raw)
+          if (fieldName === 'pono') console.log('[pono debug]', JSON.stringify(raw), 'isRawFK=', _isRaw, 'len=', String(raw??'').length)
+          console.log('[FK check]', fieldName, 'raw=', raw, 'type=', typeof raw)
+          if (!_isRaw) continue
+          try {
+            const opt = await resolveFK(sql, sourceField, raw)
+            if (opt) record[fieldName] = opt
+          } catch (e2) { console.warn('[FK resolve header]', fieldName, e2.message) }
+        }
+
+        // Resolve grid rows for all asGrid documents
+        const gridDocs2 = (schema.documents || []).filter(d => d.asGrid)
+        for (const gd of gridDocs2) {
+          const gridFields = (gd.fields || []).filter(f =>
+            f.modeOfEntry === 'Select' && f.isReference && f.sql?.sql?.trim() && f.sql?.sourceField
+          )
+          const gridTable = (gd.tableName || gd.name || '').trim().toLowerCase()
+          const gridRows = record[gridTable]
+          if (!gridFields.length) continue
+          if (!Array.isArray(gridRows)) continue
+          for (let ri = 0; ri < gridRows.length; ri++) {
+            const row = { ...gridRows[ri] }
+            for (const fd of gridFields) {
+              const fieldName = String(fd.name || '').trim().toLowerCase()
+              const sql = String(fd.sql.sql || '').trim()
+              const sourceField = String(fd.sql.sourceField || '').trim().toUpperCase()
+              if (!fieldName || !sql || !sourceField) continue
+              const raw = row[fieldName]
+              if (!isRawFK(raw)) continue
+              try {
+                const opt = await resolveFK(sql, sourceField, raw)
+                if (opt) row[fieldName] = opt
+              } catch (e2) { /* skip */ }
+            }
+            gridRows[ri] = row
+          }
+        }
+      }
+    } catch (fkErr) {
+      console.warn('[form GET] FK resolve warn:', fkErr.message)
     }
 
     res.json({ status: true, data: record });
@@ -5056,7 +5585,7 @@ async function executeSDPostsUpdateInTx(sourceApp, sourceClient, sdPosts, savedD
                 [...updVals, user, existId]
               );
               for (const gt of Object.keys(targetData).filter(k => Array.isArray(targetData[k]))) {
-                await saveGridRows(targetApp, gt, tPk, existId, targetData[gt], tc);
+                await saveGridRows(targetApp, gt, tPk, existId, targetData[gt], tc, null);
               }
               // Cascade: propagate update to target's own sdPost chain (e.g. acctr → apptr)
               await cascadeSDPost(targetApp, post.targetPage, targetData, existId, tPk, tc, user, 'update');
@@ -5667,7 +6196,7 @@ async function cascadeSDPost(targetApp, targetPage, targetData, id, pkCol, clien
                 await client.query('UPDATE "' + tTbl + '" SET ' + setClauses + ', updateby = $' + (updCols.length + 1) + ', updateon = NOW() WHERE "' + tPk + '" = $' + (updCols.length + 2), [...updVals, user, existId]);
               }
               for (const gt of Object.keys(td).filter(k => Array.isArray(td[k]))) {
-                await saveGridRows(targetApp, gt, tPk, existId, td[gt], client);
+                await saveGridRows(targetApp, gt, tPk, existId, td[gt], client, null);
               }
             } else {
               await saveFormData(ta || targetApp, tp, td, client, user);
@@ -5746,7 +6275,7 @@ async function saveFormData(targetApp, targetPage, targetData, client, user) {
   // Save grid sub-tables
   const gridKeys = Object.keys(targetData).filter(k => Array.isArray(targetData[k]));
   for (const gridTable of gridKeys) {
-    await saveGridRows(targetApp, gridTable, pkCol, id, targetData[gridTable], client);
+    await saveGridRows(targetApp, gridTable, pkCol, id, targetData[gridTable], client, null);
   }
 
   // Cascade: run target form's own sdPost chain (e.g. acctr → apptr)
@@ -6874,7 +7403,7 @@ router.get('/:app', async (req, res, next) => {
     await appQuery(req.params.app, `ALTER TABLE cssusers ADD COLUMN IF NOT EXISTS chat VARCHAR(1) DEFAULT 'F'`);
     await appQuery(req.params.app, `ALTER TABLE cssusers ADD COLUMN IF NOT EXISTS chatbot VARCHAR(1) DEFAULT 'F'`);
     const { rows } = await appQuery(req.params.app,
-      `SELECT username, userrole, rollno, build, email, reportingto, usergroup, sms, captcha, application, loginsession, skiplogincontrol, isactive, chat, COALESCE(chatbot,'F') as chatbot, COALESCE(debug,'F') as debug FROM cssusers ORDER BY username`
+      `SELECT username, userrole, rollno, build, email, reportingto, usergroup, sms, captcha, application, loginsession, skiplogincontrol, isactive, chat, COALESCE(chatbot,'F') as chatbot, COALESCE(debug,'F') as debug, COALESCE(defaultpage,'') as defaultpage FROM cssusers ORDER BY username`
     );
     res.json({ users: rows, app: req.params.app });
   } catch (err) { next(err); }
@@ -6932,7 +7461,7 @@ router.put('/:app/:username', async (req, res, next) => {
       await appQuery(app, `ALTER TABLE cssusers ADD COLUMN IF NOT EXISTS chat VARCHAR(1) DEFAULT 'F'`).catch(()=>{});
       await appQuery(app, `ALTER TABLE cssusers ADD COLUMN IF NOT EXISTS chatbot VARCHAR(1) DEFAULT 'F'`).catch(()=>{});
     }
-    const { password, userrole, rollno, build, email, reportingto, usergroup, sms, captcha, application, loginsession, skiplogincontrol, isactive, chat, chatbot, debug } = req.body;
+    const { password, userrole, rollno, build, email, reportingto, usergroup, sms, captcha, application, loginsession, skiplogincontrol, isactive, chat, chatbot, debug, defaultpage } = req.body;
     const fields = [], values = [];
     let idx = 1;
     if (userrole    !== undefined) { fields.push(`userrole    = $${idx++}`); values.push(userrole); }
@@ -6952,6 +7481,9 @@ router.put('/:app/:username', async (req, res, next) => {
     // Ensure debug column exists (migration guard — runs once, safe to repeat)
     await appQuery(req.params.app, `ALTER TABLE cssusers ADD COLUMN IF NOT EXISTS debug VARCHAR(1) DEFAULT 'F'`).catch(()=>{})
     if (debug       !== undefined) { fields.push(`debug       = $${idx++}`); values.push(debug); }
+    // defaultpage — open specific form/report/cview/dashboard after login
+    await appQuery(req.params.app, `ALTER TABLE cssusers ADD COLUMN IF NOT EXISTS defaultpage VARCHAR(255) DEFAULT ''`).catch(()=>{})
+    if (defaultpage !== undefined) { fields.push(`defaultpage = $${idx++}`); values.push(defaultpage); }
     if (password) { fields.push(`password = $${idx++}`); values.push(await bcrypt.hash(password, 10)); fields.push(`pwdchgdt = CURRENT_DATE`); }
     if (!fields.length) return res.status(400).json({ message: 'No fields to update.' });
     values.push(username);

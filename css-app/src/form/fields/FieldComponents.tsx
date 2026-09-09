@@ -1,6 +1,7 @@
 // @refresh reset
 // ── FieldComponents.tsx ───────────────────────────────────────────────────────
 // Field component library for css-app.
+import ReactDOM from 'react-dom'
 // Mirrors BSS createFieldProps capabilities without Formily:
 //   • All modeOfEntry variants from the full platform
 //   • SQL-driven select/lookup with useFieldOptions hook
@@ -31,7 +32,8 @@ export function suppressSelectOpenOnce() {
 
 // ── Theme helper ──────────────────────────────────────────────────────────────
 function getPrimary() {
-  return appService.profile?.theme?.light?.primary || '#0d5eaa'
+  const cssVar = getComputedStyle(document.documentElement).getPropertyValue('--css-primary').trim()
+  return cssVar || (window as any).__cssAppPrimary || appService.profile?.theme?.light?.primary || '#0d5eaa'
 }
 function getSecondary() {
   return appService.profile?.theme?.light?.secondary || '#ca0c45'
@@ -355,6 +357,22 @@ function resolveParam(
   // Plain primitive — only look up fieldOptions when raw is a numeric id.
   const isNumericRaw = typeof raw === 'number' ||
     (typeof raw === 'string' && /^\d+$/.test(String(raw)) && String(raw).length >= 6)
+
+  // For *id params with a non-numeric string value (e.g. partyid="A2B YARN MILL"):
+  // look up fieldOptions to find the FK numeric id
+  const lp0 = paramName.toLowerCase()
+  if (!isNumericRaw && typeof raw === 'string' && lp0.endsWith('id') && fieldOptionsLookup && fieldSchemas) {
+    const opts: any[] = fieldOptionsLookup[paramName] ?? []
+    if (opts.length) {
+      const str = raw.toLowerCase().trim()
+      const match = opts.find((o: any) =>
+        String(o.label ?? '').toLowerCase() === str ||
+        Object.values(o).some((col: any) => String(col ?? '').toLowerCase() === str)
+      )
+      if (match) return match.value ?? match[Object.keys(match)[0]]
+    }
+  }
+
   if (isNumericRaw && fieldOptionsLookup && fieldSchemas) {
     const sourceField = fieldSchemas.find(f => f.name === paramName)
     if (sourceField?.isReference) {
@@ -401,9 +419,20 @@ export function useFieldOptions(
 
   // ── Extract bind param names from SQL (e.g. :city → ['city']) ────────────
   // Deduplicate: :alie appearing 4× in a UNION query should only produce one param entry.
-  const sqlStr0 = field.sql?.sql ?? ''
+  // ── :param = required (null blocks fetch), :param* = optional (null allowed) ──
+  const sqlStr0Raw = field.sql?.sql ?? ''
+  // Strip * suffix from param names in SQL before sending to server
+  const sqlStr0 = sqlStr0Raw.replace(/:([a-zA-Z_][a-zA-Z0-9_]*)\*/g, ':$1')
+  // Extract all param names (with or without *)
+  const _allParamMatches = sqlStr0Raw.match(/:([a-zA-Z_][a-zA-Z0-9_]*)\*?/g) ?? []
+  // Optional params — those marked with * suffix in SQL (null allowed, fetch still fires)
+  const optionalParamNames = new Set<string>(
+    (_allParamMatches)
+      .filter((m: string) => m.endsWith('*'))
+      .map((m: string) => m.slice(1, -1))  // strip : and *
+  )
   const paramNames0: string[] = sqlStr0
-    ? [...new Set<string>((sqlStr0.match(/:([a-zA-Z_][a-zA-Z0-9_]*)/g) ?? []).map((m: string) => m.slice(1)))]
+    ? [...new Set<string>((_allParamMatches).map((m: string) => m.replace(/^:|\*$/g, '')))]
     : []
   // Row-param fields (e.g. tdssection depends on :natofpay, which differs per row)
   // must NOT seed from the global ctx.fieldOptions[field.name] cache — that cache
@@ -667,6 +696,30 @@ export function useFieldOptions(
     let _cancelled = false  // set to true on cleanup to cancel in-flight fetch
     if (skip) return   // hidden field — don't load options
     if (!fieldNeedsOptions(field)) return
+
+    // If value is already a resolved option object (server pre-resolved FK),
+    // skip SQL fetch — set single option for display, load all on dropdown open
+    if (field.selectMode === 'sql' && !isLive && forceReload === 0) {
+      const curVal = mergedValues[field.name]
+      const isResolved = curVal && typeof curVal === 'object' && !Array.isArray(curVal) && 'value' in curVal
+      if (isResolved && !ctx?.pendingSelectValues?.[field.name]) {
+        const existingOpt = { value: (curVal as any).value, label: (curVal as any).label ?? (curVal as any).value, ...(curVal as any) }
+        setOptions([existingOpt])
+        loadedForSnapshotRef.current = stableSnapshot
+        setLoading(false)
+        return () => { _cancelled = true }
+      }
+      // During openForm — skip SQL fetch; let server resolution complete first
+      if (ctx?._isOpenForm) {
+        // No-param fields: always skip during open (will load on dropdown)
+        if (paramNames.length === 0) return () => { _cancelled = true }
+        // Grid row fields: skip if value is already resolved or empty (param fields resolve separately)
+        if (rowData != null) return () => { _cancelled = true }
+      }
+    }
+
+    // Debug: log which fields fire SQL fetch
+
     // Live search: do NOT load all options up front.
     // BUT on openForm (recid>0), if there's a pending value (existing record),
     // fetch just that record so the selected label resolves correctly.
@@ -705,6 +758,7 @@ export function useFieldOptions(
       const hasPendingNow = pending !== undefined && pending !== null && pending !== ''
       const paramsNowReady = paramNames.length === 0 ||
         !paramNames.some(k => {
+          if (optionalParamNames.has(k)) return false  // optional param — never blocks
           const v = liveParamsRef.current.params[k]
           return v === null || v === undefined || v === '' || (typeof v === 'string' && !v.trim())
         })
@@ -861,7 +915,7 @@ export function useFieldOptions(
     if (loadedForSnapshotRef.current !== stableSnapshot && loadedForSnapshotRef.current !== '__NONE__' && loadedForSnapshotRef.current !== '__FORCE_RELOAD__') {
       adoptedPreloadRef.current = false
     }
-    if (loadedForSnapshotRef.current === stableSnapshot && options.length > 0) return
+    if (loadedForSnapshotRef.current === stableSnapshot && options.length > 0 && forceReload === 0) return
     if (fetchStateRef.current.fetching && fetchStateRef.current.snapshot === stableSnapshot) return
 
     const _currentVal = ctx?.values?.[field.name]
@@ -872,7 +926,7 @@ export function useFieldOptions(
       !Array.isArray(_currentVal) &&
       'value' in (_currentVal as any) &&
       'label' in (_currentVal as any)
-    if (_isAlreadyResolvedOption && options.length > 0 && loadedForSnapshotRef.current !== '__NONE__') {
+    if (_isAlreadyResolvedOption && options.length > 0 && loadedForSnapshotRef.current !== '__NONE__' && forceReload === 0) {
       loadedForSnapshotRef.current = stableSnapshot
       return
     }
@@ -973,9 +1027,34 @@ export function useFieldOptions(
       const params: Record<string, any> = {}
       const paramTypes: Record<string, string> = {}
       for (const key of paramNames) {
-        params[key] = resolveParam(key, resolveWithRelated(key, mergedValues[key]), fieldOptionsLookup, fieldSchemas)
-        // Determine cast type from the source field's fieldType
         const srcField = fieldSchemas?.find(f => f.name === key)
+        const rawVal = resolveWithRelated(key, mergedValues[key])
+
+        // Select+isReference fields: resolve label vs FK value based on field type
+        // If param field is Select+isReference, the stored value may be a FK option object
+        // Use label for character SQL columns, value for numeric FK columns
+        let resolvedVal = resolveParam(key, rawVal, fieldOptionsLookup, fieldSchemas)
+
+        // If resolved value is still an option object, extract based on fieldType
+        if (resolvedVal && typeof resolvedVal === 'object' && 'value' in resolvedVal) {
+          const ft = srcField?.fieldType ?? 'character'
+          resolvedVal = ft === 'numeric' ? resolvedVal.value : (resolvedVal.label ?? resolvedVal.value)
+        }
+
+        // New/Load form: if raw value is a numeric FK string but param SQL expects label,
+        // look up label from fieldOptions
+        if (srcField?.modeOfEntry === 'Select' && srcField?.isReference && typeof resolvedVal === 'number') {
+          const opts: any[] = fieldOptionsLookup[key] ?? []
+          const match = opts.find((o: any) => Number(o.value) === resolvedVal)
+          if (match) {
+            const ft = srcField.fieldType ?? 'character'
+            resolvedVal = ft === 'numeric' ? match.value : (match.label ?? match.value)
+          }
+        }
+
+        params[key] = resolvedVal
+
+        // Determine cast type from the source field's fieldType
         if (srcField) {
           paramTypes[key] = srcField.fieldType  // 'character', 'numeric', 'date', 'datetime', 'binary'
         } else if (key.toLowerCase().endsWith('id') && key.toLowerCase() !== 'tsid') {
@@ -989,12 +1068,34 @@ export function useFieldOptions(
       // that are null during initial load (Query-type vars resolve async) should not block —
       // treat them as their SQL default rather than blocking options entirely.
       const appVarKeys = new Set(Object.keys(appVars ?? {}))
+      // Skip fetch if snapshot contains any _id suffix — means a param is still FK numeric
+      // stableSnapshot uses _id suffix for unresolved option object params
+      // Also check params directly for unresolved Select+isReference character fields
+      const hasUnresolved = /_id(&|$)/.test(stableSnapshot) ||
+        paramNames.some(k => {
+          const v = params[k]
+          if (v === null || v === undefined) return false
+          const srcF = fieldSchemas?.find(f => f.name === k)
+          if (!srcF || srcF.modeOfEntry !== 'Select' || !srcF.isReference) return false
+          // Numeric value for any Select+isReference field means not yet resolved to label/id
+          const isNumericVal = typeof v === 'number' ||
+            (typeof v === 'string' && /^\d{8,}$/.test(v))
+          if (!isNumericVal) return false
+          // For character fields — must have label (text) not numeric FK
+          if (srcF.fieldType === 'character') return true
+          // For numeric FK fields — numeric is correct, only skip if options not loaded yet
+          // and field needs label resolution (isReference + character param type in SQL)
+          return false
+        })
+      if (hasUnresolved) return () => { _cancelled = true }
+
       const isMissing = (k: string, v: any) => {
         if (typeof v === 'boolean') return false      // false is valid
         if (v === null || v === undefined || v === '' || (typeof v === 'string' && !v.trim())) {
           // Allow null appVars through — the SQL handles null params gracefully
-          // (e.g. :comp_led_flag=null treated as false by the DB condition)
           if (appVarKeys.has(k)) return false
+          // Optional param (:param*) — null is allowed, don't block fetch
+          if (optionalParamNames.has(k)) return false
           return true
         }
         return false
@@ -1021,11 +1122,12 @@ export function useFieldOptions(
         const pv = resolvedParams[k]
         if ((pv === null || pv === undefined) && !appVarKeys.has(k)) {
           const srcField = fieldSchemas?.find(f => f.name === k)
-          const isNumericParam = srcField?.fieldType === 'numeric' ||
-            k.toLowerCase() === 'recid' ||
-            k.toLowerCase().endsWith('id') ||
-            k.toLowerCase().endsWith('qty') ||
-            k.toLowerCase().endsWith('amt')
+          const isNumericParam = srcField
+            ? srcField.fieldType === 'numeric'
+            : (k.toLowerCase() === 'recid' ||
+               k.toLowerCase().endsWith('id') ||
+               k.toLowerCase().endsWith('qty') ||
+               k.toLowerCase().endsWith('amt'))
           if (isNumericParam) resolvedParams[k] = 0
         }
       }
@@ -1097,7 +1199,11 @@ export function useFieldOptions(
         // already a valid SQL text value — options don't need to load to use it.
         return false
       }
-      const hasUnresolvedRef = paramNames.some(k => isUnresolvedRef(k))
+      const hasUnresolvedRef = paramNames.some(k => {
+        if (optionalParamNames.has(k)) return false  // optional param — never blocks
+        const r = isUnresolvedRef(k)
+        return r
+      })
       // hasUnresolvedRef means a param is a raw FK id whose options haven't loaded yet.
       // EXCEPTION: when the user explicitly opened the dropdown (forceReload > 0 via
       // onReload), we must fetch anyway using whatever param values we have — the SQL
@@ -1165,11 +1271,20 @@ export function useFieldOptions(
       // because each row may have different param values (e.g. :alie differs per row).
       // Using ctx.fetchFieldOptions would return a cached result from another row's fetch.
       const _useCtxFetch = ctx && !isLive && !hasRowParams
-      // Use resolvedParams (null numerics defaulted to 0) so :recid=null → 0
+      // Skip during openForm to avoid duplicate calls before server FK resolution completes
+      if (ctx?._isOpenForm && _useCtxFetch) {
+        return () => { _cancelled = true }
+      }
+      // forceReload (dropdown opened) — clear in-flight so fresh fetch fires
+      if (forceReload > 0 && (ctx as any)?._loadDsInFlight?.has(field.name)) {
+        ;(ctx as any)._loadDsInFlight.delete(field.name)
+        ;(ctx as any)._inflightPromises?.delete(field.name)
+        loadedForSnapshotRef.current = '__FORCE_RELOAD__'
+      }
       const doFetch = _useCtxFetch
         ? ctx.fetchFieldOptions(field.name, sqlStr, resolvedParams, paramTypes)
             .then((rows: any[]) => ({ data: { rows } }))
-        : queryData(appName, sqlStr, resolvedParams, paramTypes, liveExtra)
+        : queryData(appName, sqlStr, resolvedParams, paramTypes, { ...(liveExtra ?? {}), fieldname: field.name })
 
       doFetch
         .then(res => {
@@ -1189,6 +1304,17 @@ export function useFieldOptions(
           // Only store globally for non-row-param fields (row params differ per row)
           if (ctx && !hasRowParams && !isLive) {
             ctx.storeFieldOptions(field.name, newOptions, stableSnapshot)
+          }
+          // Auto-resolve FK value to option object on existing record load
+          // e.g. pono=10000000001059 → { value:..., label:'CSS/YPO/26-27/0001' }
+          if (!ctx?.isNew && newOptions.length > 0) {
+            const curVal = (ctx as any)?.values?.[field.name]
+            const isRawFK = curVal !== null && curVal !== undefined && curVal !== '' &&
+              (typeof curVal === 'number' || (typeof curVal === 'string' && /^\d{8,}$/.test(String(curVal))))
+            if (isRawFK) {
+              const match = newOptions.find((o: any) => String(o.value) === String(curVal))
+              if (match) ctx?.setFieldValue(field.name, match)
+            }
           }
         })
         .catch(() => {
@@ -1592,7 +1718,9 @@ export function DateInput({ field, value, onChange, disabled, readOnly, borderle
   }
 
   const isRO = readOnly || disabled // field.readonly handled via disabled by SmartField
-  const sty  = { ...base(), ...(isRO ? readonlySty : {}), ...(error ? errorSty : {}), ...(borderless ? borderlessSty : {}), ...(controlStyles ?? {}) }
+  const dateSty: React.CSSProperties = (type === 'date' || type === 'datetime-local')
+    ? { padding: '0 6px', height: 'var(--css-field-height, 32px)', boxSizing: 'border-box' as const } : {}
+  const sty  = { ...base(), ...(isRO ? readonlySty : {}), ...(error ? errorSty : {}), ...(borderless ? borderlessSty : {}), ...dateSty, ...(controlStyles ?? {}) }
 
   return (
     <>
@@ -3346,10 +3474,12 @@ export function CSSSelect({ field, value, onChange, disabled, readOnly, options 
     // Use actual rendered height if provided, else estimate conservatively
     const dropHeight = actualDropHeight ?? Math.min(300, spaceAbove, 300)
     const showAbove = spaceBelow < (actualDropHeight ?? 220) && spaceAbove > spaceBelow
+    const dropWidth = Math.max(effW, rect.width)
+    const clampedLeft = Math.min(rect.left, window.innerWidth - dropWidth - 8)
     setDropPos({
       top: showAbove ? Math.max(4, rect.top - (actualDropHeight ?? Math.min(dropHeight, spaceAbove - 4)) - 4) : rect.bottom + 4,
-      left: rect.left,
-      width: Math.max(effW, rect.width),
+      left: Math.max(0, clampedLeft),
+      width: dropWidth,
       showAbove,
     })
   }
@@ -3547,6 +3677,10 @@ export function CSSSelect({ field, value, onChange, disabled, readOnly, options 
             // For live search: pre-seed search with selected label so results load on reopen
             if (liveSearchOn && selectedOpt) {
               setSearch(selectedOpt.label ?? '')
+            }
+            // If only 1 option (pre-populated from server FK resolve) — trigger full fetch
+            if (options.length <= 1 && !liveSearchOn) {
+              onReload?.()
             }
             setOpen(o => !o)
           }
@@ -3969,38 +4103,60 @@ export const AutoGenerateInput = React.memo(function AutoGenerateInput(
     if (!appName) return
     setLoading(true)
     try {
-            const fv = formValuesRef.current
-      const sourceVal = field.sourceColumn ? fv?.[field.sourceColumn] : null
-      const seqVal    = field.seqColumn    ? fv?.[field.seqColumn]    : null
-      const colPrefix = field.sourceColumn
-        ? (sourceVal !== undefined && sourceVal !== null && sourceVal !== '' ? String(sourceVal) : null)
-        : (field.prefix ?? null)
-      const filterPrefix = field.seqColumn
-        ? (seqVal !== undefined && seqVal !== null && seqVal !== '' ? String(seqVal) : null)
-        : colPrefix
+      const fv  = formValuesRef.current
+      const sep = field.agSeparator ?? ''
+      const agType = field.agSourceType || 'Field'
+      const tbl    = field.tableName.toUpperCase()
+      const col    = field.name.toUpperCase()
+      const pfxCol = (field.name + 'prefix').toUpperCase()
+      const seqCol = (field.name + 'sequence').toUpperCase()
 
-      if (!colPrefix) return
+      let colPrefix: string | null = null
+      let whereClause = ''
 
-      const tbl       = field.tableName.toUpperCase()
-      const col       = field.name.toUpperCase()
-      const prefixLen = field.sourceColumn
-        ? `LENGTH(${field.sourceColumn.toUpperCase()})`
-        : `${String(colPrefix).length}`
-      const wherePart = field.seqColumn && filterPrefix
-        ? `WHERE ${field.seqColumn.toUpperCase()} = '${filterPrefix}'`
-        : ''
-      const sql = `SELECT COALESCE(MAX(CAST(SUBSTR(${col}, ${prefixLen} + 1) AS INTEGER)), 0) + 1 AS MAXNO FROM ${tbl} ${wherePart}`.trim()
+      if (agType === 'Expression' || agType === 'SQL') {
+        const pfxVal = fv?.[field.name + 'prefix']
+        const seqVal = fv?.[field.name + 'sequence']
+        colPrefix = pfxVal ? String(pfxVal) : null
+        if (!colPrefix) return
+        whereClause = seqVal
+          ? `WHERE ${seqCol} = '${String(seqVal).replace(/'/g, "''")}'`
+          : `WHERE ${col} LIKE '${colPrefix.replace(/'/g, "''")}${sep}%'`
+      } else {
+        // Field mode:
+        // sourceColumn = prefix display value (LENGTH used for SUBSTR offset)
+        // seqColumn    = WHERE column AND its current value = WHERE value
+        const sourceVal = field.sourceColumn ? fv?.[field.sourceColumn] : null
+        const seqVal    = field.seqColumn    ? fv?.[field.seqColumn]    : null
+        colPrefix = field.sourceColumn
+          ? (sourceVal !== null && sourceVal !== undefined && sourceVal !== '' ? String(sourceVal) : null)
+          : (field.prefix ?? null)
+        if (!colPrefix) return
+        // WHERE value = seqColumn current value (e.g. 'CSS/HO/26-27/PUR/09/')
+        const filterPrefix = field.seqColumn
+          ? (seqVal !== null && seqVal !== undefined && seqVal !== '' ? String(seqVal) : null)
+          : colPrefix
+        whereClause = field.seqColumn && filterPrefix
+          ? `WHERE ${field.seqColumn.toUpperCase()} = '${filterPrefix.replace(/'/g, "''")}'`
+          : `WHERE ${col} LIKE '${colPrefix.replace(/'/g, "''")}${sep}%'`
+      }
 
+      // Field mode: LENGTH(sourceColumn) — Expression/SQL mode: LENGTH(docidprefix)
+      const prefixLenExpr = (agType === 'Expression' || agType === 'SQL')
+        ? `LENGTH(${pfxCol})`
+        : field.sourceColumn
+          ? `LENGTH(${field.sourceColumn.toUpperCase()})`
+          : `${String(colPrefix).length}`
+      const sql = `SELECT COALESCE(MAX(CAST(SUBSTR(${col}, ${prefixLenExpr} + 1) AS INTEGER)), 0) + 1 AS MAXNO FROM ${tbl} ${whereClause}`.trim()
       const res  = await queryData(appName, sql, {})
       const rows: any[] = res.data?.rows ?? res.data?.data ?? []
       const next = rows.length ? Number(rows[0]['MAXNO'] ?? rows[0]['maxno'] ?? 1) : 1
-      const generated = `${colPrefix}${String(next).padStart(field.agNumLength ?? 0, '0')}`
+      const generated = `${colPrefix}${sep}${String(next).padStart(field.agNumLength ?? 0, '0')}`
       onChangeRef.current(field.name, generated)
     } finally {
       setLoading(false)
     }
   }
-
   const display = value ?? ''
   const isReady = !!display
   // Hide regenerate button for loaded records: value exists AND recid > 0 means saved record
@@ -4034,6 +4190,7 @@ export const AutoGenerateInput = React.memo(function AutoGenerateInput(
           background: loading ? '#f5f7fa' : '#fff',
           cursor: disabled || loading ? 'not-allowed' : 'pointer',
           color: primary, fontSize: 14, flexShrink: 0,
+          alignSelf: 'stretch',
           transition: 'background .15s',
         }}
         onMouseEnter={e => { if (!disabled && !loading) e.currentTarget.style.background = `${primary}12` }}
@@ -4359,7 +4516,7 @@ export function ImageInputc({ field, value, onChange, disabled }: FieldProps) {
         )}
         <input
           ref={inputRef} type="file" accept="image/*"
-          capture={field.camera ? 'environment' : undefined}
+          capture={field.camera ? ((field as any).cameraFacing === 'front' ? 'user' : 'environment') : undefined}
           style={{ display: 'none' }}
           onChange={e => {
             const file = e.target.files?.[0]
@@ -4411,11 +4568,18 @@ export function ImageInput2({ field, value, onChange, disabled, readOnly }: Fiel
   }
 
   // ── Camera helpers ──────────────────────────────────────────────────────
-  const startCamera = useCallback(async () => {
+  const cameraFacing = (field as any).cameraFacing ?? 'back'
+  const [currentFacing, setCurrentFacing] = useState<'front' | 'back'>(
+    cameraFacing === 'front' ? 'front' : 'back'
+  )
+
+  const startCamera = useCallback(async (facing?: 'front' | 'back') => {
     setCamError('')
+    const f = facing ?? currentFacing
+    const facingMode = f === 'front' ? 'user' : 'environment'
     try {
       const s = await navigator.mediaDevices.getUserMedia({
-        video: { facingMode: 'environment' }, audio: false
+        video: { facingMode: { ideal: facingMode } }, audio: false
       })
       setStream(s)
       if (videoRef.current) {
@@ -4429,7 +4593,15 @@ export function ImageInput2({ field, value, onChange, disabled, readOnly }: Fiel
         err?.message ?? 'Camera unavailable'
       setCamError(msg)
     }
-  }, [])
+  }, [currentFacing])
+
+  const switchCamera = useCallback(() => {
+    stream?.getTracks().forEach(t => t.stop())
+    setStream(null)
+    const next: 'front' | 'back' = currentFacing === 'back' ? 'front' : 'back'
+    setCurrentFacing(next)
+    startCamera(next)
+  }, [currentFacing, stream, startCamera])
 
   const stopCamera = useCallback(() => {
     stream?.getTracks().forEach(t => t.stop())
@@ -4718,7 +4890,7 @@ export function ImageInput2({ field, value, onChange, disabled, readOnly }: Fiel
                         <line x1="1" y1="1" x2="23" y2="23" stroke="#dc2626" strokeWidth="2"/>
                       </svg>
                       <span style={{ fontSize: 13 }}>{camError}</span>
-                      <button onClick={startCamera} style={btn({ color: primary })}>Retry</button>
+                      <button onClick={() => startCamera()} style={btn({ color: primary })}>Retry</button>
                     </div>
                   ) : snapShot ? (
                     <div style={{ position: 'relative', width: '100%', height: 340,
@@ -4747,6 +4919,13 @@ export function ImageInput2({ field, value, onChange, disabled, readOnly }: Fiel
                         onClick={capturePhoto}
                         style={btn({ background: primary, color: '#fff', border: `1px solid ${primary}` })}
                       >📷 Capture</button>
+                    )}
+                    {!snapShot && !camError && stream && cameraFacing === 'both' && (
+                      <button
+                        onClick={switchCamera}
+                        style={btn()}
+                        title={currentFacing === 'back' ? 'Switch to Front Camera' : 'Switch to Back Camera'}
+                      >{currentFacing === 'back' ? '🤳 Front' : '📷 Back'}</button>
                     )}
                     {snapShot && (
                       <button onClick={retake} style={btn()}>↺ Retake</button>
@@ -4844,7 +5023,7 @@ function ImageRegister({ field, value, onChange, disabled, readOnly }: FieldProp
     }
     return v
   }
-  const imgSrc = resolveImgSrc(value)
+  const imgSrc = resolveImgSrc(value as string)
 
   return (
     <div style={{ display: 'flex', flexDirection: 'column', gap: 6 }}>
@@ -5124,6 +5303,33 @@ async function compareImages(img1Src: string, img2Src: string): Promise<number> 
   return 1 - diff / maxDiff
 }
 
+
+// ── ImagePreviewModal — full-screen image preview via portal ──────────────────
+function ImagePreviewModal({ src, onClose }: { src: string; onClose: () => void }) {
+  React.useEffect(() => {
+    const handler = (e: KeyboardEvent) => { if (e.key === 'Escape') onClose() }
+    document.addEventListener('keydown', handler)
+    return () => document.removeEventListener('keydown', handler)
+  }, [onClose])
+
+  const modal = (
+    <div onClick={onClose}
+      style={{ position: 'fixed', inset: 0, zIndex: 2147483647, background: 'rgba(0,0,0,.85)',
+        display: 'flex', alignItems: 'center', justifyContent: 'center', cursor: 'zoom-out' }}>
+      <div onClick={e => e.stopPropagation()} style={{ position: 'relative', maxWidth: '90vw', maxHeight: '90vh' }}>
+        <img src={src} alt="" style={{ maxWidth: '90vw', maxHeight: '90vh', objectFit: 'contain',
+          borderRadius: 8, boxShadow: '0 25px 80px rgba(0,0,0,.6)' }} />
+        <button onClick={onClose}
+          style={{ position: 'absolute', top: -14, right: -14, width: 30, height: 30, borderRadius: '50%',
+            background: '#fff', border: 'none', cursor: 'pointer', fontSize: 16, fontWeight: 700,
+            display: 'flex', alignItems: 'center', justifyContent: 'center', boxShadow: '0 2px 8px rgba(0,0,0,.3)' }}>✕</button>
+      </div>
+    </div>
+  )
+  // Render into document.body to escape all stacking contexts
+  return ReactDOM.createPortal(modal, document.body)
+}
+
 export function ImageInput({ field, value, onChange, disabled, readOnly }: FieldProps) {
   const primary = getPrimary()
   const isRO    = readOnly || disabled || field.readonly
@@ -5150,7 +5356,10 @@ export function ImageInput({ field, value, onChange, disabled, readOnly }: Field
     }
     return v
   }
-  const imgSrc = resolveImgSrc(value)
+  // Strip _pending_: prefix for display (base64 preview before upload)
+  const displayValue = typeof value === 'string' && value.startsWith('_pending_:')
+    ? value.slice(10) : value
+  const imgSrc = resolveImgSrc(displayValue)
 
   const [modalOpen, setModalOpen] = useState(false)
   const [activeTab, setActiveTab] = useState<'upload' | 'camera'>(
@@ -5167,6 +5376,7 @@ export function ImageInput({ field, value, onChange, disabled, readOnly }: Field
 
   // ── Gallery state ─────────────────────────────────────────────────────
   const [galleryImg, setGalleryImg] = useState<string | null>(null)
+  const [imgPreviewOpen, setImgPreviewOpen] = useState(false)
   const fileRef = useRef<HTMLInputElement>(null)
 
   const openModal = (tab: 'upload' | 'camera') => {
@@ -5185,11 +5395,18 @@ export function ImageInput({ field, value, onChange, disabled, readOnly }: Field
   }
 
   // ── Camera helpers ────────────────────────────────────────────────────
-  const startCamera = useCallback(async () => {
+  const _cameraFacing = (field as any).cameraFacing ?? 'back'
+  const [currentFacing, setCurrentFacing] = useState<'front' | 'back'>(
+    _cameraFacing === 'front' ? 'front' : 'back'
+  )
+
+  const startCamera = useCallback(async (facing?: 'front' | 'back') => {
     setCamError('')
+    const f = facing ?? currentFacing
+    const facingMode = f === 'front' ? 'user' : 'environment'
     try {
       const s = await navigator.mediaDevices.getUserMedia({
-        video: { facingMode: 'environment' }, audio: false,
+        video: { facingMode: { ideal: facingMode } }, audio: false,
       })
       setStream(s)
     } catch (err: any) {
@@ -5199,12 +5416,20 @@ export function ImageInput({ field, value, onChange, disabled, readOnly }: Field
         err?.message ?? 'Camera unavailable'
       setCamError(msg)
     }
-  }, [])
+  }, [currentFacing])
 
   const stopCamera = useCallback(() => {
     stream?.getTracks().forEach(t => t.stop())
     setStream(null)
   }, [stream])
+
+  const switchCamera = useCallback(() => {
+    stream?.getTracks().forEach(t => t.stop())
+    setStream(null)
+    const next: 'front' | 'back' = currentFacing === 'back' ? 'front' : 'back'
+    setCurrentFacing(next)
+    startCamera(next)
+  }, [currentFacing, stream, startCamera])
 
   useEffect(() => {
     if (stream && videoRef.current) {
@@ -5246,7 +5471,8 @@ export function ImageInput({ field, value, onChange, disabled, readOnly }: Field
   const handleSave = () => {
     const chosen = activeTab === 'camera' ? snapShot : galleryImg
     if (!chosen) return
-    onChange(field.name, chosen)
+    // Use _pending_: prefix so FormService uploads to server on save
+    onChange(field.name, '_pending_:' + chosen)
     closeModal()
   }
 
@@ -5294,11 +5520,13 @@ export function ImageInput({ field, value, onChange, disabled, readOnly }: Field
           position: 'relative',
         }}
       >
+        {imgPreviewOpen && imgSrc && <ImagePreviewModal src={imgSrc} onClose={() => setImgPreviewOpen(false)} />}
         {imgSrc ? (
           <img
             src={imgSrc}
             alt={field.caption}
-            style={{ width: '100%', height: '100%', objectFit: 'contain' }}
+            style={{ width: '100%', height: '100%', objectFit: 'contain', cursor: 'zoom-in' }}
+            onClick={() => setImgPreviewOpen(true)}
           />
         ) : (
           // Placeholder icon — image frame
@@ -5507,7 +5735,7 @@ export function ImageInput({ field, value, onChange, disabled, readOnly }: Field
                         <line x1="1" y1="1" x2="23" y2="23"/>
                       </svg>
                       <span style={{ fontSize: 13 }}>{camError}</span>
-                      <button onClick={startCamera} style={{
+                      <button onClick={() => startCamera()} style={{
                         padding: '5px 14px', border: `1px solid ${BORDER_COLOR}`,
                         borderRadius: 4, cursor: 'pointer', fontSize: 12,
                         background: '#fff', color: primary,
@@ -5537,6 +5765,13 @@ export function ImageInput({ field, value, onChange, disabled, readOnly }: Field
                         background: primary, color: '#fff', fontSize: 13,
                         cursor: 'pointer', fontFamily: 'Outfit, sans-serif',
                       }}>📷 Capture</button>
+                    )}
+                    {!snapShot && !camError && stream && _cameraFacing === 'both' && (
+                      <button onClick={switchCamera} style={{
+                        padding: '6px 18px', border: `1px solid ${BORDER_COLOR}`,
+                        borderRadius: 4, background: '#fff', color: '#374151',
+                        fontSize: 13, cursor: 'pointer', fontFamily: 'Outfit, sans-serif',
+                      }}>{currentFacing === 'back' ? '🤳 Front' : '📷 Back'}</button>
                     )}
                     {snapShot && (
                       <button onClick={retake} style={{
@@ -5688,17 +5923,25 @@ export function FieldWrapper({ field, children, colspan = 1, rowspan, colStart, 
 
   const captionHasBreak = (field.caption || field.name || '').includes('~')
   const label = !field.noLabel ? (
-    <label style={{
+    <label className={field.allowEmpty === false ? 'css-label-required' : undefined} style={{
       display: suppressInlineDisplay ? undefined : (captionHasBreak ? 'block' : 'flex'),
       alignItems: captionHasBreak ? undefined : 'center',
       gap: captionHasBreak ? undefined : 3,
-      fontSize: 12, fontWeight: 600, color: '#374151',
+      fontSize: 'var(--css-form-label-fontsize, var(--css-form-fontsize, 12px))' as any,
+      fontWeight: 'var(--css-form-fontweight, 400)' as any,
+      fontFamily: 'var(--css-form-font, inherit)' as any,
+      color: '#374151',
       whiteSpace: captionHasBreak ? 'normal' : 'nowrap',
       ...(!suppressInlineDisplay && (isHorizontal
         ? { minWidth: 120, flexShrink: 0, marginRight: 8 }
         : { marginBottom: 2 }
       )),
       ...resolveThemeTokens(field.styles?.label),
+      ...(field.allowEmpty === false
+        ? { fontWeight: '700 !important' as any }
+        : field.styles?.label?.fontWeight
+          ? { fontWeight: `${field.styles.label.fontWeight} !important` as any }
+          : {}),
     }}>
       {(() => {
         const raw = field.caption || field.name
@@ -6035,8 +6278,67 @@ export function SmartField({ field, value, onChange, onProgrammaticChange, disab
 
   // Image fields: always render ImageInput even when readonly — it shows the image
   // but hides action buttons. Must be BEFORE ReadPretty to avoid text path display.
-  if (field.isImage || field.imgUpload || field.modeOfEntry === 'Image' || field.imageMode)
+  // Grid mode: compact thumbnail with + upload and × delete buttons
+  if (field.isImage || field.imgUpload || field.modeOfEntry === 'Image' || field.imageMode) {
+    if (parentDoc?.asGrid) {
+      const rawVal = (value as string | null | undefined) ?? ''
+      // _grid_img_: prefix = local base64 pending server save
+      const rawImg = rawVal.startsWith('_grid_img_:') ? rawVal.slice(11) : rawVal
+      // Resolve server path to full URL
+      const imgVal = rawImg.startsWith('/') 
+        ? `${(apiInstance.defaults.baseURL ?? '').replace(/\/+$/, '')}${rawImg}` 
+        : rawImg
+      const fileRef = React.useRef<HTMLInputElement>(null)
+      const [gridImgPreview, setGridImgPreview] = React.useState(false)
+      const primary2 = getPrimary()
+      return (
+        <div style={{ display: 'flex', alignItems: 'center', gap: 4, padding: '2px 4px' }}>
+          {imgVal ? (
+            <>
+              {gridImgPreview && <ImagePreviewModal src={imgVal} onClose={() => setGridImgPreview(false)} />}
+              <img src={imgVal} alt="" style={{ width: 32, height: 32, objectFit: 'cover', borderRadius: 4, border: '1px solid #e5e7eb', cursor: 'zoom-in' }}
+                onClick={() => setGridImgPreview(true)} />
+            </>
+          ) : (
+            <div style={{ width: 32, height: 32, borderRadius: 4, border: '1px dashed #d1d5db', display: 'flex', alignItems: 'center', justifyContent: 'center', color: '#9ca3af', fontSize: 16 }}>🖼</div>
+          )}
+          {!isReadPretty && !isDisabled && (
+            <>
+              <button title="Upload image" onClick={() => fileRef.current?.click()}
+                style={{ width: 22, height: 22, borderRadius: 4, border: `1px solid ${primary2}`, background: 'transparent', color: primary2, cursor: 'pointer', fontSize: 14, display: 'flex', alignItems: 'center', justifyContent: 'center', padding: 0 }}>+</button>
+              {imgVal && (
+                <button title="Remove image" onClick={() => props.onChange?.(field.name, undefined)}
+                  style={{ width: 22, height: 22, borderRadius: 4, border: '1px solid #dc2626', background: 'transparent', color: '#dc2626', cursor: 'pointer', fontSize: 12, display: 'flex', alignItems: 'center', justifyContent: 'center', padding: 0 }}>×</button>
+              )}
+              <input ref={fileRef} type="file" accept="image/*" style={{ display: 'none' }}
+                onChange={async e => {
+                  const file = e.target.files?.[0]
+                  if (!file) return
+                  e.target.value = ''
+                  // Store base64 with _grid_img_: prefix — uploaded to server on form save
+                  const reader2 = new FileReader()
+                  reader2.onload = (ev) => {
+                    const base64 = ev.target?.result as string
+                    props.onChange?.(field.name, '_grid_img_:' + base64)
+                  }
+                  reader2.readAsDataURL(file)
+                }} />
+            </>
+          )}
+        </div>
+      )
+    }
     return <ImageInput {...props} readOnly={isReadPretty || isDisabled} />
+  }
+
+  // For image fields in inactive grid rows — show thumbnail even in ReadPretty
+  if ((field.isImage || field.imgUpload || field.modeOfEntry === 'Image' || field.imageMode) && parentDoc?.asGrid && isReadPretty) {
+    const rv = (value as string | null | undefined) ?? ''
+    const iv = rv.startsWith('_grid_img_:') ? rv.slice(11) : rv
+    const src = iv.startsWith('/') ? `${(apiInstance.defaults.baseURL ?? '').replace(/\/+$/, '')}${iv}` : iv
+    if (!src) return <span style={{ color: '#9ca3af', fontSize: 11 }}>—</span>
+    return <img src={src} alt="" style={{ width: 32, height: 32, objectFit: 'cover', borderRadius: 4, border: '1px solid #e5e7eb', display: 'block' }} />
+  }
 
   // Read-pretty (view-only label display) — after isActionOnly so buttons always show
   // Also show ReadPretty for disabled Select/lookup fields — avoids "— Select —" showing

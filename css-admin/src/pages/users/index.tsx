@@ -16,6 +16,7 @@ interface User {
   build: string; email: string; reportingto: string; usergroup: string
   application: string; loginsession: string; sms: string; captcha: string
   skiplogincontrol: string; isactive: string; chat: string; chatbot: string
+  defaultpage?: string
 }
 interface UserGroup { id: number; name: string; roles: string[]; rollcount: number }
 
@@ -24,6 +25,7 @@ const emptyCreate = {
   rollno: 1, build: 'F', email: '', reportingto: '', usergroup: '',
   application: 'F', loginsession: 'F', sms: 'F', captcha: 'F',
   skiplogincontrol: 'F', isactive: 'T', chat: 'F', chatbot: 'F',
+  defaultpage: '',
 }
 
 
@@ -43,7 +45,7 @@ export default function Users() {
   const [deleteOpen, setDeleteOpen] = useState(false)
   const [selected, setSelected]     = useState<User | null>(null)
   const [form, setForm]             = useState(emptyCreate)
-  const [editForm, setEditForm]     = useState({ userrole:'', email:'', password:'', rollno:1, build:'F', debug:'F', usergroup:'', reportingto:'', application:'F', loginsession:'F', sms:'F', captcha:'F', skiplogincontrol:'F', isactive:'T', chat:'F', chatbot:'F' })
+  const [editForm, setEditForm]     = useState({ userrole:'', email:'', password:'', rollno:1, build:'F', debug:'F', usergroup:'', reportingto:'', application:'F', loginsession:'F', sms:'F', captcha:'F', skiplogincontrol:'F', isactive:'T', chat:'F', chatbot:'F', defaultpage:'' })
   const [saving, setSaving]         = useState(false)
   const [search, setSearch]         = useState('')
   const [devNoOfUsers, setDevNoOfUsers] = useState(0)
@@ -128,6 +130,7 @@ export default function Users() {
       chat: u.chat || 'F',
       chatbot: (u as any).chatbot || 'F',
       debug: (u as any).debug || 'F',
+      defaultpage: (u as any).defaultpage || '',
     })
     setEditOpen(true)
   }
@@ -654,6 +657,15 @@ export default function Users() {
               <Field label="New Password (leave blank to keep)">
                 <input type="password" value={editForm.password} onChange={e => setEditForm(f => ({ ...f, password: e.target.value }))}
                   placeholder="••••••••" />
+              </Field>
+            </div>
+            <div style={{ gridColumn: '1 / -1' }}>
+              <Field label="Default Page (optional)">
+                <input value={(editForm as any).defaultpage ?? ''} onChange={e => setEditForm(f => ({ ...f, defaultpage: e.target.value } as any))}
+                  placeholder="form:OrderEntry  or  report:Sales  or  cview:Customer  or  dashboard:Main" />
+                <div style={{ fontSize: 11, color: 'var(--text3)', marginTop: 4 }}>
+                  Format: <b>form:</b>FormName &nbsp;|&nbsp; <b>report:</b>ReportName &nbsp;|&nbsp; <b>cview:</b>ViewName &nbsp;|&nbsp; <b>dashboard:</b>Name
+                </div>
               </Field>
             </div>
           </div>

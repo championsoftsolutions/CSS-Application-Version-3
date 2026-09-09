@@ -516,6 +516,7 @@ export default function FormDesigner({ formName, formCaption, initialData, onClo
       multiLine: false,
       wrap: false,
       camera: false,
+      cameraFacing: 'back' as 'front' | 'back' | 'both',
       attachPath: undefined,
       imgUpload: false,
       liveDate: false,
@@ -897,6 +898,52 @@ export default function FormDesigner({ formName, formCaption, initialData, onClo
       const dcName = ownerDoc?.name ?? 'dc1'
       const synced = syncFieldRelations(updated, allFields, dcName)
 
+      // ── AutoGenerate Expression/SQL: auto-create docprefix + docSequence fields ──
+      let extraFields: IField[] = []
+      let extraItems: ContainerItem[] = []
+      if (updated.modeOfEntry === 'AutoGenerate' &&
+          (updated.agSourceType === 'Expression' || updated.agSourceType === 'SQL')) {
+        const fWidth = updated.fieldWidth || 100
+        const pfxName = (updated.name || 'doc') + 'prefix'
+        const seqName = (updated.name || 'doc') + 'sequence'
+        const existingNames = allFields.map(f => f.name)
+        // Create docprefix field if not exists
+        if (!existingNames.includes(pfxName)) {
+          const pf: IField = {
+            ...defaultField(formName, dcName),
+            name: pfxName, caption: `${updated.caption || updated.name} Prefix`,
+            fieldType: FieldType.character, fieldWidth: fWidth, modeOfEntry: InputType.Input,
+            hidden: true, saveControl: true,
+          }
+          extraFields.push(pf)
+          extraItems.push({ id: pf.key, name: pf.name, type: 'text', field: pf })
+        }
+        // Create docSequence field if not exists
+        if (!existingNames.includes(seqName)) {
+          const sf: IField = {
+            ...defaultField(formName, dcName),
+            name: seqName, caption: `${updated.caption || updated.name} Sequence`,
+            fieldType: FieldType.character, fieldWidth: fWidth, modeOfEntry: InputType.Input,
+            hidden: true, saveControl: true,
+          }
+          extraFields.push(sf)
+          extraItems.push({ id: sf.key, name: sf.name, type: 'text', field: sf })
+        }
+      }
+
+
+      // Inject extra fields into ownerDoc if needed
+      if (extraFields.length && ownerDoc) {
+        return prev.map(d => {
+          if (d.name !== ownerDoc.name) return d
+          const updatedFields = d.fields.map(f => f.key === synced.key ? synced : f)
+          const allNewFields = [...updatedFields, ...extraFields.filter(ef => !updatedFields.find(f => f.name === ef.name))]
+          const updatedGroups = d.groups.map((g, gi) => gi === 0
+            ? { ...g, items: [...g.items.filter(i => !extraItems.find(ei => ei.name === i.name)), ...extraItems.filter(ei => !d.fields.find(f => f.name === ei.name))] }
+            : g)
+          return { ...d, fields: allNewFields, groups: updatedGroups }
+        })
+      }
       // First pass: write the synced field
       const docsWithSynced = prev.map(d => ({
         ...d,
@@ -2906,6 +2953,23 @@ function AppearancePanel({ field, onChange, docs }: { field: IField; onChange: (
       <Row label="Camera" hidden={!(isChar && isImage)}>
         <Toggle value={field.camera} disabled={field.readonly || field.hidden} onChange={v => set('camera', v)} />
       </Row>
+      <Row label="Camera Facing" hidden={!(isChar && isImage && field.camera)}>
+        <div style={{ position: 'relative', flex: 1 }}>
+          <select
+            value={(field as any).cameraFacing ?? 'back'}
+            onChange={e => set('cameraFacing', e.target.value as 'front' | 'back' | 'both')}
+            style={{ ...sel }}
+            onFocus={e => e.currentTarget.style.borderColor = '#0747bd'}
+            onBlur={e => e.currentTarget.style.borderColor = '#d1d5db'}
+          >
+            <option value="back">Back Camera</option>
+            <option value="front">Front Camera</option>
+            <option value="both">Both (User can switch)</option>
+          </select>
+          <span style={{ position: 'absolute', right: 9, top: '50%', transform: 'translateY(-50%)',
+            pointerEvents: 'none', fontSize: 10, color: '#6b7280' }}>▼</span>
+        </div>
+      </Row>
       <Row label="Upload" hidden={!(isChar && isImage)}>
         <Toggle value={field.imgUpload} disabled={field.readonly || field.hidden} onChange={v => set('imgUpload', v)} />
       </Row>
@@ -3314,6 +3378,15 @@ function ExpressionPanel({ field, onChange, docs }: { field: IField; onChange: (
                 {field.isCalculated !== false ? 'Calculated (readonly)' : 'Default value only (user can override)'}
               </span>
             </label>
+            <label style={{ display:'flex', alignItems:'center', gap:6, fontSize:12, color:'#374151', cursor:'pointer', userSelect:'none', marginTop:6 }}>
+              <DCTog
+                value={!!field.recalcOnLoad}
+                onChange={v => set('recalcOnLoad', v || undefined)}
+              />
+              <span style={{ fontWeight: 600, color: !!field.recalcOnLoad ? '#0747bd' : '#6b7280' }}>
+                Recalc On Load — always recalculate when opening record (ignore DB value)
+              </span>
+            </label>
           </div>
           <div style={{ border: '1px solid #d1d5db', borderRadius: 8, overflow: 'hidden' }}>
             <MonacoEditor
@@ -3387,18 +3460,94 @@ function ExpressionPanel({ field, onChange, docs }: { field: IField; onChange: (
         )
       })()}
 
-      {/* Auto Generate fields */}
-      <Row label="Source Column" hidden={!isAutoGen}>
-        <Sel value={field.sourceColumn || ''} onChange={v => set('sourceColumn', v)}
-          options={dcFieldOptions} />
-      </Row>
-      <Row label="Sequence Column" hidden={!isAutoGen}>
-        <Sel value={field.seqColumn || ''} onChange={v => set('seqColumn', v)}
-          options={dcFieldOptions} />
-      </Row>
-      <Row label="Number Length" hidden={!isAutoGen}>
-        <Num value={field.agNumLength} onChange={v => set('agNumLength', v)} min={1} max={20} />
-      </Row>
+      {/* ── Auto Generate fields ── */}
+      {isAutoGen && (() => {
+        const agType = (field.agSourceType || 'Field') as 'Field'|'Expression'|'SQL'
+        const sep    = field.agSeparator ?? '/'
+        const numLen = field.agNumLength || 3
+        const typeOpts = [
+          { label: 'Field',      value: 'Field'      },
+          { label: 'Expression', value: 'Expression' },
+          { label: 'SQL',        value: 'SQL'        },
+        ]
+        // Preview string
+        const srcPart = agType === 'Field' ? (field.sourceColumn || 'source')
+          : agType === 'Expression'
+            ? (field.agSourceExpr || '').split(',').map((p:string) => p.trim()).filter(Boolean)
+                .map((p:string) => p.startsWith("'") && p.endsWith("'") ? p.slice(1,-1) : p).join(sep)
+            : '(SQL)'
+        const seqPart = agType === 'Field' ? (field.seqColumn || 'seq')
+          : agType === 'Expression'
+            ? (field.agSeqExpr || '').split(',').map((p:string) => p.trim()).filter(Boolean)
+                .map((p:string) => p.startsWith("'") && p.endsWith("'") ? p.slice(1,-1) : p).join(sep)
+            : '(SQL)'
+        const numStr  = '0'.repeat(numLen)
+        // Preview: srcPart + sep + numStr (seqPart is WHERE column, not shown in final value)
+        const preview = `${srcPart}${sep}${numStr}`
+        return (<>
+          {/* Single Type selector */}
+          <Row label="Type">
+            <Sel value={agType} onChange={v => set('agSourceType', v as any)} options={typeOpts} />
+          </Row>
+
+          {/* Field mode */}
+          {agType === 'Field' && (<>
+            <Row label="Source Column">
+              <Sel value={field.sourceColumn || ''} onChange={v => set('sourceColumn', v)} options={dcFieldOptions} />
+            </Row>
+            <Row label="Sequence Column">
+              <Sel value={field.seqColumn || ''} onChange={v => set('seqColumn', v)} options={dcFieldOptions} />
+            </Row>
+          </>)}
+
+          {/* Expression mode */}
+          {agType === 'Expression' && (<>
+            <Row label="Source Parts">
+              <input value={field.agSourceExpr || ''} onChange={e => set('agSourceExpr', e.target.value)}
+                placeholder="compcode,finyear,'AP'"
+                style={{ width:'100%', padding:'6px 10px', borderRadius:6, border:'1px solid #d1d5db', fontSize:12, fontFamily:'monospace', background:'#fff', color:'#111827' }} />
+              <div style={{ fontSize:10, color:'#6b7280', marginTop:3 }}>Comma-separated: field names or 'quoted strings'</div>
+            </Row>
+            <Row label="Sequence Column">
+              <input value={field.agSeqExpr || ''} onChange={e => set('agSeqExpr', e.target.value)}
+                placeholder="dprefix"
+                style={{ width:'100%', padding:'6px 10px', borderRadius:6, border:'1px solid #d1d5db', fontSize:12, fontFamily:'monospace', background:'#fff', color:'#111827' }} />
+              <div style={{ fontSize:10, color:'#6b7280', marginTop:3 }}>Single DB column that stores prefix (WHERE column). Leave empty → LIKE scan on docid</div>
+            </Row>
+          </>)}
+
+          {/* SQL mode */}
+          {agType === 'SQL' && (<>
+            <Row label="Source SQL">
+              <textarea value={field.agSourceSQL || ''} onChange={e => set('agSourceSQL', e.target.value)}
+                rows={2} placeholder="SELECT prefix FROM doctypes WHERE name=:doctype"
+                style={{ width:'100%', padding:'6px 10px', borderRadius:6, border:'1px solid #d1d5db', fontSize:11, fontFamily:'monospace', resize:'vertical' as const, background:'#fff', color:'#111827' }} />
+            </Row>
+            <Row label="Sequence SQL">
+              <textarea value={field.agSeqSQL || ''} onChange={e => set('agSeqSQL', e.target.value)}
+                rows={2} placeholder="SELECT NVL(MAX(seqno),0)+1 FROM invoices WHERE prefix=:prefix"
+                style={{ width:'100%', padding:'6px 10px', borderRadius:6, border:'1px solid #d1d5db', fontSize:11, fontFamily:'monospace', resize:'vertical' as const, background:'#fff', color:'#111827' }} />
+            </Row>
+          </>)}
+
+          {/* Number Length + Separator — one row */}
+          <Row label="Number Length">
+            <div style={{ display:'flex', alignItems:'center', gap:12 }}>
+              <Num value={field.agNumLength} onChange={v => set('agNumLength', v)} min={1} max={20} />
+              <span style={{ fontSize:12, color:'#6b7280' }}>Separator</span>
+              <input value={sep} onChange={e => set('agSeparator', e.target.value)}
+                style={{ width:50, padding:'4px 8px', borderRadius:6, border:'1px solid #d1d5db', fontSize:13, textAlign:'center', background:'#fff', color:'#111827' }} />
+            </div>
+          </Row>
+
+          {/* Preview */}
+          <Row label="Preview">
+            <div style={{ fontSize:12, fontFamily:'monospace', color:'#374151', background:'#f9fafb', padding:'6px 10px', borderRadius:6, border:'1px solid #e5e7eb' }}>
+              {preview}
+            </div>
+          </Row>
+        </>)
+      })()}
 
       <Row label="Auto Refresh" hidden={true}>
          {/* hidden={!isExprMode && !isSQLMode} */}

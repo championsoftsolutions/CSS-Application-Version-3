@@ -1653,7 +1653,7 @@ function ReportViewerInner({ report = {} as ReportData, onLinkClick, refreshSign
 }) {
   const { app } = useAuthStore()
   const svc = useAppService()
-  const themeColor = svc?.profile?.theme?.light?.primary ?? '#106ebe'
+  const themeColor = getComputedStyle(document.documentElement).getPropertyValue('--css-primary').trim() || (window as any).__cssAppPrimary || svc?.profile?.theme?.light?.primary || '#106ebe'
   // Solid light tint of themeColor for column headers (opaque — required for sticky to work)
   const lightenHex = (hex: string, f: number) => {
     const h = hex.replace('#',''); const r=parseInt(h.slice(0,2),16),g=parseInt(h.slice(2,4),16),b=parseInt(h.slice(4,6),16)
@@ -3610,7 +3610,7 @@ function ReportViewerInner({ report = {} as ReportData, onLinkClick, refreshSign
       )}
 
       {/* ── Blue Header ─────────────────────────────────────────────────────── */}
-      <div className="css-report-no-print" style={{ display:'flex', justifyContent:'space-between', alignItems:'center', padding:'3px 8px', background:headerBg, borderBottom:'1px solid #0d5eaa', color:'white', flexWrap:'wrap', gap:4, flexShrink:0 }}>
+      <div className="css-report-no-print" style={{ display:'flex', justifyContent:'space-between', alignItems:'center', padding:'3px 8px', background:headerBg, borderBottom:`1px solid ${getComputedStyle(document.documentElement).getPropertyValue('--css-primary').trim() || '#0d5eaa'}`, color:'white', flexWrap:'wrap', gap:4, flexShrink:0 }}>
         <div style={{ fontSize:14, fontWeight:600, display:'flex', alignItems:'center', gap:8 }}>
           {onBack && (
             <button onClick={onBack} style={{ ...btnS, padding:'4px 8px', background:'transparent', border:'none' }}>←</button>

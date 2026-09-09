@@ -123,8 +123,9 @@ router.get('/list', authenticate, (req, res) => {
  * Used by css-admin Old Application page to fetch tstructs screen list.
  */
 router.post('/queryolddb', authenticate, async (req, res) => {
-  const { dbtype = 'oracle', server, port, service, connectString, user, password, sql } = req.body
-  if (!sql) return res.status(400).json({ success: false, message: 'sql is required' })
+  const { dbtype = 'oracle', server, port, service, connectString, user, password } = req.body
+  // Always use TSTRUCTS screen list query (BSS Oracle Import)
+  const sql = `SELECT NAME, CAPTION, MAX(CREATEDON) AS CREATEDON FROM TSTRUCTS GROUP BY NAME, CAPTION ORDER BY CREATEDON`
   try {
     const dt = dbtype.toLowerCase()
     let rows = []
@@ -180,13 +181,22 @@ router.post('/previewoldscreen', authenticate, async (req, res) => {
   const { dbtype = 'oracle', server, port, service, user, password, screenName } = req.body
   if (!screenName) return res.status(400).json({ success: false, message: 'screenName required' })
   try {
-    const sql = `SELECT A1.DCNO,A1.DNAME,A1.TABLENAME,A1.ASGRID,A1.CAPTION DCCAPTION,
-      A2.FNAME,A2.CAPTION FLDCAPTION,A2.DATATYPE,A2.DATAWIDTH,A2.FLDDECIMAL,
-      CASE WHEN A2.MODEOFENTRY IN ('calculate','accept') THEN 'input' ELSE A2.MODEOFENTRY END MODEOFENTRY,
-      A2.HIDDEN,A2.READONLY,NVL(A2.ALLOWEMPTY,'T') ALLOWEMPTY,A2.LISTVALUES,A2.FLDSQL,A2.SRCKEY ISREFERENCE
-      FROM TSTRUCTS A,AXPDC A1,AXPFLDS A2
-      WHERE A.NAME=A1.TSTRUCT AND A1.TSTRUCT=A2.TSTRUCT AND A1.DNAME=A2.DCNAME AND A.NAME=:sname
-      ORDER BY A1.DCNO,A2.ORDNO`
+    const sql = `SELECT DISTINCT A.NAME FORMNAME, A.CAPTION,
+             A1.DCNO, A1.DNAME, A1.TABLENAME, A1.ASGRID, A1.CAPTION DCCAPTION,
+             A2.FNAME, A2.CAPTION FLDCAPTION, A2.DATATYPE, A2.DATAWIDTH, A2.FLDDECIMAL,
+             CASE WHEN A2.MODEOFENTRY IN ('calculate','accept') THEN 'input' ELSE A2.MODEOFENTRY END MODEOFENTRY,
+             A2.HIDDEN, A2.READONLY, NVL(A2.ALLOWEMPTY,'T') ALLOWEMPTY,
+             A2.ALLOWDUPLICATE, A2.APPLYCOMMA, A2.ONLYPOSITIVE, A2.SAVEVALUE,
+             DBMS_LOB.SUBSTR(A2.LISTVALUES,4000,1) LISTVALUES,
+             DBMS_LOB.SUBSTR(A2.FLDSQL,4000,1) FLDSQL,
+             A2.SRCKEY ISREFERENCE,
+             CASE WHEN A2.SRCKEY='T' THEN A2.SRCTF END SOURCETABLE,
+             A2.EXPRESSION, A2.VALEXPR,
+             A2.LINKFIELD FILLSOURCE, A2.SRCFLD FILLTARGET,
+             A2.ORDNO
+             FROM TSTRUCTS A, AXPDC A1, AXPFLDS A2
+             WHERE A.NAME=A1.TSTRUCT AND A1.TSTRUCT=A2.TSTRUCT AND A1.DNAME=A2.DCNAME AND A.NAME=:sname
+             ORDER BY A1.DCNO, A2.ORDNO`
     let rows = []
     if (dbtype.toLowerCase() === 'oracle') {
       const oracledb = require('oracledb')
@@ -215,426 +225,83 @@ router.post('/previewoldscreen', authenticate, async (req, res) => {
 router.post('/linkoldapp', authenticate, async (req, res) => {
   const { lable, dbtype = 'oracle', server, port, service, user, password, screenName, convertOnly } = req.body
   if (!screenName) return res.status(400).json({ success: false, message: 'screenName required' })
-  if (!lable && !convertOnly) return res.status(400).json({ success: false, message: 'lable required' })
 
   try {
-    // ── 1. Fetch screen structure from old DB ────────────────────────────────
-    const sql = `
-      SELECT A.NAME, A.CAPTION,
+    // ── Fetch screen structure via AXPFLDS ───────────────────────────────────
+    const oracledb = require('oracledb')
+    oracledb.outFormat  = oracledb.OUT_FORMAT_OBJECT
+    oracledb.fetchAsBuffer = []
+    const cs   = server && service ? `${server}:${port || 1521}/${service}` : server
+    const conn = await oracledb.getConnection({ user, password, connectString: cs })
+
+    const sql = `SELECT DISTINCT A.NAME FORMNAME, A.CAPTION,
              A1.DCNO, A1.DNAME, A1.TABLENAME, A1.ASGRID, A1.CAPTION DCCAPTION,
              A2.FNAME, A2.CAPTION FLDCAPTION, A2.DATATYPE, A2.DATAWIDTH, A2.FLDDECIMAL,
              CASE WHEN A2.MODEOFENTRY IN ('calculate','accept') THEN 'input' ELSE A2.MODEOFENTRY END MODEOFENTRY,
              A2.HIDDEN, A2.READONLY,
              NVL(A2.ALLOWEMPTY,'T') ALLOWEMPTY,
-             A2.ALLOWDUPLICATE, A2.ONLYPOSITIVE,
-             A2.LISTVALUES, A2.FLDSQL,
+             A2.ALLOWDUPLICATE, A2.APPLYCOMMA, A2.ONLYPOSITIVE, A2.SAVEVALUE,
+             DBMS_LOB.SUBSTR(A2.LISTVALUES,4000,1) LISTVALUES,
+             DBMS_LOB.SUBSTR(A2.FLDSQL,4000,1) FLDSQL,
              A2.SRCKEY ISREFERENCE,
-             CASE WHEN A2.SRCKEY='T' THEN LOWER(A2.SRCTF)||'id' END SOURCEFIELD,
-             A2.LINKFIELD FILLSOURCE,
-             UPPER(A2.SRCFLD) FILLTARGET,
-             A2.AUTOSELECT, A2.EXPRESSION,
-             A2.SAVEVALUE SAVECONTROL,
-             A2.VALEXPR
-      FROM TSTRUCTS A, AXPDC A1, AXPFLDS A2
-      WHERE A.NAME = A1.TSTRUCT
-        AND A1.TSTRUCT = A2.TSTRUCT
-        AND A1.DNAME = A2.DCNAME
-        AND A.NAME = :sname
-      ORDER BY A1.DCNO, A2.ORDNO`
+             CASE WHEN A2.SRCKEY='T' THEN A2.SRCTF END SOURCETABLE,
+             A2.EXPRESSION, A2.VALEXPR,
+             A2.LINKFIELD FILLSOURCE, A2.SRCFLD FILLTARGET,
+             A2.ORDNO
+             FROM TSTRUCTS A, AXPDC A1, AXPFLDS A2
+             WHERE A.NAME=A1.TSTRUCT AND A1.TSTRUCT=A2.TSTRUCT AND A1.DNAME=A2.DCNAME AND A.NAME=:sname
+             ORDER BY A1.DCNO, A2.ORDNO`
 
-    let rows = []
-    if (dbtype.toLowerCase() === 'oracle') {
-      const oracledb = require('oracledb')
-      oracledb.outFormat = oracledb.OUT_FORMAT_OBJECT
-      const cs   = server && service ? `${server}:${port || 1521}/${service}` : (server || service)
-      const conn = await oracledb.getConnection({ user, password, connectString: cs })
-      const res2 = await conn.execute(sql, { sname: screenName })
-      rows = res2.rows ?? []
-      // NOTE: conn is kept open so we can introspect SELECT field metadata below
-    }
+    const r = await conn.execute(sql, { sname: screenName.trim() })
+    await conn.close()
 
-    if (!rows.length) return res.json({ success: false, message: 'No screen data found for: ' + screenName })
+    const rows = r.rows ?? []
+    if (!rows.length) return res.json({ success: false, message: `Screen "${screenName}" not found in AXPFLDS` })
 
-    // Debug: log first row keys to verify Oracle column names
-    console.log('[linkoldapp] first row keys:', Object.keys(rows[0]))
-    console.log('[linkoldapp] first row sample:', JSON.stringify(rows[0]).slice(0, 300))
+    // ── Convert to CSS V3 scheme via axpRowsToScheme ─────────────────────────
+    const scheme = axpRowsToScheme(rows, screenName)
+    if (!scheme) return res.json({ success: false, message: 'Failed to build scheme from AXPFLDS' })
 
-    // ── 1b. Pre-fetch column metadata for every unique SELECT SQL ────────────
-    // Run each unique field SQL as "SELECT ... WHERE 1=0" to get column names.
-    // This populates sql.fields (popup columns), sourceField, searchFields, displayField.
-    // Strip Oracle outer joins (+) and dynamic placeholders before running.
-    const sqlMetaCache = {}   // raw sql string -> string[] of column names
-    if (dbtype.toLowerCase() === 'oracle' && typeof conn !== 'undefined') {
-      const uniqueSqls = [...new Set(rows
-        .map(r => (r.FLDSQL ?? r.fldsql ?? '').trim())
-        .filter(s => s && s.length > 5 && /select/i.test(s))
-      )]
-      for (const rawSql of uniqueSqls) {
-        try {
-          // Build a safe introspection query:
-          // 1. Strip {dynamicfilter ...} and {taxcode*} style template placeholders
-          // 2. Replace :paramname with NULL so Oracle can parse the query
-          // 3. Add WHERE 1=0 if no WHERE exists, else AND 1=0 to get zero rows
-          let probe = rawSql
-            .replace(/\{[^}]*\}/g, 'NULL')         // {dynamicfilter ...} -> NULL
-            .replace(/:([a-zA-Z_][a-zA-Z0-9_]*)/g, 'NULL') // :param -> NULL
-          // Wrap as subquery so ORDER BY is fine: SELECT * FROM (...) WHERE ROWNUM=0
-          probe = `SELECT * FROM (\n${probe}\n) WHERE ROWNUM = 0`
-          const metaRes = await conn.execute(probe, [])
-          const cols = (metaRes.metaData ?? []).map(m => m.name)
-          sqlMetaCache[rawSql] = cols
-        } catch (metaErr) {
-          console.warn('[linkoldapp] meta probe failed:', metaErr.message?.slice(0, 100))
-          sqlMetaCache[rawSql] = []
-        }
-      }
-      await conn.close()
-    }
+    // ── If convertOnly — return scheme without saving ─────────────────────────
+    if (convertOnly) return res.json({ success: true, scheme, rows: rows.map(r => { const o={}; for(const [k,v] of Object.entries(r)) o[k.toLowerCase()]=v; return o }) })
 
-    // ── 2. Convert rows -> CSS scheme documents ───────────────────────────────
-    const formName    = rows[0].NAME    ?? rows[0].name
-    const formCaption = rows[0].CAPTION ?? rows[0].caption ?? formName
+    // ── Save to target CSS app ────────────────────────────────────────────────
+    if (!lable) return res.json({ success: false, message: 'lable required for save' })
+    const { getAdapter } = require('../services/db')
+    const adapter  = await getAdapter(lable)
+    const dbt      = adapter.constructor.name.toLowerCase()
+    const isOracle = dbt.includes('oracle')
+    const user2    = req.user?.username || 'admin'
+    const formName = (scheme.name || screenName).trim().toLowerCase()
+    const caption  = (scheme.caption || formName).trim()
+    const layout   = 'default'
+    const datafile = JSON.stringify(scheme)
+    const now      = isOracle ? 'SYSDATE' : 'NOW()'
 
-    const dcMap = {}  // dcName -> doc definition
-
-    for (const r of rows) {
-      const dcName  = (r.DNAME      ?? r.dname      ?? '').toLowerCase()
-      const tblName = (r.TABLENAME  ?? r.tablename  ?? '').toLowerCase()
-      const asGrid  = (r.ASGRID     ?? r.asgrid     ?? 'F') === 'T'
-      const dcCap   = r.DCCAPTION   ?? r.dccaption  ?? dcName
-      const dcNo    = parseInt(r.DCNO ?? r.dcno ?? 0, 10)
-
-      if (!dcMap[dcName]) {
-        dcMap[dcName] = {
-          name: dcName, caption: dcCap, tableName: tblName,
-          dcNo, asGrid, asPopGrid: false, asAutoOpen: false,
-          allowChanges: true, allowDelRow: true, allowEmpty: true, allowNewRow: true,
-          noofCol: 2, readonly: false, hidden: false, height: 300,
-          showTitle: asGrid, showTotal: false, fields: [], groups: [], events: {}
-        }
-      }
-
-      const fName   = (r.FNAME      ?? r.fname      ?? '').toLowerCase()
-      if (!fName) continue   // skip rows where field name is empty (DC-only rows)
-      const fCap    = r.FLDCAPTION  ?? r.fldcaption ?? fName
-      const dType   = (r.DATATYPE   ?? r.datatype   ?? 'character').toLowerCase()
-      const width   = parseInt(r.DATAWIDTH ?? r.datawidth ?? 100, 10)
-      const dec     = parseInt(r.FLDDECIMAL ?? r.flddecimal ?? 0, 10)
-      const mode    = (r.MODEOFENTRY ?? r.modeofentry ?? 'input').toLowerCase()
-      const hidden  = (r.HIDDEN     ?? r.hidden     ?? 'F') === 'T'
-      const ro      = (r.READONLY   ?? r.readonly   ?? 'F') === 'T'
-      const empty2  = (r.ALLOWEMPTY ?? r.allowempty ?? 'T') === 'T'
-      const dup     = (r.ALLOWDUPLICATE ?? r.allowduplicate ?? 'T') === 'T'
-      const listVal = r.LISTVALUES  ?? r.listvalues ?? ''
-      const fldSql  = r.FLDSQL      ?? r.fldsql     ?? ''
-      const isRef   = (r.ISREFERENCE ?? r.isreference ?? 'F') === 'T'
-      const srcFld  = (r.SOURCEFIELD ?? r.sourcefield ?? '').toUpperCase()
-      const fillSrc = r.FILLSOURCE  ?? r.fillsource ?? ''
-      const fillTar = r.FILLTARGET  ?? r.filltarget ?? ''
-      const autoSel = (r.AUTOSELECT ?? r.autoselect ?? 'F') === 'T'
-      const expr      = r.EXPRESSION   ?? r.expression   ?? ''
-      const saveCtrl  = (r.SAVECONTROL ?? r.savecontrol ?? 'T') !== 'F'
-      const valExpr   = r.VALEXPR      ?? r.valexpr      ?? ''
-
-      // Convert BSS Oracle valexpr -> CSS JS expression.
-      const convertValExpr = (bssExpr) => {
-        if (!bssExpr || !bssExpr.trim()) return ''
-        let js = bssExpr.trim()
-
-        // Step 1: Lowercase everything outside single-quoted Oracle string literals.
-        const lowerOutside = (s) => {
-          const out = []
-          let i = 0
-          while (i < s.length) {
-            if (s[i] === "'") {
-              let j = i + 1
-              while (j < s.length) {
-                if (s[j] === "'" && (j + 1 >= s.length || s[j + 1] !== "'")) { j++; break }
-                else if (s[j] === "'" && s[j + 1] === "'") j += 2
-                else j++
-              }
-              out.push(s.slice(i, j))
-              i = j
-            } else {
-              out.push(s[i].toLowerCase())
-              i++
-            }
-          }
-          return out.join('')
-        }
-        js = lowerOutside(js)
-
-        // Step 2: Stash {curly message literals} so operators don't corrupt message text.
-        // Restored as the very last step, AFTER all operator substitutions.
-        const stash = []
-        js = js.replace(/\{([^}]*)\}/g, (_, msg) => {
-          stash.push(msg)
-          return '\x00S' + (stash.length - 1) + '\x00'
-        })
-
-        // Step 3: Oracle function rewrites (all lowercase after Step 1)
-        js = js.replace(/\bto_number\s*\(/g,  'Number(')
-        js = js.replace(/\bto_char\s*\(/g,    'String(')
-        js = js.replace(/\bnvl\s*\(\s*([^,]+),\s*([^)]+)\)/g, (_, a, b) => '(' + a.trim() + ' ?? ' + b.trim() + ')')
-        js = js.replace(/\bupper\s*\(\s*([^)]+)\s*\)/g,  (_, a) => a.trim() + '.toUpperCase()')
-        js = js.replace(/\blower\s*\(\s*([^)]+)\s*\)/g,  (_, a) => a.trim() + '.toLowerCase()')
-        js = js.replace(/\btrim\s*\(\s*([^)]+)\s*\)/g,   (_, a) => a.trim() + '.trim()')
-        js = js.replace(/\blength\s*\(\s*([^)]+)\s*\)/g, (_, a) => a.trim() + '.length')
-        js = js.replace(/\bsubstr\s*\(\s*([^,]+),\s*([^,)]+)(?:,\s*([^)]+))?\s*\)/g,
-          (_, x, s2, l) => l
-            ? x.trim() + '.substring(' + s2.trim() + '-1,' + s2.trim() + '-1+' + l.trim() + ')'
-            : x.trim() + '.substring(' + s2.trim() + '-1)')
-        js = js.replace(/\bround\s*\(/g, 'Math.round(')
-        js = js.replace(/\btrunc\s*\(/g, 'Math.trunc(')
-        js = js.replace(/\babs\s*\(/g,   'Math.abs(')
-
-        // Step 4: Multi-char comparisons (before single =)
-        js = js.replace(/is\s+not\s+null/g, '!== null')
-        js = js.replace(/is\s+null/g,        '=== null')
-        js = js.replace(/<>/g,                ' !== ')
-
-        // Step 5: Oracle string concat || -> JS +
-        js = js.replace(/\|\|/g, ' + ')
-
-        // Step 6: Single bitwise | -> ||  and  & -> &&  (BSS logical operators)
-        js = js.replace(/(?<![|])\|(?![|])/g, ' || ')
-        js = js.replace(/(?<!&)&(?!&)/g,       ' && ')
-
-        // Step 7: Single = -> ===
-        js = js.replace(/(?<![!<>=])=(?!=)/g, ' === ')
-
-        // Step 8: iif(cond, trueVal, falseVal) -> (cond) ? trueVal : falseVal
-        const expandIif = (s) => {
-          const re = /\biif\s*\(/gi
-          let m
-          while ((m = re.exec(s)) !== null) {
-            const start = m.index
-            let depth = 0, i2 = m.index + m[0].length - 1
-            while (i2 < s.length) {
-              if (s[i2] === '(') depth++
-              else if (s[i2] === ')') { if (--depth === 0) break }
-              i2++
-            }
-            const inner = s.slice(m.index + m[0].length, i2)
-            const parts = []
-            let cur2 = '', d2 = 0
-            for (const c of inner) {
-              if (c === '(') { d2++; cur2 += c }
-              else if (c === ')') { d2--; cur2 += c }
-              else if (c === ',' && d2 === 0 && parts.length < 2) { parts.push(cur2.trim()); cur2 = '' }
-              else cur2 += c
-            }
-            parts.push(cur2.trim())
-            if (parts.length >= 3) {
-              const [cond, tv, fv] = parts
-              s = s.slice(0, start) + '(' + cond + ') ? ' + tv + ' : ' + fv + s.slice(i2 + 1)
-              re.lastIndex = start
-            } else break
-          }
-          return s
-        }
-        js = expandIif(js)
-
-        // Step 9: Logical word operators (already lowercase from Step 1)
-        js = js.replace(/\band\b/g, '&&')
-        js = js.replace(/\bor\b/g,  '||')
-        js = js.replace(/\bnot\b/g, '!')
-
-        // Step 10: Restore stashed {curly literals} — LAST, after all word-operator substitutions.
-        // {t} -> true,  {f} -> false,  {message} -> "message"
-        // BSS uses || as word separator in messages — convert to ' or ' (not JS ||)
-        js = js.replace(/\x00S(\d+)\x00/g, (_, idx) => {
-          const msg = stash[+idx]
-          if (/^t$/i.test(msg)) return 'true'
-          if (/^f$/i.test(msg)) return 'false'
-          const text = msg.replace(/\|\|/g, ' or ').replace(/\s{2,}/g, ' ').trim()
-          return '"' + text.replace(/"/g, '\\"') + '"'
-        })
-
-        // Step 11: Normalize whitespace
-        js = js.replace(/\s{2,}/g, ' ').trim()
-
-        return js
-      }
-      const valExprJS = convertValExpr(valExpr)
-
-      // Map old field type to CSS fieldType
-      // BSS stores single-char codes: n=numeric, c=character, d=date
-      // Some older BSS versions store full words — handle both
-      const fieldType = (dType === 'n' || dType === 'numeric' || dType === 'number' || dType === 'integer' || dType === 'float' || dType === 'decimal') ? 'numeric'
-        : (dType === 'd' || dType === 'date')                                      ? 'date'
-        : (dType === 'dt' || dType === 'datetime' || dType === 'timestamp')        ? 'datetime'
-        : (dType === 'b' || dType === 'binary' || dType === 'boolean')             ? 'binary'
-        : 'character'
-
-      // Map old modeOfEntry — BSS sends all-lowercase values
-      // 'fill' = field filled automatically from a select field's result columns
-      const modeOfEntry = (mode === 'select' || mode === 'search')               ? 'Select'
-        : mode === 'fill'                                                          ? 'Fill'
-        : mode === 'image'                                                         ? 'Image'
-        : mode === 'attachment'                                                    ? 'Attachment'
-        : (mode === 'autogenerate' || mode === 'autogen')                         ? 'AutoGenerate'
-        : (mode === 'calculation' || mode === 'calculate' || mode === 'calc')     ? 'Calculation'
-        : mode === 'radio'                                                         ? 'Radio'
-        : 'Input'
-
-      // Build select SQL config — lowercase keywords/identifiers but preserve string literals
-      // e.g. 'F', 'T', '/IDU' inside quotes must NOT be lowercased (Oracle is case-sensitive for literals)
-      const fldSqlLower = (() => {
-        if (typeof fldSql !== 'string') return ''
-        // Walk character by character; preserve content inside single-quoted literals unchanged
-        const out = []
-        let i = 0
-        while (i < fldSql.length) {
-          if (fldSql[i] === "'") {
-            // Scan to closing quote, handling escaped '' pairs
-            let j = i + 1
-            while (j < fldSql.length) {
-              if (fldSql[j] === "'" && (j + 1 >= fldSql.length || fldSql[j + 1] !== "'")) { j++; break }
-              else if (fldSql[j] === "'" && fldSql[j + 1] === "'") j += 2
-              else j++
-            }
-            out.push(fldSql.slice(i, j)) // literal preserved as-is
-            i = j
-          } else {
-            out.push(fldSql[i].toLowerCase())
-            i++
-          }
-        }
-        return out.join('')
-      })()
-      // Extract column metadata from cache (keyed by raw SQL before lowercasing)
-      const sqlCols = sqlMetaCache[fldSql] ?? []
-      // Params: extracted from the lowercased SQL (already lowercase)
-      const sqlParams = fldSqlLower
-        ? [...new Set((fldSqlLower.match(/:([a-z_][a-z0-9_]*)/g) ?? []).map(p => p.slice(1)))]
-        : []
-
-      // sourceField: prefer the value from BSS (srcFld = EXPORTMASID etc.)
-      // If not set but we have cols, pick the first col as the ID column
-      const resolvedSourceField = srcFld || (sqlCols.length > 0 ? sqlCols[0] : '')
-
-      // searchFields: pick text-looking columns (not the first/ID col)
-      // displayField: same as searchFields by default
-      const displayCols = sqlCols.length > 1 ? sqlCols.slice(1) : sqlCols
-
-      const sqlConfig = {
-        sql: fldSqlLower,
-        sourceField: resolvedSourceField,
-        sourceFieldTSID: '',
-        dispalyCaption: '',
-        popUpheight: 400,
-        popUpwidth: 600,
-        sourceTable: '',
-        searchFields: displayCols,
-        displayField: displayCols,
-        fields: sqlCols,        // all columns returned by the SELECT
-        autoSelect: autoSel,
-        params: sqlParams,
-        autoref: false,
-        allowNull: empty2,
-      }
-
-      // Build validation array from valexpr if present
-      const validation = valExprJS
-        ? [{ id: 'validation1', name: 'validation1', triggerType: 'onBlur', expression: valExprJS, message: '' }]
-        : []
-
-      const field = {
-        name: fName, caption: fCap,
-        fieldType, fieldWidth: width, fieldDecimal: dec,
-        modeOfEntry, defaultValue: fieldType === 'numeric' ? 0 : '',
-        hidden, readonly: ro,
-        allowEmpty: empty2, allowDuplicate: dup, allowPos: !!(r.ONLYPOSITIVE ?? r.onlypositive),
-        tableName: tblName, dcname: dcName, tScreen: formName,
-        saveControl: saveCtrl,
-        selectMode: fldSql ? 'sql' : listVal ? 'list' : 'list',
-        isReference: isRef,
-        listValue: listVal || '',
-        fillSource: fillSrc, fillTarget: fillTar,
-        sql: sqlConfig,
-        expression: expr || '',
-        exprMode: expr ? 'expr' : 'none',
-        validation,
-        relations: [], relatedFields: [],
-        events: {}, colWith: 2,
-      }
-
-      dcMap[dcName].fields.push(field)
-    }
-
-    const documents = Object.values(dcMap).sort((a, b) => a.dcNo - b.dcNo)
-
-    // ── 3. Build minimal scheme JSON ─────────────────────────────────────────
-    const scheme = {
-      name: formName.toLowerCase(), caption: formCaption,
-      version: '1.0.0', layout: 'default', viewMode: 'page',
-      documents,
-      action: [], tables: [], sdPost: [], sdMap: [], fillData: [],
-      buttons: { showNew:true, showSave:true, showDelete:true, showSearch:true, showListView:true, showPrint:false, showAttachment:false, showTask:false },
-      variables: [], prints: [], events: {}, dcfillData: [], relations: [], functions: [],
-      styles: '', createdby: req.user?.username || 'admin',
-      createdon: new Date().toISOString(), updateby: req.user?.username || 'admin',
-      updateon: new Date().toISOString(),
-    }
-
-    // ── 4. Register or save scheme ───────────────────────────────────────────
-    const { targetApp } = req.body
-
-    // convertOnly=true -> just return scheme JSON, don't touch databases.json or cssforms
-    // Used by css-dev BSS import to open scheme directly in Form Designer
-    if (convertOnly) {
-      return res.json({ success: true, scheme, documentCount: documents.length, fieldCount: documents.reduce((s, d) => s + d.fields.length, 0), message: 'Converted successfully' })
-    }
-
-    if (!targetApp) {
-      // Register as new app in databases.json
-      const dbData = JSON.parse(fs.readFileSync(fname, 'utf8'))
-      const cs     = server && service ? `${server}:${port || 1521}/${service}` : server
-      dbData.push({
-        lable, dbtype, server, port: port || '1521', service,
-        user, status: 'active', connectString: cs,
-        schema: user.toLowerCase(),
-      })
-      fs.writeFileSync(fname, JSON.stringify(dbData, null, 2))
+    const exists = await adapter.query(
+      isOracle ? `SELECT name FROM cssforms WHERE TRIM(name)=:b1 AND ROWNUM<=1` : `SELECT name FROM cssforms WHERE TRIM(name)=$1 LIMIT 1`,
+      [formName]
+    )
+    if (exists.rows?.length) {
+      await adapter.query(
+        isOracle ? `UPDATE cssforms SET caption=:b1,layout=:b2,datafile=:b3,updateby=:b4,updateon=${now} WHERE TRIM(name)=:b5`
+                 : `UPDATE cssforms SET caption=$1,layout=$2,datafile=$3,updateby=$4,updateon=${now} WHERE TRIM(name)=$5`,
+        [caption, layout, datafile, user2, formName]
+      )
     } else {
-      // Save scheme JSON to target app's cssforms table
-      try {
-        const { appQuery } = require('../services/db')
-        const schemeStr = JSON.stringify(scheme)
-        // Upsert into cssforms
-        await appQuery(targetApp,
-          `INSERT INTO cssforms (name, caption, datafile, createdby, createdon, updateby, updateon)
-           VALUES ($1,$2,$3,$4,NOW(),$4,NOW())
-           ON CONFLICT (name) DO UPDATE SET caption=$2, datafile=$3, updateby=$4, updateon=NOW()`,
-          [formName.toLowerCase(), formCaption, schemeStr, req.user?.username || 'admin']
-        )
-      } catch (dbErr) {
-        console.warn('[linkoldapp] cssforms save failed:', dbErr.message)
-        // Return scheme for manual import even if DB save fails
-      }
+      await adapter.query(
+        isOracle ? `INSERT INTO cssforms(name,caption,layout,datafile,createdby,createdon,updateby,updateon) VALUES(:b1,:b2,:b3,:b4,:b5,${now},:b5,${now})`
+                 : `INSERT INTO cssforms(name,caption,layout,datafile,createdby,createdon,updateby,updateon) VALUES($1,$2,$3,$4,$5,${now},$5,${now})`,
+        [formName, caption, layout, datafile, user2]
+      )
     }
 
-    // ── 5. Save scheme to CSS forms table (via queryolddb pattern) ───────────
-    // Store the converted scheme in the target app's cssforms table
-    // For now return the scheme for inspection — client can import via css-dev
-    return res.json({
-      success: true,
-      message: `Screen "${screenName}" converted and app "${lable}" registered`,
-      scheme,
-      documentCount: documents.length,
-      fieldCount: documents.reduce((s, d) => s + d.fields.length, 0),
-    })
-
+    return res.json({ success: true, scheme, message: `"${caption}" imported to "${lable}"` })
   } catch (err) {
-    console.error('[linkoldapp]', err)
-    return res.status(500).json({ success: false, message: err.message || String(err) })
+    console.error('[linkoldapp]', err.message)
+    return res.status(200).json({ success: false, message: err.message })
   }
 })
-
-/**
- * POST /v3/app/createdb
- */
 router.post('/createdb', async (req, res) => {
   const body = req.body;
   const required = ['lable', 'server', 'service', 'user', 'password', 'newUser', 'NewPassword'];
@@ -1163,31 +830,20 @@ function cleanExpr(expr) {
     .replace(/&nbsp;/g, ' ')
     .replace(/&apos;/g, "'")
     .replace(/&quot;/g, '"')
+    // {T}/{F} → true/false, {X} → 'X'
     .replace(/\{([^{}]*)\}/g, (_, v) => {
       if (v.trim() === 'T' || v.trim() === 't') return 'true'
       if (v.trim() === 'F' || v.trim() === 'f') return 'false'
       return `'${v}'`
     })
     .replace(/\biif\b/gi, 'if')
+    // single & → && (not already &&)
+    .replace(/([^&])&([^&])/g, '$1&&$2')
+    // = → === (not >=, <=, !=, ==, ===)
     .replace(/([^><!=#])=(?!=|>)/g, '$1===')
-}
-
-// Convert old-app iif(cond,{T},{error}) validator → CSS ternary format
-function convertValidator(raw, idx) {
-  let expr = raw
-    .replace(/&amp;/g, '&&').replace(/&gt;/g, '>').replace(/&lt;/g, '<').replace(/&nbsp;/g, ' ')
-  expr = expr.replace(/\{([^{}]*)\}/g, (_, v) => {
-    if (v.trim()==='T'||v.trim()==='t') return 'true'
-    if (v.trim()==='F'||v.trim()==='f') return 'false'
-    return `'${v}'`
-  })
-  expr = expr.replace(/\biif\b/gi, 'if')
-  expr = expr.replace(/([^><!=#])=(?!=|>)/g, '$1===')
-  const m1 = expr.match(/^if\(([\\s\\S]+),\s*true,\s*'([\\s\\S]+)'\)\s*$/)
-  if (m1) return { id:`validation${idx+1}`,name:`validation${idx+1}`,triggerType:'onBlur',expression:`${m1[1].trim()} ? true : "${m1[2]}"`,message:'' }
-  const m2 = expr.match(/^if\(([\\s\\S]+),\s*'([\\s\\S]+)',\s*true\)\s*$/)
-  if (m2) return { id:`validation${idx+1}`,name:`validation${idx+1}`,triggerType:'onBlur',expression:`!(${m2[1].trim()}) ? true : "${m2[2]}"`,message:'' }
-  return { id:`validation${idx+1}`,name:`validation${idx+1}`,triggerType:'onBlur',expression:expr,message:'' }
+    // field names → lowercase: only ALL-CAPS identifiers (field names) not string values
+    // We process outside of string literals only
+    .replace(/('[^']*'|"[^"]*")|\b([A-Z][A-Z0-9_]{1,29})\b(?=[\s]*[=!<>&|?:,()+-])/g, (m, str, id) => str ? str : id.toLowerCase())
 }
 
 // Parse SELECT column names/aliases from a SQL string
@@ -1342,7 +998,7 @@ function parseXmlToScheme(xml) {
       const rdonly = rdOnlyRaw && rawMode !== 'accept' && rawMode !== 'calculate'
       const allowEmpty = get(body,'10').toLowerCase()!=='false', allowDup = get(body,'11').toLowerCase()==='true', saveCtrl = get(body,'12').toLowerCase()!=='false'
       const defVal = get(body,'13'), valExpr = get(body,'14'), isRef67 = get(body,'67').toLowerCase()==='true'
-      const fieldType = rawType==='numeric'?'numeric':rawType==='date'||rawType==='date/time'?'date':rawType==='datetime'?'datetime':rawType==='binary'?'binary':'character'
+      const fieldType = (rawType==='numeric'||rawType==='n')?'numeric':(rawType==='date'||rawType==='d')?'date':(rawType==='datetime'||rawType==='dt')?'datetime':(rawType==='binary'||rawType==='b')?'binary':'character'
       const modeOfEntry = rawMode==='select'?'Select':(rawMode==='calculate'||rawMode==='accept')?'Input':rawMode==='fill'?'Fill':rawMode==='switch'?'Switch':rawMode==='image'?'Image':'Input'
       let sqlStr='',fireSql=false,autoSelect=false,sourceTable='',sourceField='',selectStype='sql',fillFromA27='',fillColA28=''
       const a7s=body.indexOf('<a7>'),a7e=body.indexOf('</a7>',a7s)
@@ -1452,6 +1108,19 @@ function parseTstructsProps(blob) {
 
 
 // ── Fallback: AXPDC/AXPFLDS join → CSS scheme (for corrupt PROPS blobs) ───────
+
+function convertValidator(expr, idx) {
+  if (!expr || !expr.trim()) return null
+  const cleaned = cleanExpr(expr)
+  return {
+    id: idx || 0,
+    expression: cleaned,
+    message: 'Validation failed',
+    triggerType: 'onBlur',
+    severity: 'error',
+  }
+}
+
 function axpRowsToScheme(rows, screenName) {
   if (!rows || !rows.length) return null
   const documents = []
@@ -1485,7 +1154,7 @@ function axpRowsToScheme(rows, screenName) {
     const allowDup   = (r.ALLOWDUPLICATE ?? r.allowduplicate ?? 'T') === 'T'  // default: allow duplicates
     const saveCtrl   = (r.SAVEVALUE    ?? r.savevalue    ?? 'T') !== 'F'
     const isRef      = (r.ISREFERENCE  ?? r.isreference  ?? 'F') === 'T'
-    const listVals   = r.LISTVALUES    ?? r.listvalues   ?? ''
+    const listVals   = r.LISTVALUES?.replace(/\|/g, ',') ?? r.listvalues?.replace(/\|/g, ',') ?? ''
     const sqlStr     = (r.FLDSQL ?? r.fldsql ?? '').trim().replace(/^[\r\n\s]+$/, '')
     const srcTable   = (r.SOURCETABLE ?? r.sourcetable ?? '').toLowerCase()
     const exprRaw    = r.EXPRESSION    ?? r.expression   ?? ''
@@ -1498,7 +1167,11 @@ function axpRowsToScheme(rows, screenName) {
     const applyComma = (r.APPLYCOMMA   ?? r.applycomma   ?? 'F') === 'T'
     const onlyPos    = (r.ONLYPOSITIVE ?? r.onlypositive ?? 'F') === 'T'
 
-    const fieldType   = rawType === 'numeric' ? 'numeric' : rawType === 'date' ? 'date' : rawType === 'datetime' ? 'datetime' : 'character'
+    const fieldType   = (rawType === 'numeric' || rawType === 'n') ? 'numeric'
+      : (rawType === 'date' || rawType === 'd') ? 'date'
+      : (rawType === 'datetime' || rawType === 'dt') ? 'datetime'
+      : (rawType === 'binary' || rawType === 'b') ? 'binary'
+      : 'character'
     const modeOfEntry = rawMode === 'select' ? 'Select' : rawMode === 'fill' ? 'Fill' : rawMode === 'switch' ? 'Switch' : 'Input'
 
     // selectMode
@@ -1584,9 +1257,9 @@ function axpRowsToScheme(rows, screenName) {
 
   const firstRow = rows[0]
   return {
-    name: (firstRow?.FORMNAME ?? firstRow?.formname ?? screenName),
+    name: (firstRow?.FORMNAME ?? firstRow?.formname ?? screenName).toLowerCase(),
     caption: (firstRow?.CAPTION ?? firstRow?.caption ?? screenName),
-    version: '1.0.0', tscId: 0, layout: '', viewMode: '', filterData: '',
+    version: '1.0.0', tscId: 0, layout: 'default', viewMode: 'page', filterData: '',
     mparent: '', isSaveAs: false, advancedMode: false,
     documents,
     relations: [], action: [], tables: documents.map(d => ({ tableName: d.tableName, isGrid: d.asGrid, fields: d.fields })),

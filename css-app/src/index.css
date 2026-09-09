@@ -136,3 +136,46 @@ input::placeholder { color: var(--text3); }
   scrollbar-width: thin;
   scrollbar-color: #8a9bb0 #e8ecf0;
 }
+/* ── Form field font settings from app.setting.json ── */
+:root {
+  --css-form-font: unset;
+  --css-form-fontsize: unset;
+  --css-form-color: inherit;
+  --css-form-bg: transparent;
+  --css-form-fontweight: unset;
+  --css-form-label-fontsize: unset;
+  --css-field-height: 32px;
+}
+
+.css-form-field input,
+.css-form-field select,
+.css-form-field textarea,
+.css-form-field input[type="date"],
+.css-form-field input[type="datetime-local"],
+.css-form-field input[type="text"],
+.css-form-field input[type="number"],
+.css-form-field label,
+.css-form-field span.css-field-label {
+  font-family: var(--css-form-font) !important;
+  font-size: var(--css-form-fontsize) !important;
+  font-weight: var(--css-form-fontweight) !important;
+}
+/* Required field label — overrides app-setting fontWeight */
+.css-form-field label.css-label-required {
+  font-weight: 700 !important;
+}
+
+/* Uniform field height — header fields only (not grid) */
+.css-form-field:not(.css-grid-field) input,
+.css-form-field:not(.css-grid-field) select {
+  height: var(--css-field-height, 32px);
+  box-sizing: border-box;
+}
+
+.css-form-field input[type="date"],
+.css-form-field input[type="datetime-local"] {
+  height: var(--css-field-height, 32px) !important;
+  box-sizing: border-box !important;
+  padding-top: 0 !important;
+  padding-bottom: 0 !important;
+}

@@ -9,6 +9,7 @@ export default defineConfig({
     host: true,
     proxy: {
       '/api': { target: 'http://localhost:3000', changeOrigin: true },
+      '/data': { target: 'http://localhost:3000', changeOrigin: true },
       '/v3':  { target: 'http://localhost:3000', changeOrigin: true },
       '/ws':  { target: 'ws://localhost:3000',   ws: true, changeOrigin: true },
     }

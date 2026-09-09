@@ -2,13 +2,19 @@ import { useState, useEffect, useLayoutEffect, useRef, useCallback } from 'react
 import { createPortal } from 'react-dom'
 import { useAuthStore } from '../store/auth'
 import { useAppService } from '../services/AppServiceContext'
-import { getDashboards, runDashboardQuery } from '../api'
+import { getDashboards, runDashboardQuery, getDashCache, setDashCache, setDashCacheBulk, clearDashCache } from '../api'
+
+const _safeName = (s: string) => s.replace(/[^a-zA-Z0-9_-]/g, '_').slice(0, 80)
+import GridLayout from 'react-grid-layout'
+// @ts-ignore
+import 'react-grid-layout/css/styles.css'
 import {
   Chart,
   CategoryScale, LinearScale, BarElement, LineElement, PointElement,
   ArcElement, Title, Tooltip, Legend, Filler,
   BarController, LineController, PieController, DoughnutController,
-  RadarController, RadialLinearScale, PolarAreaController
+  RadarController, RadialLinearScale, PolarAreaController,
+  ScatterController
 } from 'chart.js'
 
 // Register all Chart.js components needed across dashboard widget types
@@ -16,7 +22,8 @@ Chart.register(
   CategoryScale, LinearScale, BarElement, LineElement, PointElement,
   ArcElement, Title, Tooltip, Legend, Filler,
   BarController, LineController, PieController, DoughnutController,
-  RadarController, RadialLinearScale, PolarAreaController
+  RadarController, RadialLinearScale, PolarAreaController,
+  ScatterController
 )
 
 // Expose on window so legacy win.Chart references in ChartCanvas still work
@@ -27,6 +34,9 @@ interface DashParam  { key: string; label: string; type: string; value: string; 
 interface CompConfig {
   prefix?: string; suffix?: string; format?: string; deltaLabel?: string
   color?: string; valuePrefix?: string; columns?: string[]
+  showLabels?: boolean; multiColor?: boolean; stacked?: boolean
+  showLegend?: boolean; showGrid?: boolean; showTooltip?: boolean; dualAxis?: boolean
+  legendPosition?: string
   cardBg?: string; valueColor?: string; prefixColor?: string; suffixColor?: string
   titleColor?: string; titleBold?: boolean; subLabelColor?: string; hideDelta?: boolean; hideSubLabel?: boolean; hidden?: boolean
   autoRefresh?: boolean; refreshInterval?: number
@@ -34,12 +44,22 @@ interface CompConfig {
   actions?: ActionItem[]; relations?: CompRelation[]
   drilldown?: boolean   // row click re-runs THIS component with clicked row params
   staticHtml?: string   // static HTML content for text type (skips SQL)
+  commaSeparate?: boolean; decimals?: number
+  titleAlign?: string; subLabelAlign?: string; subLabelBold?: boolean
+  iconUrl?: string; iconBg?: string; iconPosition?: string; iconSize?: number
+  titleFontSize?: number; valueFontSize?: number; subLabelFontSize?: number
+  sparkline?: boolean; sparklineColor?: string
+  accentBorder?: boolean; accentColor?: string
+  labelBold?: boolean; labelColor?: string; labelSize?: number
+  valueBold?: boolean; valueColor2?: string; valueSize?: number
+  labelPosition?: string
 }
 interface ActionItem  { id: string; caption: string; linkType: string; linkName: string; linkParam: string; popup?: boolean }
 interface CompRelation { id: string; targetId: string; paramMap: string; drilldown?: boolean }
-interface Component  { id: string; type: string; title: string; span: number; sql: string; config: CompConfig; data?: any; loading?: boolean; error?: string; drillLabel?: string }
+interface Component  { id: string; type: string; title: string; span: number; sql: string; config: CompConfig; data?: any; loading?: boolean; error?: string; drillLabel?: string; x?: number; y?: number; w?: number; h?: number }
 interface DashRow    { id: string; components: Component[]; minHeight?: number }
-interface Dashboard  { id: string; name: string; color: string; params: DashParam[]; rows?: DashRow[]; components: Component[] }
+interface DashContainer { id: string; title?: string; titleColor?: string; titleBg?: string; titleSize?: number; titleBold?: boolean; background?: string; padding?: number; gap?: number; borderRadius?: number; border?: string; boxShadow?: string; components: Component[]; x?: number; y?: number; w?: number; h?: number }
+interface Dashboard  { id: string; name: string; color: string; params: DashParam[]; rows?: DashRow[]; containers?: DashContainer[]; components: Component[]; gridCols?: number; gridRowHeight?: number; gridGap?: number }
 
 interface Props {
   /** If provided, shows only this dashboard by id. If absent, shows the first dashboard. */
@@ -48,10 +68,22 @@ interface Props {
 
 // ── Helpers ───────────────────────────────────────────────────────────────────
 const fmtNum = (v: any, cfg: CompConfig): string => {
-  const n = parseFloat(v) || 0
-  if (cfg.format === 'lakh')    { const l = n / 100000; return l >= 1 ? l.toFixed(2) + 'L' : n.toLocaleString('en-IN') }
-  if (cfg.format === 'decimal') return n.toFixed(1)
-  return Math.round(n).toLocaleString('en-IN')
+  const n = parseFloat(String(v ?? 0)) || 0
+  const dec = cfg.decimals ?? (cfg.format === 'decimal' ? 1 : 0)
+  const comma = cfg.commaSeparate !== false
+  const fmt = (x: number, d: number) => comma ? x.toLocaleString('en-IN', { minimumFractionDigits: d, maximumFractionDigits: d }) : x.toFixed(d)
+  if (cfg.format === 'lakh' || cfg.format === 'lakhs') { const l = n / 100000; return l >= 1 ? fmt(l, Math.max(dec, 2)) + 'L' : fmt(n, dec) }
+  if (cfg.format === 'crores') { const cr = n / 10000000; return cr >= 1 ? fmt(cr, Math.max(dec, 2)) + 'Cr' : fmt(n, dec) }
+  if (cfg.format === 'thousands') { const k = n / 1000; return k >= 1 ? fmt(k, Math.max(dec, 1)) + 'K' : fmt(n, dec) }
+  if (cfg.format === 'auto') {
+    if (Math.abs(n) >= 10000000) return fmt(n / 10000000, 2) + 'Cr'
+    if (Math.abs(n) >= 100000)   return fmt(n / 100000, 2) + 'L'
+    if (Math.abs(n) >= 1000)     return fmt(n / 1000, 1) + 'K'
+    return fmt(n, dec)
+  }
+  if (cfg.format === 'full') return fmt(n, dec)
+  if (cfg.format === 'decimal') return fmt(n, Math.max(dec, 1))
+  return fmt(Math.round(n), 0)
 }
 
 function badgeColor(s: string) {
@@ -74,7 +106,10 @@ function parseCompData(type: string, rows: any[]): any {
   }
 
   if (type === 'kpi') {
-    const r = rows[0]; const keys = Object.keys(r)
+    const r = rows.length > 1 ? rows[rows.length - 1] : rows[0]
+    const keys = Object.keys(r)
+    const valKey = keys.find((k: string) => ['value','val','total_value','amount','qty'].includes(k.toLowerCase())) ?? keys[1] ?? keys[0]
+    const sparkValues = rows.length > 1 ? rows.map((row: any) => parseFloat(row[valKey] ?? 0) || 0) : null
     // Case-insensitive column lookup — SQL aliases like "Value", "Desc", "Delta" all work
     const ci = (aliases: string[]) => {
       for (const a of aliases) {
@@ -83,17 +118,56 @@ function parseCompData(type: string, rows: any[]): any {
       }
       return undefined
     }
+    const _rawVal = (() => {
+      const vk = keys.find((k: string) => ['value','val','total_value','amount','qty'].includes(k.toLowerCase())) ?? keys[1] ?? keys[0]
+      if (rows.length > 1)
+        return rows.reduce((acc: number, row: any) => acc + (parseFloat(row[vk] ?? 0) || 0), 0)
+      // Check raw null explicitly — ci() skips null values
+      const rawDirect = r[vk]
+      if (rawDirect === null || rawDirect === undefined) return null
+      return rawDirect
+    })()
+    const _rawDesc = ci(['desc','label','description']) ?? (keys[2] ? r[keys[2]] : null) ?? null
+    // If value is NULL but desc has text — promote desc to value (string KPI like "Pending 0/ Approved 0")
+    const _finalVal  = (_rawVal === null || _rawVal === undefined) && _rawDesc ? _rawDesc : (_rawVal ?? 0)
+    const _finalDesc = (_rawVal === null || _rawVal === undefined) && _rawDesc ? null : _rawDesc
     return {
       ...r,
-      value:  ci(['value','val'])    ?? r[keys[0]] ?? 0,
+      value:  _finalVal,
       delta:  ci(['delta','change']) ?? null,
-      desc:   ci(['desc','label','description']) ?? (keys[2] ? r[keys[2]] : null) ?? null,
+      desc:   _finalDesc,
       prefix: ci(['prefix'])         ?? (keys[3] ? r[keys[3]] : null) ?? null,
       suffix: ci(['suffix'])         ?? (keys[4] ? r[keys[4]] : null) ?? null,
+      sparkValues,
     }
   }
+
+  // Pivot helper: month,buyer,value → series per buyer
+  const pivotRows = (rows: any[], lk: string, col1: string, col2: string) => {
+    const labelSet: string[] = []; const seriesMap: Record<string, Record<string,number>> = {}
+    rows.forEach((r: any) => {
+      const lbl = String(r[lk] ?? ''); const sname = String(r[col1] ?? ''); const val = parseFloat(r[col2]) || 0
+      if (!labelSet.includes(lbl)) labelSet.push(lbl)
+      if (!seriesMap[sname]) seriesMap[sname] = {}
+      seriesMap[sname][lbl] = (seriesMap[sname][lbl] || 0) + val
+    })
+    const series = Object.keys(seriesMap).map(sname => ({ name: sname, values: labelSet.map(lbl => seriesMap[sname][lbl] || 0) }))
+    return { labels: labelSet, series, values: series[0]?.values || [] }
+  }
   if (type === 'bar' || type === 'donut') {
-    const keys = Object.keys(rows[0]); const lk = keys[0]; const vk = keys[1] ?? keys[0]
+    const keys = Object.keys(rows[0]); const lk = keys[0]
+    if (keys.length === 3) {
+      const col1 = keys[1]; const col2 = keys[2]
+      const firstVal1 = rows[0][col1]; const firstVal2 = rows[0][col2]
+      if (typeof firstVal1 === 'string' && isNaN(Number(firstVal1)) && !isNaN(parseFloat(String(firstVal2)))) {
+        return pivotRows(rows, lk, col1, col2)
+      }
+    }
+    if (keys.length > 2) {
+      const seriesKeys = keys.slice(1)
+      return { labels: rows.map(r => String(r[lk] ?? '')), series: seriesKeys.map(sk => ({ name: sk, values: rows.map(r => parseFloat(r[sk]) || 0) })), values: rows.map(r => parseFloat(r[seriesKeys[0]]) || 0) }
+    }
+    const vk = keys[1] ?? keys[0]
     return { labels: rows.map(r => String(r[lk] ?? '')), values: rows.map(r => parseFloat(r[vk]) || 0) }
   }
   if (type === 'list') {
@@ -117,9 +191,19 @@ function parseCompData(type: string, rows: any[]): any {
     const keys = Object.keys(rows[0]); const vals = rows.map(r => parseFloat(r[keys[1]]) || 0); const max = Math.max(...vals, 1)
     return rows.map((r, i) => ({ ...r, label: String(r[keys[0]] ?? ''), val: String(vals[i]), pct: Math.round((vals[i] / max) * 100) }))
   }
-  // line chart / area chart — same as bar
+  // line chart / area chart — multi-series support
   if (type === 'line' || type === 'area') {
-    const keys = Object.keys(rows[0]); const lk = keys[0]; const vk = keys[1] ?? keys[0]
+    const keys = Object.keys(rows[0]); const lk = keys[0]; const seriesKeys = keys.slice(1)
+    if (keys.length === 3) {
+      const col1 = keys[1]; const col2 = keys[2]
+      if (typeof rows[0][col1] === 'string' && isNaN(Number(rows[0][col1])) && !isNaN(parseFloat(String(rows[0][col2])))) {
+        return pivotRows(rows, lk, col1, col2)
+      }
+    }
+    if (seriesKeys.length > 1) {
+      return { labels: rows.map(r => String(r[lk] ?? '')), series: seriesKeys.map(sk => ({ name: sk, values: rows.map(r => parseFloat(r[sk]) || 0) })), values: rows.map(r => parseFloat(r[seriesKeys[0]]) || 0) }
+    }
+    const vk = seriesKeys[0] ?? keys[0]
     return { labels: rows.map(r => String(r[lk] ?? '')), values: rows.map(r => parseFloat(r[vk]) || 0) }
   }
   // pie — same as donut
@@ -188,10 +272,13 @@ export default function DashboardViewer({ dashboardId }: Props) {
     ? (dashboardId.match(/\(([^)]+)\)$/) ? dashboardId.match(/\(([^)]+)\)$/)![1] : dashboardId)
     : null
   const [activeId,   setActiveId]   = useState<string | null>(cleanId)
+  const [expandComp, setExpandComp] = useState<Component | null>(null)
   const [loading,    setLoading]    = useState(true)
   const [error,      setError]      = useState<string | null>(null)
   const chartRefs = useRef<Record<string, any>>({})
   const activeDash = dashboards.find(d => d.id === activeId) ?? dashboards[0] ?? null
+  const [activeDashCache, setActiveDashCache] = useState<Record<string, { rows: any[] }> | null>(null)
+  const activeDashCacheRef = useRef<Record<string, { rows: any[] }> | null>(null)
 
   useEffect(() => {
     if (!app) return
@@ -211,33 +298,77 @@ export default function DashboardViewer({ dashboardId }: Props) {
       .catch(e => { setError(e?.message ?? 'Failed to load dashboards'); setLoading(false) })
   }, [app, cleanId])
 
-  const runAll = useCallback(async (dash: Dashboard) => {
+  const runAll = useCallback(async (dash: Dashboard, forceRefresh = false) => {
     if (!app) return
     const paramValues: Record<string, any> = {}
     dash.params.forEach(p => { paramValues[p.key] = p.value })
     setDashboards(prev => prev.map(d => {
       if (d.id !== dash.id) return d
       const markLoad = (c: Component) => ({ ...c, loading: true, error: undefined })
-      return { ...d, components: d.components.map(markLoad), rows: (d.rows ?? []).map(r => ({ ...r, components: r.components.map(markLoad) })) }
+      return {
+        ...d,
+        components: d.components.map(markLoad),
+        rows: (d.rows ?? []).map(r => ({ ...r, components: r.components.map(markLoad) })),
+        containers: (d.containers ?? []).map(ct => ({ ...ct, components: ct.components.map(markLoad) }))
+      }
     }))
+    const dashKey = _safeName(dash.name || dash.id)
+    // 1 GET — load full dashboard cache file
+    // Use ref (sync) to avoid duplicate GET on second runAll call
+    let dashCache: { ts?: number; components?: Record<string, { rows: any[] }> } | null = null
+    if (!forceRefresh) {
+      if (activeDashCacheRef.current) {
+        dashCache = { components: activeDashCacheRef.current }
+      } else {
+        dashCache = await getDashCache(app, dashKey)
+        if (dashCache?.components) {
+          activeDashCacheRef.current = dashCache.components
+          setActiveDashCache(dashCache.components)
+        }
+      }
+    } else {
+      activeDashCacheRef.current = null
+      setActiveDashCache(null)
+    activeDashCacheRef.current = null
+    }
+    const freshComponents: Record<string, { rows: any[] }> = {}
     const results = await Promise.all(dash.components.map(async comp => {
       try {
-        // Skip query if staticHtml is set or sql is empty
         if ((comp.config as any)?.staticHtml || !comp.sql?.trim())
           return { ...comp, loading: false, data: comp.data ?? null }
+        const compKey = _safeName(comp.title || comp.id)
+        // Cache hit — no SQL
+        if (!forceRefresh && dashCache?.components?.[compKey]?.rows) {
+          console.debug('[cache:hit]', { compKey, type: comp.type, rows: dashCache.components[compKey].rows.length })
+          return { ...comp, loading: false, data: parseCompData(comp.type, dashCache.components[compKey].rows) }
+        }
+        console.debug('[cache:miss]', { compKey, type: comp.type, hasDashCache: !!dashCache, keys: dashCache ? Object.keys(dashCache.components??{}) : [] })
+        // Cache miss — fetch from DB
         const r = await runDashboardQuery(app, comp.sql, paramValues)
         if (r.data?.status === false)
           return { ...comp, loading: false, error: r.data.message || 'Query error', data: undefined }
-        return { ...comp, loading: false, data: parseCompData(comp.type, r.data?.rows ?? []) }
+        const rows = r.data?.rows ?? []
+        freshComponents[_safeName(compKey)] = { rows }   // collect for bulk save
+        return { ...comp, loading: false, data: parseCompData(comp.type, rows) }
       } catch (e: any) {
         return { ...comp, loading: false, error: e.message }
       }
     }))
+    // 1 POST — save all fresh components at once
+    if (Object.keys(freshComponents).length > 0) {
+      // Merge with existing cache so partial refreshes don't wipe other components
+      const existing = dashCache?.components ?? activeDashCacheRef.current ?? {}
+      const merged = { ...existing, ...freshComponents }
+      activeDashCacheRef.current = merged
+      setActiveDashCache(merged)
+      setDashCacheBulk(app, dashKey, merged).catch(() => {})
+    }
     setDashboards(prev => prev.map(d => {
       if (d.id !== dash.id) return d
       const compMap = new Map(results.map((c: Component) => [c.id, c]))
       const newRows = (d.rows ?? []).map(r => ({ ...r, components: r.components.map((c: Component) => compMap.get(c.id) ?? c) }))
-      return { ...d, components: results, rows: newRows }
+      const newContainers = (d.containers ?? []).map((ct: DashContainer) => ({ ...ct, components: ct.components.map((c: Component) => compMap.get(c.id) ?? c) }))
+      return { ...d, components: results, rows: newRows, containers: newContainers }
     }))
   }, [app])
 
@@ -365,6 +496,7 @@ export default function DashboardViewer({ dashboardId }: Props) {
     prevExprApplied.current = false
     setExprApplied(false)
     clearOverlay()
+    setActiveDashCache(null)
   }, [activeId])
 
   useEffect(() => {
@@ -452,6 +584,40 @@ export default function DashboardViewer({ dashboardId }: Props) {
   return (
     <div style={{ display: 'flex', flexDirection: 'column', height: '100%', overflow: 'hidden', background: '#f3f4f6' }}>
       <style>{`@keyframes csspin{to{transform:rotate(360deg)}} @keyframes overlayPop{from{transform:scale(.95);opacity:0}to{transform:scale(1);opacity:1}}`}</style>
+
+      {/* ── Expand Component Popup ── */}
+      {expandComp && (
+        <div style={{ position: 'fixed', inset: 0, zIndex: 9999, background: 'rgba(0,0,0,.5)', display: 'flex', alignItems: 'center', justifyContent: 'center', padding: 24 }}
+          onClick={() => setExpandComp(null)}>
+          <div style={{ background: '#fff', borderRadius: 16, width: '90vw', height: '85vh', display: 'flex', flexDirection: 'column', overflow: 'hidden', boxShadow: '0 32px 80px rgba(0,0,0,.35)' }}
+            onClick={e => e.stopPropagation()}>
+            {/* Popup header */}
+            <div style={{ padding: '14px 20px', borderBottom: '1px solid #e5e7eb', display: 'flex', alignItems: 'center', justifyContent: 'space-between', flexShrink: 0 }}>
+              <span style={{ fontWeight: 700, fontSize: 16, color: '#0d1a3a' }}>{expandComp.title}</span>
+              <button onClick={() => setExpandComp(null)}
+                style={{ border: 'none', background: 'none', fontSize: 22, cursor: 'pointer', color: '#6b7280', lineHeight: 1, padding: '0 4px' }}>✕</button>
+            </div>
+            {/* Popup content */}
+            <div style={{ flex: 1, minHeight: 0, overflow: 'hidden', padding: '16px 20px', display: 'flex', flexDirection: 'column' }}>
+              <CompCard comp={expandComp} onRefresh={() => {
+                  const dash = dashboards.find(d => d.id === activeId)
+                  if (dash && app) {
+                    const pv: Record<string,any> = {}; dash.params.forEach(p => { pv[p.key] = p.value })
+                    runDashboardQuery(app, expandComp.sql, pv).then(r => {
+                      const updated = { ...expandComp, loading: false, data: parseCompData(expandComp.type, r.data?.rows ?? []) }
+                      setExpandComp(updated)
+                    }).catch(() => {})
+                  }
+                }}
+                onNavigate={navigate} chartRefs={chartRefs}
+                dashParams={activeDash?.params} currentUser={currentUser} appVars={appVars}
+                fullHeight
+              />
+            </div>
+          </div>
+        </div>
+      )}
+
       {/* ── Top bar ── */}
       <div style={{ background: '#fff', borderBottom: '1px solid #e5e7eb', padding: '8px 16px', display: 'flex', alignItems: 'center', gap: 8, flexWrap: 'wrap', flexShrink: 0 }}>
         {!cleanId && dashboards.length > 1 && dashboards.map(d => (
@@ -469,7 +635,7 @@ export default function DashboardViewer({ dashboardId }: Props) {
         {activeDash.params.map(p => (
           <ParamPill key={`${p.key}-${exprApplied}`} param={p} loadedOpts={selectOpts[p.key]} onChange={(val: string) => updateParam(p.key, val)} />
         ))}
-        <button onClick={() => runAll(activeDash)} title="Refresh" style={{
+        <button onClick={() => { if (app) clearDashCache(app, _safeName(activeDash.name||activeDash.id)).catch(()=>{}); runAll(activeDash, true) }} title="Refresh all (clear cache)" style={{
           marginLeft: 'auto', display: 'flex', alignItems: 'center', gap: 5, padding: '6px 12px', border: '1px solid #e5e7eb', borderRadius: 7,
           background: '#fff', color: '#374151', fontSize: 12, cursor: 'pointer', fontFamily: 'inherit',
         }}>
@@ -481,121 +647,143 @@ export default function DashboardViewer({ dashboardId }: Props) {
       </div>
 
       {/* ── Canvas ── */}
-      <div style={{ flex: 1, overflow: 'auto', padding: 16, background: '#f0f2f7' }}>
-        {activeDash.components.length === 0 ? (
+      <div style={{ flex: 1, overflow: 'auto', padding: 16, background: '#f0f2f7', position: 'relative' }}>
+        <style>{`.react-grid-layout{background:transparent!important}.react-grid-item.react-grid-placeholder{background:#0747bd!important;opacity:.1;border-radius:8px}`}</style>
+        {activeDash.components.length === 0 && (activeDash.containers ?? []).length === 0 ? (
           <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'center', height: 200, color: '#9ca3af', fontSize: 13 }}>
             No components in this dashboard
           </div>
         ) : (
-          <div style={{ display: 'flex', flexDirection: 'column', gap: 12 }}>
-            {(activeDash.rows ?? [{ id: 'r0', components: activeDash.components }]).map((row: DashRow) => (
-              <div key={row.id} style={{ display: 'grid', gridTemplateColumns: 'repeat(12, 1fr)', gap: 12, gridAutoRows: row.minHeight === 9999 ? 'calc(100vh - 160px)' : `${row.minHeight ?? 120}px`, alignItems: 'stretch' }}>
-                {row.components.map(comp => {
-                  // Inline overlay — render hidden drilldown at source component position
-                  if (overlay?.srcId === comp.id) {
-                    const ov = overlay
-                    return (
-                      <div key={`overlay-${overlayStack.length}`} style={{ gridColumn: `span ${comp.span || 6}`, background: '#fff', border: '2px solid #0747bd', borderRadius: 12, overflow: 'hidden', display: 'flex', flexDirection: 'column', height: '100%', animation: 'overlayPop .18s ease' }}>
-                        <div style={{ display: 'flex', alignItems: 'center', gap: 8, padding: '8px 12px', borderBottom: '1px solid #e5e7eb', background: '#eff6ff', flexShrink: 0 }}>
-                          <button onClick={() => popOverlay()}
-                            style={{ display: 'flex', alignItems: 'center', gap: 4, padding: '3px 8px', border: '1px solid #0747bd', borderRadius: 6, background: '#fff', cursor: 'pointer', fontSize: 11, color: '#0747bd', fontFamily: 'inherit', fontWeight: 700 }}>
-                            <svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2.5" strokeLinecap="round"><polyline points="15 18 9 12 15 6"/></svg>
-                            Back{overlayStack.length > 1 ? ` (${overlayStack.length - 1})` : ''}
-                          </button>
-                          <div style={{ flex: 1, minWidth: 0 }}>
-                            <span style={{ fontWeight: 700, fontSize: 12, color: '#0d1a3a' }}>{ov.comp.title}</span>
-                            {ov.label && <span style={{ fontSize: 10, color: '#9ca3af', marginLeft: 6 }}>{ov.label}</span>}
-                          </div>
-                          {overlayStack.length > 1 && (
-                            <span style={{ fontSize: 10, color: '#9ca3af', background: '#f3f4f6', padding: '2px 7px', borderRadius: 4, whiteSpace: 'nowrap' as const }}>
-                              {overlayStack.map((o, i) => (
-                                <span key={i}>
-                                  {i > 0 && <span style={{ margin: '0 3px' }}>›</span>}
-                                  <span
-                                    onClick={i < overlayStack.length - 1 ? () => setOverlayStack(prev => prev.slice(0, i + 1)) : undefined}
-                                    title={i < overlayStack.length - 1 ? 'Go back here' : undefined}
-                                    style={{ cursor: i < overlayStack.length - 1 ? 'pointer' : 'default', color: i === overlayStack.length - 1 ? '#0747bd' : '#6b7280', fontWeight: i === overlayStack.length - 1 ? 700 : 400 }}>
-                                    {o.comp.title}
-                                  </span>
-                                </span>
-                              ))}
-                            </span>
-                          )}
-                        </div>
-                        <div style={{ flex: 1, overflow: 'auto', padding: '8px 12px' }}>
-                          {ov.comp.loading ? <div style={{ color: '#9ca3af', fontSize: 12 }}>Loading…</div>
-                            : ov.comp.error ? <div style={{ color: '#ca0c45', fontSize: 12 }}>{ov.comp.error}</div>
-                            : <CompBody comp={ov.comp} chartRefs={chartRefs}
-                              onRowClick={(rowData: any) => {
-                                // Fire relations on the OVERLAY component (e.g. Color Wise → Size Wise)
-                                if (ov.comp.config?.relations?.length) {
-                                  handleRelationClick(ov.comp, rowData, overlay?.srcId ?? undefined)
-                                }
-                              }}
-                            />}
-                        </div>
+          <GridLayout
+            className="layout"
+            layout={(() => {
+              const cols = activeDash.gridCols ?? 12
+              const allItems = [
+                ...(activeDash.components ?? []).map((c: Component, i: number) => ({
+                  i: c.id,
+                  x: c.x ?? (i * 8) % cols,
+                  y: c.y ?? Math.floor(i * 8 / cols) * 4,
+                  w: c.w ?? 8, h: c.h ?? 4, static: true, minW: 2, minH: 3,
+                })),
+                ...(activeDash.containers ?? []).map((ct: DashContainer) => ({
+                  i: ct.id, x: ct.x ?? 0, y: ct.y ?? 0, w: ct.w ?? 4, h: ct.h ?? 6, static: true,
+                })),
+              ]
+              // Compact vertically: sort by y,x and repack to remove gaps
+              const sorted = [...allItems].sort((a, b) => a.y !== b.y ? a.y - b.y : a.x - b.x)
+              const heights: number[] = new Array(cols).fill(0)
+              return sorted.map(item => {
+                const top = Math.max(...Array.from({ length: item.w }, (_, j) => heights[Math.min(item.x + j, cols - 1)] ?? 0))
+                const packed = { ...item, y: top }
+                for (let j = 0; j < item.w; j++) {
+                  const col = Math.min(item.x + j, cols - 1)
+                  heights[col] = top + item.h
+                }
+                return packed
+              })
+            })()}
+            width={typeof window !== 'undefined' ? window.innerWidth - 32 : 1200}
+            gridConfig={{ cols: activeDash.gridCols ?? 12, rowHeight: activeDash.gridRowHeight ?? 50, margin: [activeDash.gridGap ?? 8, activeDash.gridGap ?? 8] as [number, number], containerPadding: [0, 0] as [number, number] }}
+            dragConfig={{ enabled: false }}
+            resizeConfig={{ enabled: false }}
+            autoSize
+          >
+            {/* Components */}
+            {(activeDash.components ?? []).map((comp: Component) => {
+              if (overlay?.srcId === comp.id) {
+                const ov = overlay
+                return (
+                  <div key={comp.id} style={{ background: '#fff', border: '2px solid #0747bd', borderRadius: 12, overflow: 'hidden', display: 'flex', flexDirection: 'column', height: '100%', animation: 'overlayPop .18s ease' }}>
+                    <div style={{ display: 'flex', alignItems: 'center', gap: 8, padding: '8px 12px', borderBottom: '1px solid #e5e7eb', background: '#eff6ff', flexShrink: 0 }}>
+                      <button onClick={() => popOverlay()} style={{ display: 'flex', alignItems: 'center', gap: 4, padding: '3px 8px', border: '1px solid #0747bd', borderRadius: 6, background: '#fff', cursor: 'pointer', fontSize: 11, color: '#0747bd', fontFamily: 'inherit', fontWeight: 700 }}>
+                        <svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2.5" strokeLinecap="round"><polyline points="15 18 9 12 15 6"/></svg>
+                        Back{overlayStack.length > 1 ? ` (${overlayStack.length - 1})` : ''}
+                      </button>
+                      <div style={{ flex: 1, minWidth: 0 }}>
+                        <div style={{ fontSize: 12, fontWeight: 700, color: '#1e40af', overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>{ov.label || ov.comp.title}</div>
                       </div>
-                    )
-                  }
-                  return (
-                    <CompCard key={comp.id} comp={comp} chartRefs={chartRefs}
-                      onNavigate={navigate}
-                      dashParams={activeDash.params}
-                      currentUser={currentUser}
-                      appVars={appVars}
-                      onRelationClick={handleRelationClick}
-                      onDrilldown={(srcComp: Component, rowData: any) => {
-                        if (!app) return
-                        const dash = dashboards.find(d => d.id === activeId)
-                        if (!dash) return
-                        const paramValues: Record<string,any> = {}
-                        dash.params.forEach(p => { paramValues[p.key] = p.value })
-                        const rawKeys = Object.keys(rowData).filter((k: string) => !['label','val','spark','name','badge','btype','pct'].includes(k))
-                        rawKeys.forEach((k: string) => { paramValues[k] = rowData[k] })
-                        const drillLabel = rawKeys.map(k => `${k}: ${rowData[k]}`).slice(0, 2).join(', ')
-                        runDashboardQuery(app, srcComp.sql, paramValues).then(r => {
-                          setDashboards(prev => prev.map(d => {
-                            if (d.id !== activeId) return d
-                            const upd = (cc: Component) => cc.id === srcComp.id
-                              ? { ...cc, loading: false, data: parseCompData(cc.type, r.data?.rows ?? []), drillLabel }
-                              : cc
-                            return { ...d, components: (d.components ?? []).map(upd), rows: (d.rows ?? []).map(rw => ({ ...rw, components: rw.components.map(upd) })) }
-                          }))
-                        }).catch(() => {})
-                      }}
-                      onReset={() => {
-                        if (!app) return
-                        const dash = dashboards.find(d => d.id === activeId)
-                        if (!dash) return
-                        const paramValues: Record<string,any> = {}
-                        dash.params.forEach((p: DashParam) => { paramValues[p.key] = p.value })
-                        runDashboardQuery(app, comp.sql, paramValues).then(r => {
-                          setDashboards(prev => prev.map(d => {
-                            if (d.id !== activeDash.id) return d
-                            const upd = (cc: Component) => cc.id === comp.id
-                              ? { ...cc, loading: false, data: parseCompData(cc.type, r.data?.rows ?? []), drillLabel: undefined, config: { ...cc.config } }
-                              : cc
-                            return { ...d, components: (d.components ?? []).map(upd), rows: (d.rows ?? []).map(rw => ({ ...rw, components: rw.components.map(upd) })) }
-                          }))
-                        }).catch(() => {})
-                      }}
-                      onRefresh={() => {
-                        if (!app) return
-                        const paramValues: Record<string,any> = {}
-                        activeDash.params.forEach((p: DashParam) => { paramValues[p.key] = p.value })
-                        runDashboardQuery(app, comp.sql, paramValues)
-                          .then(r => setDashboards(prev => prev.map(d => {
-                            if (d.id !== activeDash.id) return d
-                            const upd = (c: Component) => c.id === comp.id ? { ...c, data: parseCompData(c.type, r.data?.rows ?? []) } : c
-                            return { ...d, components: d.components.map(upd), rows: (d.rows ?? []).map(r2 => ({ ...r2, components: r2.components.map(upd) })) }
-                          })))
-                          .catch(() => {})
-                      }} />
-                  )
-                })}
+                    </div>
+                    <div style={{ flex: 1, minHeight: 0, overflow: 'hidden' }}>
+                      <CompCard comp={ov.comp} onRefresh={() => {}} onNavigate={navigate} chartRefs={chartRefs}
+                        dashParams={activeDash.params} currentUser={currentUser} appVars={appVars}
+                        onRelationClick={handleRelationClick}
+                        onDrilldown={(srcComp: Component, rowData: any) => {
+                          if (!app) return
+                          const dash = dashboards.find(d => d.id === activeId)
+                          if (!dash) return
+                          const paramValues: Record<string, any> = {}
+                          dash.params.forEach(p => { paramValues[p.key] = p.value })
+                          const rawKeys = Object.keys(rowData).filter((k: string) => !['label','val','spark','name','badge','btype','pct'].includes(k))
+                          const extra: Record<string, any> = {}
+                          rawKeys.forEach((k: string) => { extra[k] = rowData[k] })
+                          pushOverlay({ comp: srcComp, label: srcComp.title ?? '', srcId: srcComp.id })
+                        }} />
+                    </div>
+                  </div>
+                )
+              }
+              return (
+                <div key={comp.id} style={{ overflow: 'hidden', borderRadius: 12, height: '100%' }}>
+                  <CompCard comp={comp} onRefresh={() => {
+                    const dash = dashboards.find(d => d.id === activeId)
+                    if (dash && app) {
+                      const pv: Record<string,any> = {}; dash.params.forEach(p => { pv[p.key] = p.value })
+                      const dashKey = _safeName(dash.name || dash.id)
+                      const compKey = _safeName(comp.title || comp.id)
+                      runDashboardQuery(app, comp.sql, pv).then(r => {
+                        const rows = r.data?.rows ?? []
+                        // Update only this component in the cache file (merge)
+                        getDashCache(app, dashKey).then(existing => {
+                          const merged = { ...(existing?.components ?? {}), [compKey]: { rows } }
+                          setDashCacheBulk(app, dashKey, merged).catch(() => {})
+                        }).catch(() => setDashCache(app, dashKey, compKey, rows).catch(() => {}))
+                        const upd = (c: Component) => c.id === comp.id ? { ...c, loading: false, data: parseCompData(c.type, rows) } : c
+                        setDashboards(prev => prev.map(d => d.id === activeId ? { ...d, components: d.components.map(upd), rows: (d.rows ?? []).map(rw => ({ ...rw, components: rw.components.map(upd) })) } : d))
+                      }).catch(() => {})
+                    }
+                  }}
+                  onExpand={() => setExpandComp(comp)}
+                  onNavigate={navigate} chartRefs={chartRefs}
+                  dashParams={activeDash.params} dashName={_safeName(activeDash.name || activeDash.id)} preloadedCache={activeDashCache} currentUser={currentUser} appVars={appVars}
+                  onRelationClick={handleRelationClick}
+                  onDrilldown={(srcComp: Component, rowData: any) => {
+                    if (!app) return
+                    const dash = dashboards.find(d => d.id === activeId)
+                    if (!dash) return
+                    const paramValues: Record<string,any> = {}
+                    dash.params.forEach(p => { paramValues[p.key] = p.value })
+                    const rawKeys = Object.keys(rowData).filter((k: string) => !['label','val','spark','name','badge','btype','pct'].includes(k))
+                    const extra: Record<string,any> = {}
+                    rawKeys.forEach((k: string) => { extra[k] = rowData[k] })
+                    pushOverlay({ comp: srcComp, label: srcComp.title ?? '', srcId: srcComp.id })
+                  }} />
+                </div>
+              )
+            })}
+
+            {/* Containers */}
+            {(activeDash.containers ?? []).map((ct: DashContainer) => (
+              <div key={ct.id} style={{ background: ct.background ?? '#fff', borderRadius: ct.borderRadius ?? 8, border: ct.border ?? '1px solid #e5e7eb', boxShadow: ct.boxShadow ?? '0 1px 4px rgba(0,0,0,.08)', display: 'flex', flexDirection: 'column', overflow: 'hidden' }}>
+                {ct.title && (
+                  <div style={{ padding: '6px 12px', flexShrink: 0, borderBottom: '1px solid #f0f4ff', background: ct.titleBg ?? 'transparent' }}>
+                    <span style={{ fontSize: ct.titleSize ?? 13, fontWeight: ct.titleBold ? 700 : 600, color: ct.titleColor ?? '#374151' }}>{ct.title}</span>
+                  </div>
+                )}
+                <div style={{ flex: 1, overflow: 'auto', padding: ct.padding ?? 12, display: 'flex', flexWrap: 'wrap', gap: ct.gap ?? 8, alignContent: 'flex-start' }}>
+                  {(ct.components ?? []).map((comp: Component) => (
+                    <div key={comp.id} style={{ flex: '1 1 200px', minWidth: 180 }}>
+                      <CompCard comp={comp} onRefresh={() => {}} onNavigate={navigate} chartRefs={chartRefs}
+                        dashParams={activeDash.params} currentUser={currentUser} appVars={appVars}
+                        onRelationClick={handleRelationClick} />
+                    </div>
+                  ))}
+                  {(ct.components ?? []).length === 0 && (
+                    <div style={{ width: '100%', textAlign: 'center', padding: 24, color: '#94a3b8', fontSize: 13 }}>No components</div>
+                  )}
+                </div>
               </div>
             ))}
-          </div>
+          </GridLayout>
         )}
       </div>
     </div>
@@ -844,7 +1032,7 @@ function isDarkColor(hex: string): boolean {
 }
 
 // ── CompCard ──────────────────────────────────────────────────────────────────
-function CompCard({ comp, onRefresh, onReset, onNavigate, chartRefs, dashParams, currentUser, appVars, onRelationClick, onDrilldown }: { comp: Component; onRefresh: () => void; onReset?: () => void; onNavigate: (type: string, name: string, params?: Record<string,string>, popup?: boolean) => void; chartRefs: React.MutableRefObject<Record<string, any>>; dashParams?: DashParam[]; currentUser?: string; appVars?: Record<string,any>; onRelationClick?: (src: Component, row: any) => void; onDrilldown?: (comp: Component, rowData: any) => void }) {
+function CompCard({ comp, onRefresh, onReset, onNavigate, chartRefs, dashParams, dashName, preloadedCache, currentUser, appVars, onRelationClick, onDrilldown, onExpand, fullHeight }: { comp: Component; onRefresh: () => void; onReset?: () => void; onNavigate: (type: string, name: string, params?: Record<string,string>, popup?: boolean) => void; chartRefs: React.MutableRefObject<Record<string, any>>; dashParams?: DashParam[]; dashName?: string; preloadedCache?: Record<string, { rows: any[] }> | null; currentUser?: string; appVars?: Record<string,any>; onRelationClick?: (src: Component, row: any) => void; onDrilldown?: (comp: Component, rowData: any) => void; onExpand?: () => void; fullHeight?: boolean }) {
   const { app: _app } = useAuthStore()
   const cardBg = comp.config?.cardBg || '#fff'
   const darkBg = isDarkColor(cardBg)
@@ -852,11 +1040,14 @@ function CompCard({ comp, onRefresh, onReset, onNavigate, chartRefs, dashParams,
   const iconHoverBg = darkBg ? 'rgba(255,255,255,.15)' : '#f3f4f6'
   const defaultTitleColor = darkBg ? 'rgba(255,255,255,.7)' : '#9ca3af'
 
+  const accentBorder = comp.config?.accentBorder
+  const accentColor  = comp.config?.accentColor || '#0747bd'
   return (
-    <div style={{ gridColumn: `span ${comp.span || 6}`, background: cardBg, border: darkBg ? 'none' : '1px solid #e5e7eb', borderRadius: 12, overflow: 'hidden', display: comp.config?.hidden ? 'none' : 'flex', flexDirection: 'column', height: '100%', position: 'relative' }}>
+    <div style={{ gridColumn: `span ${comp.span || 6}`, background: cardBg, border: darkBg ? 'none' : '1px solid #e5e7eb', borderRadius: 12, overflow: 'hidden', display: comp.config?.hidden ? 'none' : 'flex', flexDirection: 'column', height: '100%', position: 'relative',
+      borderLeft: accentBorder ? `4px solid ${accentColor}` : (darkBg ? 'none' : '1px solid #e5e7eb') }}>
       <div style={{ padding: '12px 14px 6px', display: 'flex', alignItems: 'flex-start', justifyContent: 'space-between' }}>
         <div style={{ display: 'flex', alignItems: 'center', gap: 6 }}>
-          <span style={{ fontSize: 12, color: comp.config?.titleColor || defaultTitleColor, fontWeight: comp.config?.titleBold ? 700 : 400 }}>{comp.title}</span>
+          <span style={{ fontSize: comp.config?.titleFontSize ?? 12, color: comp.config?.titleColor || defaultTitleColor, fontWeight: comp.config?.titleBold ? 700 : 400 }}>{comp.title}</span>
           {comp.drillLabel && (
             <span style={{ fontSize: 10, background: '#fef3c7', color: '#b45309', padding: '1px 6px', borderRadius: 4, fontWeight: 600, maxWidth: 120, overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' as const }}
               title={comp.drillLabel}>⬇ {comp.drillLabel}</span>
@@ -875,6 +1066,12 @@ function CompCard({ comp, onRefresh, onReset, onNavigate, chartRefs, dashParams,
               ↩ Reset
             </button>
           )}
+          {onExpand && <button onClick={e => { e.stopPropagation(); onExpand() }} title="Expand"
+            onMouseEnter={e => { (e.currentTarget as HTMLButtonElement).style.background = iconHoverBg }}
+            onMouseLeave={e => { (e.currentTarget as HTMLButtonElement).style.background = 'transparent' }}
+            style={{ border: 'none', background: 'transparent', cursor: 'pointer', color: iconColor, fontSize: 13, padding: '2px 6px', borderRadius: 5, lineHeight: 1, transition: 'background .1s' }}>
+            ↗
+          </button>}
           <button onClick={onRefresh} title="Refresh"
             onMouseEnter={e => { (e.currentTarget as HTMLButtonElement).style.background = iconHoverBg }}
             onMouseLeave={e => { (e.currentTarget as HTMLButtonElement).style.background = 'transparent' }}
@@ -924,12 +1121,12 @@ function CompCard({ comp, onRefresh, onReset, onNavigate, chartRefs, dashParams,
               onNavigate(comp.config.linkType!, comp.config.linkName!, params, comp.config.linkPopup)
             }
           : undefined}
-        style={{ padding: '4px 14px 14px', flex: 1, overflow: 'auto', minHeight: 0, cursor: comp.config?.linkType && comp.config?.linkName ? 'pointer' : 'default' }}>
+        style={{ padding: '4px 14px 14px', flex: 1, overflow: 'hidden', minHeight: 0, cursor: comp.config?.linkType && comp.config?.linkName ? 'pointer' : 'default', display: 'flex', flexDirection: 'column' }}>
         {comp.loading
           ? <div style={{ color: '#9ca3af', fontSize: 12 }}>Loading…</div>
           : comp.error
           ? <div style={{ color: '#ca0c45', fontSize: 11 }}>{comp.error}</div>
-          : <CompBody comp={comp} chartRefs={chartRefs} appName={_app || ''} dashParams={dashParams}
+          : <CompBody comp={comp} chartRefs={chartRefs} appName={_app || ''} dashName={dashName} dashParams={dashParams} fullHeight={fullHeight} preloadedCache={preloadedCache}
             onRowClick={(rowData: any) => {
               // Self-drilldown — re-run this component with clicked row params
               if (comp.config?.drilldown) { onDrilldown?.(comp, rowData); return }
@@ -999,30 +1196,129 @@ function ChartCanvas({ comp, onRowClick }: { comp: Component; onRowClick?: (rowD
     const color = config.color || '#0747bd'
     const d: any = data || { labels: [], values: [] }
     let chart: any = null
+    const showLabels  = !!(config as any).showLabels
+    const dualAxis    = !!(config as any).dualAxis
+    const legendPos   = (config as any).legendPosition || 'top'
+    const showLegend  = !!(config as any).showLegend
+    const multiColor  = !!(config as any).multiColor
+    const stacked     = !!(config as any).stacked
+    const showGrid    = (config as any).showGrid    !== false
+    const showTooltip = (config as any).showTooltip !== false
+    const barColors   = multiColor ? PALETTE.slice(0, (d.values||[]).length) : color
+    const gridColor   = showGrid ? 'rgba(0,0,0,.06)' : 'transparent'
+    const ttPlugin    = showTooltip ? {} : { tooltip: { enabled: false } }
+    const tickFmt  = (v: any) => fmtNum(v, config)
+    const yAxis    = { grid: { display: showGrid, color: gridColor }, ticks: { font: { size: 10 }, color: '#0d1a3a', callback: tickFmt } }
+    const xAxis    = { grid: { display: false }, offset: true, ticks: { font: { size: 10 }, color: '#0d1a3a', maxRotation: 0, minRotation: 0, autoSkip: true, autoSkipPadding: 20 } }
+    const xLabelPlugin = { id: 'cssXLabelsNoop' }
+        const chartLayout = { padding: { left: 0, right: 0, top: 20, bottom: 0 } }
+    const ttFmt    = { callbacks: { label: (ctx: any) => `${ctx.dataset.label || ''} ${tickFmt(ctx.raw)}`.trim() } }
+    const onClk = (labels: string[], values: number[]) => onRowClick ? (_: any, els: any[]) => { if (els.length) { const i = els[0].index; onRowClick({ item: labels[i]??'', label: labels[i]??'', value: String(values[i]??0), val: values[i]??0 }) } } : undefined
+
+    const labelPlugin = showLabels ? {
+      id: 'cssDataLabels',
+      afterDatasetsDraw: (ch: any) => {
+        const ctx = ch.ctx
+        const chartType = ch.config.type  // 'bar' or 'line'
+        // track placed labels for overlap avoidance on line charts
+        const placed: { x: number; y: number; w: number }[] = []
+        ch.data.datasets.forEach((_: any, di: number) => {
+          const meta = ch.getDatasetMeta(di)
+          meta.data.forEach((el: any, i: number) => {
+            const rawVal = ch.data.datasets[di].data[i]
+            if (rawVal == null) return
+            const displayVal = fmtNum(rawVal, config)
+            const props = el.getProps(['x','y','width','height'], true)
+            ctx.save()
+            ctx.font = 'bold 11px Outfit, sans-serif'
+            ctx.textAlign = 'center'
+            if (chartType === 'bar') {
+              const barH = Math.abs(props.height ?? 0)
+              const inside = barH > 30
+              ctx.textBaseline = inside ? 'middle' : 'bottom'
+              ctx.fillStyle = inside ? '#fff' : '#374151'
+              ctx.fillText(displayVal, props.x, inside ? (props.y + barH / 2) : (props.y - 4))
+            } else {
+              // Line chart — place above/below alternating per dataset, avoid overlap
+              const tw = ctx.measureText(displayVal).width
+              const above = di % 2 === 0  // even datasets above, odd below
+              let labelY = above ? props.y - 10 : props.y + 18
+              // check overlap with already placed labels
+              const overlaps = placed.some(p => Math.abs(p.x - props.x) < (tw / 2 + p.w / 2 + 4) && Math.abs(p.y - labelY) < 14)
+              if (overlaps) labelY = above ? props.y + 18 : props.y - 10
+              placed.push({ x: props.x, y: labelY, w: tw })
+              ctx.textBaseline = 'middle'
+              ctx.fillStyle = '#374151'
+              ctx.fillText(displayVal, props.x, labelY)
+            }
+            ctx.restore()
+          })
+        })
+      }
+    } : { id: 'noop' }
 
     if (type === 'bar') {
+      const barDS = d.series
+        ? d.series.map((s: any, si: number) => ({ label: s.name, data: s.values, backgroundColor: PALETTE[si % PALETTE.length], borderRadius: stacked ? 0 : 4, borderSkipped: false, stack: stacked ? 'stack0' : `s${si}` }))
+        : [{ data: d.values||[], backgroundColor: barColors, borderRadius: 4, borderSkipped: false }]
       chart = new win.Chart(canvas, {
         type: 'bar',
-        data: { labels: d.labels||[], datasets: [{ data: d.values||[], backgroundColor: color, borderRadius: 4, borderSkipped: false }] },
-        options: { responsive: true, maintainAspectRatio: false, plugins: { legend: { display: false } }, scales: { x: { grid: { display: false }, ticks: { font: { size: 10 } } }, y: { grid: { color: 'rgba(0,0,0,.04)' }, ticks: { font: { size: 10 } } } }, onClick: onRowClick ? (_: any, els: any[]) => { if (els.length) { const i = els[0].index; onRowClick({ item: d.labels[i]??'', label: d.labels[i]??'', value: String(d.values[i]??0), val: d.values[i]??0 }) } } : undefined }
+        data: { labels: d.labels||[], datasets: barDS },
+        plugins: [...(showLabels ? [labelPlugin] : []), xLabelPlugin],
+        options: { responsive: true, maintainAspectRatio: false, layout: chartLayout,
+          plugins: { legend: { display: d.series ? true : showLegend, position: legendPos as any }, ...ttPlugin, tooltip: { ...ttPlugin.tooltip, ...ttFmt, mode: 'index' as const, intersect: false } },
+          scales: { x: { ...xAxis, stacked }, y: { ...yAxis, stacked } }, onClick: onClk(d.labels||[], d.values||[]) }
       })
     } else if (type === 'line' || type === 'area') {
+      const lineDS = d.series
+        ? d.series.map((s: any, si: number) => ({ label: s.name, data: s.values, borderColor: PALETTE[si % PALETTE.length], backgroundColor: type==='area' ? PALETTE[si % PALETTE.length]+'33' : 'transparent', fill: type==='area', tension: 0.4, pointRadius: 3, pointBackgroundColor: PALETTE[si % PALETTE.length], yAxisID: dualAxis ? (si === 0 ? 'y' : 'y1') : 'y' }))
+        : [{ label: undefined as any, data: d.values||[], borderColor: color, backgroundColor: type==='area' ? color+'33' : 'transparent', fill: type==='area', tension: 0.4, pointRadius: 3, pointBackgroundColor: color, yAxisID: 'y' }]
+      const dualScales = dualAxis && d.series?.length > 1
+        ? { x: xAxis, y: { ...yAxis, position: 'left' as const }, y1: { ...yAxis, position: 'right' as const, grid: { drawOnChartArea: false } } }
+        : { x: xAxis, y: yAxis }
       chart = new win.Chart(canvas, {
         type: 'line',
-        data: { labels: d.labels||[], datasets: [{ data: d.values||[], borderColor: color, backgroundColor: type==='area' ? color+'33' : 'transparent', fill: type==='area', tension: 0.4, pointRadius: 3, pointBackgroundColor: color }] },
-        options: { responsive: true, maintainAspectRatio: false, plugins: { legend: { display: false } }, scales: { x: { grid: { display: false }, ticks: { font: { size: 10 } } }, y: { grid: { color: 'rgba(0,0,0,.04)' }, ticks: { font: { size: 10 } } } }, onClick: onRowClick ? (_: any, els: any[]) => { if (els.length) { const i = els[0].index; onRowClick({ item: d.labels[i]??'', label: d.labels[i]??'', value: String(d.values[i]??0), val: d.values[i]??0 }) } } : undefined }
+        data: { labels: d.labels||[], datasets: lineDS },
+        plugins: [...(showLabels ? [labelPlugin] : []), xLabelPlugin],
+        options: { responsive: true, maintainAspectRatio: false, layout: chartLayout, plugins: { legend: { display: d.series ? true : showLegend, position: legendPos as any }, ...ttPlugin, tooltip: { ...ttPlugin.tooltip, ...ttFmt } },
+          scales: dualScales, onClick: onClk(d.labels||[], d.values||[]) }
       })
-    } else if (type === 'donut') {
+    } else if (type === 'donut' || type === 'pie') {
+      const _lpos2 = (config as any).labelPosition || 'default'
+      const __vArcLbl = _lpos2 === 'default' ? { id: 'noopArcV' } : {
+        id: 'cssArcLblV',
+        afterDatasetsDraw: (ch: any) => {
+          const ctx2 = ch.ctx; const ds = ch.data.datasets[0]
+          const total = (ds.data as number[]).reduce((a: number, b: number) => a + b, 0)
+          ch.getDatasetMeta(0).data.forEach((el: any, i: number) => {
+            const val = ds.data[i] as number; if (!val) return
+            const pct = Math.round((val / total) * 100); if (pct <= 3) return
+            const label = `${fmtNum(val, config)} (${pct}%)`
+            if (_lpos2 === 'inside') {
+              const pos = el.tooltipPosition()
+              ctx2.save(); ctx2.font = 'bold 11px Outfit, sans-serif'; ctx2.fillStyle = '#fff'
+              ctx2.textAlign = 'center' as const; ctx2.textBaseline = 'middle' as const
+              ctx2.fillText(label, pos.x, pos.y); ctx2.restore()
+            } else {
+              const angle = (el.startAngle + el.endAngle) / 2
+              const r = el.outerRadius; const x0 = ch.chartArea.left + ch.chartArea.width / 2; const y0 = ch.chartArea.top + ch.chartArea.height / 2
+              const x1 = x0 + Math.cos(angle) * (r + 6); const y1 = y0 + Math.sin(angle) * (r + 6)
+              const x2 = x0 + Math.cos(angle) * (r + 18); const y2 = y0 + Math.sin(angle) * (r + 18)
+              const x3 = x2 + (Math.cos(angle) > 0 ? 10 : -10)
+              ctx2.save(); ctx2.strokeStyle = '#6b7280'; ctx2.lineWidth = 1
+              ctx2.beginPath(); ctx2.moveTo(x1, y1); ctx2.lineTo(x2, y2); ctx2.lineTo(x3, y2); ctx2.stroke()
+              ctx2.font = '10px Outfit, sans-serif'; ctx2.fillStyle = '#0d1a3a'
+              ctx2.textAlign = (Math.cos(angle) > 0 ? 'left' : 'right') as CanvasTextAlign; ctx2.textBaseline = 'middle' as const
+              ctx2.fillText(label, x3 + (Math.cos(angle) > 0 ? 3 : -3), y2); ctx2.restore()
+            }
+          })
+        }
+      }
       chart = new win.Chart(canvas, {
-        type: 'doughnut',
+        type: type === 'donut' ? 'doughnut' : 'pie',
         data: { labels: d.labels||[], datasets: [{ data: d.values||[], backgroundColor: PALETTE, hoverOffset: 4 }] },
-        options: { responsive: true, maintainAspectRatio: false, plugins: { legend: { position: 'right', labels: { font: { size: 11 }, boxWidth: 10 } } }, onClick: onRowClick ? (_: any, els: any[]) => { if (els.length) { const i = els[0].index; onRowClick({ item: d.labels[i]??'', label: d.labels[i]??'', value: String(d.values[i]??0), val: d.values[i]??0 }) } } : undefined }
-      })
-    } else if (type === 'pie') {
-      chart = new win.Chart(canvas, {
-        type: 'pie',
-        data: { labels: d.labels||[], datasets: [{ data: d.values||[], backgroundColor: PALETTE, hoverOffset: 4 }] },
-        options: { responsive: true, maintainAspectRatio: false, plugins: { legend: { position: 'right', labels: { font: { size: 11 }, boxWidth: 10 } } }, onClick: onRowClick ? (_: any, els: any[]) => { if (els.length) { const i = els[0].index; onRowClick({ item: d.labels[i]??'', label: d.labels[i]??'', value: String(d.values[i]??0), val: d.values[i]??0 }) } } : undefined }
+        plugins: _lpos2 !== 'default' ? [__vArcLbl] : [],
+        options: { responsive: true, maintainAspectRatio: false, layout: chartLayout, plugins: { legend: { display: showLegend !== false, position: legendPos as any, labels: { font: { size: 11 }, boxWidth: 10 } }, ...ttPlugin, tooltip: { ...ttPlugin.tooltip, ...ttFmt } }, onClick: onClk(d.labels||[], d.values||[]) }
       })
     } else if (type === 'scatter') {
       const rows2: any[] = Array.isArray(data) ? data : []
@@ -1050,7 +1346,7 @@ function ChartCanvas({ comp, onRowClick }: { comp: Component; onRowClick?: (rowD
 }
 
 // ── CompBody ──────────────────────────────────────────────────────────────────
-function CompBody({ comp, chartRefs, onRowClick, appName, dashParams }: { comp: Component; chartRefs: React.MutableRefObject<Record<string, any>>; onRowClick?: (rowData: any) => void; appName?: string; dashParams?: DashParam[] }) {
+function CompBody({ comp, chartRefs, onRowClick, appName, dashName, dashParams, fullHeight, preloadedCache }: { comp: Component; chartRefs: React.MutableRefObject<Record<string, any>>; onRowClick?: (rowData: any) => void; appName?: string; dashName?: string; dashParams?: DashParam[]; fullHeight?: boolean; preloadedCache?: Record<string, { rows: any[] }> | null }) {
   const canvasRef = useRef<HTMLCanvasElement>(null)
   const chartInstanceRef = useRef<any>(null)
   const { type, config, data } = comp
@@ -1192,34 +1488,79 @@ function CompBody({ comp, chartRefs, onRowClick, appName, dashParams }: { comp: 
   // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [data, type, config.color])
 
+  // ── Icon helper ─────────────────────────────────────────────────────────
+  const _iconUrl = config.iconUrl ?? ''
+  const _iconBg  = config.iconBg ?? '#f3f4f6'
+  const _iconPos = config.iconPosition ?? 'none'
+  const _iconSz  = config.iconSize ?? 40
+  const iconEl = _iconUrl && _iconPos !== 'none' ? (
+    <div style={{ width: _iconSz, height: _iconSz, borderRadius: '50%', background: _iconBg, display: 'flex', alignItems: 'center', justifyContent: 'center', flexShrink: 0, fontSize: _iconSz * 0.5 }}>
+      {(_iconUrl.startsWith('http') || _iconUrl.startsWith('/') || _iconUrl.startsWith('data:'))
+        ? <img src={_iconUrl} alt="" style={{ width: _iconSz * 0.6, height: _iconSz * 0.6, objectFit: 'contain' as const }} />
+        : <span>{_iconUrl}</span>
+      }
+    </div>
+  ) : null
+
   if (type === 'kpi') {
-    const d: any = data || {}; const val = d.value ?? '—'; const delta = d.delta
+    const d: any = data || {}; const val = d.value ?? null; const delta = d.delta
     const prefix  = d.prefix != null ? String(d.prefix) : (config.prefix  || '')
     const suffix  = d.suffix != null ? String(d.suffix) : (config.suffix  || '')
     const subText = d.desc   != null ? String(d.desc)   : (config.deltaLabel || '')
     // Only apply fmtNum if value is a pure number — strings like '4 / 6,20,141' should render as-is
     const strVal = String(val)
-    const isNumeric = val !== '—' && /^-?[\d.,]+$/.test(strVal.trim())
+    const isNumeric = val !== null && val !== undefined && /^-?[\d.,]+$/.test(String(val).trim())
     const up = parseFloat(delta) >= 0
     const valueColor    = config.valueColor    || '#0d1a3a'
     const prefixColor   = config.prefixColor   || valueColor
     const suffixColor   = config.suffixColor   || valueColor
     const subLabelColor = config.subLabelColor || '#9ca3af'
-    return (
-      <div>
-        <div style={{ fontSize: 28, fontWeight: 800, lineHeight: 1 }}>
+    const titleAlign    = config.titleAlign    || 'left'
+    const subLabelAlign = config.subLabelAlign || 'left'
+    const subLabelBold  = config.subLabelBold  || false
+    const kpiContent = (
+      <div style={{ flex: 1, minWidth: 0 }}>
+        <div style={{ fontSize: (!isNumeric && strVal.length > 10) ? Math.min(config.valueFontSize ?? 28, 18) : (config.valueFontSize ?? 28), fontWeight: 800, lineHeight: 1.2, textAlign: titleAlign as any, wordBreak: 'break-word' as const }}>
           {prefix && <span style={{ color: prefixColor }}>{prefix}</span>}
-          <span style={{ color: valueColor }}>{isNumeric ? fmtNum(val, config) : strVal}</span>
+          <span style={{ color: valueColor }}>{val === null || val === undefined ? '--' : isNumeric ? fmtNum(val, config) : strVal}</span>
           {suffix && <span style={{ color: suffixColor }}>{suffix}</span>}
         </div>
-        <div style={{ marginTop: 6, display: 'flex', alignItems: 'center', gap: 6 }}>
+        <div style={{ marginTop: 6, display: 'flex', alignItems: 'center', gap: 6, justifyContent: subLabelAlign === 'center' ? 'center' : subLabelAlign === 'right' ? 'flex-end' : 'flex-start' }}>
           {!config.hideDelta && delta !== null && delta !== undefined && (
             <span style={{ fontSize: 11, fontWeight: 600, padding: '2px 6px', borderRadius: 10, background: up ? '#dcfce7' : '#fee2e2', color: up ? '#16a34a' : '#dc2626' }}>
               {up ? '▲' : '▼'} {Math.abs(parseFloat(delta)).toFixed(1)}%
             </span>
           )}
-          {!config.hideSubLabel && subText && <span style={{ fontSize: 11, color: subLabelColor }}>{subText}</span>}
+          {!config.hideSubLabel && subText && <span style={{ fontSize: config.subLabelFontSize ?? 11, color: subLabelColor, fontWeight: subLabelBold ? 700 : 400 }}>{subText}</span>}
         </div>
+      </div>
+    )
+    // Sparkline
+    const sparkVals: number[] = (d as any).sparkValues ?? []
+    const sparklineEl = config.sparkline && sparkVals.length > 1 ? (() => {
+      const W = 300; const H = 40
+      const mn = Math.min(...sparkVals); const mx = Math.max(...sparkVals)
+      const range = mx - mn || 1
+      const pts = sparkVals.map((v, i) => {
+        const x = (i / (sparkVals.length - 1)) * W
+        const y = H - ((v - mn) / range) * (H - 4) - 2
+        return `${x},${y}`
+      }).join(' ')
+      const lineColor = config.sparklineColor || config.valueColor || '#0747bd'
+      return (
+        <svg viewBox={`0 0 ${W} ${H}`} style={{ width: '100%', height: 40, display: 'block', marginTop: 4 }} preserveAspectRatio="none">
+          <polyline points={pts} fill="none" stroke={lineColor} strokeWidth="2" strokeLinecap="round" strokeLinejoin="round" opacity="0.7" />
+        </svg>
+      )
+    })() : null
+
+    if (_iconPos === 'top') return <div style={{ display:'flex', flexDirection:'column', gap:8 }}>{iconEl}{kpiContent}{sparklineEl}</div>
+    return (
+      <div style={{ display:'flex', flexDirection:'column' }}>
+        <div style={{ display:'flex', alignItems:'center', gap:12, flexDirection: _iconPos === 'right' ? 'row-reverse' : 'row' }}>
+          {iconEl}{kpiContent}
+        </div>
+        {sparklineEl}
       </div>
     )
   }
@@ -1227,19 +1568,25 @@ function CompBody({ comp, chartRefs, onRowClick, appName, dashParams }: { comp: 
     // Key on data identity + type forces ChartCanvas to fully unmount+remount,
     // giving Chart.js a brand-new canvas DOM node — no "canvas already in use" possible
     const chartKey = `${comp.id}-${type}-${JSON.stringify(data)?.length ?? 0}`
-    return <div style={{ position: 'relative', height: 180 }}>
+    return <div style={{ position: 'relative', flex: fullHeight ? 1 : undefined, height: fullHeight ? undefined : 180, minHeight: 0 }}>
       <ChartCanvas key={chartKey} comp={comp} onRowClick={onRowClick} />
     </div>
   }
   if (type === 'list') {
     const rows: any[] = Array.isArray(data) ? data : []
+    const lblColor = config.labelColor || '#0d1a3a'
+    const lblBold  = config.labelBold  ? 700 : 400
+    const lblSize  = config.labelSize  || 12
+    const valColor = config.valueColor2 || '#374151'
+    const valBold  = config.valueBold  ? 700 : 400
+    const valSize  = config.valueSize  || 12
     return (
       <div>
         {rows.map((r, i) => (
-          <div key={i} style={{ display: 'flex', alignItems: 'center', padding: '6px 0', borderBottom: i < rows.length - 1 ? '1px solid #f3f4f6' : 'none', gap: 8, fontSize: 12 }}>
-            <span style={{ width: 18, color: '#d1d5db', textAlign: 'right', flexShrink: 0 }}>{i + 1}</span>
-            <span style={{ flex: 1, color: '#0d1a3a' }}>{r.name}</span>
-            <span style={{ color: '#374151', fontVariantNumeric: 'tabular-nums' }}>{r.value}</span>
+          <div key={i} style={{ display: 'flex', alignItems: 'center', padding: '6px 0', borderBottom: i < rows.length - 1 ? '1px solid #f3f4f6' : 'none', gap: 8 }}>
+            <span style={{ width: 18, color: '#d1d5db', textAlign: 'right', flexShrink: 0, fontSize: 11 }}>{i + 1}</span>
+            <span style={{ flex: 1, color: lblColor, fontWeight: lblBold, fontSize: lblSize }}>{r.name}</span>
+            <span style={{ color: valColor, fontWeight: valBold, fontSize: valSize, fontVariantNumeric: 'tabular-nums' }}>{fmtNum(r.value, config)}</span>
             {r.badge && (
               <span style={{ padding: '2px 7px', borderRadius: 10, fontSize: 11, fontWeight: 500, background: r.btype === 'green' ? '#dcfce7' : r.btype === 'amber' ? '#fef3c7' : r.btype === 'red' ? '#fee2e2' : '#dbeafe', color: r.btype === 'green' ? '#16a34a' : r.btype === 'amber' ? '#b45309' : r.btype === 'red' ? '#dc2626' : '#1d4ed8' }}>
                 {r.badge}
@@ -1252,11 +1599,14 @@ function CompBody({ comp, chartRefs, onRowClick, appName, dashParams }: { comp: 
   }
   if (type === 'table') {
     const d: any = data || {}; const cfg: any = comp.config || {}
-    const cols: string[] = cfg.columns || Object.keys((d.rows || [[]])[0] || {})
+    const showCaption = cfg.showCaption !== false
+    const cols: string[] = cfg.columns?.length ? cfg.columns : (d.headers?.length ? d.headers : Object.keys((d.rows || [[]])[0] || {}))
     return (
       <div style={{ overflowX: 'auto' }}>
         <table style={{ width: '100%', borderCollapse: 'collapse', fontSize: 12 }}>
-          <thead><tr>{cols.map((c: string) => <th key={c} style={{ padding: '5px 8px', textAlign: 'left', fontWeight: 600, color: '#6b7280', borderBottom: '1px solid #e5e7eb', whiteSpace: 'nowrap' }}>{c}</th>)}</tr></thead>
+          {showCaption && (
+            <thead><tr>{cols.map((c: string) => <th key={c} style={{ padding: '5px 8px', textAlign: 'left', fontWeight: 600, color: '#6b7280', borderBottom: '1px solid #e5e7eb', whiteSpace: 'nowrap' }}>{c}</th>)}</tr></thead>
+          )}
           <tbody>{(d.rows || []).map((row: string[], i: number) => (
             <tr key={i} onClick={e => { e.stopPropagation(); onRowClick?.((d.rawRows||[])[i] ?? {}) }}
               style={{ cursor: onRowClick ? 'pointer' : 'default' }}
@@ -1271,16 +1621,22 @@ function CompBody({ comp, chartRefs, onRowClick, appName, dashParams }: { comp: 
   }
   if (type === 'progress') {
     const rows: any[] = Array.isArray(data) ? data : []; const color = config.color || '#0747bd'
+    const lblColor2 = config.labelColor || '#6b7280'
+    const lblBold2  = config.labelBold  ? 700 : 400
+    const lblSize2  = config.labelSize  || 12
+    const valColor2 = config.valueColor2 || '#374151'
+    const valBold2  = config.valueBold  ? 700 : 400
+    const valSize2  = config.valueSize  || 12
     return (
       <div style={{ display: 'flex', flexDirection: 'column', gap: 8 }}>
         {rows.map((r, i) => (
           <div key={i} onClick={e => { e.stopPropagation(); onRowClick?.(r) }}
-            style={{ display: 'flex', alignItems: 'center', gap: 8, fontSize: 12, cursor: onRowClick ? 'pointer' : 'default' }}>
-            <span style={{ width: 80, color: '#6b7280', whiteSpace: 'nowrap', overflow: 'hidden', textOverflow: 'ellipsis', flexShrink: 0 }}>{r.label}</span>
+            style={{ display: 'flex', alignItems: 'center', gap: 8, cursor: onRowClick ? 'pointer' : 'default' }}>
+            <span style={{ width: 80, color: lblColor2, fontWeight: lblBold2, fontSize: lblSize2, whiteSpace: 'nowrap', overflow: 'hidden', textOverflow: 'ellipsis', flexShrink: 0 }}>{r.label}</span>
             <div style={{ flex: 1, height: 6, background: '#f3f4f6', borderRadius: 3, overflow: 'hidden' }}>
               <div style={{ width: `${r.pct}%`, height: '100%', background: color, borderRadius: 3 }} />
             </div>
-            <span style={{ width: 44, textAlign: 'right', color: '#374151', fontVariantNumeric: 'tabular-nums' }}>{r.val}</span>
+            <span style={{ width: 44, textAlign: 'right', color: valColor2, fontWeight: valBold2, fontSize: valSize2, fontVariantNumeric: 'tabular-nums' }}>{fmtNum(r.val, config)}</span>
           </div>
         ))}
       </div>
@@ -1288,21 +1644,25 @@ function CompBody({ comp, chartRefs, onRowClick, appName, dashParams }: { comp: 
   }
   if (type === 'trend') {
     const rows: any[] = Array.isArray(data) ? data : []; const color = config.color || '#0747bd'
-    // Global max across all rows for proportional bars
     const maxVal = Math.max(...rows.map(r => r.val || 0), 1)
+    const lblColor3 = config.labelColor || '#6b7280'
+    const lblBold3  = config.labelBold  ? 700 : 400
+    const lblSize3  = config.labelSize  || 12
+    const valColor3 = config.valueColor2 || '#0d1a3a'
+    const valBold3  = config.valueBold  ? 700 : 400
+    const valSize3  = config.valueSize  || 12
     return (
       <div>
         {rows.map((r, i) => (
           <div key={i} onClick={e => { e.stopPropagation(); onRowClick?.(r) }}
-            style={{ display: 'flex', alignItems: 'center', gap: 8, padding: '5px 0', borderBottom: i < rows.length - 1 ? '1px solid #f3f4f6' : 'none', fontSize: 12, cursor: onRowClick ? 'pointer' : 'default' }}>
+            style={{ display: 'flex', alignItems: 'center', gap: 8, padding: '5px 0', borderBottom: i < rows.length - 1 ? '1px solid #f3f4f6' : 'none', cursor: onRowClick ? 'pointer' : 'default' }}>
             <span style={{ width: 6, height: 6, borderRadius: '50%', background: color, flexShrink: 0 }} />
-            <span style={{ flex: 1, color: '#6b7280' }}>{r.label}</span>
-            {/* Proportional bar — width based on global max */}
+            <span style={{ flex: 1, color: lblColor3, fontWeight: lblBold3, fontSize: lblSize3 }}>{r.label}</span>
             <div style={{ width: 60, height: 6, background: '#f3f4f6', borderRadius: 3, overflow: 'hidden', flexShrink: 0 }}>
               <div style={{ width: `${Math.max(2, Math.round((r.val / maxVal) * 100))}%`, height: '100%', background: color, borderRadius: 3 }} />
             </div>
-            <span style={{ fontVariantNumeric: 'tabular-nums', color: '#0d1a3a', minWidth: 48, textAlign: 'right' }}>
-              {Number.isInteger(r.val) ? r.val.toLocaleString('en-IN') : r.val.toLocaleString('en-IN', { minimumFractionDigits: 0, maximumFractionDigits: 2 })}
+            <span style={{ fontVariantNumeric: 'tabular-nums', color: valColor3, fontWeight: valBold3, fontSize: valSize3, minWidth: 48, textAlign: 'right' }}>
+              {fmtNum(r.val, config)}
             </span>
           </div>
         ))}
@@ -1311,16 +1671,33 @@ function CompBody({ comp, chartRefs, onRowClick, appName, dashParams }: { comp: 
   }
   if (type === 'number') {
     const d: any = data || {}
-    const val = d.value ?? '—'
-    const color2 = config.color || '#0d1a3a'
-    return (
-      <div style={{ display: 'flex', flexDirection: 'column', alignItems: 'center', justifyContent: 'center', height: '100%', gap: 4 }}>
-        <div style={{ fontSize: 48, fontWeight: 900, color: color2, lineHeight: 1 }}>
-          {config.prefix && <span style={{ fontSize: 28 }}>{config.prefix}</span>}
-          {typeof val === 'number' ? val.toLocaleString('en-IN') : val}
-          {config.suffix && <span style={{ fontSize: 28 }}>{config.suffix}</span>}
+    const val = d.value ?? null
+    const labelText = d.label ?? ''
+    const prefix  = d.prefix  != null ? String(d.prefix)  : (config.prefix  || '')
+    const suffix  = d.suffix  != null ? String(d.suffix)  : (config.suffix  || '')
+    const strVal  = String(val)
+    const isNumeric = val !== null && val !== undefined && /^-?[\d.,]+$/.test(String(val).trim())
+    const valueColor    = config.valueColor    || '#0d1a3a'
+    const prefixColor   = config.prefixColor   || valueColor
+    const suffixColor   = config.suffixColor   || valueColor
+    const subLabelColor = config.subLabelColor || '#9ca3af'
+    const titleAlign    = config.titleAlign    || 'left'
+    const subLabelAlign = config.subLabelAlign || 'left'
+    const subLabelBold  = config.subLabelBold  || false
+    const numContent = (
+      <div style={{ flex: 1, minWidth: 0 }}>
+        <div style={{ fontSize: config.valueFontSize ?? 36, fontWeight: 800, lineHeight: 1, textAlign: titleAlign as any }}>
+          {prefix && <span style={{ color: prefixColor, fontSize: (config.valueFontSize ?? 36) * 0.6 }}>{prefix}</span>}
+          <span style={{ color: valueColor }}>{val === null || val === undefined ? '--' : isNumeric ? fmtNum(val, config) : strVal}</span>
+          {suffix && <span style={{ color: suffixColor, fontSize: (config.valueFontSize ?? 36) * 0.6 }}>{suffix}</span>}
         </div>
-        {d.label && <div style={{ fontSize: 13, color: '#9ca3af' }}>{d.label}</div>}
+        {labelText && <div style={{ marginTop: 6, fontSize: config.subLabelFontSize ?? 11, color: subLabelColor, fontWeight: subLabelBold ? 700 : 400, textAlign: subLabelAlign as any }}>{labelText}</div>}
+      </div>
+    )
+    if (_iconPos === 'top') return <div style={{ display:'flex', flexDirection:'column', gap:8 }}>{iconEl}{numContent}</div>
+    return (
+      <div style={{ display:'flex', alignItems:'center', gap:12, flexDirection: _iconPos === 'right' ? 'row-reverse' : 'row' }}>
+        {iconEl}{numContent}
       </div>
     )
   }
@@ -1402,15 +1779,13 @@ function CompBody({ comp, chartRefs, onRowClick, appName, dashParams }: { comp: 
   if (type === 'tabs') {
     const resolvedParams: Record<string, any> = {}
     for (const p of (dashParams ?? [])) resolvedParams[p.key] = p.value
-    return <TabsComp comp={comp} appName={appName ?? ''} params={resolvedParams} dashParams={dashParams} />
+    return <TabsComp comp={comp} appName={appName ?? ''} dashName={dashName ?? ''} params={resolvedParams} dashParams={dashParams} preloadedCache={preloadedCache} />
   }
   return <div style={{ color: '#9ca3af', fontSize: 12 }}>No data</div>
 }
 
 // ── TabsComp — renders a tabs dashboard component ────────────────────────────
-function TabsComp({ comp, dashParams }: { comp: any; appName: string; params: Record<string, any>; dashParams?: any[] }) {
-  const { app } = useAuthStore()
-  const appName = app || ''
+function TabsComp({ comp, appName, dashName, dashParams, preloadedCache }: { comp: any; appName: string; dashName?: string; params: Record<string, any>; dashParams?: any[]; preloadedCache?: Record<string, { rows: any[] }> | null }) {
   const chartRefs = useRef<Record<string, any>>({})
   const [activeTab, setActiveTab] = useState(0)
   const [tabComps, setTabComps] = useState<Record<number, any>>({})
@@ -1432,26 +1807,46 @@ function TabsComp({ comp, dashParams }: { comp: any; appName: string; params: Re
       }}))
       return
     }
-    setLoading(l => ({ ...l, [activeTab]: true }))
     const bindParams: Record<string, any> = {}
     for (const p of (dashParams ?? [])) { bindParams[p.key] = p.value }
-    runDashboardQuery(appName, tab.sql, bindParams)
-      .then(res => {
-        const rows: any[] = res.data?.rows ?? res.data?.data ?? []
-        setTabComps(d => ({ ...d, [activeTab]: {
-          id: `${comp.id}_tab_${activeTab}`,
-          type: tab.compType || 'table',
-          title: '', sql: tab.sql,
-          config: Object.keys(tab.config || {}).length ? tab.config : comp.config || {},
-          data: parseCompData(tab.compType || 'table', rows),
-          loading: false
-        }}))
-      })
-      .catch(() => setTabComps(d => ({ ...d, [activeTab]: {
-        id: `${comp.id}_tab_${activeTab}`, type: 'text', title: '', sql: '', config: {},
-        data: { content: '<p style="color:#ef4444;font-size:12px;padding:8px">Query failed</p>' }, loading: false
-      }})))
-      .finally(() => setLoading(l => ({ ...l, [activeTab]: false })))
+    const tabKey = _safeName(`${comp.title || comp.id}_tab_${tab.label || activeTab}`)
+
+    const applyRows = (rows: any[]) => setTabComps(d => ({ ...d, [activeTab]: {
+      id: `${comp.id}_tab_${activeTab}`, type: tab.compType || 'table',
+      title: '', sql: tab.sql,
+      config: Object.keys(tab.config || {}).length ? tab.config : comp.config || {},
+      data: parseCompData(tab.compType || 'table', rows), loading: false
+    }}))
+
+    const fetchAndSave = () => {
+      setLoading(l => ({ ...l, [activeTab]: true }))
+      runDashboardQuery(appName, tab.sql, bindParams)
+        .then(res => {
+          const rows: any[] = res.data?.rows ?? res.data?.data ?? []
+          applyRows(rows)
+          // Save into dashboard cache
+          if (dashName && appName) {
+            getDashCache(appName, dashName).then((ex: any) => {
+              setDashCacheBulk(appName, dashName, { ...(ex?.components ?? {}), [tabKey]: { rows } }).catch(() => {})
+            }).catch(() => {})
+          }
+        })
+        .catch(() => setTabComps(d => ({ ...d, [activeTab]: {
+          id: `${comp.id}_tab_${activeTab}`, type: 'text', title: '', sql: '', config: {},
+          data: { content: '<p style="color:#ef4444;font-size:12px;padding:8px">Query failed</p>' }, loading: false
+        }})))
+        .finally(() => setLoading(l => ({ ...l, [activeTab]: false })))
+    }
+
+    // Check preloaded cache first (no extra network call)
+    const cachedRows = preloadedCache?.[tabKey]?.rows
+    if (cachedRows) {
+      console.debug('[cache:hit:tab]', { tabKey, rows: cachedRows.length })
+      applyRows(cachedRows)
+      setLoading(l => ({ ...l, [activeTab]: false }))
+    } else {
+      fetchAndSave()
+    }
   }, [activeTab, paramsKey, JSON.stringify(tabItems.map(t => t.sql + t.compType))])
 
   const activeComp = tabComps[activeTab]

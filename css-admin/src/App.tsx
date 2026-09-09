@@ -26,6 +26,7 @@ import SchedulerPage  from './pages/Scheduler'
 import ChatbotPage    from './pages/Chatbot'
 import DPDPReport        from './pages/DPDPReport'
 import PunchingMachine  from './pages/PunchingMachine'
+import QRGenerator      from './pages/QRGenerator'
 
 // ── Theme context ──────────────────────────────────────────────────────────
 export const ThemeContext = React.createContext<{
@@ -149,6 +150,7 @@ export default function App() {
           <Route path="/chatbot"         element={<SuperAdminOnly><ChatbotPage /></SuperAdminOnly>} />
           <Route path="/dpdp-report"       element={<DPDPReport />} />
           <Route path="/punching-machine"  element={<PunchingMachine />} />
+          <Route path="/qr-generator"       element={<QRGenerator />} />
         </Route>
         <Route path="*" element={<Navigate to="/dashboard" replace />} />
       </Routes>

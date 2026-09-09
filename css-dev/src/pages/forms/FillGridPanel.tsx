@@ -320,7 +320,7 @@ function FillDataMap({ selected, targetDoc, onChange }: {
             {running ? 'Running...' : '▶ Run SQL'}
           </button>
           <button onClick={() => {
-            setMap([...dataMap, { tScreen: '', fdName: '', srcField: '', tarField: '', caption: '', footer: 'none', hidden: false }])
+            setMap([...dataMap, { tScreen: '', fdName: '', srcField: '', tarField: '', caption: '', footer: 'none', hidden: false, dataFor: 'label' }])
           }}
             style={{ padding: '5px 14px', borderRadius: 6, border: '1px solid #d1d5db', cursor: 'pointer', fontSize: 12, background: '#fff', color: '#374151' }}>
             + Add Row
@@ -340,7 +340,7 @@ function FillDataMap({ selected, targetDoc, onChange }: {
       <table style={{ width: '100%', borderCollapse: 'collapse', fontSize: 12 }}>
         <thead>
           <tr style={{ background: '#f3f4f6', borderBottom: '1px solid #e5e7eb' }}>
-            {['', 'Source Field', 'Target Field', 'Caption', 'Footer', 'Hidden', ''].map(h => (
+            {['', 'Source Field', 'Target Field', 'Caption', 'Footer', 'Data For', 'Hidden', ''].map(h => (
               <th key={h} style={{ padding: '6px 10px', textAlign: 'left', fontSize: 11, fontWeight: 700,
                 color: '#6b7280', textTransform: 'uppercase', letterSpacing: '0.04em' }}>{h}</th>
             ))}
@@ -420,6 +420,16 @@ function FillDataMap({ selected, targetDoc, onChange }: {
                     <option value="sum">Sum</option>
                     <option value="count">Count</option>
                     <option value="average">Average</option>
+                  </select>
+                  <span style={{ position:'absolute',right:4,top:'50%',transform:'translateY(-50%)',pointerEvents:'none',fontSize:8,color:'#9ca3af' }}>▼</span>
+                </div>
+              </td>
+              <td style={{ padding: '4px 6px', textAlign: 'center' }}>
+                <div style={{ position: 'relative' }}>
+                  <select style={{ ...sel, fontSize: 12 }} value={row.dataFor ?? 'label'}
+                    onChange={e => { const n = [...dataMap]; n[i] = { ...n[i], dataFor: e.target.value as 'label' | 'value' }; setMap(n) }}>
+                    <option value="label">Label</option>
+                    <option value="value">Value</option>
                   </select>
                   <span style={{ position:'absolute',right:4,top:'50%',transform:'translateY(-50%)',pointerEvents:'none',fontSize:8,color:'#9ca3af' }}>▼</span>
                 </div>

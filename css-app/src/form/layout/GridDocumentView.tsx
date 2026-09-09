@@ -1,4 +1,5 @@
 import { appService } from '../../services/AppService'
+import { apiInstance } from '../../api/index'
 import toast from 'react-hot-toast'
 // ── GridDocumentView.tsx ──────────────────────────────────────────────────────
 // Renders an asGrid document as an inline grid.
@@ -33,6 +34,8 @@ import { SmartField } from '../fields/FieldComponents'
 import { queryData } from '../../api'
 
 function getPrimary() {
+  const cssVar = getComputedStyle(document.documentElement).getPropertyValue('--css-primary').trim()
+  if (cssVar) return cssVar
   return (window as any).__cssAppPrimary || appService?.profile?.theme?.light?.primary || '#0d5eaa'
 }
 
@@ -64,6 +67,7 @@ function useGridSelectOptions(doc: IDocument, appName: string) {
   useEffect(() => {
     if (!ctx || !noParamFields.length) return
     const toLoad = noParamFields.filter(f => (ctx.fieldOptions[f.name] ?? []).length === 0)
+    console.debug('[fieldOptions:init] noParam fields:', noParamFields.map(f=>f.name), 'toLoad:', toLoad.map(f=>f.name), 'cached:', Object.keys(ctx.fieldOptions))
     if (!toLoad.length) return
 
     toLoad.forEach(async f => {
@@ -425,8 +429,11 @@ function applyRowExpressions(
 // colWith=1→57px, colWith=4→78px, colWith=10→120px, colWith=25→225px
 // Formula: clamp(colWith * 7 + 50, 50, 400)
 const colWidthPx = (colWith?: number) => {
-  if (!colWith) return 140
-  return Math.min(400, Math.max(50, colWith * 7 + 50))
+  if (!colWith) return 150
+  // colWith <= 150: size units (10=150px, 50=550px)
+  // colWith > 150: direct pixel width
+  if (colWith > 150) return Math.min(800, Math.max(60, colWith))
+  return Math.min(800, Math.max(60, colWith * 10 + 50))
 }
 
 // th is built as a function so it picks up the current primary at render time
@@ -1372,29 +1379,65 @@ export default function GridDocumentView({ doc, style }: Props) {
 
           if (fkFromSrc !== undefined && fkFromSrc !== null) {
             // FK id found directly in fill SQL — verify it exists in the field's loaded options
-            const tarOpts: any[] = (svc as any).fieldOptions?.[m.tarField] ?? []
+            // Try exact match first, then case-insensitive key lookup
+            const _fo = ctx?.fieldOptions ?? (svc as any).fieldOptions ?? {}
+            const _foKey = Object.keys(_fo).find(k => k.toLowerCase() === m.tarField.toLowerCase()) ?? m.tarField
+            const tarOpts: any[] = _fo[_foKey] ?? []
+            console.debug('[fillData:FK]', { tarField: m.tarField, foKey: _foKey, tarOptsCount: tarOpts.length, fkFromSrc, allFoKeys: Object.keys(_fo) })
             const optMatch = tarOpts.find((o: any) => String(o.value) === String(fkFromSrc))
             if (optMatch) {
               // FK exists in options — use the matched option (correct label from options)
               newRow[m.tarField] = optMatch
             } else if (tarOpts.length > 0) {
-              // FK not in options — try matching by label text instead
-              const rawStr = String(raw ?? '').toLowerCase().trim()
-              const labelMatch = tarOpts.find((o: any) =>
-                String(o.label ?? '').toLowerCase() === rawStr
-              )
-              if (labelMatch) {
-                newRow[m.tarField] = labelMatch
-              } else {
-                // Neither FK nor label found in options — store __invalid__ sentinel
-                const rawLabel = String(raw ?? '')
-                const tarCaption = fSchema?.caption || m.tarField
-                newRow[m.tarField] = { __invalid__: true, value: null, label: rawLabel, _rawFill: rawLabel }
-                setTimeout(() => toast.error(`Invalid selection for ${tarCaption}: '${rawLabel}' does not exist in ${tarCaption} list`), 100)
+              // FK not in current options — re-fetch field SQL to get all options including this FK
+              console.debug('[fillData:FK:refetch]', { tarField: m.tarField, fkFromSrc, reason: 'not in cached opts' })
+              try {
+                const reRes = await queryData(svc.appName, fSchema.sql!.sql, svc.values as any)
+                const reRows: any[] = reRes.data?.rows ?? []
+                if (reRows.length) {
+                  const reCols = Object.keys(reRows[0])
+                  const reSrcF = (fSchema.sql!.sourceField ?? '').toLowerCase()
+                  const reVCol = reCols.find((c: string) => c.toLowerCase() === reSrcF) ?? reCols[0]
+                  const reLCol = reCols.length > 1 ? reCols[1] : reCols[0]
+                  const freshOpts = reRows.map((r: any) => ({ value: r[reVCol], label: String(r[reLCol] ?? r[reVCol] ?? ''), ...r }))
+                  if (ctx) ctx.fieldOptions = { ...ctx.fieldOptions, [m.tarField]: freshOpts }
+                  console.debug('[fillData:FK:refetch] fresh opts:', freshOpts.length, freshOpts.map((o:any)=>o.label))
+                  const freshMatch = freshOpts.find((o: any) => String(o.value) === String(fkFromSrc))
+                  if (freshMatch) {
+                    newRow[m.tarField] = freshMatch
+                  } else {
+                    // Still not found — label fallback
+                    const rawStr = String(raw ?? '').toLowerCase().trim()
+                    const lm = freshOpts.find((o: any) => String(o.label ?? '').toLowerCase() === rawStr)
+                    newRow[m.tarField] = lm ?? { value: fkFromSrc, label: String(raw ?? '') }
+                  }
+                } else {
+                  newRow[m.tarField] = { value: fkFromSrc, label: String(raw ?? '') }
+                }
+              } catch (e) {
+                console.warn('[fillData:FK:refetch] failed', e)
+                newRow[m.tarField] = { value: fkFromSrc, label: String(raw ?? '') }
               }
             } else {
-              // Options not loaded yet — store with FK id, resolveAndNotify will validate later
-              newRow[m.tarField] = { value: fkFromSrc, label: String(raw ?? '') }
+              // Options not loaded yet — fetch now and validate
+              try {
+                const optRes = await queryData(svc.appName, fSchema.sql!.sql, svc.values as any)
+                const optRows: any[] = optRes.data?.rows ?? []
+                if (optRows.length) {
+                  const oCols = Object.keys(optRows[0])
+                  const srcF = (fSchema.sql!.sourceField ?? '').toLowerCase()
+                  const vCol = oCols.find((c: string) => c.toLowerCase() === srcF) ?? oCols[0]
+                  const lCol = oCols.length > 1 ? oCols[1] : oCols[0]
+                  const freshOpts = optRows.map((r: any) => ({ value: r[vCol], label: String(r[lCol] ?? r[vCol] ?? ''), ...r }))
+                  if (ctx) ctx.fieldOptions = { ...ctx.fieldOptions, [m.tarField]: freshOpts }
+                  const match = freshOpts.find((o: any) => String(o.value) === String(fkFromSrc))
+                  newRow[m.tarField] = match ?? { value: fkFromSrc, label: String(raw ?? '') }
+                } else {
+                  newRow[m.tarField] = { value: fkFromSrc, label: String(raw ?? '') }
+                }
+              } catch {
+                newRow[m.tarField] = { value: fkFromSrc, label: String(raw ?? '') }
+              }
             }
           } else {
             const rawNum = Number(raw)
@@ -1402,8 +1445,38 @@ export default function GridDocumentView({ doc, style }: Props) {
               String(raw).trim() !== '' && /^\d+$/.test(String(raw).trim())
             const opts: any[] = (svc as any).fieldOptions?.[m.tarField] ?? []
 
-            if (isNumericFk) {
-              // Strategy 2: raw IS the FK id — look up label from cached options
+            const rawStr2 = String(raw ?? '').toLowerCase().trim()
+            // dataFor='label' (default): match fill value against option labels
+            if ((m.dataFor ?? 'label') === 'label' && rawStr2) {
+              console.debug('[fillData:label]', { tarField: m.tarField, rawStr2, optsCount: opts.length, fSchema_sql: fSchema?.sql?.sql?.slice(0,80) })
+              let searchOpts = opts
+              // If options empty, fetch now
+              if (!searchOpts.length && fSchema?.sql?.sql) {
+                try {
+                  const oRes = await queryData(svc.appName, fSchema.sql!.sql, svc.values as any)
+                  const oRows: any[] = oRes.data?.rows ?? []
+                  if (oRows.length) {
+                    const oCols = Object.keys(oRows[0])
+                    const srcF2 = (fSchema.sql!.sourceField ?? '').toLowerCase()
+                    const vCol2 = oCols.find((c: string) => c.toLowerCase() === srcF2) ?? oCols[0]
+                    const lCol2 = oCols.length > 1 ? oCols[1] : oCols[0]
+                    searchOpts = oRows.map((r: any) => ({ value: r[vCol2], label: String(r[lCol2] ?? r[vCol2] ?? ''), ...r }))
+                    if (ctx) ctx.fieldOptions = { ...ctx.fieldOptions, [m.tarField]: searchOpts }
+                  }
+                } catch {}
+              }
+              const labelMatch = searchOpts.find((o: any) =>
+                String(o.label ?? '').toLowerCase().trim() === rawStr2 ||
+                Object.values(o).some((v: any) => String(v ?? '').toLowerCase().trim() === rawStr2)
+              )
+              if (labelMatch) {
+                newRow[m.tarField] = labelMatch
+              } else {
+                // No label match — store as raw string for now
+                newRow[m.tarField] = raw
+              }
+            } else if (isNumericFk && (m.dataFor ?? 'label') === 'value') {
+              // Strategy 2a: dataFor='value' — raw IS the FK id — look up label from cached options
               const matched = opts.find((o: any) => String(o.value) === String(rawNum))
               if (matched) {
                 newRow[m.tarField] = matched
@@ -1585,6 +1658,19 @@ export default function GridDocumentView({ doc, style }: Props) {
         const target = String(fc.fillTarget)
         const fromSrc = srcRow[target] ?? srcRow[target.toUpperCase()] ?? srcRow[target.toLowerCase()]
         if (fromSrc !== undefined && fromSrc !== null) newRow[fc.name] = fromSrc
+      }
+
+      // ── Apply field-level fills (modeOfEntry=Fill, fillSource) ──────────────
+      // Fields like taxgroup (fillSource=process, fillTarget=TAXGROUP) get their
+      // value from the option object of their fillSource field in the same row.
+      for (const fc of doc.fields) {
+        if (fc.modeOfEntry !== 'Fill' || !fc.fillSource || !fc.fillTarget) continue
+        const srcVal = newRow[fc.fillSource]
+        if (!srcVal || typeof srcVal !== 'object' || !('value' in srcVal)) continue
+        const targetCol = String(fc.fillTarget).toUpperCase()
+        const fillVal = srcVal[targetCol] ?? srcVal[targetCol.toLowerCase()] ??
+          Object.entries(srcVal).find(([k]) => k.toUpperCase() === targetCol)?.[1]
+        if (fillVal !== undefined && fillVal !== null) newRow[fc.name] = fillVal
       }
 
       return newRow
@@ -1921,11 +2007,11 @@ export default function GridDocumentView({ doc, style }: Props) {
     }
   }
 
-  const height = doc.height && doc.height > 50 ? doc.height : 240
-
   return (
     <>
     <div style={{ display: 'flex', flexDirection: 'column', overflow: 'hidden',
+      flex: 1,
+      minHeight: 0,
       border: '1px solid #e5e7eb', borderRadius: 6, margin: '8px 16px',
       // Note: doc.styles (width, minHeight etc.) are applied by DataContainerLayout wrapper.
       // Only apply non-layout styles here to avoid double-applying width/height.
@@ -2014,7 +2100,7 @@ export default function GridDocumentView({ doc, style }: Props) {
       </div>
 
       {/* Table */}
-      <div ref={scrollRef} className="css-grid-scroll" style={{ flex: 1, overflowY: 'auto', overflowX: 'auto', maxHeight: height }}>
+      <div ref={scrollRef} className="css-grid-scroll" style={{ flex: 1, overflowY: 'auto', overflowX: 'auto' }}>
         <table style={{
           width: hasFrozenCols ? 'max-content' : `${doc.tableWidth ?? 100}%`,
           // border-collapse:separate is required for position:sticky on td to work
@@ -2104,7 +2190,30 @@ export default function GridDocumentView({ doc, style }: Props) {
                 onKeyDown={e => {
                   // Tab out of the last editable cell of the active row
                   // → move to next row, or add new row if allowNewRow=true
-                  if (e.key !== 'Tab' || e.shiftKey || rowReadonly || aRow !== ri) return
+                  if (e.shiftKey || rowReadonly || aRow !== ri) return
+                  if (e.key === 'Tab') {
+                    // After tab, scroll the newly focused element into view within the grid container
+                    setTimeout(() => {
+                      const focused = document.activeElement as HTMLElement
+                      const container = scrollRef.current
+                      if (!focused || !container) return
+                      const containerRect = container.getBoundingClientRect()
+                      const focusedRect = focused.getBoundingClientRect()
+                      // Calculate frozen columns total width
+                      const frozenCols = container.querySelectorAll<HTMLElement>('th[style*="sticky"], th[style*="position: sticky"]')
+                      let frozenWidth = 0
+                      frozenCols.forEach(col => {
+                        if (getComputedStyle(col).position === 'sticky') frozenWidth += col.offsetWidth
+                      })
+                      // If focused element is hidden behind frozen area or right edge, scroll
+                      if (focusedRect.left < containerRect.left + frozenWidth) {
+                        container.scrollLeft -= (containerRect.left + frozenWidth - focusedRect.left + 8)
+                      } else if (focusedRect.right > containerRect.right) {
+                        container.scrollLeft += (focusedRect.right - containerRect.right + 8)
+                      }
+                    }, 30)
+                  }
+                  if (e.key !== 'Tab') return
                   const tr = e.currentTarget as HTMLElement
                   // Find all focusable inputs/selects/buttons within this row (excluding delete btn)
                   const focusable = Array.from(tr.querySelectorAll<HTMLElement>(
@@ -2122,6 +2231,26 @@ export default function GridDocumentView({ doc, style }: Props) {
                       // Move to next existing row regardless of allowNewRow
                       setActiveRow(ri + 1)
                       svc.setActiveRowIndex(doc.name, ri + 1)
+                      // Scroll non-frozen area to show first non-frozen column
+                      setTimeout(() => {
+                        const container = scrollRef.current
+                        if (!container) return
+                        // Scroll back to start of non-frozen area
+                        const frozenCols = container.querySelectorAll<HTMLElement>('th')
+                        let frozenWidth = 0
+                        frozenCols.forEach(col => {
+                          if (getComputedStyle(col).position === 'sticky') frozenWidth += col.offsetWidth
+                        })
+                        // Reset scroll to beginning of non-frozen area
+                        container.scrollLeft = 0
+                        // Focus first input in next row
+                        const rows2 = container.querySelectorAll('tr[data-rowindex]')
+                        const nextTr = Array.from(rows2).find(r => r.getAttribute('data-rowindex') === String(ri + 1)) as HTMLElement
+                        if (nextTr) {
+                          const firstInput = nextTr.querySelector<HTMLElement>('input:not([disabled]), select:not([disabled])')
+                          firstInput?.focus()
+                        }
+                      }, 50)
                     }
                   }
                 }}
@@ -2217,12 +2346,18 @@ export default function GridDocumentView({ doc, style }: Props) {
                         displayVal = ''
                       }
                       return (
+                        (f.isImage || f.imgUpload || f.camera || f.modeOfEntry === 'Image') ? (() => {
+                            const rv = (row[f.name] as string | null | undefined) ?? ''
+                            const iv = rv.startsWith('_grid_img_:') ? rv.slice(11) : rv
+                            const base = (apiInstance.defaults.baseURL ?? '').replace(/\/+$/, '')
+                            const src = iv.startsWith('/') ? `${base}${iv}` : iv
+                            return src
+                              ? <img key={f.name} src={src} alt="" style={{ width: 32, height: 32, objectFit: 'cover', borderRadius: 4, border: '1px solid #e5e7eb', display: 'block', margin: '2px 4px' }} />
+                              : <span key={f.name} style={{ padding: '4px 8px', fontSize: 16, color: '#d1d5db' }}>🖼</span>
+                          })() :
                         <span
                           onMouseEnter={(e) => {
                             const el = e.currentTarget
-                            // Only attach a title (native tooltip) when the text is actually
-                            // clipped by the ellipsis — avoids showing a redundant tooltip
-                            // for text that already fits within the cell.
                             if (el.scrollWidth > el.clientWidth) {
                               if (el.title !== displayVal) el.title = displayVal
                             } else if (el.title) {

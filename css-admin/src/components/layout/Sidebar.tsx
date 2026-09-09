@@ -21,6 +21,7 @@ const allNav = [
   { to: '/oldapp',       icon: '🔁', label: 'Old Application',  roles: ['superadmin'] },
   { to: '/dpdp-report',      icon: '🛡️', label: 'DPDP Report',       roles: ['admin','superadmin'] },
   { to: '/punching-machine', icon: '🖐', label: 'Punching Machine',   roles: ['admin','superadmin'] },
+  { to: '/qr-generator',     icon: '⬛', label: 'QR Generator',       roles: ['admin','superadmin'] },
   { to: '/plugins',          icon: '⧉', label: 'Plugins',            roles: ['superadmin'] },
 ]
 

@@ -190,6 +190,22 @@ export default function AppSetting() {
                 <input style={inp} value={setting.theme?.form?.fontSize || ''}
                   onChange={e => set('theme.form.fontSize', e.target.value)} placeholder="14px" />
               </Field>
+              <Field label="Text Size">
+                <select style={inp} value={setting.theme?.form?.textSize || 'Normal'}
+                  onChange={e => set('theme.form.textSize', e.target.value)}>
+                  <option value="Small">Small</option>
+                  <option value="Normal">Normal</option>
+                  <option value="Large">Large</option>
+                </select>
+              </Field>
+              <Field label="Text Weight">
+                <select style={inp} value={setting.theme?.form?.fontWeight || 'Regular'}
+                  onChange={e => set('theme.form.fontWeight', e.target.value)}>
+                  <option value="Regular">Regular</option>
+                  <option value="Bolder">Bolder</option>
+                  <option value="Boldest">Boldest</option>
+                </select>
+              </Field>
               <Field label="Background">
                 <div style={{ display: 'flex', gap: 6, alignItems: 'center' }}>
                   <input type="color" value={setting.theme?.form?.background || '#0d5eaa'}

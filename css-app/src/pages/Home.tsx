@@ -1,6 +1,6 @@
 import { useState, useEffect, useCallback, useLayoutEffect, useRef, createContext, useContext, startTransition } from 'react'
 import { createPortal } from 'react-dom'
-import { useNavigate } from 'react-router-dom'
+import { useNavigate, useLocation } from 'react-router-dom'
 import toast from 'react-hot-toast'
 import { useAuthStore } from '../store/auth'
 import { useAppService, useMenu } from '../services/AppServiceContext'
@@ -42,6 +42,7 @@ interface PageTab {
   lcate?: string                    // 'open' | 'load' — from colLink
   linkParams?: Record<string, any>  // map field values passed when opening via link
   loadKey?: string                  // changes when report link reloads record into existing tab
+  draft?: Record<string, any>       // in-memory draft values saved when switching tabs
 }
 
 // ── Icons ─────────────────────────────────────────────────────────────────────
@@ -502,7 +503,16 @@ function PopupDialog({ title, onClose, isReport, children, saveDisabled = false 
   const initY = Math.round((window.innerHeight - initH) / 2)
 
   const svc = useAppService()
-  const primary = svc.profile?.theme?.light?.primary || '#0747bd'
+  // Re-read primary on every render (storage event triggers re-render via themeKey)
+  const [, forceUpdate] = useState(0)
+  useEffect(() => {
+    const handler = () => forceUpdate(n => n + 1)
+    window.addEventListener('storage', handler)
+    return () => window.removeEventListener('storage', handler)
+  }, [])
+  const primary = getComputedStyle(document.documentElement).getPropertyValue('--css-primary').trim()
+    || (window as any).__cssAppPrimary
+    || svc.profile?.theme?.light?.primary || '#0747bd'
 
   const [box, setBox] = useState({ x: initX, y: initY, w: initW, h: initH })
   const [isMaximized, setIsMaximized] = useState(false)
@@ -646,7 +656,7 @@ function PopupDialog({ title, onClose, isReport, children, saveDisabled = false 
         </div>
 
         {/* Content — overflow:auto so report/form can scroll inside the popup */}
-        <div style={{ flex: 1, overflow: 'auto', display: 'flex', flexDirection: 'column' }}>
+        <div style={{ flex: 1, overflow: 'hidden', minHeight: 0, display: 'flex', flexDirection: 'column' }}>
           {children}
         </div>
 
@@ -655,10 +665,10 @@ function PopupDialog({ title, onClose, isReport, children, saveDisabled = false 
           <div style={{ padding: '8px 16px', borderTop: '1px solid #e5e7eb', background: '#f9fafb', display: 'flex', justifyContent: 'flex-end', gap: 8, flexShrink: 0 }}>
             <button
               disabled={saveDisabled}
-              style={{ ...btnB, background: saveDisabled ? '#94a3b8' : '#0747bd', color: '#fff', cursor: saveDisabled ? 'not-allowed' : 'pointer', opacity: saveDisabled ? 0.6 : 1 }}
+              style={{ ...btnB, background: saveDisabled ? '#94a3b8' : primary, color: '#fff', cursor: saveDisabled ? 'not-allowed' : 'pointer', opacity: saveDisabled ? 0.6 : 1 }}
               onClick={() => { if (!saveDisabled) (document.querySelector('[data-popup-form-save]') as HTMLButtonElement)?.click() }}
               onMouseEnter={e => { if (!saveDisabled) e.currentTarget.style.background='#0636a0' }}
-              onMouseLeave={e => { e.currentTarget.style.background = saveDisabled ? '#94a3b8' : '#0747bd' }}>💾 Save &amp; Close</button>
+              onMouseLeave={e => { e.currentTarget.style.background = saveDisabled ? '#94a3b8' : primary }}>💾 Save &amp; Close</button>
             <button
               disabled={saveDisabled}
               style={{ ...btnB, background: saveDisabled ? '#94a3b8' : '#059669', color: '#fff', cursor: saveDisabled ? 'not-allowed' : 'pointer', opacity: saveDisabled ? 0.6 : 1 }}
@@ -751,7 +761,7 @@ function TabContent({ tab, onOpenTab, onCaptionChange }: {
   if (tab.loading) {
     return (
       <div style={{ flex: 1, display: 'flex', alignItems: 'center', justifyContent: 'center', flexDirection: 'column', gap: 12 }}>
-        <div style={{ width: 28, height: 28, border: '3px solid #e5e7eb', borderTopColor: '#0747bd', borderRadius: '50%', animation: 'csspin .7s linear infinite' }} />
+        <div style={{ width: 28, height: 28, border: '3px solid #e5e7eb', borderTopColor: (window as any).__cssAppPrimary || '#0747bd', borderRadius: '50%', animation: 'csspin .7s linear infinite' }} />
         <span style={{ fontSize: 13, color: '#9ca3af' }}>Loading {tab.caption}...</span>
       </div>
     )
@@ -807,7 +817,7 @@ function TabContent({ tab, onOpenTab, onCaptionChange }: {
             openRecId={tab.lcate === 'load' && tab.linkParams
               ? (tab.linkParams._recid ?? tab.linkParams[Object.keys(tab.linkParams)[0]] ?? undefined)
               : undefined}
-            initialValues={tab.lcate === 'open' && tab.linkParams ? tab.linkParams : undefined}
+            initialValues={tab.draft ?? (tab.lcate === 'open' && tab.linkParams ? tab.linkParams : undefined)}
           />
       }
 
@@ -840,6 +850,24 @@ function TabContent({ tab, onOpenTab, onCaptionChange }: {
 
 // ── Empty state ───────────────────────────────────────────────────────────────
 function EmptyState() {
+  const svc = useAppService()
+  const bgPath = (svc.profile as any)?.backgroundPath
+    || (svc.appProperties as any)?.backgroundPath
+    || (svc.appProperties as any)?.others?.backgroundPath
+    console.log('xx',bgPath,svc.profile,svc)
+
+  if (bgPath) {
+    return (
+      <div style={{
+        width: '100%', height: '100%',
+        backgroundImage: `url(${bgPath})`,
+        backgroundSize: 'cover',
+        backgroundPosition: 'center',
+        backgroundRepeat: 'no-repeat',
+      }} />
+    )
+  }
+
   return (
     <div style={{
       width: '100%', height: '100%', display: 'flex',
@@ -881,12 +909,23 @@ function SessionClosedScreen() {
 // ── Home ──────────────────────────────────────────────────────────────────────
 export default function Home() {
   const { user, app, logout, token } = useAuthStore()
+  const isQRLogin = !!(user as any)?._isQRLogin
   const navigate = useNavigate()
   const svc = useAppService()
   const menu = useMenu()
 
   const [tabs, setTabs] = useState<PageTab[]>([])
   const [activeTabId, setActiveTabId] = useState<string | null>(null)
+  // Draft store — keyed by pageName, survives tab close
+  const [draftStore, setDraftStore] = useState<Record<string, Record<string, any>>>(() => {
+    try { return JSON.parse(sessionStorage.getItem('css_draft_store') ?? '{}') } catch { return {} }
+  })
+  // Draft confirm dialog
+  const [draftConfirm, setDraftConfirm] = useState<{
+    pageName: string
+    onYes: () => void
+    onNo: () => void
+  } | null>(null)
   // Global popup opened from action scripts via openReport/openScreen(..., {popUp:true})
   const [scriptPopup, setScriptPopup] = useState<{ page: any; params: Record<string, any>; ltype: string } | null>(null)
   const [menuLoading, setMenuLoading] = useState(false)
@@ -905,12 +944,42 @@ export default function Home() {
   }, [app])
 
   const [notifPopup, setNotifPopup] = useState<any | null>(null)
+
+  // ── Unsaved changes guard ─────────────────────────────────────────────────
+  // When switching tabs/menu with a modified form, show a confirmation dialog.
+  const [unsavedGuard, setUnsavedGuard] = useState<{
+    message: string
+    showDraft?: boolean
+    onClear: () => void
+    onDraft: () => void
+    onCancel: () => void
+  } | null>(null)
+
+  // Check if active tab's form has unsaved changes
+  const getActiveModified = () => {
+    const btn = document.querySelector<HTMLButtonElement>('[data-form-save-btn]')
+    return btn?.getAttribute('data-form-modified') === '1'
+  }
+
+  // Get active form values for draft
+  const getActiveFormValues = (): Record<string, any> => {
+    const btn = document.querySelector<HTMLButtonElement>('[data-form-save-btn]')
+    if (!btn) return {}
+    try {
+      const valAttr = btn.getAttribute('data-form-values')
+      return valAttr ? JSON.parse(valAttr) : {}
+    } catch { return {} }
+  }
+
+
   const [chatOpen,    setChatOpen]    = useState(false)
   const [chatUnread,  setChatUnread]  = useState(0)
   const [chatOnline,  setChatOnline]  = useState<string[]>([])
   const [chatPluginAvail, setChatPluginAvail] = useState(false)
-  // chatEnabled = plugin installed AND others.chat === true in app settings
-  const chatEnabled = chatPluginAvail && ((svc.appProperties as any)?.others?.chatbot === true || (svc.appProperties as any)?.others?.chat === true)
+  // chatEnabled = plugin installed AND Security→Chat=true AND user chat='T'
+  const _appChatOn = (svc.appProperties as any)?.others?.chat === true
+  const _userChatOn = String((user as any)?.chat ?? 'F').trim().toUpperCase() === 'T'
+  const chatEnabled = !isQRLogin && chatPluginAvail && _appChatOn && _userChatOn
   // Chatbot: separate from chat plugin — reads chatbot_config.enabled from server
   const [chatbotEnabled, setChatbotEnabled] = useState(false)
   const [chatbotOpen, setChatbotOpen] = useState(false)
@@ -1073,7 +1142,7 @@ export default function Home() {
         style: { background: '#fff', color: '#111',
           border: '1px solid #e5e7eb', padding: '10px 14px',
           boxShadow: '0 4px 16px rgba(0,0,0,.14)',
-          borderLeft: '4px solid #0d5eaa' } }
+          borderLeft: `4px solid ${primary}` } }
     )
   }
 
@@ -1175,6 +1244,7 @@ export default function Home() {
   // so destructive actions need explicit confirmation. ChangePassword opens
   // its own dialog with old/new/confirm fields.
   const [userMenuOpen,    setUserMenuOpen]    = useState(false)
+  const [, setThemeKey]        = useState(0)  // forces re-render on theme change
   const [logoutConfirm,   setLogoutConfirm]   = useState(false)
   const [paramConfirm,    setParamConfirm]    = useState(false)
   const [privacyOpen,     setPrivacyOpen]     = useState(false)
@@ -1184,7 +1254,12 @@ export default function Home() {
   const [notifOpen,       setNotifOpen]       = useState(false)
   const avatarRef = useRef<HTMLDivElement>(null)
 
-  const primary = svc.profile?.theme?.light?.primary || '#0d5eaa'
+  // App-wise theme: key = css_theme_{appName}, fallback = css_theme_primary
+  const themeKey2 = app ? `css_theme_${app}` : 'css_theme_primary'
+  const storedTheme = localStorage.getItem(themeKey2) || localStorage.getItem('css_theme_primary')
+  if (storedTheme) { (window as any).__cssAppPrimary = storedTheme }
+  const primary = storedTheme || svc.profile?.theme?.light?.primary || '#0d5eaa'
+  document.documentElement.style.setProperty('--css-primary', primary)
   primaryRef.current  = primary
   usernameRef.current = user?.username || ''
   const secondary = svc.profile?.theme?.light?.secondary || '#006F8E'
@@ -1308,6 +1383,7 @@ export default function Home() {
   // ── Open a page as a new tab (used by colLink click in ReportViewer) ──────────
   const openPageTab = useCallback(async (ltype: string, name: string, params: Record<string,any>, _popUp: boolean, _refOnClose: boolean, lcate?: string) => {
     const existing = tabs.find(t => t.pageName === name)
+    console.debug('[openPageTab]', { name, tabCount: tabs.length, existing: !!existing, tabPageNames: tabs.map(t=>t.pageName) })
     if (existing) {
       // If the link carries specific params (e.g. from a report row link with lcate='load'),
       // update the existing tab so it loads the linked record — don't just focus a stale form.
@@ -1321,20 +1397,75 @@ export default function Home() {
       setActiveTabId(existing.id)
       return
     }
-    const tabId = `tab_${Date.now()}`
-    setTabs(prev => [...prev, { id: tabId, pageName: name, caption: name, pagetype: ltype === 'report' ? 'Report' : 'Screen', page: null, loading: true, lcate, linkParams: params }])
-    setActiveTabId(tabId)
-    try {
-      const page = await svc.loadPage(name, ltype === 'report' ? 'report' : 'screen')
-      setTabs(prev => prev.map(t => t.id === tabId ? { ...t, page, loading: false, caption: page?.caption || page?.rcaption || name } : t))
-    } catch {
-      toast.error(`Failed to load "${name}"`)
-      setTabs(prev => prev.filter(t => t.id !== tabId))
-      setActiveTabId((prev: string | null) => prev === tabId ? null : prev)
+    // Check if draft exists for this page
+    // Read from sessionStorage directly to avoid stale closure
+    let sessionDraft: Record<string, any> = {}
+    try { sessionDraft = JSON.parse(sessionStorage.getItem('css_draft_store') ?? '{}') } catch {}
+    const draftValues = draftStore[name] ?? sessionDraft[name]
+    const hasDraft = (ltype === 'screen' || ltype === 'form') && !!draftValues
+    console.debug('[draft:open]', { name, ltype, hasDraft, draftStoreKeys: Object.keys(draftStore), sessionKeys: Object.keys(sessionDraft) })
+    const openTab = (draftValues?: Record<string, any>) => {
+      const tabId = `tab_${Date.now()}`
+      setTabs(prev => [...prev, {
+        id: tabId, pageName: name, caption: name,
+        pagetype: ltype === 'report' ? 'Report' : 'Screen',
+        page: null, loading: true, lcate, linkParams: params,
+        draft: draftValues,
+      }])
+      setActiveTabId(tabId)
+      // Clear draft from store after loading
+      if (draftValues) setDraftStore(prev => {
+        const n = { ...prev }; delete n[name]
+        try { sessionStorage.setItem('css_draft_store', JSON.stringify(n)) } catch {}
+        return n
+      })
+      svc.loadPage(name, ltype === 'report' ? 'report' : 'screen')
+        .then(page => setTabs(prev => prev.map(t => t.id === tabId ? { ...t, page, loading: false, caption: page?.caption || page?.rcaption || name } : t)))
+        .catch(() => {
+          toast.error(`Failed to load "${name}"`)
+          setTabs(prev => prev.filter(t => t.id !== tabId))
+          setActiveTabId((prev: string | null) => prev === tabId ? null : prev)
+        })
     }
-  }, [svc, tabs])
+
+    if (hasDraft) {
+      // Sync sessionStorage draft into draftStore if needed
+      if (!draftStore[name] && sessionDraft[name]) {
+        setDraftStore(prev => ({ ...prev, [name]: sessionDraft[name] }))
+      }
+      setDraftConfirm({
+        pageName: name,
+        onYes: () => { setDraftConfirm(null); openTab(draftValues) },
+        onNo:  () => {
+          // Clear draft from both stores
+          setDraftStore(prev => { const n = { ...prev }; delete n[name]; try { sessionStorage.setItem('css_draft_store', JSON.stringify(n)) } catch {}; return n })
+          setDraftConfirm(null); openTab()
+        },
+      })
+    } else {
+      openTab()
+    }
+  }, [svc, tabs, draftStore])
 
   // Let action/expression scripts open a screen/report as a tab via
+  // ── Default page from login state (defaultpage user setting) ────────────────
+  const location = useLocation()
+  const defaultPageHandled = useRef(false)
+  useEffect(() => {
+    if (defaultPageHandled.current) return
+    const dp = (location.state as any)?.defaultPage
+    if (!dp?.type || !dp?.name) return
+    defaultPageHandled.current = true
+    // Wait a tick for openPageTab to be ready
+    setTimeout(() => {
+      const ltypeMap: Record<string, string> = {
+        form: 'screen', report: 'report', cview: 'report', dashboard: 'dashboard'
+      }
+      const ltype = ltypeMap[dp.type] ?? 'screen'
+      openPageTab(ltype, dp.name, {}, false, false)
+    }, 300)
+  }, [location.state, openPageTab])
+
   // form.openReport(name, params) / form.openScreen(...) / form.navigate(...).
   useEffect(() => {
     svc.onOpenPage = async (ltype: 'screen' | 'report', name: string, params: Record<string, any> = {}, popUp?: boolean) => {
@@ -1370,6 +1501,7 @@ export default function Home() {
     if (item.pagetype === 'external') {
       window.open(item.url, '_blank', 'noopener,noreferrer'); return
     }
+
 
     // Composite page — config lives in the menu item's pagedata; no loadPage.
     if (item.pagetype === 'Dashboard') {
@@ -1429,6 +1561,43 @@ export default function Home() {
     const existing = tabs.find(t => t.pageName === pageName)
     if (existing) { setActiveTabId(existing.id); return }
 
+    // Check draft
+    let sessionDraft2: Record<string, any> = {}
+    try { sessionDraft2 = JSON.parse(sessionStorage.getItem('css_draft_store') ?? '{}') } catch {}
+    const isFormPage = item.pagetype === 'Screen' || item.pagetype === 'Form' || (!item.pagetype)
+    const hasDraftMenu = isFormPage && !!(draftStore[pageName] ?? sessionDraft2[pageName])
+    const draftValsMenu = draftStore[pageName] ?? sessionDraft2[pageName]
+    console.debug('[draft:menuopen]', { pageName, hasDraftMenu, draftKeys: Object.keys(draftStore), sessionKeys: Object.keys(sessionDraft2) })
+
+    if (hasDraftMenu) {
+      // Sync sessionStorage draft into draftStore if needed
+      if (!draftStore[pageName] && sessionDraft2[pageName]) {
+        setDraftStore(prev => ({ ...prev, [pageName]: sessionDraft2[pageName] }))
+      }
+      setDraftConfirm({
+        pageName,
+        onYes: () => {
+          setDraftConfirm(null)
+          // Clear draft
+          setDraftStore(prev => { const n = { ...prev }; delete n[pageName]; try { sessionStorage.setItem('css_draft_store', JSON.stringify(n)) } catch {}; return n })
+          // Open tab with draft values
+          const tabId2 = `tab_${Date.now()}`
+          setTabs(prev => [...prev, { id: tabId2, pageName, caption: item.caption || pageName, pagetype: item.pagetype, page: null, loading: true, draft: draftValsMenu }])
+          setActiveTabId(tabId2)
+          svc.loadPage(pageName, 'screen').then(page => setTabs(prev => prev.map(t => t.id === tabId2 ? { ...t, page, loading: false, caption: page?.caption || item.caption || pageName } : t))).catch(() => {})
+        },
+        onNo: () => {
+          setDraftStore(prev => { const n = { ...prev }; delete n[pageName]; try { sessionStorage.setItem('css_draft_store', JSON.stringify(n)) } catch {}; return n })
+          setDraftConfirm(null)
+          const tabId2 = `tab_${Date.now()}`
+          setTabs(prev => [...prev, { id: tabId2, pageName, caption: item.caption || pageName, pagetype: item.pagetype, page: null, loading: true }])
+          setActiveTabId(tabId2)
+          svc.loadPage(pageName, 'screen').then(page => setTabs(prev => prev.map(t => t.id === tabId2 ? { ...t, page, loading: false, caption: page?.caption || item.caption || pageName } : t))).catch(() => {})
+        },
+      })
+      return
+    }
+
     // Create new tab in loading state
     const tabId = `tab_${Date.now()}`
     const newTab: PageTab = {
@@ -1456,20 +1625,17 @@ export default function Home() {
   }, [svc, tabs])
 
   // ── Close tab ─────────────────────────────────────────────────────────────
-  const handleCloseTab = useCallback((id: string) => {
+  const doCloseTab = useCallback((id: string) => {
     setTabs(prev => {
       const idx = prev.findIndex(t => t.id === id)
       const next = prev.filter(t => t.id !== id)
-      // Focus adjacent tab after close
       setActiveTabId(curr => {
         if (curr !== id) return curr
         if (next.length === 0) return null
         return next[Math.max(0, idx - 1)].id
       })
-      // If the closed tab was the active page, clear currentpage on server
       const closedTab = prev[idx]
       if (closedTab && svc.appName) {
-        // Determine what page becomes active after close (if any)
         const nextActive = next.length > 0 ? next[Math.max(0, idx - 1)] : null
         const nextCaption = nextActive?.caption || nextActive?.pageName || null
         apiInstance.post(`/api/app-users/${svc.appName}/activepage`, { page: nextCaption }).catch(() => {})
@@ -1477,6 +1643,38 @@ export default function Home() {
       return next
     })
   }, [svc])
+
+  const handleCloseTab = useCallback((id: string) => {
+    // Only show guard when closing the active tab with unsaved changes
+    const isActive = id === activeTabId
+    const tab2 = tabs.find(t => t.id === id)
+    const isFormTab = tab2?.pagetype === 'Screen' || tab2?.pagetype === 'Form' || !tab2?.pagetype
+    if (isActive && isFormTab && getActiveModified()) {
+      setUnsavedGuard({
+        message: 'This form has unsaved changes.',
+        showDraft: isFormTab,
+        onClear: () => { setUnsavedGuard(null); doCloseTab(id) },
+        onDraft: () => {
+          // Save draft to draftStore keyed by pageName + sessionStorage
+          const tab = tabs.find(t => t.id === id)
+          if (tab) {
+            const vals = getActiveFormValues()
+            console.debug('[draft:save]', { pageName: tab.pageName, valKeys: Object.keys(vals), modified: document.querySelector('[data-form-save-btn]')?.getAttribute('data-form-modified') })
+            setDraftStore(prev => {
+              const next = { ...prev, [tab.pageName]: vals }
+              try { sessionStorage.setItem('css_draft_store', JSON.stringify(next)) } catch {}
+              return next
+            })
+          }
+          setUnsavedGuard(null)
+          doCloseTab(id)
+        },
+        onCancel: () => setUnsavedGuard(null),
+      })
+      return
+    }
+    doCloseTab(id)
+  }, [svc, activeTabId, doCloseTab])
 
   const handleSelectTab = useCallback((id: string) => {
     setActiveTabId(id)
@@ -1664,7 +1862,7 @@ export default function Home() {
 
   return (
     <div style={{
-      height: '100vh', display: 'flex', flexDirection: 'column',
+      height: '100dvh', display: 'flex', flexDirection: 'column',
       fontFamily: 'Outfit, sans-serif', overflow: 'hidden', background: '#f3f4f6'
     }}>
 
@@ -1676,7 +1874,7 @@ export default function Home() {
       }}>
 
         {/* Logo + App name */}
-        <div style={{ display: 'flex', alignItems: 'center', height: '100%', flexShrink: 0 }}>
+        <div className="css-app-logo" style={{ display: 'flex', alignItems: 'center', height: '100%', flexShrink: 0 }}>
           <div style={{
             width: 54, height: '100%', display: 'flex', alignItems: 'center',
             justifyContent: 'center', padding: '0 10px',
@@ -1689,7 +1887,7 @@ export default function Home() {
               <CSSLogo size={28} />
             </div>
           </div>
-          <span style={{
+          <span className="css-app-name" style={{
             color: '#fff', fontSize: 15, fontWeight: 700,
             letterSpacing: '1px', padding: '0 14px', whiteSpace: 'nowrap'
           }}>
@@ -1698,7 +1896,7 @@ export default function Home() {
         </div>
 
         {/* Divider + Hamburger */}
-        <div style={{ width: 1, height: 28, background: 'rgba(255,255,255,.3)', flexShrink: 0 }} />
+        <div className="css-topbar-divider" style={{ width: 1, height: 28, background: 'rgba(255,255,255,.3)', flexShrink: 0 }} />
         <button onClick={() => setSidebarOpen(o => !o)}
           style={{
             background: 'none', border: 'none', cursor: 'pointer', color: '#fff',
@@ -1709,7 +1907,7 @@ export default function Home() {
         </button>
 
         {/* Centre title */}
-        <span style={{
+        <span className="css-centre-title" style={{
           color: '#fff', fontSize: 13, fontWeight: 700,
           letterSpacing: '0.08em', textTransform: 'uppercase',
           whiteSpace: 'nowrap', overflow: 'hidden', textOverflow: 'ellipsis',
@@ -1806,7 +2004,7 @@ export default function Home() {
         </button>}
 
         {/* Notification Bell — only when notifications enabled in app settings */}
-        {(svc.appProperties as any)?.others?.notifications !== false && <div style={{ position: 'relative', height: '100%', display: 'flex', alignItems: 'center' }}>
+        {!isQRLogin && (svc.appProperties as any)?.others?.notifications !== false && <div style={{ position: 'relative', height: '100%', display: 'flex', alignItems: 'center' }}>
             <button onClick={() => setNotifOpen(o => !o)} title="Notifications"
               style={{ background: 'none', border: 'none', cursor: 'pointer',
                 color: '#fff', padding: '0 14px', height: '100%',
@@ -2173,7 +2371,7 @@ export default function Home() {
         </div>
 
         {/* ── Content: tab bar + active tab ── */}
-        <div style={{ flex: 1, display: 'flex', flexDirection: 'column', overflow: 'auto' }}>
+        <div style={{ flex: 1, display: 'flex', flexDirection: 'column', overflow: 'auto', WebkitOverflowScrolling: 'touch' } as React.CSSProperties}>
 
           {locked ? (
             <SessionClosedScreen />
@@ -2189,7 +2387,7 @@ export default function Home() {
           />
 
           {/* Tab content — render ALL tabs, show only active (preserves state) */}
-          <div style={{ flex: 1, overflow: 'auto', position: 'relative', display: 'flex', flexDirection: 'column' }}>
+          <div style={{ flex: 1, overflow: 'hidden', position: 'relative', display: 'flex', flexDirection: 'column', minHeight: 0, height: 0 }}>
             {tabs.length === 0 ? (
               <EmptyState />
             ) : tabs.map(tab => (
@@ -2197,12 +2395,14 @@ export default function Home() {
                 position: tab.id === activeTabId ? 'relative' : 'absolute',
                 inset: tab.id === activeTabId ? undefined : 0,
                 flex: tab.id === activeTabId ? 1 : undefined,
+                height: tab.id === activeTabId ? '100%' : undefined,
                 display: tab.id === activeTabId ? 'flex' : 'none',
                 flexDirection: 'column',
                 overflow: 'auto',
                 background: '#fff',
                 minHeight: 0,
-              }}>
+                WebkitOverflowScrolling: 'touch',
+              } as React.CSSProperties}>
                 <TabContent
                   tab={tab}
                   onOpenTab={openPageTab}
@@ -2242,6 +2442,18 @@ export default function Home() {
         onChangePassword={() => setChangePwdOpen(true)}
         onLogout={() => setLogoutConfirm(true)}
         onClose={() => setUserMenuOpen(false)}
+          onThemeChange={(color: string) => {
+            const tKey = app ? `css_theme_${app}` : 'css_theme_primary'
+            localStorage.setItem(tKey, color)
+            ;(window as any).__cssAppPrimary = color
+            primaryRef.current = color
+            document.documentElement.style.setProperty('--css-primary', color)
+            window.dispatchEvent(new StorageEvent('storage', { key: tKey, newValue: color }))
+            setUserMenuOpen(false)
+            setThemeKey(k => k + 1)
+          }}
+          app={app ?? ''}
+          currentTheme={primary}
       />
 
       {/* ── Logout confirmation ── */}
@@ -2317,6 +2529,8 @@ export default function Home() {
         ::-webkit-scrollbar-thumb { background: #d1d5db; border-radius: 2px; }
         @media (max-width: 900px) {
           .css-search-wrap { display: none !important; }
+          .css-app-name { display: none !important; }
+          .css-centre-title { font-size: 12px !important; }
           .css-sidebar {
             position: fixed !important;
             top: 50px !important;
@@ -2332,10 +2546,106 @@ export default function Home() {
           }
           .css-mobile-backdrop { display: block !important; top: 50px !important; }
         }
+        @media (max-width: 480px) {
+          .css-app-logo { display: none !important; }
+          .css-topbar-divider { display: none !important; }
+        }
       `}</style>
 
+      {/* ── Draft Record Confirm Dialog ──────────────────────────────────────── */}
+      {draftConfirm && (
+        <div style={{
+          position: 'fixed', inset: 0, zIndex: 9999,
+          background: 'rgba(0,0,0,0.45)',
+          display: 'flex', alignItems: 'center', justifyContent: 'center',
+        }}>
+          <div style={{
+            background: '#fff', borderRadius: 12, padding: '24px 28px',
+            maxWidth: 360, width: '90%',
+            boxShadow: '0 24px 64px rgba(0,0,0,0.28)',
+            fontFamily: 'Outfit, sans-serif',
+          }}>
+            <div style={{ fontSize: 22, marginBottom: 8 }}>📋</div>
+            <div style={{ fontSize: 15, fontWeight: 700, color: '#111', marginBottom: 6 }}>
+              Draft Record Found
+            </div>
+            <div style={{ fontSize: 13, color: '#6b7280', marginBottom: 20, lineHeight: 1.5 }}>
+              A draft was saved for this form.<br />
+              Do you want to load the draft record?
+            </div>
+            <div style={{ display: 'flex', gap: 10 }}>
+              <button onClick={draftConfirm.onYes} style={{
+                flex: 1, padding: '9px 0', borderRadius: 8, border: 'none',
+                background: primary, color: '#fff', fontSize: 13,
+                fontWeight: 600, cursor: 'pointer',
+              }}>
+                ✓ Yes, Load Draft
+              </button>
+              <button onClick={draftConfirm.onNo} style={{
+                flex: 1, padding: '9px 0', borderRadius: 8,
+                border: '1px solid #e5e7eb',
+                background: '#fff', color: '#374151', fontSize: 13,
+                fontWeight: 600, cursor: 'pointer',
+              }}>
+                ✕ No, New Form
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {/* ── Unsaved Changes Guard Dialog ────────────────────────────────────── */}
+      {unsavedGuard && (
+        <div style={{
+          position: 'fixed', inset: 0, zIndex: 9999,
+          background: 'rgba(0,0,0,0.45)',
+          display: 'flex', alignItems: 'center', justifyContent: 'center',
+        }}>
+          <div style={{
+            background: '#fff', borderRadius: 12, padding: '24px 28px',
+            maxWidth: 380, width: '90%',
+            boxShadow: '0 24px 64px rgba(0,0,0,0.28)',
+            fontFamily: 'Outfit, sans-serif',
+          }}>
+            <div style={{ fontSize: 22, marginBottom: 8 }}>⚠️</div>
+            <div style={{ fontSize: 15, fontWeight: 700, color: '#111', marginBottom: 6 }}>
+              Unsaved Changes
+            </div>
+            <div style={{ fontSize: 13, color: '#6b7280', marginBottom: 20, lineHeight: 1.5 }}>
+              {unsavedGuard.message}<br />
+              Do you want to save a draft or discard changes?
+            </div>
+            <div style={{ display: 'flex', flexDirection: 'column', gap: 8 }}>
+              {unsavedGuard.showDraft !== false && <button onClick={unsavedGuard.onDraft} style={{
+                padding: '9px 0', borderRadius: 8, border: 'none',
+                background: primary, color: '#fff', fontSize: 13,
+                fontWeight: 600, cursor: 'pointer', width: '100%',
+              }}>
+                💾 Save Draft
+              </button>}
+              <button onClick={unsavedGuard.onClear} style={{
+                padding: '9px 0', borderRadius: 8,
+                border: '1px solid #e5e7eb',
+                background: '#fff', color: '#374151', fontSize: 13,
+                fontWeight: 600, cursor: 'pointer', width: '100%',
+              }}>
+                🗑 Discard Changes
+              </button>
+              <button onClick={unsavedGuard.onCancel} style={{
+                padding: '9px 0', borderRadius: 8,
+                border: '1px solid #e5e7eb',
+                background: '#f9fafb', color: '#6b7280', fontSize: 13,
+                fontWeight: 500, cursor: 'pointer', width: '100%',
+              }}>
+                Cancel
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
+
       {/* ── Chat Panel — only when plugin installed AND chat enabled ─────────── */}
-      {chatbotEnabled && <ChatbotPanel open={chatbotOpen} onClose={() => setChatbotOpen(false)} onOpen={() => setChatbotOpen(true)}
+      {!isQRLogin && chatbotEnabled && <ChatbotPanel open={chatbotOpen} onClose={() => setChatbotOpen(false)} onOpen={() => setChatbotOpen(true)}
         app={app ?? ''} apiInstance={apiInstance} currentUser={user?.username ?? ''} primary={primary}
         appVars={svc.variables as Record<string,any>} />}
       {chatEnabled && <ChatPanel open={chatOpen} onClose={() => setChatOpen(false)} primary={primary}

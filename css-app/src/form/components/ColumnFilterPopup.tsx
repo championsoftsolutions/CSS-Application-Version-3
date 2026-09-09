@@ -188,7 +188,9 @@ export function applyColFilter(formatted: string, f: ColFilter, col?: FilterColM
 }
 
 function getPrimary() {
-  return appService.profile?.theme?.light?.primary || '#0d5eaa'
+  const cssVar = getComputedStyle(document.documentElement).getPropertyValue('--css-primary').trim()
+  if (cssVar) return cssVar
+  return (getComputedStyle(document.documentElement).getPropertyValue('--css-primary').trim()) || (window as any).__cssAppPrimary || appService.profile?.theme?.light?.primary || '#0d5eaa'
 }
 
 // ── Custom SVG checkbox ──────────────────────────────────────────────────────

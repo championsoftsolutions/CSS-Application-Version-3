@@ -2,6 +2,10 @@ import { useState, useEffect, useRef, useCallback } from 'react'
 import { createPortal } from 'react-dom'
 import { useAuthStore } from '../../store/auth'
 import { getDashboards, saveDashboards, runDashboardQuery, getForms, getReports } from '../../api'
+import GridLayout from 'react-grid-layout'
+import type { LayoutItem } from 'react-grid-layout'
+// @ts-ignore
+import 'react-grid-layout/css/styles.css'
 import toast from 'react-hot-toast'
 
 // ── Types ─────────────────────────────────────────────────────────────────────
@@ -14,8 +18,31 @@ interface DashParam {
 }
 type CompType = 'kpi'|'number'|'bar'|'line'|'area'|'donut'|'pie'|'mixed'|'scatter'|'gauge'|'list'|'trend'|'progress'|'heatmap'|'table'|'text'|'tabs'
 interface CompConfig {
-  prefix?: string; suffix?: string; format?: 'number'|'lakh'|'decimal'; deltaLabel?: string
+  prefix?: string; suffix?: string
+  format?: 'number'|'lakh'|'lakhs'|'decimal'|'full'|'auto'|'thousands'|'crores'
+  commaSeparate?: boolean    // thousands separator
+  decimals?: number          // decimal places (0-6)
+  titleAlign?: 'left'|'center'|'right'
+  subLabelAlign?: 'left'|'center'|'right'
+  subLabelBold?: boolean
+  deltaLabel?: string
+  iconUrl?: string
+  iconBg?: string
+  iconPosition?: 'left'|'right'|'top'|'none'
+  titleFontSize?: number     // card title font size px (default 12)
+  valueFontSize?: number     // main value font size px (default 28/36)
+  subLabelFontSize?: number  // sub label font size px (default 11)
   color?: string; valuePrefix?: string; columns?: string[]
+  showCaption?: boolean    // table: show column headers (default true)
+  // Chart Display Options
+  showLabels?: boolean      // show data labels on chart
+  dualAxis?: boolean         // dual Y-axis for multi-series
+  legendPosition?: 'top'|'bottom'|'left'|'right'  // legend position (left/right)
+  multiColor?: boolean      // different color per bar/slice
+  stacked?: boolean         // stacked bar/area
+  showLegend?: boolean      // show legend
+  showGrid?: boolean        // show grid lines (default true)
+  showTooltip?: boolean     // show tooltip on hover (default true)
   // KPI extended props
   cardBg?: string          // card background color
   valueColor?: string      // main value text color
@@ -27,6 +54,14 @@ interface CompConfig {
   hideDelta?: boolean      // hide the delta ▲▼ badge
   hideSubLabel?: boolean   // hide the sub-label text
   hidden?: boolean         // hide the entire component
+  sparkline?: boolean      // show mini sparkline chart at bottom of KPI card
+  sparklineColor?: string  // sparkline line color
+  accentBorder?: boolean   // show left accent border
+  accentColor?: string     // left border color (default: app primary)
+  // List/Progress label & value styling
+  labelBold?: boolean; labelColor?: string; labelSize?: number
+  valueBold?: boolean; valueColor2?: string; valueSize?: number
+  labelPosition?: 'inside' | 'outside' | 'default'  // pie/donut label position
   staticHtml?: string      // static HTML content for text type (overrides SQL)
   // Tabs type
   tabItems?: { label: string; compType: CompType; sql: string; staticHtml: string; config: CompConfig }[]
@@ -60,15 +95,29 @@ interface Component {
   sql: string; config: CompConfig
   data?: any; loading?: boolean; error?: string
   drillLabel?: string  // set when drilldown=true: shows Reset button with this label
+  x?: number; y?: number; w?: number; h?: number  // grid position
 }
 interface DashRow {
   id: string; components: Component[]; minHeight?: number
 }
+interface DashContainer {
+  id: string
+  title?: string
+  titleColor?: string; titleBg?: string; titleSize?: number; titleBold?: boolean
+  background?: string; padding?: number; gap?: number
+  borderRadius?: number; border?: string; boxShadow?: string
+  components: Component[]   // components inside this container
+  x?: number; y?: number; w?: number; h?: number
+}
 interface Dashboard {
   id: string; name: string; color: string
   params: DashParam[]
-  rows?: DashRow[]          // components grouped into rows (migrated from components[] if absent)
+  rows?: DashRow[]          // legacy row-based layout
+  containers?: DashContainer[]  // NEW: grid-layout containers
   components?: Component[]  // flat list — derived from rows, kept for backward compat
+  gridCols?: number         // grid columns (default 12)
+  gridRowHeight?: number    // grid row height px (default 50)
+  gridGap?: number          // grid gap px (default 8)
 }
 
 // ── Helpers ───────────────────────────────────────────────────────────────────
@@ -97,10 +146,28 @@ function normaliseDash(d: any): Dashboard {
 const COLORS = ['#0747bd','#1D9E75','#D85A30','#D4537E','#7F77DD','#BA7517','#639922','#E24B4A']
 
 const fmtNum = (v: any, cfg: CompConfig): string => {
-  const n = parseFloat(v) || 0
-  if (cfg.format === 'lakh') { const l = n / 100000; return l >= 1 ? l.toFixed(2) + 'L' : n.toLocaleString('en-IN') }
-  if (cfg.format === 'decimal') return n.toFixed(1)
-  return Math.round(n).toLocaleString('en-IN')
+  const n = parseFloat(String(v ?? 0)) || 0
+  const dec = cfg.decimals ?? (cfg.format === 'decimal' ? 1 : 0)
+  const comma = cfg.commaSeparate !== false  // default true
+  const fmt = (x: number, d: number) => comma ? x.toLocaleString('en-IN', { minimumFractionDigits: d, maximumFractionDigits: d }) : x.toFixed(d)
+  if (cfg.format === 'lakh' || cfg.format === 'lakhs') {
+    const l = n / 100000; return l >= 1 ? fmt(l, Math.max(dec, 2)) + 'L' : fmt(n, dec)
+  }
+  if (cfg.format === 'crores') {
+    const cr = n / 10000000; return cr >= 1 ? fmt(cr, Math.max(dec, 2)) + 'Cr' : fmt(n, dec)
+  }
+  if (cfg.format === 'thousands') {
+    const k = n / 1000; return k >= 1 ? fmt(k, Math.max(dec, 1)) + 'K' : fmt(n, dec)
+  }
+  if (cfg.format === 'auto') {
+    if (Math.abs(n) >= 10000000) return fmt(n / 10000000, 2) + 'Cr'
+    if (Math.abs(n) >= 100000)   return fmt(n / 100000, 2) + 'L'
+    if (Math.abs(n) >= 1000)     return fmt(n / 1000, 1) + 'K'
+    return fmt(n, dec)
+  }
+  if (cfg.format === 'full') return fmt(n, dec)
+  if (cfg.format === 'decimal') return fmt(n, Math.max(dec, 1))
+  return fmt(Math.round(n), 0)
 }
 
 // Oracle-compatible SQL rules applied throughout DEFAULT_DASHBOARDS:
@@ -206,7 +273,12 @@ export function DashboardPage() {
   const { app } = useAuthStore()
   const [dashboards, setDashboards] = useState<Dashboard[]>(DEFAULT_DASHBOARDS.map(normaliseDash))
   const [activeId, setActiveId]     = useState<string>('d1')
-  const [modal, setModal]           = useState<null|'addDash'|'dashSettings'|'addComp'|'editComp'|'sqlView'>(null)
+  const [modal, setModal]           = useState<null|'addDash'|'dashSettings'|'addComp'|'editComp'|'sqlView'|'addContainer'|'editContainer'>(null)
+  const [layoutEdit, setLayoutEdit] = useState(false)
+  const [editingContainer, setEditingContainer] = useState<DashContainer|null>(null)
+  const [targetContainerId, setTargetContainerId] = useState<string|null>(null)
+  const containerWidth = 1200  // fixed design width for GridLayout
+  const liveLayoutRef = useRef<LayoutItem[]>([])
   const [targetRowId, setTargetRowId] = useState<string|null>(null)
   const [editTarget, setEditTarget] = useState<string|null>(null)
   const [dirty, setDirty]           = useState(false)
@@ -291,6 +363,71 @@ export function DashboardPage() {
     if (!dash) return
     updateRows(dashId, (dash.rows ?? []).filter(r => r.id !== rowId))
   }
+  // ── Container CRUD ─────────────────────────────────────────────────────────
+  const addContainer = (dashId: string) => {
+    const containers = dashboards.find(d => d.id === dashId)?.containers ?? []
+    const cols = activeDash?.gridCols ?? 12
+    const w = Math.round(cols / 3)
+    const occupied = containers.map(c => ({ x: c.x ?? 0, y: c.y ?? 0, w: c.w ?? w }))
+    // Place new container at next available x position, y=0
+    let nx = 0, ny = 0
+    for (let i = 0; i < 100; i++) {
+      nx = (i * w) % cols
+      ny = Math.floor((i * w) / cols) * 6
+      const clash = occupied.some(o => nx < o.x + o.w && nx + w > o.x && ny < o.y + 6 && ny + 6 > o.y)
+      if (!clash) break
+    }
+    const newC: DashContainer = {
+      id: uid(), title: 'Container', components: [],
+      x: nx, y: ny, w: w, h: 6,
+      background: '#fff', borderRadius: 8, padding: 12, gap: 8,
+      border: '1px solid #e5e7eb', boxShadow: '0 1px 4px rgba(0,0,0,.08)',
+    }
+    setDashboards(prev => prev.map(d => d.id === dashId
+      ? { ...d, containers: [...(d.containers ?? []), newC] }
+      : d
+    ))
+    setDirty(true)
+  }
+
+  const deleteContainer = (dashId: string, ctId: string) => {
+    setDashboards(prev => prev.map(d => d.id === dashId
+      ? { ...d, containers: (d.containers ?? []).filter((c: DashContainer) => c.id !== ctId) }
+      : d
+    ))
+    setDirty(true)
+  }
+
+  const updateContainer = (dashId: string, ct: DashContainer) => {
+    setDashboards(prev => prev.map(d => d.id === dashId
+      ? { ...d, containers: (d.containers ?? []).map((c: DashContainer) => c.id === ct.id ? ct : c) }
+      : d
+    ))
+    setDirty(true)
+  }
+
+  const addCompToContainer = (dashId: string, ctId: string, comp: Component) => {
+    setDashboards(prev => prev.map(d => d.id === dashId
+      ? { ...d, containers: (d.containers ?? []).map((c: DashContainer) =>
+          c.id === ctId ? { ...c, components: [...c.components, comp] } : c
+        )}
+      : d
+    ))
+    setDirty(true)
+  }
+
+  const updateContainerLayout = (dashId: string, layout: readonly LayoutItem[]) => {
+    setDashboards(prev => prev.map(d => {
+      if (d.id !== dashId) return d
+      const newContainers = (d.containers ?? []).map((ct: DashContainer) => {
+        const l = layout.find(ll => ll.i === ct.id)
+        return l ? { ...ct, x: l.x, y: l.y, w: l.w, h: l.h } : ct
+      })
+      return { ...d, containers: newContainers }
+    }))
+    setDirty(true)
+  }
+
   const addCompToRow = (dashId: string, rowId: string, comp: Component) => {
     const dash = dashboards.find(d => d.id === dashId)
     if (!dash) return
@@ -400,7 +537,8 @@ export function DashboardPage() {
       if (type === 'mixed')    return { labels: [], bars: [], lines: [] }
       return { labels: [], values: [] }
     }
-    if (type === 'kpi') {
+  if (type === 'kpi') {
+      // Multiple rows: sum all numeric values for KPI total, sparkline = per-row trend
       const r = rows[0]; const keys = Object.keys(r)
       const ci = (aliases: string[]) => {
         for (const a of aliases) {
@@ -409,16 +547,52 @@ export function DashboardPage() {
         }
         return undefined
       }
-      // 'descr' alias accepted alongside 'desc' (Oracle: DESC is a reserved keyword)
-      // 'max_val' accepted alongside 'max' (Oracle: MAX is a reserved aggregate function)
-      return { ...r, value: ci(['value','val']) ?? r[keys[0]] ?? 0, delta: ci(['delta','change']) ?? null, desc: ci(['desc','descr','label','description']) ?? (keys[2] ? r[keys[2]] : null) ?? null, prefix: ci(['prefix']) ?? (keys[3] ? r[keys[3]] : null) ?? null, suffix: ci(['suffix']) ?? (keys[4] ? r[keys[4]] : null) ?? null }
+      const valKey = keys.find((k: string) => ['value','val','total_value','amount','qty'].includes(k.toLowerCase())) ?? keys[1] ?? keys[0]
+      const sparkValues = rows.length > 1 ? rows.map((row: any) => parseFloat(row[valKey] ?? 0) || 0) : null
+      // Sum all rows for total value
+      const totalValue = rows.length > 1
+        ? rows.reduce((acc: number, row: any) => acc + (parseFloat(row[valKey] ?? 0) || 0), 0)
+        : (ci(['value','val','total_value','amount','qty']) ?? r[keys[1]] ?? r[keys[0]] ?? 0)
+      return { ...r, value: totalValue, delta: ci(['delta','change']) ?? null, desc: ci(['desc','descr','label','description']) ?? (keys[2] ? r[keys[2]] : null) ?? null, prefix: ci(['prefix']) ?? null, suffix: ci(['suffix']) ?? null, sparkValues }
     }
     if (type === 'number') {
       const r = rows[0]; const keys = Object.keys(r)
       return { value: r['value'] ?? r['val'] ?? r[keys[0]] ?? 0, label: r['label'] ?? r[keys[1]] ?? '' }
     }
     if (['bar','donut','line','area','pie'].includes(type)) {
-      const keys = Object.keys(rows[0]); const lk = keys[0]; const vk = keys[1] ?? keys[0]
+      const keys = Object.keys(rows[0]); const lk = keys[0]
+      const seriesKeys = keys.slice(1)
+
+      // Pivot detect: 3 cols where col1 = string category, col2 = numeric value
+      // e.g. month, buyer, value → pivot by buyer
+      if (keys.length === 3) {
+        const col1 = keys[1]; const col2 = keys[2]
+        const firstVal1 = rows[0][col1]; const firstVal2 = rows[0][col2]
+        const col1IsStr = typeof firstVal1 === 'string' && isNaN(Number(firstVal1))
+        const col2IsNum = !isNaN(parseFloat(String(firstVal2)))
+        if (col1IsStr && col2IsNum) {
+          // Pivot: group by col0 (label), col1 = series name, col2 = value
+          const labelSet: string[] = []; const seriesMap: Record<string, Record<string,number>> = {}
+          rows.forEach((r: any) => {
+            const lbl = String(r[lk] ?? ''); const sname = String(r[col1] ?? ''); const val = parseFloat(r[col2]) || 0
+            if (!labelSet.includes(lbl)) labelSet.push(lbl)
+            if (!seriesMap[sname]) seriesMap[sname] = {}
+            seriesMap[sname][lbl] = (seriesMap[sname][lbl] || 0) + val
+          })
+          const series = Object.keys(seriesMap).map(sname => ({ name: sname, values: labelSet.map(lbl => seriesMap[sname][lbl] || 0) }))
+          return { labels: labelSet, series, values: series[0]?.values || [] }
+        }
+      }
+
+      // Column-based multi-series: col0=label, col1..N = series values
+      if (seriesKeys.length > 1) {
+        return {
+          labels: rows.map(r => String(r[lk]??'')),
+          series: seriesKeys.map(sk => ({ name: sk, values: rows.map(r => parseFloat(r[sk])||0) })),
+          values: rows.map(r => parseFloat(r[seriesKeys[0]])||0)
+        }
+      }
+      const vk = seriesKeys[0] ?? keys[0]
       return { labels: rows.map(r => String(r[lk]??'')), values: rows.map(r => parseFloat(r[vk])||0) }
     }
     if (type === 'mixed') {
@@ -476,7 +650,7 @@ export function DashboardPage() {
           const nd = dashboards.filter(d => d.id !== id)
           update(nd); if (activeId === id) setActiveId(nd[0]?.id ?? '')
         }} />
-      <div style={{ flex: 1, display: 'flex', flexDirection: 'column', overflow: 'hidden' }}>
+      <div style={{ flex: 1, display: 'flex', flexDirection: 'column', overflow: 'hidden', position: 'relative' }}>
         <Topbar dash={activeDash} dirty={dirty} isOverview={isOverview}
           onParamChange={(key: string, val: string) => {
             const next = dashboards.map(d => d.id === activeId
@@ -500,8 +674,46 @@ export function DashboardPage() {
               }
               setModal('addComp')
             })}
-          onSettings={isOverview ? undefined : () => setModal('dashSettings')} />
-        <Canvas dash={activeDash} isReadonly={isOverview}
+          onSettings={isOverview ? undefined : () => setModal('dashSettings')}
+          onAddContainer={isOverview ? undefined : (() => { if (activeId) addContainer(activeId) })}
+          layoutEdit={layoutEdit}
+          onToggleLayout={isOverview ? undefined : (() => { setLayoutEdit(v => !v); liveLayoutRef.current = [] })} />
+        <Canvas dash={activeDash} isReadonly={isOverview} layoutEdit={layoutEdit}
+          onCopy={(compId: string) => {
+            if (!activeId) return
+            const dash = dashboards.find(d => d.id === activeId)
+            const comp = (dash?.components ?? []).find(c => c.id === compId)
+            if (!comp || !dash) return
+            const newComp: Component = { ...comp, id: uid(), title: comp.title + ' (copy)',
+              x: (comp.x ?? 0), y: (comp.y ?? 0) + (comp.h ?? 5), data: undefined }
+            update(dashboards.map(d => d.id === activeId
+              ? { ...d, components: [...(d.components ?? []), newComp],
+                  rows: [...(d.rows ?? []), { id: uid(), components: [newComp] }] }
+              : d))
+          }}
+          onAddContainer={() => { if (activeId) addContainer(activeId) }}
+          onDeleteContainer={(ctId: string) => { if (activeId) deleteContainer(activeId, ctId) }}
+          onEditContainer={(ct: DashContainer) => { setEditingContainer(ct); setModal('editContainer') }}
+          onAddCompToContainer={(ctId: string) => { setTargetContainerId(ctId); setModal('addComp') }}
+          onDeleteCompFromContainer={(ctId: string, compId: string) => {
+            if (activeId) {
+              const ct = activeDash?.containers?.find((c: DashContainer) => c.id === ctId)
+              if (ct) updateContainer(activeId, { ...ct, components: ct.components.filter((c: Component) => c.id !== compId) })
+            }
+          }}
+          onUpdateContainerLayout={(layout: any) => { if (activeId) updateContainerLayout(activeId, layout) }}
+          onUpdateCompLayout={(layout: any[]) => {
+            if (!activeId) return
+            setDashboards(prev => prev.map(d => {
+              if (d.id !== activeId) return d
+              const newComps = (d.components ?? []).map((c: Component) => {
+                const l = layout.find((ll: any) => ll.i === c.id)
+                return l ? { ...c, x: l.x, y: l.y, w: l.w, h: l.h } : c
+              })
+              return { ...d, components: newComps, rows: (d.rows ?? []).map(r => ({ ...r, components: r.components.map(rc => { const l = layout.find((ll: any) => ll.i === rc.id); return l ? { ...rc, x: l.x, y: l.y, w: l.w, h: l.h } : rc }) })) }
+            }))
+            setDirty(true)
+          }}
           onEdit={(id: string) => { setEditTarget(id); setModal('editComp') }}
           onDelete={(id: string) => { if (activeId) deleteCompFromRow(activeId, id) }}
           onSqlView={(id: string) => { setEditTarget(id); setModal('sqlView') }}
@@ -629,8 +841,14 @@ export function DashboardPage() {
       }} />}
       {modal === 'dashSettings' && activeDash && <DashSettingsModal dash={activeDash} onClose={() => setModal(null)}
         onSave={(updated: Dashboard) => { update(dashboards.map(d => d.id === updated.id ? updated : d)); setModal(null) }} />}
-      {modal === 'addComp' && activeDash && <AddCompModal dash={activeDash} onClose={() => setModal(null)}
+      {modal === 'addComp' && activeDash && <AddCompModal dash={activeDash} onClose={() => { setModal(null); setTargetContainerId(null) }}
         onAdd={(comp: Component) => {
+          // If adding to a container
+          if (targetContainerId && activeId) {
+            addCompToContainer(activeId, targetContainerId, comp)
+            setTargetContainerId(null)
+            return
+          }
           const rowId = targetRowId ?? dashboards.find(d => d.id === activeId)?.rows?.[0]?.id
           if (activeId && rowId) {
             addCompToRow(activeId, rowId, comp)
@@ -645,6 +863,17 @@ export function DashboardPage() {
           }
           setModal(null)
         }} />}
+      {modal === 'editContainer' && editingContainer && activeId && (
+        <EditContainerModal
+          container={editingContainer}
+          onClose={() => { setModal(null); setEditingContainer(null) }}
+          onSave={(ct: DashContainer) => {
+            updateContainer(activeId, ct)
+            setModal(null); setEditingContainer(null)
+          }}
+        />
+      )}
+
       {modal === 'editComp' && activeDash && editTarget && <EditCompModal
         comp={(activeDash.components ?? []).find(c => c.id === editTarget)!}
         dash={activeDash}
@@ -706,7 +935,7 @@ function Sidebar({ dashboards, activeId, onSelect, onNew, onDelete }: any) {
 }
 
 // ── Topbar ────────────────────────────────────────────────────────────────────
-function Topbar({ dash, dirty, isOverview, onParamChange, onRefresh, onSave, onAddComp, onSettings }: any) {
+function Topbar({ dash, dirty, isOverview, onParamChange, onRefresh, onSave, onAddComp, onSettings, onAddContainer, layoutEdit, onToggleLayout }: any) {
   if (!dash) return null
   return (
     <div style={{ padding: '10px 16px', borderBottom: '1px solid #e5e8f0', display: 'flex', alignItems: 'center', gap: 8, flexWrap: 'wrap', background: '#fff', flexShrink: 0 }}>
@@ -717,6 +946,8 @@ function Topbar({ dash, dirty, isOverview, onParamChange, onRefresh, onSave, onA
       <div style={{ marginLeft: 'auto', display: 'flex', gap: 6 }}>
         <IBtn icon="↺" title="Refresh all" onClick={onRefresh} />
         {onAddComp && <IBtn icon="⊞" title="Add component" label="+ Component" onClick={onAddComp} accent />}
+        {onAddContainer && <IBtn icon="▣" title="Add container" label="+ Container" onClick={onAddContainer} />}
+        {onToggleLayout && <IBtn icon="⤢" title="Toggle layout edit" label={layoutEdit ? 'Lock Layout' : 'Edit Layout'} onClick={onToggleLayout} style={{ background: layoutEdit ? '#f59e0b' : undefined, color: layoutEdit ? '#fff' : undefined }} />}
         {onSettings && <IBtn icon="⚙" title="Settings" onClick={onSettings} />}
         {dirty && !isOverview && <IBtn icon="💾" title="Save dashboards" label="Save" onClick={onSave} accent />}
       </div>
@@ -826,99 +1057,98 @@ function IBtn({ icon, title, label, onClick, accent }: any) {
 }
 
 // ── Canvas ─────────────────────────────────────────────────────────────────────
-function Canvas({ dash, onEdit, onDelete, onSqlView, onRefreshComp, onNavigate, onAddRow, onDeleteRow, onAddComp, onRelationClick, onDrilldown, onMoveComp, onRowHeight, chartRefs, isReadonly }: any) {
-  // drag state: which comp is being dragged
-  const drag = useRef<{ compId: string; fromRowId: string } | null>(null)
-  const [overRowId, setOverRowId]   = useState<string|null>(null)
-  const [overCompId, setOverCompId] = useState<string|null>(null)
+function Canvas({ dash, onEdit, onDelete, onCopy, onSqlView, onRefreshComp, onNavigate, onAddComp, onRelationClick, onDrilldown, chartRefs, isReadonly, layoutEdit, onAddCompToContainer, onEditContainer, onDeleteContainer, onDeleteCompFromContainer, onUpdateContainerLayout, onUpdateCompLayout }: any) {
+  const containerWidth = typeof window !== 'undefined' ? window.innerWidth - 64 : 1200
 
   if (!dash) return null
-  const rows: DashRow[] = dash.rows ?? []
-  if (!rows.length || rows.every((r: DashRow) => !r.components.length)) return (
+  const allComps: Component[] = dash.components ?? []
+  const hasContainers = (dash.containers ?? []).length > 0
+  const hasComps = allComps.length > 0
+  if (!hasComps && !hasContainers) return (
     <div style={{ flex: 1, display: 'flex', flexDirection: 'column', alignItems: 'center', justifyContent: 'center', color: '#9ca3af', gap: 10, fontSize: 13 }}>
       <span style={{ fontSize: 32 }}>⊞</span>
       <p>No components yet — click <strong>+ Component</strong> to add one</p>
     </div>
   )
 
-  const onDragStart = (compId: string, rowId: string) => {
-    drag.current = { compId, fromRowId: rowId }
-  }
-
-  const onDrop = (toRowId: string, beforeCompId?: string) => {
-    if (!drag.current) return
-    const { compId, fromRowId } = drag.current
-    drag.current = null; setOverRowId(null); setOverCompId(null)
-    if (compId === beforeCompId) return
-    onMoveComp(compId, fromRowId, toRowId, beforeCompId)
-  }
+  const compLayout = allComps.map((c, i) => ({
+    i: c.id, x: c.x ?? (i * 8) % (dash.gridCols ?? 12), y: c.y ?? Math.floor(i * 8 / (dash.gridCols ?? 12)) * 5, w: c.w ?? 8, h: c.h ?? 5,
+    minW: 2, minH: 3,
+  }))
+  const ctLayout = (dash.containers ?? []).map((ct: any) => ({
+    i: ct.id, x: ct.x ?? 0, y: ct.y ?? 0, w: ct.w ?? 4, h: ct.h ?? 6,
+    minW: 2, minH: 3,
+  }))
 
   return (
-    <div style={{ flex: 1, overflow: 'auto', padding: 16, background: '#f0f2f7', display: 'flex', flexDirection: 'column', gap: 12 }}>
-      {rows.map((row: DashRow, ri: number) => (
-        <div key={row.id} style={{ display: 'flex', flexDirection: 'column', gap: 6 }}
-          onDragOver={e => { e.preventDefault(); setOverRowId(row.id) }}
-          onDrop={e => { e.preventDefault(); onDrop(row.id) }}>
-          {/* Row header */}
-          <div style={{ display: 'flex', alignItems: 'center', gap: 6 }}>
-            <span style={{ fontSize: 10, fontWeight: 700, color: '#9ca3af', textTransform: 'uppercase', letterSpacing: '.06em' }}>Row {ri + 1}</span>
-            <div style={{ flex: 1, height: 1, background: '#e5e8f0' }} />
-            {/* Row height selector */}
-            <div style={{ display: 'flex', alignItems: 'center', gap: 3 }}>
-              <span style={{ fontSize: 10, color: '#9ca3af' }}>H:</span>
-              <select value={row.minHeight ?? 120} onChange={e => onRowHeight(row.id, Number(e.target.value))}
-                style={{ fontSize: 11, border: '1px solid #e5e8f0', borderRadius: 4, padding: '1px 4px', background: '#fff', color: '#374151', cursor: 'pointer' }}>
-                {[80, 100, 120, 150, 180, 220, 260, 300, 350, 400, 500, 600, 700, 800].map(h =>
-                  <option key={h} value={h}>{h}px</option>
-                )}
-                <option value={9999}>Full ↕</option>
-              </select>
-            </div>
-            <button onClick={() => onAddComp(row.id)} title="Add component to this row"
-              style={{ fontSize: 11, padding: '2px 8px', border: '1px solid #e5e8f0', borderRadius: 5, background: '#fff', color: '#6b7280', cursor: 'pointer' }}>+ Add</button>
-            <button onClick={() => onDeleteRow(row.id)} title="Delete row"
-              style={{ fontSize: 11, padding: '2px 6px', border: '1px solid #fca5a5', borderRadius: 5, background: '#fff', color: '#ca0c45', cursor: 'pointer' }}>✕ Row</button>
-          </div>
-          {/* Row grid */}
-          <div style={{ display: 'grid', gridTemplateColumns: 'repeat(12, 1fr)', gap: 12,
-            gridAutoRows: row.minHeight === 9999 ? 'calc(100vh - 160px)' : `${row.minHeight ?? 120}px`,
-            alignItems: 'stretch',
-            background: overRowId === row.id && drag.current?.fromRowId !== row.id ? 'rgba(7,71,189,.04)' : 'transparent',
-            borderRadius: 8, border: overRowId === row.id && drag.current?.fromRowId !== row.id ? '2px dashed #0747bd' : '2px solid transparent',
-            transition: 'all .15s' }}>
-            {row.components.map((comp: Component) => (
-              <div key={comp.id}
-                draggable
-                onDragStart={e => { e.stopPropagation(); onDragStart(comp.id, row.id) }}
-                onDragOver={e => { e.preventDefault(); e.stopPropagation(); setOverCompId(comp.id); setOverRowId(row.id) }}
-                onDrop={e => { e.preventDefault(); e.stopPropagation(); onDrop(row.id, comp.id) }}
-                onDragEnd={() => { drag.current = null; setOverRowId(null); setOverCompId(null) }}
-                style={{
-                  gridColumn: `span ${comp.span || 6}`,
-                  opacity: drag.current?.compId === comp.id ? 0.4 : 1,
-                  outline: overCompId === comp.id && drag.current?.compId !== comp.id ? '2px solid #0747bd' : 'none',
-                  borderRadius: 12, transition: 'opacity .15s, outline .1s',
-                  cursor: 'grab', display: 'flex', flexDirection: 'column', height: '100%',
-                }}>
-                <CompCard comp={comp} onEdit={onEdit} onDelete={onDelete} onSqlView={onSqlView}
-                  onRefreshComp={onRefreshComp} onNavigate={onNavigate} chartRefs={chartRefs}
-                  dashParams={dash?.params} onRelationClick={onRelationClick} onDrilldown={onDrilldown} />
-              </div>
-            ))}
-            {row.components.length === 0 && (
-              <div style={{ gridColumn: 'span 12', padding: 20, textAlign: 'center', color: '#d1d5db', fontSize: 12, border: '1px dashed #e5e8f0', borderRadius: 8, cursor: 'pointer' }}
-                onClick={() => onAddComp(row.id)}>
-                Empty row — click + Add to add a component
+    <div style={{ flex: 1, overflow: 'auto', padding: 16, background: '#f0f2f7', position: 'relative' }}>
+      <style>{`.react-grid-layout{background:transparent!important}.react-grid-item.react-grid-placeholder{background:#0747bd!important;opacity:.15;border-radius:8px}.react-grid-item>.react-resizable-handle{width:16px!important;height:16px!important;bottom:4px!important;right:4px!important;background:rgba(7,71,189,.25);border-radius:3px;border:none;opacity:0}.react-grid-item:hover>.react-resizable-handle{opacity:1}.react-grid-item>.react-resizable-handle::after{border-right:2px solid rgba(7,71,189,.8)!important;border-bottom:2px solid rgba(7,71,189,.8)!important;width:8px!important;height:8px!important;right:2px!important;bottom:2px!important}`}</style>
+      {layoutEdit && <div style={{ position: 'absolute', inset: 16, pointerEvents: 'none', zIndex: 0, background: 'repeating-linear-gradient(90deg,rgba(7,71,189,.03) 0,rgba(7,71,189,.03) calc(8.333% - 6px),transparent calc(8.333% - 6px),transparent 8.333%)', borderRadius: 8 }} />}
+      <GridLayout
+        key={dash.id}
+        className="layout"
+        layout={[...compLayout, ...ctLayout]}
+        width={containerWidth}
+        gridConfig={{ cols: dash.gridCols ?? 12, rowHeight: dash.gridRowHeight ?? 50, margin: [dash.gridGap ?? 8, dash.gridGap ?? 8] as [number,number], containerPadding: [0,0] as [number,number] }}
+        dragConfig={{ enabled: !!layoutEdit, bounded: false, handle: '.item-drag-handle' }}
+        resizeConfig={{ enabled: !!layoutEdit, handles: ['se'] as any }}
+        autoSize
+        onLayoutChange={(newLayout: readonly any[]) => {
+          if (!layoutEdit) return
+          if (onUpdateCompLayout) onUpdateCompLayout(newLayout)
+          if (onUpdateContainerLayout) onUpdateContainerLayout(newLayout)
+        }}
+      >
+        {allComps.map((comp: Component) => (
+          <div key={comp.id} style={{ display: 'flex', flexDirection: 'column', overflow: 'hidden', borderRadius: 12, background: comp.config?.cardBg || '#fff', boxShadow: '0 1px 4px rgba(0,0,0,.08)', border: '1px solid #e5e7eb', height: '100%' }}>
+            {layoutEdit && (
+              <div className="item-drag-handle" style={{ height: 24, background: 'rgba(7,71,189,.07)', cursor: 'grab', display: 'flex', alignItems: 'center', gap: 6, padding: '0 8px', flexShrink: 0, borderRadius: '12px 12px 0 0', borderBottom: '1px solid #e5e7eb' }}>
+                <svg width="12" height="8" viewBox="0 0 20 8" fill="#94a3b8"><circle cx="4" cy="2" r="1.5"/><circle cx="10" cy="2" r="1.5"/><circle cx="16" cy="2" r="1.5"/><circle cx="4" cy="6" r="1.5"/><circle cx="10" cy="6" r="1.5"/><circle cx="16" cy="6" r="1.5"/></svg>
+                <span style={{ fontSize: 10, color: '#64748b', fontWeight: 600, flex: 1, overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>{comp.title}</span>
+                <button onMouseDown={e => e.stopPropagation()} onClick={() => onSqlView?.(comp.id)} style={{ fontSize: 10, padding: '1px 5px', border: 'none', background: '#f1f5f9', color: '#64748b', borderRadius: 3, cursor: 'pointer' }}>SQL</button>
+                <button onMouseDown={e => e.stopPropagation()} onClick={() => onCopy?.(comp.id)} title="Duplicate" style={{ fontSize: 10, padding: '1px 5px', border: 'none', background: '#dcfce7', color: '#16a34a', borderRadius: 3, cursor: 'pointer' }}>⧉</button>
+                <button onMouseDown={e => e.stopPropagation()} onClick={() => onEdit?.(comp.id)} style={{ fontSize: 10, padding: '1px 5px', border: 'none', background: '#e0e7ff', color: '#3730a3', borderRadius: 3, cursor: 'pointer' }}>✏</button>
+                <button onMouseDown={e => e.stopPropagation()} onClick={() => onDelete?.(comp.id)} style={{ fontSize: 10, padding: '1px 5px', border: 'none', background: '#fee2e2', color: '#ef4444', borderRadius: 3, cursor: 'pointer' }}>✕</button>
               </div>
             )}
+            <div style={{ flex: 1, minHeight: 0, overflow: 'hidden' }}>
+              <CompCard comp={comp} onEdit={onEdit} onDelete={onDelete} onSqlView={onSqlView}
+                onRefreshComp={onRefreshComp} onNavigate={onNavigate} chartRefs={chartRefs}
+                dashParams={dash?.params} onRelationClick={onRelationClick} onDrilldown={onDrilldown} />
+            </div>
           </div>
-        </div>
-      ))}
-      {/* Add row button — hidden for built-in Overview */}
-      {!isReadonly && <button onClick={onAddRow}
-        style={{ border: '1px dashed #d1d5db', background: 'none', borderRadius: 10, padding: '10px', fontSize: 12, color: '#9ca3af', cursor: 'pointer', textAlign: 'center' }}>
-        + Add Row
-      </button>}
+        ))}
+        {(dash.containers ?? []).map((ct: any) => (
+          <div key={ct.id} style={{ background: ct.background ?? '#fff', borderRadius: ct.borderRadius ?? 8, border: ct.border ?? '1px solid #e5e7eb', boxShadow: ct.boxShadow ?? '0 1px 4px rgba(0,0,0,.08)', display: 'flex', flexDirection: 'column', overflow: 'hidden' }}>
+            <div className="item-drag-handle" style={{ display: 'flex', alignItems: 'center', gap: 6, padding: '6px 10px', flexShrink: 0, background: ct.titleBg ?? (layoutEdit ? 'rgba(7,71,189,.06)' : 'transparent'), cursor: layoutEdit ? 'grab' : 'default', borderBottom: ct.title || layoutEdit ? '1px solid #f0f4ff' : 'none', minHeight: ct.title || layoutEdit ? 32 : 0 }}>
+              {layoutEdit && <svg width="12" height="8" viewBox="0 0 20 8" fill="#94a3b8"><circle cx="4" cy="2" r="1.5"/><circle cx="10" cy="2" r="1.5"/><circle cx="16" cy="2" r="1.5"/><circle cx="4" cy="6" r="1.5"/><circle cx="10" cy="6" r="1.5"/><circle cx="16" cy="6" r="1.5"/></svg>}
+              {ct.title && <span style={{ fontSize: ct.titleSize ?? 13, fontWeight: ct.titleBold ? 700 : 600, color: ct.titleColor ?? '#374151', flex: 1 }}>{ct.title}</span>}
+              {layoutEdit && (
+                <div style={{ display: 'flex', gap: 4, marginLeft: 'auto' }} onClick={(e: React.MouseEvent) => e.stopPropagation()}>
+                  <button onMouseDown={e => e.stopPropagation()} onClick={() => onAddCompToContainer?.(ct.id)} style={{ fontSize: 11, padding: '2px 7px', borderRadius: 4, border: '1px solid #0747bd', background: '#0747bd', color: '#fff', cursor: 'pointer' }}>+ Comp</button>
+                  <button onMouseDown={e => e.stopPropagation()} onClick={() => onEditContainer?.(ct)} style={{ fontSize: 11, padding: '2px 7px', borderRadius: 4, border: '1px solid #e5e7eb', background: '#fff', color: '#374151', cursor: 'pointer' }}>⚙</button>
+                  <button onMouseDown={e => e.stopPropagation()} onClick={() => onDeleteContainer?.(ct.id)} style={{ fontSize: 11, padding: '2px 7px', borderRadius: 4, border: '1px solid #fecaca', background: '#fff', color: '#ef4444', cursor: 'pointer' }}>✕</button>
+                </div>
+              )}
+            </div>
+            <div style={{ flex: 1, overflow: 'auto', padding: ct.padding ?? 12, display: 'flex', flexWrap: 'wrap', gap: ct.gap ?? 8, alignContent: 'flex-start' }}>
+              {(ct.components ?? []).map((comp: Component) => (
+                <div key={comp.id} style={{ flex: '1 1 200px', minWidth: 180, position: 'relative' }}>
+                  <DashComp comp={comp}
+                    onEdit={layoutEdit ? () => onEdit?.(comp.id) : undefined}
+                    onDelete={layoutEdit ? () => onDeleteCompFromContainer?.(ct.id, comp.id) : undefined}
+                  />
+                </div>
+              ))}
+              {(ct.components ?? []).length === 0 && (
+                <div style={{ width: '100%', textAlign: 'center', padding: 24, color: '#94a3b8', fontSize: 13 }}>
+                  {layoutEdit ? 'Click "+ Comp" to add' : 'No components'}
+                </div>
+              )}
+            </div>
+          </div>
+        ))}
+      </GridLayout>
     </div>
   )
 }
@@ -1038,12 +1268,15 @@ function CompCard({ comp, onEdit, onDelete, onSqlView, onRefreshComp, onNavigate
   const defaultTitleColor = darkBg ? 'rgba(255,255,255,.7)' : '#9ca3af'
   const cardBorder = darkBg ? 'none' : '1px solid #e5e8f0'
 
+  const accentBorder = comp.config?.accentBorder
+  const accentColor  = comp.config?.accentColor || '#0747bd'
   return (
-    <div style={{ ...spanStyle, background: cardBg, border: cardBorder, borderRadius: 12, overflow: 'hidden', display: 'flex', flexDirection: 'column', height: '100%', position: 'relative', opacity: comp.config?.hidden ? 0.4 : 1 }}
+    <div style={{ ...spanStyle, background: cardBg, border: cardBorder, borderRadius: 12, overflow: 'hidden', display: 'flex', flexDirection: 'column', height: '100%', position: 'relative', opacity: comp.config?.hidden ? 0.4 : 1,
+      borderLeft: accentBorder ? `4px solid ${accentColor}` : cardBorder }}
       onMouseEnter={() => setHover(true)} onMouseLeave={() => setHover(false)}>
       <div style={{ padding: '12px 14px 6px', display: 'flex', alignItems: 'flex-start', justifyContent: 'space-between' }}>
         <div style={{ display: 'flex', alignItems: 'center', gap: 6 }}>
-          <span style={{ fontSize: 12, color: comp.config?.titleColor || defaultTitleColor, fontWeight: comp.config?.titleBold ? 700 : 400 }}>{comp.title}</span>
+          <span style={{ fontSize: comp.config?.titleFontSize ?? 12, color: comp.config?.titleColor || defaultTitleColor, fontWeight: comp.config?.titleBold ? 700 : 400 }}>{comp.title}</span>
           {comp.config?.hidden && (
             <span style={{ fontSize: 10, background: '#f3f4f6', color: '#9ca3af', padding: '1px 6px', borderRadius: 4, fontWeight: 600 }}>Hidden</span>
           )}
@@ -1100,7 +1333,7 @@ function CompCard({ comp, onEdit, onDelete, onSqlView, onRefreshComp, onNavigate
               onNavigate(comp.config.linkType, comp.config.linkName, params, comp.config.linkPopup)
             }
           : undefined}
-        style={{ padding: '4px 14px 14px', flex: 1, overflow: 'auto', minHeight: 0, cursor: comp.config?.linkType && comp.config?.linkName ? 'pointer' : 'default' }}>
+        style={{ padding: '4px 14px 14px', flex: 1, overflow: 'hidden', minHeight: 0, cursor: comp.config?.linkType && comp.config?.linkName ? 'pointer' : 'default' }}>
         {comp.loading ? <div style={{ color: '#9ca3af', fontSize: 12 }}>Loading…</div>
          : comp.error  ? <div style={{ color: '#ca0c45', fontSize: 11 }}>{comp.error}</div>
          : <CompBody comp={comp} chartRefs={chartRefs} onRowClick={(rowData: any) => {
@@ -1118,27 +1351,178 @@ function CompCard({ comp, onEdit, onDelete, onSqlView, onRefreshComp, onNavigate
 }
 
 // ── ChartCanvas — isolated so unmount destroys canvas DOM node fully ──────────
+let _ChartLib: any = null
+async function getChart() {
+  if (_ChartLib) return _ChartLib
+  // Try window.Chart first (CDN), then import from npm
+  if ((window as any).Chart) { _ChartLib = (window as any).Chart; return _ChartLib }
+  // eslint-disable-next-line @typescript-eslint/no-explicit-any
+  const importFn = new Function('m', 'return import(m)') as (m: string) => Promise<any>
+  const mod = await importFn('chart.js')
+  const ChartJS = mod.Chart || mod.default
+  if (ChartJS?.register && mod.registerables) ChartJS.register(...mod.registerables)
+  _ChartLib = ChartJS
+  ;(window as any).Chart = ChartJS  // cache globally
+  return _ChartLib
+}
+
 function ChartCanvas({ comp, onRowClick }: { comp: Component; onRowClick?: (rowData: any) => void }) {
   const canvasRef = useRef<HTMLCanvasElement>(null)
   const { type, config, data } = comp
   const PALETTE: string[] = ['#0747bd','#1D9E75','#D85A30','#7F77DD','#BA7517','#E91E8C','#00BCD4','#FF9800','#9C27B0','#4CAF50']
   useEffect(() => {
     const canvas = canvasRef.current; if (!canvas) return
-    const win = window as any; if (!win.Chart) return
+    let chart: any = null
+    let destroyed = false
+    getChart().then(ChartCtor => {
+      if (destroyed || !canvasRef.current) return
+      const win = { Chart: ChartCtor }
+      if (!win.Chart) return
     const color = config.color || '#0747bd'
     const d: any = data || { labels: [], values: [] }
     let chart: any = null
+    // Display options
+    const showLabels  = !!(config as any).showLabels
+    const multiColor  = !!(config as any).multiColor
+    const stacked     = !!(config as any).stacked
+    const showLegend  = !!(config as any).showLegend
+    const showGrid    = (config as any).showGrid    !== false  // default true
+    const showTooltip = (config as any).showTooltip !== false  // default true
+    const barColors   = multiColor ? PALETTE.slice(0, (d.values||[]).length) : color
+    const gridColor   = showGrid ? 'rgba(0,0,0,.06)' : 'transparent'
+    const legendPos   = (config as any).legendPosition || 'top'
+    const chartLayout = { padding: { left: 0, right: 0, top: 24, bottom: 16 } }
+    const tickFmt = (v: any) => fmtNum(v, config)
+    const yAxis = { min: 0, grid: { display: showGrid, color: gridColor }, ticks: { font: { size: 10 }, color: '#0d1a3a', callback: tickFmt } }
+    const xAxis = { grid: { display: false }, ticks: { font: { size: 10 }, color: '#0d1a3a', maxRotation: 0, minRotation: 0, autoSkip: true, autoSkipPadding: 20,
+      callback: function(this: any, val: any, i: number, ticks: any[]) {
+        if (i === 0 || i === ticks.length - 1) return ''
+        return this.getLabelForValue ? this.getLabelForValue(val) : String(val)
+      }
+    } }
+    const xLabelPlugin = {
+      id: 'cssXLabels',
+      afterDraw: (ch: any) => {
+        const ctx = ch.ctx
+        const scale = ch.scales?.x
+        if (!scale?.ticks?.length) return
+        const ticks = scale.ticks
+        ctx.save()
+        ctx.font = '10px Outfit, sans-serif'
+        ctx.fillStyle = '#0d1a3a'
+        ctx.textBaseline = 'top' as const
+        const y = scale.bottom + 4
+        const last = ticks.length - 1
+        ticks.forEach((tick: any, i: number) => {
+          const lbl = tick.label != null ? String(tick.label) : ''
+          if (!lbl) return
+          const x = scale.getPixelForTick(i)
+          const tw = ctx.measureText(lbl).width
+          ctx.clearRect(x - tw - 4, y - 1, tw * 2 + 8, 15)
+          if (i === 0) { ctx.textAlign = 'left' as const; ctx.fillText(lbl, scale.left, y) }
+          else if (i === last) { ctx.textAlign = 'right' as const; ctx.fillText(lbl, scale.right, y) }
+          else { ctx.textAlign = 'center' as const; ctx.fillText(lbl, x, y) }
+        })
+        ctx.restore()
+      }
+    }
+    const tooltipFmt = { callbacks: { label: (ctx: any) => `${ctx.dataset.label || ''} ${tickFmt(ctx.raw)}`.trim() } }
+    const labelPlugin = showLabels ? {
+      id: 'cssDataLabels',
+      afterDatasetsDraw: (ch: any) => {
+        const ctx = ch.ctx
+        const chartType = ch.config.type
+        const placed: { x: number; y: number; w: number }[] = []
+        ch.data.datasets.forEach((_: any, di: number) => {
+          const meta = ch.getDatasetMeta(di)
+          meta.data.forEach((el: any, i: number) => {
+            const rawVal = ch.data.datasets[di].data[i]
+            if (rawVal == null) return
+            const displayVal = fmtNum(rawVal, config)
+            const { x, y, width, height } = el.getProps(['x','y','width','height'], true)
+            ctx.save()
+            ctx.font = `bold 11px 'Outfit', sans-serif`
+            ctx.textAlign = 'center'
+            if (chartType === 'bar') {
+              const barH = Math.abs(height ?? 0)
+              const inside = barH > 30
+              ctx.textBaseline = inside ? 'middle' : 'bottom'
+              ctx.fillStyle = inside ? '#fff' : '#374151'
+              ctx.fillText(displayVal, x, inside ? (y + barH / 2) : (y - 4))
+            } else {
+              const tw = ctx.measureText(displayVal).width
+              const above = di % 2 === 0
+              let labelY = above ? y - 10 : y + 18
+              const overlaps = placed.some(p => Math.abs(p.x - x) < (tw / 2 + p.w / 2 + 4) && Math.abs(p.y - labelY) < 14)
+              if (overlaps) labelY = above ? y + 18 : y - 10
+              placed.push({ x, y: labelY, w: tw })
+              ctx.textBaseline = 'middle'
+              ctx.fillStyle = '#374151'
+              ctx.fillText(displayVal, x, labelY)
+            }
+            ctx.restore()
+          })
+        })
+      }
+    } : { id: 'noop' }
+    const tooltipPlugin = showTooltip ? {} : { tooltip: { enabled: false } }
     const onClick = (labels: string[], values: number[]) => onRowClick ? (_: any, els: any[]) => {
       if (els.length) { const i = els[0].index; onRowClick({ item: labels[i]??'', label: labels[i]??'', value: String(values[i]??0), val: values[i]??0 }) }
     } : undefined
     if (type === 'bar') {
-      chart = new win.Chart(canvas, { type: 'bar', data: { labels: d.labels||[], datasets: [{ data: d.values||[], backgroundColor: color, borderRadius: 4, borderSkipped: false }] }, options: { responsive: true, maintainAspectRatio: false, plugins: { legend: { display: false } }, scales: { x: { grid: { display: false }, ticks: { font: { size: 10 } } }, y: { grid: { color: 'rgba(0,0,0,.04)' }, ticks: { font: { size: 10 } } } }, onClick: onClick(d.labels||[], d.values||[]) } })
+      const barDS2 = d.series
+        ? d.series.map((s: any, si: number) => ({ label: s.name, data: s.values, backgroundColor: PALETTE[si % PALETTE.length], borderRadius: stacked ? 0 : 4, borderSkipped: false, stack: stacked ? 'stack0' : `s${si}` }))
+        : [{ data: d.values||[], backgroundColor: barColors, borderRadius: 4, borderSkipped: false }]
+      chart = new win.Chart(canvas, { type: 'bar', data: { labels: d.labels||[], datasets: barDS2 },
+        plugins: [...(showLabels ? [labelPlugin] : []), xLabelPlugin],
+        options: { responsive: true, maintainAspectRatio: false, layout: chartLayout,
+          plugins: { legend: { display: d.series ? true : showLegend, position: legendPos as any }, ...tooltipPlugin, tooltip: { ...tooltipPlugin.tooltip, ...tooltipFmt, mode: 'index' as const, intersect: false } },
+          scales: { x: { ...xAxis, offset: true, stacked }, y: { ...yAxis, stacked } },
+          onClick: onClick(d.labels||[], d.values||[]) } })
     } else if (type === 'line' || type === 'area') {
-      chart = new win.Chart(canvas, { type: 'line', data: { labels: d.labels||[], datasets: [{ data: d.values||[], borderColor: color, backgroundColor: type==='area' ? color+'33' : 'transparent', fill: type==='area', tension: 0.4, pointRadius: 3, pointBackgroundColor: color }] }, options: { responsive: true, maintainAspectRatio: false, plugins: { legend: { display: false } }, scales: { x: { grid: { display: false }, ticks: { font: { size: 10 } } }, y: { grid: { color: 'rgba(0,0,0,.04)' }, ticks: { font: { size: 10 } } } }, onClick: onClick(d.labels||[], d.values||[]) } })
-    } else if (type === 'donut') {
-      chart = new win.Chart(canvas, { type: 'doughnut', data: { labels: d.labels||[], datasets: [{ data: d.values||[], backgroundColor: PALETTE, hoverOffset: 4 }] }, options: { responsive: true, maintainAspectRatio: false, plugins: { legend: { position: 'right', labels: { font: { size: 11 }, boxWidth: 10 } } }, onClick: onClick(d.labels||[], d.values||[]) } })
-    } else if (type === 'pie') {
-      chart = new win.Chart(canvas, { type: 'pie', data: { labels: d.labels||[], datasets: [{ data: d.values||[], backgroundColor: PALETTE, hoverOffset: 4 }] }, options: { responsive: true, maintainAspectRatio: false, plugins: { legend: { position: 'right', labels: { font: { size: 11 }, boxWidth: 10 } } }, onClick: onClick(d.labels||[], d.values||[]) } })
+      chart = new win.Chart(canvas, { type: 'line', data: { labels: d.labels||[], datasets: [{ data: d.values||[], borderColor: color, backgroundColor: type==='area' ? color+'33' : 'transparent', fill: type==='area', tension: 0.4, pointRadius: 3, pointBackgroundColor: color }] },
+        plugins: [...(showLabels ? [labelPlugin] : []), xLabelPlugin],
+        options: { responsive: true, maintainAspectRatio: false, layout: chartLayout, plugins: { legend: { display: showLegend, position: legendPos as any }, ...tooltipPlugin, tooltip: { ...tooltipPlugin.tooltip, ...tooltipFmt } },
+          scales: { x: xAxis, y: yAxis },
+          onClick: onClick(d.labels||[], d.values||[]) } })
+    } else if (type === 'donut' || type === 'pie') {
+      const __arcLbl = (() => {
+        const lpos = (config as any).labelPosition || 'default'
+        if (lpos === 'default') return { id: 'noopArc' }
+        return {
+          id: 'cssArcLbl',
+          afterDatasetsDraw: (ch: any) => {
+            const ctx2 = ch.ctx; const ds = ch.data.datasets[0]
+            const total = (ds.data as number[]).reduce((a: number, b: number) => a + b, 0)
+            ch.getDatasetMeta(0).data.forEach((el: any, i: number) => {
+              const val = ds.data[i] as number; if (!val) return
+              const pct = Math.round((val / total) * 100); if (pct <= 3) return
+              const label = `${tickFmt(val)} (${pct}%)`
+              if (lpos === 'inside') {
+                const pos = el.tooltipPosition()
+                ctx2.save(); ctx2.font = 'bold 11px Outfit, sans-serif'
+                ctx2.fillStyle = '#fff'; ctx2.textAlign = 'center' as const; ctx2.textBaseline = 'middle' as const
+                ctx2.fillText(label, pos.x, pos.y); ctx2.restore()
+              } else {
+                // outside — draw line + label
+                const angle = (el.startAngle + el.endAngle) / 2
+                const r = el.outerRadius; const x0 = ch.chartArea.left + ch.chartArea.width / 2; const y0 = ch.chartArea.top + ch.chartArea.height / 2
+                const x1 = x0 + Math.cos(angle) * (r + 6); const y1 = y0 + Math.sin(angle) * (r + 6)
+                const x2 = x0 + Math.cos(angle) * (r + 18); const y2 = y0 + Math.sin(angle) * (r + 18)
+                const x3 = x2 + (Math.cos(angle) > 0 ? 10 : -10); const y3 = y2
+                ctx2.save(); ctx2.strokeStyle = '#6b7280'; ctx2.lineWidth = 1
+                ctx2.beginPath(); ctx2.moveTo(x1, y1); ctx2.lineTo(x2, y2); ctx2.lineTo(x3, y3); ctx2.stroke()
+                ctx2.font = '10px Outfit, sans-serif'; ctx2.fillStyle = '#0d1a3a'
+                ctx2.textAlign = (Math.cos(angle) > 0 ? 'left' : 'right') as CanvasTextAlign; ctx2.textBaseline = 'middle' as const
+                ctx2.fillText(label, x3 + (Math.cos(angle) > 0 ? 3 : -3), y3); ctx2.restore()
+              }
+            })
+          }
+        }
+      })()
+      chart = new win.Chart(canvas, { type: type === 'donut' ? 'doughnut' : 'pie', data: { labels: d.labels||[], datasets: [{ data: d.values||[], backgroundColor: PALETTE, hoverOffset: 4 }] },
+        plugins: [(config as any).labelPosition && (config as any).labelPosition !== 'default' ? __arcLbl : { id: 'noopArc2' }],
+        options: { responsive: true, maintainAspectRatio: false, layout: chartLayout, plugins: { legend: { display: showLegend !== false, position: legendPos as any, labels: { font: { size: 11 }, boxWidth: 10 } }, ...tooltipPlugin, tooltip: { ...tooltipPlugin.tooltip, ...tooltipFmt } }, onClick: onClick(d.labels||[], d.values||[]) } })
     } else if (type === 'scatter') {
       const rows2: any[] = Array.isArray(data) ? data : []
       chart = new win.Chart(canvas, { type: 'scatter', data: { datasets: [{ data: rows2.map(r => ({ x: r.x, y: r.y })), backgroundColor: color+'cc', pointRadius: 5 }] }, options: { responsive: true, maintainAspectRatio: false, plugins: { legend: { display: false } }, onClick: onRowClick ? (_: any, els: any[]) => { if (els.length) onRowClick(rows2[els[0].index]??{}) } : undefined } })
@@ -1146,6 +1530,7 @@ function ChartCanvas({ comp, onRowClick }: { comp: Component; onRowClick?: (rowD
       const dm: any = data || { labels: [], bars: [], lines: [] }
       chart = new win.Chart(canvas, { type: 'bar', data: { labels: dm.labels||[], datasets: [{ type: 'bar' as const, data: dm.bars||[], backgroundColor: color+'cc', borderRadius: 3, label: 'Bar', yAxisID: 'y' }, { type: 'line' as const, data: dm.lines||[], borderColor: '#D85A30', backgroundColor: 'transparent', tension: 0.4, pointRadius: 3, pointBackgroundColor: '#D85A30', label: 'Line', yAxisID: 'y1' }] }, options: { responsive: true, maintainAspectRatio: false, plugins: { legend: { display: true, labels: { font: { size: 10 }, boxWidth: 10 } } }, scales: { x: { grid: { display: false } }, y: { position: 'left' as const }, y1: { grid: { display: false }, position: 'right' as const } } } })
     }
+    }) // end getChart().then
     return () => { try { chart?.destroy() } catch {} }
   // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [])
@@ -1168,6 +1553,93 @@ function CompBody({ comp, chartRefs, onRowClick }: { comp: Component; chartRefs:
     if (existing) { try { existing.destroy() } catch {} }
     const d = (data as any) || { labels: [], values: [] }
     const color = config.color || '#0747bd'
+    const PALETTE2: string[] = ['#0747bd','#1D9E75','#D85A30','#7F77DD','#BA7517','#E91E8C','#00BCD4','#FF9800','#9C27B0','#4CAF50']
+    // Display options
+    const _showLabels  = !!(config as any).showLabels
+    const _showLegend  = !!(config as any).showLegend
+    const _multiColor  = !!(config as any).multiColor
+    const _stacked     = !!(config as any).stacked
+    const _showGrid    = (config as any).showGrid    !== false
+    const _showTooltip = (config as any).showTooltip !== false
+    const _dualAxis    = !!(config as any).dualAxis
+    const _barColors   = _multiColor ? PALETTE2.slice(0, (d.values||[]).length) : color
+    const _gridColor   = _showGrid ? 'rgba(0,0,0,.06)' : 'transparent'
+    const _legendPos   = (config as any).legendPosition || 'top'
+    const _chartLayout = { padding: { left: 0, right: 0, top: 24, bottom: 16 } }
+    const _tickFmt     = (v: any) => fmtNum(v, config)
+    const _yAxis       = { min: 0, grid: { display: _showGrid, color: _gridColor }, ticks: { font: { size: 10 }, color: '#0d1a3a', callback: _tickFmt } }
+    const _xAxis       = { grid: { display: false }, ticks: { font: { size: 10 }, color: '#0d1a3a', maxRotation: 0, minRotation: 0, autoSkip: true, autoSkipPadding: 20,
+      callback: function(this: any, val: any, i: number, ticks: any[]) {
+        if (i === 0 || i === ticks.length - 1) return ''
+        return this.getLabelForValue ? this.getLabelForValue(val) : String(val)
+      }
+    } }
+    const _xLabelPlugin = {
+      id: 'cssXLabels2',
+      afterDraw: (ch: any) => {
+        const ctx = ch.ctx
+        const scale = ch.scales?.x
+        if (!scale?.ticks?.length) return
+        const ticks = scale.ticks
+        ctx.save()
+        ctx.font = '10px Outfit, sans-serif'
+        ctx.fillStyle = '#0d1a3a'
+        ctx.textBaseline = 'top' as const
+        const y = scale.bottom + 4
+        const last = ticks.length - 1
+        ticks.forEach((tick: any, i: number) => {
+          const lbl = tick.label != null ? String(tick.label) : ''
+          if (!lbl) return
+          const x = scale.getPixelForTick(i)
+          const tw = ctx.measureText(lbl).width
+          ctx.clearRect(x - tw - 4, y - 1, tw * 2 + 8, 15)
+          if (i === 0) { ctx.textAlign = 'left' as const; ctx.fillText(lbl, scale.left, y) }
+          else if (i === last) { ctx.textAlign = 'right' as const; ctx.fillText(lbl, scale.right, y) }
+          else { ctx.textAlign = 'center' as const; ctx.fillText(lbl, x, y) }
+        })
+        ctx.restore()
+      }
+    }
+    const _ttPlugin    = _showTooltip ? {} : { tooltip: { enabled: false } }
+    const _ttFmt       = { callbacks: { label: (ctx: any) => `${ctx.dataset.label || ''} ${_tickFmt(ctx.raw)}`.trim() } }
+    const _labelPlugin = _showLabels ? {
+      id: 'cssDataLabels2',
+      afterDatasetsDraw: (ch: any) => {
+        const ctx2 = ch.ctx
+        const chartType2 = ch.config.type
+        const placed2: { x: number; y: number; w: number }[] = []
+        ch.data.datasets.forEach((_: any, di: number) => {
+          const meta = ch.getDatasetMeta(di)
+          meta.data.forEach((el: any, i: number) => {
+            const rawVal = ch.data.datasets[di].data[i]
+            if (rawVal == null) return
+            const lbl = _tickFmt(rawVal)
+            const props = el.getProps(['x','y','width','height'], true)
+            ctx2.save()
+            ctx2.font = 'bold 11px Outfit, sans-serif'
+            ctx2.textAlign = 'center'
+            if (chartType2 === 'bar') {
+              const barH = Math.abs(props.height ?? 0)
+              const inside = barH > 30
+              ctx2.textBaseline = inside ? 'middle' : 'bottom'
+              ctx2.fillStyle = inside ? '#fff' : '#374151'
+              ctx2.fillText(lbl, props.x, inside ? (props.y + barH / 2) : (props.y - 4))
+            } else {
+              const tw = ctx2.measureText(lbl).width
+              const above = di % 2 === 0
+              let labelY = above ? props.y - 10 : props.y + 18
+              const overlaps = placed2.some(p => Math.abs(p.x - props.x) < (tw / 2 + p.w / 2 + 4) && Math.abs(p.y - labelY) < 14)
+              if (overlaps) labelY = above ? props.y + 18 : props.y - 10
+              placed2.push({ x: props.x, y: labelY, w: tw })
+              ctx2.textBaseline = 'middle'
+              ctx2.fillStyle = '#374151'
+              ctx2.fillText(lbl, props.x, labelY)
+            }
+            ctx2.restore()
+          })
+        })
+      }
+    } : { id: 'noop2' }
     const onChartClick = onRowClick ? (_: any, elements: any[]) => {
       if (!elements.length) return
       const idx = elements[0].index
@@ -1175,29 +1647,84 @@ function CompBody({ comp, chartRefs, onRowClick }: { comp: Component; chartRefs:
       onRowClick({ item: label, label, value: String(value), val: value })
     } : undefined
     if (type === 'bar') {
+      const barDatasets = d.series
+        ? d.series.map((s: any, si: number) => ({
+            label: s.name, data: s.values,
+            backgroundColor: PALETTE2[si % PALETTE2.length],
+            borderRadius: _stacked ? 0 : 4,
+            borderSkipped: false,
+            stack: _stacked ? 'stack0' : `s${si}`,
+          }))
+        : [{ data: d.values||[], backgroundColor: _barColors, borderRadius: 4, borderSkipped: false }]
       chartRefs.current[comp.id] = new win.Chart(canvasRef.current, {
         type: 'bar',
-        data: { labels: d.labels||[], datasets: [{ data: d.values||[], backgroundColor: color, borderRadius: 4, borderSkipped: false }] },
-        options: { responsive: true, maintainAspectRatio: false, plugins: { legend: { display: false } }, scales: { x: { grid: { display: false }, ticks: { font: { size: 10 } } }, y: { grid: { color: 'rgba(0,0,0,.04)' }, ticks: { font: { size: 10 } } } }, onClick: onChartClick }
-      })
-    } else if (type === 'donut') {
-      chartRefs.current[comp.id] = new win.Chart(canvasRef.current, {
-        type: 'doughnut',
-        data: { labels: d.labels||[], datasets: [{ data: d.values||[], backgroundColor: ['#0747bd','#1D9E75','#D85A30','#7F77DD','#BA7517','#E91E8C','#00BCD4','#FF9800','#9C27B0','#4CAF50'], hoverOffset: 4 }] },
-        options: { responsive: true, maintainAspectRatio: false, plugins: { legend: { position: 'right', labels: { font: { size: 11 }, boxWidth: 10 } } }, onClick: onChartClick }
-      })
-    } else if (type === 'pie') {
-      chartRefs.current[comp.id] = new win.Chart(canvasRef.current, {
-        type: 'pie',
-        data: { labels: d.labels||[], datasets: [{ data: d.values||[], backgroundColor: ['#0747bd','#1D9E75','#D85A30','#7F77DD','#BA7517','#E91E8C','#00BCD4','#FF9800','#9C27B0','#4CAF50'], hoverOffset: 4 }] },
-        options: { responsive: true, maintainAspectRatio: false, plugins: { legend: { position: 'right', labels: { font: { size: 11 }, boxWidth: 10 } } }, onClick: onChartClick }
+        data: { labels: d.labels||[], datasets: barDatasets },
+        plugins: [...(_showLabels ? [_labelPlugin] : []), _xLabelPlugin],
+        options: { responsive: true, maintainAspectRatio: false, layout: _chartLayout,
+          plugins: { legend: { display: d.series ? true : _showLegend, position: _legendPos as any }, ..._ttPlugin, tooltip: { ..._ttPlugin.tooltip, ..._ttFmt, mode: 'index' as const, intersect: false } },
+          scales: { x: { ..._xAxis, offset: true, stacked: _stacked }, y: { ..._yAxis, stacked: _stacked } },
+          onClick: onChartClick }
       })
     } else if (type === 'line' || type === 'area') {
+      const lineDatasets = d.series
+        ? d.series.map((s: any, si: number) => ({
+            label: s.name, data: s.values,
+            borderColor: PALETTE2[si % PALETTE2.length],
+            backgroundColor: type==='area' ? PALETTE2[si % PALETTE2.length]+'33' : 'transparent',
+            fill: type==='area', tension: 0.4, pointRadius: 3,
+            pointBackgroundColor: PALETTE2[si % PALETTE2.length],
+            yAxisID: _dualAxis ? (si === 0 ? 'y' : 'y1') : 'y'
+          }))
+        : [{ label: undefined as any, data: d.values||[], borderColor: color, backgroundColor: type==='area' ? color+'33' : 'transparent', fill: type==='area', tension: 0.4, pointRadius: 3, clip: false, pointBackgroundColor: color, yAxisID: 'y' }]
+      const dualScales = _dualAxis && d.series?.length > 1 ? {
+        x: _xAxis,
+        y:  { ..._yAxis, position: 'left' as const, title: { display: true, text: d.series[0]?.name || '', font: { size: 10 } } },
+        y1: { ..._yAxis, position: 'right' as const, grid: { drawOnChartArea: false }, title: { display: true, text: d.series[1]?.name || '', font: { size: 10 } } }
+      } : { x: _xAxis, y: _yAxis }
       chartRefs.current[comp.id] = new win.Chart(canvasRef.current, {
         type: 'line',
-        data: { labels: d.labels||[], datasets: [{ data: d.values||[], borderColor: color, backgroundColor: type === 'area' ? color+'33' : 'transparent', fill: type === 'area', tension: 0.4, pointRadius: 3, pointBackgroundColor: color }] },
-        options: { responsive: true, maintainAspectRatio: false, plugins: { legend: { display: false } }, scales: { x: { grid: { display: false }, ticks: { font: { size: 10 } } }, y: { grid: { color: 'rgba(0,0,0,.04)' }, ticks: { font: { size: 10 } } } }, onClick: onChartClick }
+        data: { labels: d.labels||[], datasets: lineDatasets },
+        plugins: [...(_showLabels ? [_labelPlugin] : []), _xLabelPlugin],
+        options: { responsive: true, maintainAspectRatio: false, layout: _chartLayout, plugins: { legend: { display: d.series ? true : _showLegend, position: _legendPos as any }, ..._ttPlugin, tooltip: { ..._ttPlugin.tooltip, ..._ttFmt } }, scales: dualScales, onClick: onChartClick }
       })
+    } else if (type === 'donut' || type === 'pie') {
+      const _lpos = (config as any).labelPosition || 'default'
+      const __arcLbl2 = _lpos === 'default' ? { id: 'noopArc3' } : {
+        id: 'cssArcLbl2',
+        afterDatasetsDraw: (ch: any) => {
+          const ctx2 = ch.ctx; const ds = ch.data.datasets[0]
+          const total = (ds.data as number[]).reduce((a: number, b: number) => a + b, 0)
+          ch.getDatasetMeta(0).data.forEach((el: any, i: number) => {
+            const val = ds.data[i] as number; if (!val) return
+            const pct = Math.round((val / total) * 100); if (pct <= 3) return
+            const label = `${_tickFmt(val)} (${pct}%)`
+            if (_lpos === 'inside') {
+              const pos = el.tooltipPosition()
+              ctx2.save(); ctx2.font = 'bold 11px Outfit, sans-serif'; ctx2.fillStyle = '#fff'
+              ctx2.textAlign = 'center' as const; ctx2.textBaseline = 'middle' as const
+              ctx2.fillText(label, pos.x, pos.y); ctx2.restore()
+            } else {
+              const angle = (el.startAngle + el.endAngle) / 2
+              const r = el.outerRadius; const x0 = ch.chartArea.left + ch.chartArea.width / 2; const y0 = ch.chartArea.top + ch.chartArea.height / 2
+              const x1 = x0 + Math.cos(angle) * (r + 6); const y1 = y0 + Math.sin(angle) * (r + 6)
+              const x2 = x0 + Math.cos(angle) * (r + 18); const y2 = y0 + Math.sin(angle) * (r + 18)
+              const x3 = x2 + (Math.cos(angle) > 0 ? 10 : -10)
+              ctx2.save(); ctx2.strokeStyle = '#6b7280'; ctx2.lineWidth = 1
+              ctx2.beginPath(); ctx2.moveTo(x1, y1); ctx2.lineTo(x2, y2); ctx2.lineTo(x3, y2); ctx2.stroke()
+              ctx2.font = '10px Outfit, sans-serif'; ctx2.fillStyle = '#0d1a3a'
+              ctx2.textAlign = (Math.cos(angle) > 0 ? 'left' : 'right') as CanvasTextAlign; ctx2.textBaseline = 'middle' as const
+              ctx2.fillText(label, x3 + (Math.cos(angle) > 0 ? 3 : -3), y2); ctx2.restore()
+            }
+          })
+        }
+      }
+      chartRefs.current[comp.id] = new win.Chart(canvasRef.current, {
+        type: type === 'donut' ? 'doughnut' : 'pie',
+        data: { labels: d.labels||[], datasets: [{ data: d.values||[], backgroundColor: PALETTE2, hoverOffset: 4 }] },
+        plugins: _lpos !== 'default' ? [__arcLbl2] : [],
+        options: { responsive: true, maintainAspectRatio: false, layout: _chartLayout, plugins: { legend: { display: _showLegend !== false, position: _legendPos as any, labels: { font: { size: 11 }, boxWidth: 10 } }, ..._ttPlugin, tooltip: { ..._ttPlugin.tooltip, ..._ttFmt } }, onClick: onChartClick }
+      })
+
     } else if (type === 'scatter') {
       const rows2: any[] = Array.isArray(data) ? data : []
       chartRefs.current[comp.id] = new win.Chart(canvasRef.current, {
@@ -1220,6 +1747,61 @@ function CompBody({ comp, chartRefs, onRowClick }: { comp: Component; chartRefs:
   // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [data, type, config.color])
 
+  // ── Icon helper (shared by kpi + number renderers) ────────────────────────
+  const _iconUrl      = (config as any).iconUrl ?? ''
+  const _iconBg       = (config as any).iconBg ?? '#f3f4f6'
+  const _iconPosition = (config as any).iconPosition ?? 'none'
+  const _iconSz       = (config as any).iconSize ?? 40
+  const iconPosition  = _iconPosition
+  const iconEl = _iconUrl && _iconPosition !== 'none' ? (
+    <div style={{ width: _iconSz, height: _iconSz, borderRadius: '50%', background: _iconBg, display: 'flex', alignItems: 'center', justifyContent: 'center', flexShrink: 0, fontSize: _iconSz * 0.5 }}>
+      {(_iconUrl.startsWith('http') || _iconUrl.startsWith('/') || _iconUrl.startsWith('data:'))
+        ? <img src={_iconUrl} alt="" style={{ width: _iconSz * 0.6, height: _iconSz * 0.6, objectFit: 'contain' as const }} />
+        : <span>{_iconUrl}</span>
+      }
+    </div>
+  ) : null
+
+  if (type === 'number') {
+    const d: any = data || {}
+    const val = d.value ?? '—'
+    const labelText = d.label ?? ''
+    const prefix  = d.prefix  != null ? String(d.prefix)  : (config.prefix  || '')
+    const suffix  = d.suffix  != null ? String(d.suffix)  : (config.suffix  || '')
+    const strVal  = String(val)
+    const isNumeric = val !== '—' && /^-?[\d.,]+$/.test(strVal.trim())
+    const valueColor    = config.valueColor    || '#0d1a3a'
+    const prefixColor   = config.prefixColor   || valueColor
+    const suffixColor   = config.suffixColor   || valueColor
+    const subLabelColor = config.subLabelColor || '#9ca3af'
+    const titleAlign    = (config as any).titleAlign    || 'left'
+    const subLabelAlign = (config as any).subLabelAlign || 'left'
+    const subLabelBold  = (config as any).subLabelBold  || false
+    const numContent = (
+      <div style={{ flex: 1, minWidth: 0 }}>
+        <div style={{ fontSize: (config as any).valueFontSize ?? 36, fontWeight: 800, lineHeight: 1, textAlign: titleAlign as any }}>
+          {prefix && <span style={{ color: prefixColor, fontSize: ((config as any).valueFontSize ?? 36) * 0.6 }}>{prefix}</span>}
+          <span style={{ color: valueColor }}>{isNumeric ? fmtNum(val, config) : strVal}</span>
+          {suffix && <span style={{ color: suffixColor, fontSize: ((config as any).valueFontSize ?? 36) * 0.6 }}>{suffix}</span>}
+        </div>
+        {labelText && (
+          <div style={{ marginTop: 6, fontSize: (config as any).subLabelFontSize ?? 11, color: subLabelColor, fontWeight: subLabelBold ? 700 : 400, textAlign: subLabelAlign as any }}>
+            {labelText}
+          </div>
+        )}
+      </div>
+    )
+    if (iconPosition === 'top') return (
+      <div style={{ display:'flex', flexDirection:'column', gap: 8 }}>
+        {iconEl}{numContent}
+      </div>
+    )
+    return (
+      <div style={{ display:'flex', alignItems:'center', gap:12, flexDirection: iconPosition === 'right' ? 'row-reverse' : 'row' }}>
+        {iconEl}{numContent}
+      </div>
+    )
+  }
   if (type === 'kpi') {
     const d: any = data || {}
     const val = d.value ?? '—'
@@ -1238,21 +1820,56 @@ function CompBody({ comp, chartRefs, onRowClick }: { comp: Component; chartRefs:
     const prefixColor   = config.prefixColor   || valueColor
     const suffixColor   = config.suffixColor   || valueColor
     const subLabelColor = config.subLabelColor || '#9ca3af'
-    return (
-      <div>
-        <div style={{ fontSize: 28, fontWeight: 800, lineHeight: 1 }}>
+    const titleAlign    = (config as any).titleAlign    || 'left'
+    const subLabelAlign = (config as any).subLabelAlign || 'left'
+    const subLabelBold  = (config as any).subLabelBold  || false
+    const kpiContent = (
+      <div style={{ flex: 1, minWidth: 0 }}>
+        <div style={{ fontSize: (config as any).valueFontSize ?? 28, fontWeight: 800, lineHeight: 1, textAlign: titleAlign as any }}>
           {prefix && <span style={{ color: prefixColor }}>{prefix}</span>}
           <span style={{ color: valueColor }}>{isNumeric ? fmtNum(val, config) : strVal}</span>
           {suffix && <span style={{ color: suffixColor }}>{suffix}</span>}
         </div>
-        <div style={{ marginTop: 6, display: 'flex', alignItems: 'center', gap: 6 }}>
+        <div style={{ marginTop: 6, display: 'flex', alignItems: 'center', gap: 6, justifyContent: subLabelAlign === 'center' ? 'center' : subLabelAlign === 'right' ? 'flex-end' : 'flex-start' }}>
           {!config.hideDelta && delta !== null && delta !== undefined && (
             <span style={{ fontSize: 11, fontWeight: 600, padding: '2px 6px', borderRadius: 10, background: up ? '#dcfce7' : '#fee2e2', color: up ? '#16a34a' : '#dc2626' }}>
               {up ? '▲' : '▼'} {Math.abs(parseFloat(delta)).toFixed(1)}%
             </span>
           )}
-          {!config.hideSubLabel && subText && <span style={{ fontSize: 11, color: subLabelColor }}>{subText}</span>}
+          {!config.hideSubLabel && subText && <span style={{ fontSize: (config as any).subLabelFontSize ?? 11, color: subLabelColor, fontWeight: subLabelBold ? 700 : 400 }}>{subText}</span>}
         </div>
+      </div>
+    )
+    // Sparkline SVG
+    const sparkVals: number[] = d.sparkValues ?? []
+    const sparklineEl = config.sparkline && sparkVals.length > 1 ? (() => {
+      const W = 300; const H = 40
+      const mn = Math.min(...sparkVals); const mx = Math.max(...sparkVals)
+      const range = mx - mn || 1
+      const pts = sparkVals.map((v, i) => {
+        const x = (i / (sparkVals.length - 1)) * W
+        const y = H - ((v - mn) / range) * (H - 4) - 2
+        return `${x},${y}`
+      }).join(' ')
+      const lineColor = (config as any).sparklineColor || config.valueColor || '#0747bd'
+      return (
+        <svg viewBox={`0 0 ${W} ${H}`} style={{ width: '100%', height: 40, display: 'block', marginTop: 4 }} preserveAspectRatio="none">
+          <polyline points={pts} fill="none" stroke={lineColor} strokeWidth="2" strokeLinecap="round" strokeLinejoin="round" opacity="0.7" />
+        </svg>
+      )
+    })() : null
+
+    if (iconPosition === 'top') return (
+      <div style={{ display:'flex', flexDirection:'column', gap: 8 }}>
+        {iconEl}{kpiContent}{sparklineEl}
+      </div>
+    )
+    return (
+      <div style={{ display:'flex', flexDirection:'column' }}>
+        <div style={{ display:'flex', alignItems:'center', gap:12, flexDirection: iconPosition === 'right' ? 'row-reverse' : 'row' }}>
+          {iconEl}{kpiContent}
+        </div>
+        {sparklineEl}
       </div>
     )
   }
@@ -1262,13 +1879,19 @@ function CompBody({ comp, chartRefs, onRowClick }: { comp: Component; chartRefs:
   }
   if (type === 'list') {
     const rows: any[] = Array.isArray(data) ? data : []
+    const lblColor = (config as any).labelColor || '#0d1a3a'
+    const lblBold  = (config as any).labelBold  ? 700 : 400
+    const lblSize  = (config as any).labelSize  || 12
+    const valColor = (config as any).valueColor2 || '#374151'
+    const valBold  = (config as any).valueBold  ? 700 : 400
+    const valSize  = (config as any).valueSize  || 12
     return (
       <div>
         {rows.map((r, i) => (
-          <div key={i} onClick={e => { e.stopPropagation(); onRowClick?.(r) }} style={{ display: 'flex', alignItems: 'center', padding: '6px 0', borderBottom: i < rows.length-1 ? '1px solid #f3f4f6' : 'none', gap: 8, fontSize: 12, cursor: onRowClick ? 'pointer' : 'default' }}>
-            <span style={{ width: 18, color: '#d1d5db', textAlign: 'right', flexShrink: 0 }}>{i+1}</span>
-            <span style={{ flex: 1, color: '#0d1a3a' }}>{r.name}</span>
-            <span style={{ color: '#374151', fontVariantNumeric: 'tabular-nums' }}>{r.value}</span>
+          <div key={i} onClick={e => { e.stopPropagation(); onRowClick?.(r) }} style={{ display: 'flex', alignItems: 'center', padding: '6px 0', borderBottom: i < rows.length-1 ? '1px solid #f3f4f6' : 'none', gap: 8, cursor: onRowClick ? 'pointer' : 'default' }}>
+            <span style={{ width: 18, color: '#d1d5db', textAlign: 'right', flexShrink: 0, fontSize: 11 }}>{i+1}</span>
+            <span style={{ flex: 1, color: lblColor, fontWeight: lblBold, fontSize: lblSize }}>{r.name}</span>
+            <span style={{ color: valColor, fontWeight: valBold, fontSize: valSize, fontVariantNumeric: 'tabular-nums' }}>{fmtNum(r.value, config)}</span>
             {r.badge && <span style={{ padding: '2px 7px', borderRadius: 10, fontSize: 11, fontWeight: 500, background: r.btype==='green'?'#dcfce7':r.btype==='amber'?'#fef3c7':r.btype==='red'?'#fee2e2':'#dbeafe', color: r.btype==='green'?'#16a34a':r.btype==='amber'?'#b45309':r.btype==='red'?'#dc2626':'#1d4ed8' }}>{r.badge}</span>}
           </div>
         ))}
@@ -1278,11 +1901,15 @@ function CompBody({ comp, chartRefs, onRowClick }: { comp: Component; chartRefs:
   if (type === 'table') {
     const d: any = data || {}
     const cfg: any = comp.config || {}
-    const cols: string[] = cfg.columns || Object.keys((d.rows||[[]])[0]||{})
+    const showCaption = cfg.showCaption !== false  // default true
+    // Use SQL alias names (headers from parseCompData) or fallback to columns config
+    const cols: string[] = d.headers?.length ? d.headers : (cfg.columns || Object.keys((d.rows||[[]])[0]||{}))
     return (
       <div style={{ overflowX: 'auto' }}>
         <table style={{ width: '100%', borderCollapse: 'collapse', fontSize: 12 }}>
-          <thead><tr>{cols.map((c:string) => <th key={c} style={{ padding: '5px 8px', textAlign: 'left', fontWeight: 600, color: '#6b7280', borderBottom: '1px solid #e5e8f0', whiteSpace: 'nowrap' }}>{c}</th>)}</tr></thead>
+          {showCaption && (
+            <thead><tr>{cols.map((c:string) => <th key={c} style={{ padding: '5px 8px', textAlign: 'left', fontWeight: 600, color: '#6b7280', borderBottom: '1px solid #e5e8f0', whiteSpace: 'nowrap' }}>{c}</th>)}</tr></thead>
+          )}
           <tbody>{(d.rows||[]).map((row: string[], i: number) => (
             <tr key={i} onClick={e => { e.stopPropagation(); onRowClick?.((d.rawRows||[])[i] ?? {}) }}
               style={{ cursor: onRowClick ? 'pointer' : 'default' }}
@@ -1298,16 +1925,22 @@ function CompBody({ comp, chartRefs, onRowClick }: { comp: Component; chartRefs:
   if (type === 'progress') {
     const rows: any[] = Array.isArray(data) ? data : []
     const color = config.color || '#0747bd'
+    const lblColor2 = (config as any).labelColor || '#6b7280'
+    const lblBold2  = (config as any).labelBold  ? 700 : 400
+    const lblSize2  = (config as any).labelSize  || 12
+    const valColor2 = (config as any).valueColor2 || '#374151'
+    const valBold2  = (config as any).valueBold  ? 700 : 400
+    const valSize2  = (config as any).valueSize  || 12
     return (
       <div style={{ display: 'flex', flexDirection: 'column', gap: 8 }}>
         {rows.map((r, i) => (
           <div key={i} onClick={e => { e.stopPropagation(); onRowClick?.(r) }}
-            style={{ display: 'flex', alignItems: 'center', gap: 8, fontSize: 12, cursor: onRowClick ? 'pointer' : 'default' }}>
-            <span style={{ width: 80, color: '#6b7280', whiteSpace: 'nowrap', overflow: 'hidden', textOverflow: 'ellipsis', flexShrink: 0 }}>{r.label}</span>
+            style={{ display: 'flex', alignItems: 'center', gap: 8, cursor: onRowClick ? 'pointer' : 'default' }}>
+            <span style={{ width: 80, color: lblColor2, fontWeight: lblBold2, fontSize: lblSize2, whiteSpace: 'nowrap', overflow: 'hidden', textOverflow: 'ellipsis', flexShrink: 0 }}>{r.label}</span>
             <div style={{ flex: 1, height: 6, background: '#f3f4f6', borderRadius: 3, overflow: 'hidden' }}>
               <div style={{ width: `${r.pct}%`, height: '100%', background: color, borderRadius: 3, transition: 'width .4s' }} />
             </div>
-            <span style={{ width: 44, textAlign: 'right', color: '#374151', fontVariantNumeric: 'tabular-nums' }}>{r.val}</span>
+            <span style={{ width: 44, textAlign: 'right', color: valColor2, fontWeight: valBold2, fontSize: valSize2, fontVariantNumeric: 'tabular-nums' }}>{fmtNum(r.val, config)}</span>
           </div>
         ))}
       </div>
@@ -1316,18 +1949,24 @@ function CompBody({ comp, chartRefs, onRowClick }: { comp: Component; chartRefs:
   if (type === 'trend') {
     const rows: any[] = Array.isArray(data) ? data : []; const color = config.color || '#0747bd'
     const maxVal = Math.max(...rows.map(r => r.val || 0), 1)
+    const lblColor3 = (config as any).labelColor || '#6b7280'
+    const lblBold3  = (config as any).labelBold  ? 700 : 400
+    const lblSize3  = (config as any).labelSize  || 12
+    const valColor3 = (config as any).valueColor2 || '#0d1a3a'
+    const valBold3  = (config as any).valueBold  ? 700 : 400
+    const valSize3  = (config as any).valueSize  || 12
     return (
       <div>
         {rows.map((r, i) => (
           <div key={i} onClick={e => { e.stopPropagation(); onRowClick?.(r) }}
-            style={{ display: 'flex', alignItems: 'center', gap: 8, padding: '5px 0', borderBottom: i<rows.length-1?'1px solid #f3f4f6':'none', fontSize: 12, cursor: onRowClick ? 'pointer' : 'default' }}>
+            style={{ display: 'flex', alignItems: 'center', gap: 8, padding: '5px 0', borderBottom: i<rows.length-1?'1px solid #f3f4f6':'none', cursor: onRowClick ? 'pointer' : 'default' }}>
             <span style={{ width: 6, height: 6, borderRadius: '50%', background: color, flexShrink: 0 }} />
-            <span style={{ flex: 1, color: '#6b7280' }}>{r.label}</span>
+            <span style={{ flex: 1, color: lblColor3, fontWeight: lblBold3, fontSize: lblSize3 }}>{r.label}</span>
             <div style={{ width: 60, height: 6, background: '#f3f4f6', borderRadius: 3, overflow: 'hidden', flexShrink: 0 }}>
               <div style={{ width: `${Math.max(2, Math.round((r.val / maxVal) * 100))}%`, height: '100%', background: color, borderRadius: 3 }} />
             </div>
-            <span style={{ fontVariantNumeric: 'tabular-nums', color: '#0d1a3a', minWidth: 48, textAlign: 'right' }}>
-              {Number.isInteger(r.val) ? r.val.toLocaleString('en-IN') : r.val.toLocaleString('en-IN', { minimumFractionDigits: 0, maximumFractionDigits: 2 })}
+            <span style={{ fontVariantNumeric: 'tabular-nums', color: valColor3, fontWeight: valBold3, fontSize: valSize3, minWidth: 48, textAlign: 'right' }}>
+              {fmtNum(r.val, config)}
             </span>
           </div>
         ))}
@@ -1386,16 +2025,106 @@ const FL = ({ label, children }: any) => (
     {children}
   </div>
 )
-const FRow = ({ children }: any) => <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: 10 }}>{children}</div>
+const FRow  = ({ children }: any) => <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: 10 }}>{children}</div>
+const FRow3 = ({ children }: any) => <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr 1fr', gap: 10 }}>{children}</div>
+const FRow4 = ({ children }: any) => <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr 1fr 1fr', gap: 10 }}>{children}</div>
 const inp: any = { width: '100%', padding: '8px 10px', border: '1px solid #e5e8f0', borderRadius: 8, fontSize: 13, fontFamily: 'inherit', color: '#0d1a3a', background: '#fff', boxSizing: 'border-box' as any }
 const BtnPrim = ({ onClick, children }: any) => <button onClick={onClick} style={{ padding: '8px 18px', borderRadius: 8, border: 'none', background: '#0747bd', color: '#fff', fontSize: 13, cursor: 'pointer', fontFamily: 'inherit', fontWeight: 600 }}>{children}</button>
 const BtnSec  = ({ onClick, children }: any) => <button onClick={onClick} style={{ padding: '8px 18px', borderRadius: 8, border: '1px solid #e5e8f0', background: '#fff', color: '#374151', fontSize: 13, cursor: 'pointer', fontFamily: 'inherit' }}>{children}</button>
+
+// ── DashComp — lightweight component card for inside containers ──────────────
+function DashComp({ comp, onEdit, onDelete }: { comp: Component; onEdit?: () => void; onDelete?: () => void }) {
+  return (
+    <div style={{ background:'#f8fafc', border:'1px solid #e5e7eb', borderRadius:6, padding:'8px 10px', position:'relative', fontSize:12 }}>
+      <div style={{ fontWeight:600, color:'#374151', marginBottom:2, paddingRight: (onEdit||onDelete) ? 40 : 0 }}>{comp.title}</div>
+      <div style={{ color:'#94a3b8', fontSize:11 }}>{comp.type}</div>
+      {(onEdit || onDelete) && (
+        <div style={{ position:'absolute', top:4, right:4, display:'flex', gap:2 }}>
+          {onEdit && <button onClick={onEdit} style={{ fontSize:10, padding:'1px 5px', border:'none', background:'#e0e7ff', color:'#3730a3', borderRadius:3, cursor:'pointer' }}>✏</button>}
+          {onDelete && <button onClick={onDelete} style={{ fontSize:10, padding:'1px 5px', border:'none', background:'#fee2e2', color:'#ef4444', borderRadius:3, cursor:'pointer' }}>✕</button>}
+        </div>
+      )}
+    </div>
+  )
+}
+
+// ── EditContainerModal ────────────────────────────────────────────────────────
+function EditContainerModal({ container, onClose, onSave }: { container: DashContainer; onClose: () => void; onSave: (c: DashContainer) => void }) {
+  const [ec, setEc] = useState<DashContainer>({ ...container })
+  const patch = (p: Partial<DashContainer>) => setEc(prev => ({ ...prev, ...p }))
+  const IS: React.CSSProperties = { width:'100%', padding:'6px 10px', border:'1px solid #d1d5db', borderRadius:6, fontSize:13, outline:'none', fontFamily:'Outfit,sans-serif' }
+  return (
+    <div style={{ position:'fixed', inset:0, background:'rgba(0,0,0,.45)', zIndex:2000, display:'flex', alignItems:'center', justifyContent:'center' }}>
+      <div style={{ background:'#fff', borderRadius:12, width:'min(500px,96vw)', maxHeight:'90vh', display:'flex', flexDirection:'column', overflow:'hidden', boxShadow:'0 24px 64px rgba(0,0,0,.25)' }}>
+        <div style={{ padding:'13px 20px', borderBottom:'1px solid #e5e7eb', display:'flex', justifyContent:'space-between', alignItems:'center', background:'#f8fafc', borderRadius:'12px 12px 0 0', flexShrink:0 }}>
+          <span style={{ fontWeight:700, fontSize:15, color:'#0d1a3a' }}>Edit Container</span>
+          <button onClick={onClose} style={{ background:'none', border:'none', fontSize:18, cursor:'pointer', color:'#6b7280' }}>✕</button>
+        </div>
+        <div style={{ flex:1, overflow:'auto', padding:'16px 20px', display:'flex', flexDirection:'column', gap:12 }}>
+          {/* Title */}
+          <div>
+            <label style={{ fontSize:11, fontWeight:600, color:'#6b7280', display:'block', marginBottom:4 }}>TITLE</label>
+            <input style={IS} value={ec.title ?? ''} onChange={e => patch({ title: e.target.value })} placeholder="Container title" />
+          </div>
+          <div style={{ display:'grid', gridTemplateColumns:'1fr 1fr', gap:10 }}>
+            <div>
+              <label style={{ fontSize:11, fontWeight:600, color:'#6b7280', display:'block', marginBottom:4 }}>BACKGROUND</label>
+              <div style={{ display:'flex', gap:6, alignItems:'center' }}>
+                <input type="color" value={ec.background ?? '#ffffff'} onChange={e => patch({ background: e.target.value })} style={{ width:36, height:28, border:'1px solid #d1d5db', borderRadius:4, cursor:'pointer', padding:2 }} />
+                <input style={{ ...IS, flex:1 }} value={ec.background ?? '#ffffff'} onChange={e => patch({ background: e.target.value })} />
+              </div>
+            </div>
+            <div>
+              <label style={{ fontSize:11, fontWeight:600, color:'#6b7280', display:'block', marginBottom:4 }}>TITLE COLOR</label>
+              <div style={{ display:'flex', gap:6, alignItems:'center' }}>
+                <input type="color" value={ec.titleColor ?? '#374151'} onChange={e => patch({ titleColor: e.target.value })} style={{ width:36, height:28, border:'1px solid #d1d5db', borderRadius:4, cursor:'pointer', padding:2 }} />
+                <input style={{ ...IS, flex:1 }} value={ec.titleColor ?? '#374151'} onChange={e => patch({ titleColor: e.target.value })} />
+              </div>
+            </div>
+          </div>
+          <div style={{ display:'grid', gridTemplateColumns:'1fr 1fr 1fr', gap:10 }}>
+            <div>
+              <label style={{ fontSize:11, fontWeight:600, color:'#6b7280', display:'block', marginBottom:4 }}>BORDER RADIUS</label>
+              <input type="number" min={0} max={32} style={IS} value={ec.borderRadius ?? 8} onChange={e => patch({ borderRadius: Number(e.target.value) })} />
+            </div>
+            <div>
+              <label style={{ fontSize:11, fontWeight:600, color:'#6b7280', display:'block', marginBottom:4 }}>PADDING</label>
+              <input type="number" min={0} max={48} style={IS} value={ec.padding ?? 12} onChange={e => patch({ padding: Number(e.target.value) })} />
+            </div>
+            <div>
+              <label style={{ fontSize:11, fontWeight:600, color:'#6b7280', display:'block', marginBottom:4 }}>GAP</label>
+              <input type="number" min={0} max={32} style={IS} value={ec.gap ?? 8} onChange={e => patch({ gap: Number(e.target.value) })} />
+            </div>
+          </div>
+          <div>
+            <label style={{ fontSize:11, fontWeight:600, color:'#6b7280', display:'block', marginBottom:4 }}>BORDER</label>
+            <input style={IS} value={ec.border ?? '1px solid #e5e7eb'} onChange={e => patch({ border: e.target.value })} placeholder="e.g. 1px solid #e5e7eb" />
+          </div>
+          <div>
+            <label style={{ fontSize:11, fontWeight:600, color:'#6b7280', display:'block', marginBottom:4 }}>BOX SHADOW</label>
+            <input style={IS} value={ec.boxShadow ?? ''} onChange={e => patch({ boxShadow: e.target.value })} placeholder="e.g. 0 2px 8px rgba(0,0,0,.1)" />
+          </div>
+          <div>
+            <label style={{ display:'flex', alignItems:'center', gap:8, cursor:'pointer', fontSize:13, color:'#374151' }}>
+              <input type="checkbox" checked={!!ec.titleBold} onChange={e => patch({ titleBold: e.target.checked })} />
+              Title Bold
+            </label>
+          </div>
+        </div>
+        <div style={{ padding:'12px 20px', borderTop:'1px solid #e5e7eb', display:'flex', justifyContent:'flex-end', gap:8, flexShrink:0 }}>
+          <button onClick={onClose} style={{ padding:'7px 18px', borderRadius:8, border:'1px solid #e5e7eb', background:'#fff', color:'#374151', fontSize:13, cursor:'pointer' }}>Cancel</button>
+          <button onClick={() => onSave(ec)} style={{ padding:'7px 18px', borderRadius:8, border:'none', background:'#0747bd', color:'#fff', fontSize:13, fontWeight:600, cursor:'pointer' }}>Save</button>
+        </div>
+      </div>
+    </div>
+  )
+}
 
 function AddDashModal({ onClose, onAdd }: any) {
   const [name, setName] = useState('New Dashboard')
   const [color, setColor] = useState('#0747bd')
   return (
-    <Modal title="New dashboard" onClose={onClose} footer={<><BtnSec onClick={onClose}>Cancel</BtnSec><BtnPrim onClick={() => { const rid = uid(); onAdd({ id: uid(), name, color, params: [{ key: 'date', label: 'Date', type: 'date', value: new Date().toISOString().slice(0,10) }], rows: [{ id: rid, components: [] }], components: [] }) }}>Create</BtnPrim></>}>
+    <Modal title="New dashboard" onClose={onClose} footer={<><BtnSec onClick={onClose}>Cancel</BtnSec><BtnPrim onClick={() => { const rid = uid(); onAdd({ id: uid(), name, color, gridCols: 24, params: [{ key: 'date', label: 'Date', type: 'date', value: new Date().toISOString().slice(0,10) }], rows: [{ id: rid, components: [] }], components: [] }) }}>Create</BtnPrim></>}>
       <FRow><FL label="Name"><input value={name} onChange={e => setName(e.target.value)} style={inp} /></FL>
       <FL label="Accent color"><input type="color" value={color} onChange={e => setColor(e.target.value)} style={{ ...inp, height: 36, padding: 2, cursor: 'pointer' }} /></FL></FRow>
     </Modal>
@@ -1505,12 +2234,11 @@ const DEFAULT_SQL: Record<string, string> = {
 function AddCompModal({ dash, onClose, onAdd }: any) {
   const [type, setType] = useState<CompType>('kpi')
   const [title, setTitle] = useState('New Component')
-  const [span, setSpan]   = useState(3)
   const [sql, setSql]     = useState(DEFAULT_SQL['kpi'])
   const handleTypeChange = (t: CompType) => { setType(t); setSql(DEFAULT_SQL[t] ?? DEFAULT_SQL['kpi']) }
   const paramHints = dash.params.map((p: DashParam) => `{{${p.key}}}`).join(', ')
   return (
-    <Modal title="Add component" onClose={onClose} footer={<><BtnSec onClick={onClose}>Cancel</BtnSec><BtnPrim onClick={() => onAdd({ id: uid(), type, title, span, sql, config: { prefix: '', suffix: '', format: 'number', deltaLabel: '' }, data: null })}>Add</BtnPrim></>}>
+    <Modal title="Add component" onClose={onClose} footer={<><BtnSec onClick={onClose}>Cancel</BtnSec><BtnPrim onClick={() => onAdd({ id: uid(), type, title, span: 4, sql, config: { prefix: '', suffix: '', format: 'number', deltaLabel: '' }, data: null })}>Add</BtnPrim></>}>
       <FL label="Type">
         <div style={{ display: 'grid', gridTemplateColumns: 'repeat(6,1fr)', gap: 6 }}>
           {COMP_TYPES.map(ct => (
@@ -1521,14 +2249,7 @@ function AddCompModal({ dash, onClose, onAdd }: any) {
           ))}
         </div>
       </FL>
-      <FRow>
-        <FL label="Title"><input value={title} onChange={e => setTitle(e.target.value)} style={inp} /></FL>
-        <FL label="Column span (3–12)">
-          <select value={span} onChange={e => setSpan(Number(e.target.value))} style={inp}>
-            {[3,4,6,8,12].map(v => <option key={v} value={v}>{v} — {({3:'Quarter',4:'Third',6:'Half',8:'Two-thirds',12:'Full'})[v]}</option>)}
-          </select>
-        </FL>
-      </FRow>
+      <FL label="Title"><input value={title} onChange={e => setTitle(e.target.value)} style={inp} /></FL>
       <FL label="SQL query">
         <textarea value={sql} onChange={e => setSql(e.target.value)} rows={4} style={{ ...inp, fontFamily: 'monospace', fontSize: 11, resize: 'vertical', lineHeight: 1.5, background: '#fff' }} />
         {paramHints && <span style={{ fontSize: 11, color: '#9ca3af' }}>Params available: <code>{paramHints}</code></span>}
@@ -1555,7 +2276,7 @@ function ColorInput({ value, onChange }: { value: string; onChange: (v: string) 
         onKeyDown={e => e.key === 'Enter' && commit((e.target as HTMLInputElement).value)}
         placeholder="#000000"
         maxLength={7}
-        style={{ flex: 1, padding: '7px 10px', border: '1px solid #e5e8f0', borderRadius: 8, fontSize: 12, fontFamily: 'monospace', color: '#0d1a3a', background: '#fff', outline: 'none' }}
+        style={{ flex: 1, minWidth: 0, width: '100%', padding: '7px 6px', border: '1px solid #e5e8f0', borderRadius: 8, fontSize: 12, fontFamily: 'monospace', color: '#0d1a3a', background: '#fff', outline: 'none' }}
       />
     </div>
   )
@@ -1595,9 +2316,21 @@ function EditCompModal({ comp, dash, onClose, onSave }: any) {
   const set = (k: string, v: any) => setC(prev => ({ ...prev, [k]: v }))
   const setCfg = (k: string, v: any) => setC(prev => ({ ...prev, config: { ...prev.config, [k]: v } }))
   const paramHints = dash.params.map((p: DashParam) => `{{${p.key}}}`).join(', ')
+  const [showFilePicker, setShowFilePicker] = useState(false)
+  const [commonFiles, setCommonFiles]       = useState<{ name: string; url: string }[]>([])
+  const [filesLoading, setFilesLoading]     = useState(false)
+  const openFilePicker = async () => {
+    setShowFilePicker(true); setFilesLoading(true)
+    try {
+      const r = await fetch('/api/common-files')
+      const d = await r.json()
+      setCommonFiles((d.files ?? []).filter((f: any) => !f.isDir))
+    } catch { setCommonFiles([]) }
+    finally { setFilesLoading(false) }
+  }
   return (
     <Modal title={`Edit — ${c.title} (${COMP_TYPES.find(ct => ct.t === c.type)?.label ?? c.type})`} onClose={onClose} footer={<><BtnSec onClick={onClose}>Cancel</BtnSec><BtnPrim onClick={() => onSave(c)}>Save</BtnPrim></>}>
-      <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr 1fr 120px', gap: 10 }}>
+      <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr 1fr 1fr', gap: 10 }}>
         <FL label="Title"><input value={c.title} onChange={e => set('title',e.target.value)} style={inp} /></FL>
         <FL label="Component Type">
           <select value={c.type} onChange={e => set('type', e.target.value as CompType)} style={inp}>
@@ -1606,27 +2339,34 @@ function EditCompModal({ comp, dash, onClose, onSave }: any) {
             ))}
           </select>
         </FL>
-        <FL label="Column span">
-          <select value={c.span} onChange={e => set('span',Number(e.target.value))} style={inp}>
-            {[3,4,6,8,12].map(v => <option key={v} value={v}>{v} columns</option>)}
-          </select>
-        </FL>
-        <FL label="Title color"><ColorInput value={c.config.titleColor||'#9ca3af'} onChange={v => setCfg('titleColor',v)} /></FL>
-        {c.type !== 'tabs' && <FL label="Title bold">
-          <div onClick={() => setCfg('titleBold', !c.config.titleBold)}
-            style={{ display: 'inline-flex', alignItems: 'center', gap: 8, cursor: 'pointer', padding: '6px 12px', borderRadius: 8, border: `1px solid ${c.config.titleBold ? '#0747bd' : '#e5e8f0'}`, background: c.config.titleBold ? '#eff6ff' : '#fff', userSelect: 'none' as const, marginTop: 2 }}>
-            <div style={{ width: 32, height: 18, borderRadius: 9, background: c.config.titleBold ? '#0747bd' : '#d1d5db', position: 'relative', flexShrink: 0, transition: 'background .15s' }}>
-              <div style={{ position: 'absolute', top: 2, left: c.config.titleBold ? 16 : 2, width: 14, height: 14, borderRadius: '50%', background: '#fff', transition: 'left .15s', boxShadow: '0 1px 3px rgba(0,0,0,.2)' }} />
+
+        <div style={{ display: 'flex', flexDirection: 'column', gap: 8 }}>
+          <FL label="Title color"><ColorInput value={c.config.titleColor||'#9ca3af'} onChange={v => setCfg('titleColor',v)} /></FL>
+          {c.type !== 'tabs' && <FL label="Title bold">
+            <div onClick={() => setCfg('titleBold', !c.config.titleBold)}
+              style={{ display: 'inline-flex', alignItems: 'center', gap: 8, cursor: 'pointer', padding: '6px 12px', borderRadius: 8, border: `1px solid ${c.config.titleBold ? '#0747bd' : '#e5e8f0'}`, background: c.config.titleBold ? '#eff6ff' : '#fff', userSelect: 'none' as const, marginTop: 2 }}>
+              <div style={{ width: 32, height: 18, borderRadius: 9, background: c.config.titleBold ? '#0747bd' : '#d1d5db', position: 'relative', flexShrink: 0, transition: 'background .15s' }}>
+                <div style={{ position: 'absolute', top: 2, left: c.config.titleBold ? 16 : 2, width: 14, height: 14, borderRadius: '50%', background: '#fff', transition: 'left .15s', boxShadow: '0 1px 3px rgba(0,0,0,.2)' }} />
+              </div>
+              <span style={{ fontSize: 12, fontWeight: 700, color: c.config.titleBold ? '#0747bd' : '#374151' }}>Bold</span>
             </div>
-            <span style={{ fontSize: 12, fontWeight: 700, color: c.config.titleBold ? '#0747bd' : '#374151' }}>Bold</span>
-          </div>
-        </FL>}
+          </FL>}
+        </div>
       </div>
       {c.type !== 'tabs' && (
-        <FL label="SQL query">
-          <textarea value={c.sql} onChange={e => set('sql',e.target.value)} rows={5} style={{ ...inp, fontFamily: 'monospace', fontSize: 11, resize: 'vertical', lineHeight: 1.5, background: '#fff' }} />
-          {paramHints && <span style={{ fontSize: 11, color: '#9ca3af' }}>Params: <code>{paramHints}</code></span>}
-        </FL>
+        <>
+          <FL label="SQL query">
+            <textarea value={c.sql} onChange={e => set('sql',e.target.value)} rows={5} style={{ ...inp, fontFamily: 'monospace', fontSize: 11, resize: 'vertical', lineHeight: 1.5, background: '#fff' }} />
+            {paramHints && <span style={{ fontSize: 11, color: '#9ca3af' }}>Params: <code>{paramHints}</code></span>}
+          </FL>
+          <FL label="Card Background Color">
+            <div style={{ display:'flex', alignItems:'center', gap:8 }}>
+              <input type="color" value={c.config.cardBg||'#ffffff'} onChange={e => setCfg('cardBg', e.target.value)}
+                style={{ width:36, height:28, border:'1px solid #d1d5db', borderRadius:4, cursor:'pointer', padding:2 }} />
+              <input style={{ ...inp, flex:1 }} value={c.config.cardBg||'#ffffff'} onChange={e => setCfg('cardBg', e.target.value)} />
+            </div>
+          </FL>
+        </>
       )}
       {c.type === 'text' && (
         <FL label="Static HTML (optional — overrides SQL for full HTML pages)">
@@ -1662,6 +2402,10 @@ function EditCompModal({ comp, dash, onClose, onSave }: any) {
               <div style={{ display: 'flex', flexDirection: 'column', gap: 4, minWidth: 0 }}>
                 <span style={{ fontSize: 11, fontWeight: 600, color: '#6b7280', textTransform: 'uppercase', letterSpacing: '.04em' }}>Accent color</span>
                 <ColorInput value={c.config.color||'#0747bd'} onChange={v => setCfg('color',v)} />
+              </div>
+              <div style={{ display: 'flex', flexDirection: 'column', gap: 4, minWidth: 0 }}>
+                <span style={{ fontSize: 11, fontWeight: 600, color: '#6b7280', textTransform: 'uppercase', letterSpacing: '.04em' }}>BG Color</span>
+                <ColorInput value={c.config.cardBg||'#ffffff'} onChange={v => setCfg('cardBg',v)} />
               </div>
               <div style={{ display: 'flex', flexDirection: 'column', gap: 4, minWidth: 0 }}>
                 <span style={{ fontSize: 11, fontWeight: 600, color: '#6b7280', textTransform: 'uppercase', letterSpacing: '.04em' }}>Auto refresh</span>
@@ -1730,6 +2474,26 @@ function EditCompModal({ comp, dash, onClose, onSave }: any) {
                     onChange={e => { const items=[...tabItems]; items[activeIdx]={...items[activeIdx],sql:e.target.value}; setTabs(items) }}
                     rows={5} style={{ ...inp, fontFamily: 'monospace', fontSize: 11, resize: 'vertical', minHeight: 80 }} placeholder="SELECT ..." />
                 </FL>
+                {(tabItems[activeIdx].compType === 'table' || !tabItems[activeIdx].compType) && (
+                  <div style={{ display:'flex', alignItems:'center', gap:10, marginTop:8 }}>
+                    <span style={{ fontSize:12, color:'#374151', fontWeight:500 }}>Show Caption:</span>
+                    <div onClick={() => {
+                      const items=[...tabItems]
+                      const cur = (items[activeIdx].config as any)?.showCaption
+                      items[activeIdx]={ ...items[activeIdx], config: { ...(items[activeIdx].config||{}), showCaption: cur === false ? true : false } }
+                      setTabs(items)
+                    }} style={{ display:'flex', alignItems:'center', gap:8, cursor:'pointer', padding:'5px 10px', borderRadius:8,
+                      border:`1px solid ${(tabItems[activeIdx].config as any)?.showCaption !== false ? '#0747bd' : '#e5e8f0'}`,
+                      background: (tabItems[activeIdx].config as any)?.showCaption !== false ? '#eff6ff' : '#fff', userSelect:'none' as const }}>
+                      <div style={{ width:28, height:16, borderRadius:8, background: (tabItems[activeIdx].config as any)?.showCaption !== false ? '#0747bd' : '#d1d5db', position:'relative', flexShrink:0 }}>
+                        <div style={{ position:'absolute', top:2, left: (tabItems[activeIdx].config as any)?.showCaption !== false ? 12 : 2, width:12, height:12, borderRadius:'50%', background:'#fff', transition:'left .15s' }} />
+                      </div>
+                      <span style={{ fontSize:12, color: (tabItems[activeIdx].config as any)?.showCaption !== false ? '#0747bd' : '#374151' }}>
+                        {(tabItems[activeIdx].config as any)?.showCaption !== false ? 'On (SQL alias)' : 'Off'}
+                      </span>
+                    </div>
+                  </div>
+                )}
 
               </div>
             )}
@@ -1739,16 +2503,291 @@ function EditCompModal({ comp, dash, onClose, onSave }: any) {
       {(c.type === 'kpi' || c.type === 'number') && (
         <>
           <FRow>
-            <FL label="Value prefix"><input value={c.config.prefix||''} onChange={e => setCfg('prefix',e.target.value)} style={inp} placeholder="or SQL: '₹' AS prefix" /></FL>
-            <FL label="Value suffix"><input value={c.config.suffix||''} onChange={e => setCfg('suffix',e.target.value)} style={inp} placeholder="or SQL: ' kg' AS suffix" /></FL>
+            <FL label="Value prefix"><input value={c.config.prefix||''} onChange={e => setCfg('prefix',e.target.value)} style={inp} placeholder="₹ or SQL: prefix" /></FL>
+            <FL label="Value suffix"><input value={c.config.suffix||''} onChange={e => setCfg('suffix',e.target.value)} style={inp} placeholder="kg or SQL: suffix" /></FL>
           </FRow>
-          <FL label="Delta / sub label"><input value={c.config.deltaLabel||''} onChange={e => setCfg('deltaLabel',e.target.value)} style={inp} placeholder="or SQL: '...' AS desc" /></FL>
+          <FRow4>
+            <FL label="Icon (URL / emoji / file)">
+              <div style={{ display:'flex', gap:6, alignItems:'center' }}>
+                <input value={(c.config as any).iconUrl||''} onChange={e => setCfg('iconUrl', e.target.value)} style={{ ...inp, flex:1 }} placeholder="emoji or https://..." />
+                {/* Server common files picker */}
+                <button onClick={openFilePicker} title="Pick from server data/common"
+                  style={{ width:32, height:32, border:'1px solid #0747bd', borderRadius:6, background:'#eff6ff', color:'#0747bd', cursor:'pointer', fontSize:14, flexShrink:0, display:'flex', alignItems:'center', justifyContent:'center' }}>
+                  {(c.config as any).iconUrl && !((c.config as any).iconUrl.startsWith('http') || (c.config as any).iconUrl.startsWith('data:') || (c.config as any).iconUrl.startsWith('/'))
+                    ? (c.config as any).iconUrl
+                    : (c.config as any).iconUrl ? <img src={(c.config as any).iconUrl} style={{ width:20, height:20, objectFit:'contain' }} alt="" /> : '☰'
+                  }
+                </button>
+                {/* Local upload */}
+                <label title="Upload local image" style={{ width:32, height:32, border:'1px solid #e5e8f0', borderRadius:6, background:'#f8fafc', cursor:'pointer', flexShrink:0, display:'flex', alignItems:'center', justifyContent:'center', fontSize:14, color:'#6b7280' }}>
+                  +
+                  <input type="file" accept="image/*,image/svg+xml" style={{ display:'none' }} onChange={e => {
+                    const file = e.target.files?.[0]
+                    if (!file) return
+                    const reader = new FileReader()
+                    reader.onload = ev => setCfg('iconUrl', ev.target?.result as string)
+                    reader.readAsDataURL(file)
+                    e.target.value = ''
+                  }} />
+                </label>
+                {(c.config as any).iconUrl && (
+                  <button onClick={() => setCfg('iconUrl', '')} title="Clear"
+                    style={{ width:32, height:32, border:'1px solid #fca5a5', borderRadius:6, background:'#fff', color:'#ef4444', cursor:'pointer', fontSize:13, flexShrink:0 }}>
+                    x
+                  </button>
+                )}
+              </div>
+              {/* Server file picker popup */}
+              {showFilePicker && (
+                <div style={{ position:'fixed', inset:0, zIndex:3000, background:'rgba(0,0,0,.4)', display:'flex', alignItems:'center', justifyContent:'center' }}>
+                  <div style={{ background:'#fff', borderRadius:12, width:'min(480px,96vw)', maxHeight:'70vh', display:'flex', flexDirection:'column', boxShadow:'0 24px 64px rgba(0,0,0,.25)' }}>
+                    <div style={{ padding:'12px 16px', borderBottom:'1px solid #e5e7eb', display:'flex', alignItems:'center', justifyContent:'space-between' }}>
+                      <span style={{ fontWeight:700, fontSize:14, color:'#0d1a3a' }}>data/common</span>
+                      <button onClick={() => setShowFilePicker(false)} style={{ background:'none', border:'none', fontSize:18, cursor:'pointer', color:'#6b7280' }}>x</button>
+                    </div>
+                    <div style={{ flex:1, overflow:'auto', padding:12 }}>
+                      {filesLoading ? (
+                        <div style={{ textAlign:'center', padding:24, color:'#9ca3af' }}>Loading...</div>
+                      ) : commonFiles.length === 0 ? (
+                        <div style={{ textAlign:'center', padding:24, color:'#9ca3af', fontSize:13 }}>No files in data/common</div>
+                      ) : (
+                        <div style={{ display:'grid', gridTemplateColumns:'repeat(auto-fill, minmax(100px, 1fr))', gap:8 }}>
+                          {commonFiles.map(f => (
+                            <div key={f.url} onClick={() => { setCfg('iconUrl', f.url); setShowFilePicker(false) }}
+                              style={{ border:'2px solid #e5e7eb', borderRadius:8, padding:8, cursor:'pointer', textAlign:'center', background:'#fafafa' }}
+                              onMouseEnter={e => (e.currentTarget.style.borderColor='#0747bd')}
+                              onMouseLeave={e => (e.currentTarget.style.borderColor='#e5e7eb')}>
+                              <div style={{ height:48, display:'flex', alignItems:'center', justifyContent:'center', marginBottom:4 }}>
+                                {/\.(png|jpg|jpeg|gif|svg|webp|ico)$/i.test(f.name)
+                                  ? <img src={f.url} style={{ maxWidth:48, maxHeight:48, objectFit:'contain' }} alt={f.name} />
+                                  : <span style={{ fontSize:28 }}>📄</span>
+                                }
+                              </div>
+                              <div style={{ fontSize:10, color:'#374151', overflow:'hidden', textOverflow:'ellipsis', whiteSpace:'nowrap' }}>{f.name}</div>
+                            </div>
+                          ))}
+                        </div>
+                      )}
+                    </div>
+                  </div>
+                </div>
+              )}
+            </FL>
+            <FL label="Icon Position">
+              <select value={(c.config as any).iconPosition||'none'} onChange={e => setCfg('iconPosition', e.target.value)} style={inp}>
+                <option value="left">Left</option>
+                <option value="right">Right</option>
+                <option value="top">Top</option>
+                <option value="none">None (Hidden)</option>
+              </select>
+            </FL>
+            <FL label="Icon Size (px)">
+              <input type="number" min={16} max={120} step={4}
+                value={(c.config as any).iconSize ?? 40}
+                onChange={e => setCfg('iconSize', Number(e.target.value))} style={inp} />
+            </FL>
+            <FL label="Icon Background">
+              <div style={{ display:'flex', gap:6, alignItems:'center' }}>
+                <input type="color" value={(c.config as any).iconBg||'#f3f4f6'} onChange={e => setCfg('iconBg', e.target.value)}
+                  style={{ width:36, height:28, border:'1px solid #d1d5db', borderRadius:4, cursor:'pointer', padding:2 }} />
+                <input style={{ ...inp, flex:1 }} value={(c.config as any).iconBg||'#f3f4f6'} onChange={e => setCfg('iconBg', e.target.value)} />
+              </div>
+            </FL>
+          </FRow4>
+          <FRow3>
+            <FL label="Number Format">
+              <select value={c.config.format||'number'} onChange={e => setCfg('format', e.target.value)} style={inp}>
+                <option value="number">Default (Rounded)</option>
+                <option value="full">Full</option>
+                <option value="auto">Auto (K/L/Cr)</option>
+                <option value="thousands">Thousands (K)</option>
+                <option value="lakh">Lakhs (L)</option>
+                <option value="crores">Crores (Cr)</option>
+                <option value="decimal">Decimal</option>
+              </select>
+            </FL>
+            <FL label="Decimal Places">
+              <input type="number" min={0} max={6} value={c.config.decimals ?? 0} onChange={e => setCfg('decimals', Number(e.target.value))} style={inp} />
+            </FL>
+            <FL label="Comma Separate">
+              <div onClick={() => setCfg('commaSeparate', !(c.config.commaSeparate !== false))}
+                style={{ display:'flex', alignItems:'center', gap:8, cursor:'pointer', padding:'6px 12px', borderRadius:8,
+                  border:`1px solid ${c.config.commaSeparate !== false ? '#0747bd' : '#e5e8f0'}`,
+                  background: c.config.commaSeparate !== false ? '#eff6ff' : '#fff', userSelect:'none' as const, marginTop:2 }}>
+                <div style={{ width:32, height:18, borderRadius:9, background: c.config.commaSeparate !== false ? '#0747bd' : '#d1d5db', position:'relative', flexShrink:0 }}>
+                  <div style={{ position:'absolute', top:2, left: c.config.commaSeparate !== false ? 14 : 2, width:14, height:14, borderRadius:'50%', background:'#fff', transition:'left .15s' }} />
+                </div>
+                <span style={{ fontSize:12, color: c.config.commaSeparate !== false ? '#0747bd' : '#374151' }}>
+                  {c.config.commaSeparate !== false ? 'On' : 'Off'}
+                </span>
+              </div>
+            </FL>
+          </FRow3>
+          <FRow3>
+            <FL label="Delta / sub label"><input value={c.config.deltaLabel||''} onChange={e => setCfg('deltaLabel',e.target.value)} style={inp} placeholder="or SQL: '...' AS desc" /></FL>
+            <FL label="Sub Label Align">
+              <select value={(c.config as any).subLabelAlign||'left'} onChange={e => setCfg('subLabelAlign', e.target.value)} style={inp}>
+                <option value="left">Left</option>
+                <option value="center">Center</option>
+                <option value="right">Right</option>
+              </select>
+            </FL>
+            <FL label="Sub Label Bold">
+              <div onClick={() => setCfg('subLabelBold', !(c.config as any).subLabelBold)}
+                style={{ display:'flex', alignItems:'center', gap:8, cursor:'pointer', padding:'6px 12px', borderRadius:8,
+                  border:`1px solid ${(c.config as any).subLabelBold ? '#0747bd' : '#e5e8f0'}`,
+                  background: (c.config as any).subLabelBold ? '#eff6ff' : '#fff', userSelect:'none' as const, marginTop:2 }}>
+                <div style={{ width:32, height:18, borderRadius:9, background: (c.config as any).subLabelBold ? '#0747bd' : '#d1d5db', position:'relative', flexShrink:0 }}>
+                  <div style={{ position:'absolute', top:2, left:(c.config as any).subLabelBold ? 14 : 2, width:14, height:14, borderRadius:'50%', background:'#fff', transition:'left .15s' }} />
+                </div>
+                <span style={{ fontSize:12, color:(c.config as any).subLabelBold ? '#0747bd' : '#374151' }}>
+                  {(c.config as any).subLabelBold ? 'Bold' : 'Normal'}
+                </span>
+              </div>
+            </FL>
+          </FRow3>
         </>
       )}
       {(c.type !== 'kpi' && c.type !== 'number' && c.type !== 'tabs') && (
         <FL label="Accent color (Bar/Donut/Progress/Trend)"><ColorInput value={c.config.color||'#0747bd'} onChange={v => setCfg('color',v)} /></FL>
       )}
-      {c.type === 'kpi' && <>
+      {(['list','trend','progress'].includes(c.type)) && (
+        <div style={{ borderTop: '1px solid #f3f4f6', paddingTop: 12, marginTop: 4 }}>
+          <div style={{ fontSize: 11, fontWeight: 700, color: '#9ca3af', textTransform: 'uppercase', letterSpacing: '.06em', marginBottom: 10 }}>Label Style</div>
+          <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr 1fr', gap: 10, marginBottom: 12 }}>
+            <FL label="Label Color"><ColorInput value={(c.config as any).labelColor||'#6b7280'} onChange={v => setCfg('labelColor',v)} /></FL>
+            <FL label="Label Size (px)"><input type="number" min={8} max={32} value={(c.config as any).labelSize||12} onChange={e => setCfg('labelSize', Number(e.target.value))} style={inp} /></FL>
+            <FL label="Label Bold">
+              <div onClick={() => setCfg('labelBold', !(c.config as any).labelBold)}
+                style={{ display:'flex', alignItems:'center', gap:8, cursor:'pointer', padding:'6px 12px', borderRadius:8, border:`1px solid ${(c.config as any).labelBold ? '#0747bd' : '#e5e8f0'}`, background: (c.config as any).labelBold ? '#eff6ff' : '#fff', userSelect:'none' as const }}>
+                <div style={{ width:28, height:16, borderRadius:8, background: (c.config as any).labelBold ? '#0747bd' : '#d1d5db', position:'relative', flexShrink:0 }}>
+                  <div style={{ position:'absolute', top:2, left:(c.config as any).labelBold ? 12 : 2, width:12, height:12, borderRadius:'50%', background:'#fff', transition:'left .15s' }} />
+                </div>
+                <span style={{ fontSize:12, color:(c.config as any).labelBold ? '#0747bd' : '#374151' }}>Bold</span>
+              </div>
+            </FL>
+          </div>
+          <div style={{ fontSize: 11, fontWeight: 700, color: '#9ca3af', textTransform: 'uppercase', letterSpacing: '.06em', marginBottom: 10 }}>Value Style</div>
+          <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr 1fr', gap: 10, marginBottom: 12 }}>
+            <FL label="Value Color"><ColorInput value={(c.config as any).valueColor2||'#374151'} onChange={v => setCfg('valueColor2',v)} /></FL>
+            <FL label="Value Size (px)"><input type="number" min={8} max={48} value={(c.config as any).valueSize||12} onChange={e => setCfg('valueSize', Number(e.target.value))} style={inp} /></FL>
+            <FL label="Value Bold">
+              <div onClick={() => setCfg('valueBold', !(c.config as any).valueBold)}
+                style={{ display:'flex', alignItems:'center', gap:8, cursor:'pointer', padding:'6px 12px', borderRadius:8, border:`1px solid ${(c.config as any).valueBold ? '#0747bd' : '#e5e8f0'}`, background: (c.config as any).valueBold ? '#eff6ff' : '#fff', userSelect:'none' as const }}>
+                <div style={{ width:28, height:16, borderRadius:8, background: (c.config as any).valueBold ? '#0747bd' : '#d1d5db', position:'relative', flexShrink:0 }}>
+                  <div style={{ position:'absolute', top:2, left:(c.config as any).valueBold ? 12 : 2, width:12, height:12, borderRadius:'50%', background:'#fff', transition:'left .15s' }} />
+                </div>
+                <span style={{ fontSize:12, color:(c.config as any).valueBold ? '#0747bd' : '#374151' }}>Bold</span>
+              </div>
+            </FL>
+          </div>
+          <FRow3>
+            <FL label="Number Format">
+              <select value={c.config.format||'number'} onChange={e => setCfg('format', e.target.value)} style={inp}>
+                <option value="number">Default</option>
+                <option value="full">Full</option>
+                <option value="auto">Auto (K/L/Cr)</option>
+                <option value="thousands">Thousands (K)</option>
+                <option value="lakh">Lakhs (L)</option>
+                <option value="crores">Crores (Cr)</option>
+                <option value="decimal">Decimal</option>
+              </select>
+            </FL>
+            <FL label="Decimal Places"><input type="number" min={0} max={6} value={c.config.decimals??0} onChange={e => setCfg('decimals', Number(e.target.value))} style={inp} /></FL>
+            <FL label="Comma Separate">
+              <div onClick={() => setCfg('commaSeparate', !(c.config.commaSeparate !== false))}
+                style={{ display:'flex', alignItems:'center', gap:8, cursor:'pointer', padding:'6px 12px', borderRadius:8, border:`1px solid ${c.config.commaSeparate !== false ? '#0747bd' : '#e5e8f0'}`, background: c.config.commaSeparate !== false ? '#eff6ff' : '#fff', userSelect:'none' as const, marginTop:2 }}>
+                <div style={{ width:32, height:18, borderRadius:9, background: c.config.commaSeparate !== false ? '#0747bd' : '#d1d5db', position:'relative', flexShrink:0 }}>
+                  <div style={{ position:'absolute', top:2, left: c.config.commaSeparate !== false ? 14 : 2, width:14, height:14, borderRadius:'50%', background:'#fff', transition:'left .15s' }} />
+                </div>
+                <span style={{ fontSize:12, color: c.config.commaSeparate !== false ? '#0747bd' : '#374151' }}>{c.config.commaSeparate !== false ? 'On' : 'Off'}</span>
+              </div>
+            </FL>
+          </FRow3>
+        </div>
+      )}
+      {(['bar','line','area','donut','pie','mixed','scatter'].includes(c.type)) && (
+        <div style={{ borderTop: '1px solid #f3f4f6', paddingTop: 12, marginTop: 4 }}>
+          <div style={{ fontSize: 11, fontWeight: 700, color: '#9ca3af', textTransform: 'uppercase', letterSpacing: '.06em', marginBottom: 10 }}>Number Format</div>
+          <FRow3>
+            <FL label="Number Format">
+              <select value={c.config.format||'number'} onChange={e => setCfg('format', e.target.value)} style={inp}>
+                <option value="number">Default (Rounded)</option>
+                <option value="full">Full</option>
+                <option value="auto">Auto (K/L/Cr)</option>
+                <option value="thousands">Thousands (K)</option>
+                <option value="lakh">Lakhs (L)</option>
+                <option value="crores">Crores (Cr)</option>
+                <option value="decimal">Decimal</option>
+              </select>
+            </FL>
+            <FL label="Decimal Places">
+              <input type="number" min={0} max={6} value={c.config.decimals ?? 0} onChange={e => setCfg('decimals', Number(e.target.value))} style={inp} />
+            </FL>
+            <FL label="Comma Separate">
+              <div onClick={() => setCfg('commaSeparate', !(c.config.commaSeparate !== false))}
+                style={{ display:'flex', alignItems:'center', gap:8, cursor:'pointer', padding:'6px 12px', borderRadius:8,
+                  border:`1px solid ${c.config.commaSeparate !== false ? '#0747bd' : '#e5e8f0'}`,
+                  background: c.config.commaSeparate !== false ? '#eff6ff' : '#fff', userSelect:'none' as const, marginTop:2 }}>
+                <div style={{ width:32, height:18, borderRadius:9, background: c.config.commaSeparate !== false ? '#0747bd' : '#d1d5db', position:'relative', flexShrink:0 }}>
+                  <div style={{ position:'absolute', top:2, left: c.config.commaSeparate !== false ? 14 : 2, width:14, height:14, borderRadius:'50%', background:'#fff', transition:'left .15s' }} />
+                </div>
+                <span style={{ fontSize:12, color: c.config.commaSeparate !== false ? '#0747bd' : '#374151' }}>
+                  {c.config.commaSeparate !== false ? 'On' : 'Off'}
+                </span>
+              </div>
+            </FL>
+          </FRow3>
+          <div style={{ fontSize: 11, fontWeight: 700, color: '#9ca3af', textTransform: 'uppercase', letterSpacing: '.06em', marginBottom: 10, marginTop: 12 }}>Display Options</div>
+          <div style={{ display: 'flex', gap: 8, flexWrap: 'wrap' }}>
+            {([
+              ['showLabels',  'Show Labels'],
+              ['multiColor',  'Multi-Color'],
+              ['stacked',     'Stacked'],
+              ['showLegend',  'Legend'],
+              ['showGrid',    'Grid'],
+              ['showTooltip', 'Tooltip'],
+              ['dualAxis',    'Dual Y-Axis'],
+            ] as [string, string][]).map(([key, label]) => {
+              // showGrid and showTooltip default true
+              const defaultOn = key === 'showGrid' || key === 'showTooltip'
+              const on = (c.config as any)[key] !== undefined ? !!(c.config as any)[key] : defaultOn
+              return (
+                <div key={key} onClick={() => setCfg(key, !on)}
+                  style={{ display:'flex', alignItems:'center', gap:6, cursor:'pointer', padding:'5px 10px', borderRadius:8,
+                    border:`1px solid ${on ? '#0747bd' : '#e5e8f0'}`, background: on ? '#eff6ff' : '#fff', userSelect:'none' as const }}>
+                  <div style={{ width:28, height:16, borderRadius:8, background: on ? '#0747bd' : '#d1d5db', position:'relative', flexShrink:0, transition:'background .15s' }}>
+                    <div style={{ position:'absolute', top:2, left: on ? 12 : 2, width:12, height:12, borderRadius:'50%', background:'#fff', transition:'left .15s' }} />
+                  </div>
+                  <span style={{ fontSize:12, color: on ? '#0747bd' : '#374151', fontWeight: on ? 600 : 400 }}>{label}</span>
+                </div>
+              )
+            })}
+          </div>
+          {(c.config as any).showLegend && (
+            <div style={{ marginTop: 10, display:'flex', alignItems:'center', gap:8 }}>
+              <span style={{ fontSize:11, color:'#6b7280', fontWeight:600 }}>Legend Position:</span>
+              <select value={(c.config as any).legendPosition||'top'} onChange={e => setCfg('legendPosition', e.target.value)} style={{ ...inp, width:'auto', minWidth:100 }}>
+                <option value="top">Top</option>
+                <option value="bottom">Bottom</option>
+                <option value="left">Left</option>
+                <option value="right">Right</option>
+              </select>
+            </div>
+          )}
+          {(['donut','pie'].includes(c.type)) && (
+            <div style={{ marginTop: 10, display:'flex', alignItems:'center', gap:8 }}>
+              <span style={{ fontSize:11, color:'#6b7280', fontWeight:600 }}>Label Position:</span>
+              <select value={(c.config as any).labelPosition||'default'} onChange={e => setCfg('labelPosition', e.target.value)} style={{ ...inp, width:'auto', minWidth:120 }}>
+                <option value="default">Default (Hide)</option>
+                <option value="inside">Inside Slice</option>
+                <option value="outside">Outside (Line)</option>
+              </select>
+            </div>
+          )}
+        </div>
+      )}
+      {(c.type === 'kpi' || c.type === 'number') && <>
         <div style={{ borderTop: '1px solid #f3f4f6', paddingTop: 12, marginTop: 2 }}>
           <div style={{ fontSize: 11, fontWeight: 700, color: '#9ca3af', textTransform: 'uppercase', letterSpacing: '.06em', marginBottom: 10 }}>KPI Colors</div>
           <div style={{ display: 'grid', gridTemplateColumns: 'repeat(3,1fr)', gap: 10 }}>
@@ -1757,6 +2796,37 @@ function EditCompModal({ comp, dash, onClose, onSave }: any) {
             <FL label="Prefix color"><ColorInput value={c.config.prefixColor||'#0d1a3a'} onChange={v => setCfg('prefixColor',v)} /></FL>
             <FL label="Suffix color"><ColorInput value={c.config.suffixColor||'#0d1a3a'} onChange={v => setCfg('suffixColor',v)} /></FL>
             <FL label="Sub label color"><ColorInput value={c.config.subLabelColor||'#9ca3af'} onChange={v => setCfg('subLabelColor',v)} /></FL>
+            {(c.config as any).sparkline && <FL label="Sparkline color"><ColorInput value={(c.config as any).sparklineColor||'#0747bd'} onChange={v => setCfg('sparklineColor',v)} /></FL>}
+            <FL label="Accent border color">
+              <div style={{ display:'flex', gap:6, alignItems:'center' }}>
+                <div onClick={() => setCfg('accentBorder', !(c.config as any).accentBorder)}
+                  style={{ width:32, height:18, borderRadius:9, background: (c.config as any).accentBorder ? '#0747bd' : '#d1d5db', position:'relative', flexShrink:0, cursor:'pointer', transition:'background .15s' }}>
+                  <div style={{ position:'absolute', top:2, left: (c.config as any).accentBorder ? 14 : 2, width:14, height:14, borderRadius:'50%', background:'#fff', transition:'left .15s' }} />
+                </div>
+                <ColorInput value={(c.config as any).accentColor||'#0747bd'} onChange={v => setCfg('accentColor',v)} />
+              </div>
+            </FL>
+            <FL label="Title Align">
+              <select value={(c.config as any).titleAlign||'left'} onChange={e => setCfg('titleAlign', e.target.value)} style={inp}>
+                <option value="left">Left</option>
+                <option value="center">Center</option>
+                <option value="right">Right</option>
+              </select>
+            </FL>
+          </div>
+        </div>
+        <div style={{ borderTop: '1px solid #f3f4f6', paddingTop: 12 }}>
+          <div style={{ fontSize: 11, fontWeight: 700, color: '#9ca3af', textTransform: 'uppercase', letterSpacing: '.06em', marginBottom: 10 }}>Font Sizes</div>
+          <div style={{ display: 'grid', gridTemplateColumns: 'repeat(3,1fr)', gap: 10 }}>
+            <FL label="Title size (px)">
+              <input type="number" min={8} max={48} value={(c.config as any).titleFontSize ?? 12} onChange={e => setCfg('titleFontSize', Number(e.target.value))} style={inp} />
+            </FL>
+            <FL label="Value size (px)">
+              <input type="number" min={12} max={120} value={(c.config as any).valueFontSize ?? (c.type === 'number' ? 36 : 28)} onChange={e => setCfg('valueFontSize', Number(e.target.value))} style={inp} />
+            </FL>
+            <FL label="Sub label size (px)">
+              <input type="number" min={8} max={32} value={(c.config as any).subLabelFontSize ?? 11} onChange={e => setCfg('subLabelFontSize', Number(e.target.value))} style={inp} />
+            </FL>
           </div>
         </div>
         <div style={{ borderTop: '1px solid #f3f4f6', paddingTop: 12 }}>
@@ -1765,6 +2835,7 @@ function EditCompModal({ comp, dash, onClose, onSave }: any) {
             {([
               ['hideDelta',    'Hide delta badge'],
               ['hideSubLabel', 'Hide sub label'],
+              ['sparkline',    'Sparkline chart'],
             ] as [string, string][]).map(([key, label]) => {
               const on = !!(c.config as any)[key]
               return (
@@ -1941,9 +3012,26 @@ function EditCompModal({ comp, dash, onClose, onSave }: any) {
           </p>
         )}
       </div>}
-      {(c.type==='table') && <FL label="Column headers (comma-separated)">
-        <input value={(c.config.columns||[]).join(',')} onChange={e => setCfg('columns',e.target.value.split(',').map((s:string)=>s.trim()))} style={inp} placeholder="Col1,Col2,Col3" />
-      </FL>}
+      {(c.type==='table') && <>
+        <div style={{ display: 'flex', alignItems: 'center', gap: 12, marginBottom: 8 }}>
+          <FL label="Show Caption">
+            <div onClick={() => setCfg('showCaption', c.config.showCaption === false ? true : false)}
+              style={{ display:'flex', alignItems:'center', gap:8, cursor:'pointer', padding:'6px 12px', borderRadius:8,
+                border:`1px solid ${c.config.showCaption !== false ? '#0747bd' : '#e5e8f0'}`,
+                background: c.config.showCaption !== false ? '#eff6ff' : '#fff', userSelect:'none' as const }}>
+              <div style={{ width:32, height:18, borderRadius:9, background: c.config.showCaption !== false ? '#0747bd' : '#d1d5db', position:'relative', flexShrink:0 }}>
+                <div style={{ position:'absolute', top:2, left: c.config.showCaption !== false ? 14 : 2, width:14, height:14, borderRadius:'50%', background:'#fff', transition:'left .15s' }} />
+              </div>
+              <span style={{ fontSize:12, color: c.config.showCaption !== false ? '#0747bd' : '#374151' }}>
+                {c.config.showCaption !== false ? 'On (SQL alias)' : 'Off'}
+              </span>
+            </div>
+          </FL>
+        </div>
+        <FL label="Column headers override (comma-separated)">
+          <input value={(c.config.columns||[]).join(',')} onChange={e => setCfg('columns',e.target.value.split(',').map((s:string)=>s.trim()))} style={inp} placeholder="Leave blank to use SQL alias names" />
+        </FL>
+      </>}
     </Modal>
   )
 }

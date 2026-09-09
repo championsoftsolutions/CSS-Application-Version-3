@@ -792,10 +792,6 @@ CONNECT BY ${connectBy}`;
           const tblQ = isPg ? `"${newUser}"."${tbl}"` : dbtype==='oracle' ? tbl.toUpperCase() : dbtype==='mssql' ? `[${tbl}]` : `\`${tbl}\``;
 
           let conflictClause = '';
-          if (isPg) {
-            if (tbl === 'cssusers') conflictClause = `ON CONFLICT (username) DO UPDATE SET ${cols.filter(c=>c!=='username').map(c=>`"${c}" = EXCLUDED."${c}"`).join(', ')}`;
-            else if (pks.length) conflictClause = 'ON CONFLICT DO NOTHING';
-          }
 
           // Oracle: skip GENERATED ALWAYS AS IDENTITY columns on INSERT
           // These are PK cols that Oracle auto-generates — inserting explicit values
@@ -824,10 +820,39 @@ CONNECT BY ${connectBy}`;
             return false;
           };
           // Filter out identity cols for Oracle INSERT (but keep for PG)
-          const insertCols = (!isPg && dbtype === 'oracle')
+          let insertCols = (!isPg && dbtype === 'oracle')
             ? cols.filter(c => !_isOracleIdentity(c))
             : cols;
+
+          // Filter cols to only those that exist in target table
+          // (handles version mismatch — e.g. debug column added later)
+          try {
+            let targetCols = []
+            if (isPg) {
+              const tc = await dClient.query(
+                `SELECT column_name FROM information_schema.columns WHERE table_schema=$1 AND table_name=$2`,
+                [newUser, tbl]
+              )
+              targetCols = tc.rows.map(r => r.column_name.toLowerCase())
+            } else if (dbtype === 'oracle') {
+              const tc = await dClient.query(
+                `SELECT LOWER(COLUMN_NAME) AS COLUMN_NAME FROM USER_TAB_COLUMNS WHERE UPPER(TABLE_NAME)=UPPER(:b1)`,
+                [tbl]
+              )
+              targetCols = (tc.rows || []).map(r => (r.COLUMN_NAME || r.column_name || '').toLowerCase())
+            }
+            if (targetCols.length) {
+              insertCols = insertCols.filter(c => targetCols.includes(c.toLowerCase()))
+            }
+          } catch(colErr) { /* ignore — proceed with all cols */ }
+
           const colSql = insertCols.map(c => Q(c)).join(', ');
+
+          // Build conflict clause now that insertCols is defined
+          if (isPg) {
+            if (tbl === 'cssusers') conflictClause = `ON CONFLICT (username) DO UPDATE SET ${insertCols.filter(c=>c!=='username').map(c=>`"${c}" = EXCLUDED."${c}"`).join(', ')}`;
+            else if (pks.length) conflictClause = 'ON CONFLICT DO NOTHING';
+          }
 
           // Oracle: INSERT one row at a time to avoid repeated :N bind placeholder issue
           // (Oracle counts each :N occurrence as a separate bind slot)

@@ -47,7 +47,7 @@ export default function ConfirmDialog({
 
   if (!open) return null
 
-  const confirmBg = variant === 'danger' ? '#dc2626' : '#0d5eaa'
+  const confirmBg = variant === 'danger' ? '#dc2626' : (getComputedStyle(document.documentElement).getPropertyValue('--css-primary').trim() || (window as any).__cssAppPrimary || '#0d5eaa')
   const confirmBgHover = variant === 'danger' ? '#b91c1c' : '#0a4f8f'
 
   return (

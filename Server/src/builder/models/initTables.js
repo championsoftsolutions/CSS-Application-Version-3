@@ -114,7 +114,8 @@ async function initUserTable(client) {
       isactive     VARCHAR(1)    DEFAULT 'T',
       chat         VARCHAR(1)    DEFAULT 'F',
       chatbot      VARCHAR(1)    DEFAULT 'F',
-      debug        VARCHAR(1)    DEFAULT 'F'
+      debug        VARCHAR(1)    DEFAULT 'F',
+      defaultpage  VARCHAR(255)  DEFAULT ''
     )
   `);
   // Backfill for schemas created before these columns existed (idempotent)
@@ -128,6 +129,7 @@ async function initUserTable(client) {
   await client.query(`ALTER TABLE cssusers ADD COLUMN IF NOT EXISTS chat VARCHAR(1) DEFAULT 'F'`);
   await client.query(`ALTER TABLE cssusers ADD COLUMN IF NOT EXISTS chatbot VARCHAR(1) DEFAULT 'F'`);
   await client.query(`ALTER TABLE cssusers ADD COLUMN IF NOT EXISTS debug VARCHAR(1) DEFAULT 'F'`);
+  await client.query(`ALTER TABLE cssusers ADD COLUMN IF NOT EXISTS defaultpage VARCHAR(255) DEFAULT ''`);
 }
 
 // ── cssfilldatas ─────────────────────────────────────────────────────────────

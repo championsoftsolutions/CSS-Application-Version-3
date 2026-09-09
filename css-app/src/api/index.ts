@@ -88,7 +88,7 @@ export const getAppProps = (app: string) =>
 // In-flight dedup: identical requests that fire before the first one resolves share one Promise.
 // Keyed by app+sql+params so only truly identical requests are deduplicated.
 const _queryInflight = new Map<string, Promise<any>>()
-export const queryData = (app: string, sql: string, params?: Record<string, any>, paramTypes?: Record<string, string>, extra?: { search?: string; searchCols?: string[]; limit?: number }) => {
+export const queryData = (app: string, sql: string, params?: Record<string, any>, paramTypes?: Record<string, string>, extra?: { search?: string; searchCols?: string[]; limit?: number; fieldname?: string }) => {
   // Only dedup plain selects with no extra (live search etc must always fire)
   if (!extra) {
     const key = app + '|' + sql.trim() + '|' + JSON.stringify(params ?? {})
@@ -99,7 +99,7 @@ export const queryData = (app: string, sql: string, params?: Record<string, any>
     promise.finally(() => setTimeout(() => _queryInflight.delete(key), 500))
     return promise
   }
-  return apiInstance.post(`/api/app-users/${app}/query`, { sql, params: params ?? {}, paramTypes: paramTypes ?? {}, ...extra })
+  return apiInstance.post(`/api/app-users/${app}/query`, { sql, params: params ?? {}, paramTypes: paramTypes ?? {}, ...(extra ?? {}) })
 }
 
 // ── Session validity check — polled every 60s to detect kick/deactivation ────
@@ -123,6 +123,33 @@ export const checkRecordLock = (app: string, form: string, recId: number | strin
 export const selectparam = (app: string, sql: string, params?: Record<string, any>) =>
   apiInstance.post(`/api/app-users/${app}/selectparam`, { sql, params: params ?? {} })
 // ── Dashboard Builder API ─────────────────────────────────────────────────────
+// ── Dashboard inmemory cache — one JSON file per dashboard ───────────────────
+const safeName = (s: string) => s.replace(/[^a-zA-Z0-9_-]/g, '_').slice(0, 80)
+
+// Read full dashboard cache → { ts, components: { compName: { rows } } }
+export const getDashCache = (app: string, dash: string) =>
+  apiInstance.get<{ ts: number; components: Record<string, { rows: any[] }> }>(
+    `/api/dash-cache/${app}/${encodeURIComponent(safeName(dash))}`
+  ).then(r => r.data).catch(() => null)
+
+// Write one component into the dashboard cache file (server merges)
+export const setDashCache = (app: string, dash: string, comp: string, rows: any[]) =>
+  apiInstance.post(
+    `/api/dash-cache/${app}/${encodeURIComponent(safeName(dash))}`,
+    { comp: safeName(comp), rows }
+  ).catch(() => {})
+
+// Write ALL components at once (bulk save — one network call)
+export const setDashCacheBulk = (app: string, dash: string, components: Record<string, { rows: any[] }>) =>
+  apiInstance.post(
+    `/api/dash-cache/${app}/${encodeURIComponent(safeName(dash))}/bulk`,
+    { components }
+  ).catch(() => {})
+
+// Delete dashboard cache file
+export const clearDashCache = (app: string, dash: string) =>
+  apiInstance.delete(`/api/dash-cache/${app}/${encodeURIComponent(safeName(dash))}`).catch(() => {})
+
 export const getDashboards     = (app: string) =>
   apiInstance.get(`/api/dashboard/dashboards/${app}`)
 export const runDashboardQuery = (app: string, sql: string, params: Record<string, any>) =>

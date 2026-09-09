@@ -13,6 +13,9 @@ interface Props {
   // POS session: when the session is open, offer "Logout Session" (slogou).
   showLogoutSession?: boolean
   onLogoutSession?: () => void
+  onThemeChange?: (color: string) => void
+  app?: string
+  currentTheme?: string
 }
 
 /**
@@ -25,7 +28,7 @@ interface Props {
 export default function UserMenu({
   open, anchor, username, userrole, version, primary,
   onChangePassword, onLogout, onClose,
-  showLogoutSession, onLogoutSession,
+  showLogoutSession, onLogoutSession, onThemeChange, app, currentTheme,
 }: Props) {
   const cardRef = useRef<HTMLDivElement>(null)
 
@@ -98,6 +101,37 @@ export default function UserMenu({
           </div>
         </div>
       </div>
+
+      {/* ── APPEARANCE ── */}
+      {onThemeChange && (
+        <div style={{ padding: '10px 16px', borderBottom: '1px solid #f0f0f0' }}>
+          <div style={{ fontSize: 10, fontWeight: 700, color: '#9ca3af', letterSpacing: '.08em', textTransform: 'uppercase', marginBottom: 8 }}>Appearance</div>
+          {app && <div style={{ fontSize: 10, color: '#6b7280', marginBottom: 4 }}>Theme for <b style={{color:'#374151'}}>{app}</b></div>}
+          <div style={{ display: 'flex', flexWrap: 'wrap', gap: 7, marginTop: 6 }}>
+            {[
+              '#0d5eaa','#1a73e8','#0891b2','#0f766e',
+              '#1a7a4a','#16a34a','#65a30d','#ca8a04',
+              '#c2621f','#dc2626','#b91c6e','#9333ea',
+              '#7c3aed','#4f46e5','#312e81','#374151',
+            ].map(color => (
+              <button key={color} title={color}
+                onClick={() => onThemeChange(color)}
+                style={{
+                  width: 22, height: 22, borderRadius: '50%',
+                  background: color,
+                  border: currentTheme === color ? '2px solid #fff' : '2px solid transparent',
+                  outline: currentTheme === color ? `2px solid ${color}` : 'none',
+                  cursor: 'pointer', padding: 0, flexShrink: 0,
+                  boxShadow: currentTheme === color ? `0 0 0 2px ${color}` : 'none',
+                  transition: 'transform .12s',
+                }}
+                onMouseEnter={e => { (e.currentTarget as HTMLElement).style.transform = 'scale(1.25)' }}
+                onMouseLeave={e => { (e.currentTarget as HTMLElement).style.transform = 'scale(1)' }}
+              />
+            ))}
+          </div>
+        </div>
+      )}
 
       {/* ── Actions ── */}
       <MenuRow icon={<LockIcon />} label="Change Password"

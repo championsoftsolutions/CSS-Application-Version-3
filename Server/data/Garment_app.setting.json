@@ -15,10 +15,11 @@
         },
         "dark": {},
         "form": {
-            "font": "Calibri",
+            "font": "Verdana",
             "fontSize": "14px",
             "background": "#E5097F",
-            "color": "white"
+            "color": "white",
+            "fontWeight": "Bolder"
         },
         "report": {
             "font": "Calibri",
@@ -28,5 +29,6 @@
         }
     },
     "notifications": false,
-    "notificationsConfig": {}
+    "notificationsConfig": {},
+    "backgroundPath": "/app/background1.png"
 }

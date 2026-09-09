@@ -5,7 +5,7 @@
 //   - header-tabbed / header-tabbed-footer layouts also supported
 //   - dcProps.tabs → named tab groups occupying a grid area (e.g. tab1)
 
-import { useState, useEffect, useMemo } from 'react'
+import { useState, useEffect, useMemo, useRef } from 'react'
 import { IDocument } from '../service/FormService'
 import { useFormState } from '../service/FormContext'
 import { appService } from '../../services/AppService'
@@ -51,6 +51,33 @@ function DefaultView({ docs }: { docs: IDocument[] }) {
   const grids     = visible.filter(d => d.asGrid && !d.asPopGrid)
   const headerDoc = nonGrids[0]
   const footerDocs = nonGrids.slice(1)
+
+  // ── DEBUG height ──
+  const outerRef = useRef<HTMLDivElement>(null)
+  useEffect(() => {
+    const el = outerRef.current
+    if (!el) return
+    const log = () => {
+      const outer = el.getBoundingClientRect()
+      console.group('[DCLayout] Height Debug')
+      console.log('outer container  :', outer.height, 'px', outer)
+      el.querySelectorAll<HTMLElement>(':scope > div').forEach((child, i) => {
+        const r = child.getBoundingClientRect()
+        const cs = getComputedStyle(child)
+        console.log(`child[${i}]  h=${r.height}  flex=${cs.flex}  minH=${cs.minHeight}  maxH=${cs.maxHeight}  overflow=${cs.overflow}`)
+        const scroll = child.querySelector<HTMLElement>('.css-grid-scroll')
+        if (scroll) {
+          const sr = scroll.getBoundingClientRect()
+          const ss = getComputedStyle(scroll)
+          console.log(`  scroll h=${sr.height}  maxH=${ss.maxHeight}  scrollH=${scroll.scrollHeight}`)
+        }
+      })
+      console.groupEnd()
+    }
+    log()
+    window.addEventListener('resize', log)
+    return () => window.removeEventListener('resize', log)
+  }, [grids.length, footerDocs.length])
 
   // Responsive styles — re-evaluate on resize
   const [winWidth, setWinWidth] = useState(window.innerWidth)
@@ -137,6 +164,7 @@ function DefaultView({ docs }: { docs: IDocument[] }) {
                 flexDirection: 'column',
                 overflow: 'hidden',
                 minHeight: minH > 0 ? minH : undefined,
+                maxHeight: minH > 0 ? minH : undefined,
               }}
             >
               <TabGroupView docs={tabDocs} />
@@ -153,6 +181,7 @@ function DefaultView({ docs }: { docs: IDocument[] }) {
               overflow: 'hidden',
               display: 'flex',
               flexDirection: 'column',
+              minHeight: dc.height && dc.height > 10 ? dc.height : undefined,
               maxHeight: dc.height && dc.height > 10 ? dc.height : undefined,
               ...dc.styles,
             }}
@@ -172,7 +201,7 @@ function DefaultView({ docs }: { docs: IDocument[] }) {
   }
 
   return (
-    <div style={{ display: 'flex', flexDirection: 'column', overflow: 'auto', height: '100%' }}>
+    <div ref={outerRef} style={{ display: 'flex', flexDirection: 'column', overflow: 'auto', height: '100%', WebkitOverflowScrolling: 'touch' } as React.CSSProperties}>
       {/* Header document */}
       {headerDoc && (
         <div style={{ flexShrink: 0, ...headerDoc.styles }}>
@@ -183,8 +212,9 @@ function DefaultView({ docs }: { docs: IDocument[] }) {
       {/* Grid documents */}
       {grids.map(dc => (
         <div key={dc.name} style={{
-          flexShrink: 0,
-          maxHeight: dc.height && dc.height > 50 ? dc.height : 300,
+          flex: dc.height && dc.height > 50 ? `0 0 ${dc.height}px` : '1 1 300px',
+          minHeight: dc.height && dc.height > 50 ? dc.height : 300,
+          maxHeight: dc.height && dc.height > 50 ? dc.height : undefined,
           overflow: 'hidden',
           display: 'flex',
           flexDirection: 'column',
@@ -196,7 +226,7 @@ function DefaultView({ docs }: { docs: IDocument[] }) {
 
       {/* Footer documents */}
       {footerDocs.map(doc => (
-        <div key={doc.name} style={{ flexShrink: 0, ...doc.styles }}>
+        <div key={doc.name} style={{ flexShrink: 0, overflow: 'auto', ...doc.styles }}>
           <HeaderDocumentView doc={doc} />
         </div>
       ))}
@@ -210,7 +240,8 @@ function DefaultView({ docs }: { docs: IDocument[] }) {
 function TabbedView({ docs }: { docs: IDocument[] }) {
   const svc        = useFormState()
   const visible    = docs.filter(d => !d.hidden && !(svc.dcOverrides?.[d.name]?.hidden))
-  const primary    = appService?.profile?.theme?.light?.primary || '#0d5eaa'
+  const _cssVar = getComputedStyle(document.documentElement).getPropertyValue('--css-primary').trim()
+  const primary    = _cssVar || (window as any).__cssAppPrimary || appService?.profile?.theme?.light?.primary || '#0d5eaa'
   // Tabbed: ALL visible DCs become tabs — no fixed header
   const tabDocs    = visible
   const [tab, setTab] = useState(tabDocs[0]?.name ?? '')
@@ -281,7 +312,8 @@ function TabbedView({ docs }: { docs: IDocument[] }) {
 function HeaderTabbedFooterView({ docs }: { docs: IDocument[] }) {
   const svc        = useFormState()
   const visible    = docs.filter(d => !d.hidden && !(svc.dcOverrides?.[d.name]?.hidden))
-  const primary    = appService?.profile?.theme?.light?.primary || '#0d5eaa'
+  const _cssVar = getComputedStyle(document.documentElement).getPropertyValue('--css-primary').trim()
+  const primary    = _cssVar || (window as any).__cssAppPrimary || appService?.profile?.theme?.light?.primary || '#0d5eaa'
   // Header = first non-grid DC (top); tabs = all grids (middle);
   // footer = remaining non-grid DCs (bottom).
   const nonGrids   = visible.filter(d => !d.asGrid)
@@ -313,9 +345,9 @@ function HeaderTabbedFooterView({ docs }: { docs: IDocument[] }) {
   return (
     <div style={{ display: 'flex', flexDirection: 'column', overflow: 'hidden', height: '100%' }}>
 
-      {/* Header DC — fixed at top */}
+      {/* Header DC — fixed at top, allow overflow-y scroll in popup */}
       {headerDoc && (
-        <div style={{ flexShrink: 0 }}>
+        <div style={{ flexShrink: 0, overflowY: 'auto', maxHeight: '60%' }}>
           <HeaderDocumentView key={headerDoc.name} doc={headerDoc} autoFocus />
         </div>
       )}
@@ -347,7 +379,7 @@ function HeaderTabbedFooterView({ docs }: { docs: IDocument[] }) {
       )}
 
       {/* Active tab content */}
-      <div style={{ flex: 1, overflow: isMobile ? 'auto' : 'hidden', display: 'flex', flexDirection: 'column', minHeight: 0,
+      <div style={{ flex: 1, overflow: 'auto', display: 'flex', flexDirection: 'column', minHeight: 0,
         ...(activeDoc?.styles ?? {}) }}>
         {activeDoc && (
           activeDoc.asGrid
@@ -371,7 +403,8 @@ function HeaderTabbedFooterView({ docs }: { docs: IDocument[] }) {
 // Unlike TabbedGrids (which is used for header-tabbed layouts), this one is
 // specifically for the dcProps.tabs pattern in gridTemplateAreas forms.
 function TabGroupView({ docs }: { docs: IDocument[] }) {
-  const primary = appService?.profile?.theme?.light?.primary || '#0d5eaa'
+  const _cssVar2 = getComputedStyle(document.documentElement).getPropertyValue('--css-primary').trim()
+  const primary = _cssVar2 || (window as any).__cssAppPrimary || appService?.profile?.theme?.light?.primary || '#0d5eaa'
   const [active, setActive] = useState(docs[0]?.name ?? '')
   const activeDoc = docs.find(d => d.name === active) ?? docs[0]
 

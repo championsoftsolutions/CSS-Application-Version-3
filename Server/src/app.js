@@ -170,8 +170,11 @@ app.use((req, res, next) => {
     });
   }
   // Validate only when explicitly enforced in production
+  // QR login is exempt — HMAC token is the credential, no session cookie needed
+  const isQRLogin = /\/qr\/login$/.test(req.path)
   if (process.env.CSRF_ENFORCE === 'true' &&
-      !['GET','HEAD','OPTIONS'].includes(req.method)) {
+      !['GET','HEAD','OPTIONS'].includes(req.method) &&
+      !isQRLogin) {
     const cookieToken = req.cookies?.csrf_token
     const headerToken = req.headers['x-csrf-token']
     if (!cookieToken || !headerToken || cookieToken !== headerToken) {
@@ -253,6 +256,83 @@ app.use('/app',     express.static(path.join(staticRoot, 'app'),     staticOpts)
 app.use('/develop', express.static(path.join(staticRoot, 'develop'), staticOpts));
 app.use('/admin',   express.static(path.join(staticRoot, 'admin'),   staticOpts));
 app.use('/plugins', express.static(path.join(staticRoot, 'plugins'), staticOpts));
+app.use('/data',    express.static(path.join(staticRoot, 'data'),    { ...staticOpts, index: false }));
+
+// ── Dashboard inmemory cache — one JSON per dashboard ─────────────────────────
+// Cache file: data/inmemory/<app>/<dashname>.json
+// Format: { ts, components: { compName: { rows: [] } } }
+//
+// GET  /api/dash-cache/:app/:dash        — read full dashboard cache file
+// POST /api/dash-cache/:app/:dash        — write/merge one component into cache
+// DEL  /api/dash-cache/:app/:dash        — delete dashboard cache file
+
+app.get('/api/dash-cache/:app/:dash', (req, res) => {
+  const fs  = require('fs')
+  const dir  = path.join(staticRoot, 'data', 'inmemory', req.params.app)
+  const file = path.join(dir, req.params.dash + '.json')
+  if (!fs.existsSync(file)) return res.status(404).json({ error: 'not found' })
+  try {
+    res.json(JSON.parse(fs.readFileSync(file, 'utf8')))
+  } catch { res.status(500).json({ error: 'read error' }) }
+})
+
+app.post('/api/dash-cache/:app/:dash', express.json({ limit: '50mb' }), (req, res) => {
+  const fs  = require('fs')
+  const dir  = path.join(staticRoot, 'data', 'inmemory', req.params.app)
+  const file = path.join(dir, req.params.dash + '.json')
+  fs.mkdirSync(dir, { recursive: true })
+  try {
+    // Merge: read existing then update the one component
+    let existing = {}
+    if (fs.existsSync(file)) {
+      try { existing = JSON.parse(fs.readFileSync(file, 'utf8')) } catch {}
+    }
+    const { comp, rows } = req.body   // { comp: 'Order KPI', rows: [...] }
+    const components = { ...(existing.components ?? {}), [comp]: { rows } }
+    fs.writeFileSync(file, JSON.stringify({ ts: Date.now(), components }, null, 0))
+    res.json({ ok: true })
+  } catch (e) { res.status(500).json({ error: 'write error' }) }
+})
+
+// POST /api/dash-cache/:app/:dash/bulk — save all components at once
+app.post('/api/dash-cache/:app/:dash/bulk', express.json({ limit: '50mb' }), (req, res) => {
+  const fs   = require('fs')
+  const dir  = path.join(staticRoot, 'data', 'inmemory', req.params.app)
+  const file = path.join(dir, req.params.dash + '.json')
+  fs.mkdirSync(dir, { recursive: true })
+  try {
+    // req.body.components = { compName: { rows: [] }, ... }
+    fs.writeFileSync(file, JSON.stringify({ ts: Date.now(), components: req.body.components }, null, 0))
+    res.json({ ok: true })
+  } catch (e) { res.status(500).json({ error: 'write error' }) }
+})
+
+app.delete('/api/dash-cache/:app/:dash', (req, res) => {
+  const fs  = require('fs')
+  const file = path.join(staticRoot, 'data', 'inmemory', req.params.app, req.params.dash + '.json')
+  try {
+    if (fs.existsSync(file)) fs.unlinkSync(file)
+    res.json({ ok: true })
+  } catch { res.status(500).json({ error: 'delete error' }) }
+})
+
+// ── GET /api/common-files — list files in data/common folder ─────────────────
+app.get('/api/common-files', (req, res) => {
+  const fs   = require('fs')
+  const dir  = path.join(staticRoot, 'data', 'common')
+  if (!fs.existsSync(dir)) return res.json({ files: [] })
+  try {
+    const files = fs.readdirSync(dir)
+      .filter(f => !f.startsWith('.'))
+      .map(f => {
+        const stat = fs.statSync(path.join(dir, f))
+        return { name: f, url: '/data/common/' + f, size: stat.size, isDir: stat.isDirectory() }
+      })
+    res.json({ files })
+  } catch (e) {
+    res.json({ files: [] })
+  }
+})
 
 // ── Secrets safety check ─────────────────────────────────────────────────────
 // Warn if default/insecure secrets are still in use.

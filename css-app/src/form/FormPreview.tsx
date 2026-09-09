@@ -244,13 +244,15 @@ function FormShell({ openRecId, initialValues, onSaveClose, onValues, onModified
   )
 
   return (
-    <div style={{ height: '100%', display: 'grid', gridTemplateRows: 'auto auto 1fr', overflow: 'auto' }}>
+    <div className="css-form-field" style={{ height: '100%', flex: 1, minHeight: 0, display: 'flex', flexDirection: 'column', overflow: 'hidden',
+      fontFamily: 'var(--css-form-font)',
+      fontSize: 'var(--css-form-fontsize)',
+    }}>
       {/* Hidden button — triggered by popup bottom bar to invoke svc.saveForm() */}
+      {/* Also used by Home.tsx to detect modified state for close-tab guard */}
+      <button data-form-save-btn data-form-modified={svc.modified ? '1' : '0'} data-form-values={svc.modified ? JSON.stringify(svc.values) : ''} style={{ display: 'none' }} onClick={onSaveClose ? handlePopupSaveOnly : undefined} />
       {onSaveClose && (
-        <>
-          <button data-popup-form-save data-form-modified={svc.modified ? '1' : '0'} style={{ display: 'none' }} onClick={handlePopupSave} />
-          <button data-form-save-btn   data-form-modified={svc.modified ? '1' : '0'} style={{ display: 'none' }} onClick={handlePopupSaveOnly} />
-        </>
+        <button data-popup-form-save data-form-modified={svc.modified ? '1' : '0'} style={{ display: 'none' }} onClick={handlePopupSave} />
       )}
       <FormToolbar
           onSearch={() => setSearchOpen(true)}
@@ -329,7 +331,7 @@ function FormShell({ openRecId, initialValues, onSaveClose, onValues, onModified
           <ListViewMode onSelect={handleListSelect} />
         </div>
       ) : (
-        <div style={{ position: 'relative', flex: 1, minHeight: 0, overflow: 'auto', display: 'flex', flexDirection: 'column' }}>
+        <div style={{ position: 'relative', flex: 1, minHeight: 0, overflowY: 'auto', overflowX: 'hidden', display: 'flex', flexDirection: 'column', WebkitOverflowScrolling: 'touch' } as React.CSSProperties}>
           {/* ── Lock overlay — blocks all clicks/edits when another user holds the lock ── */}
           {lockedByOther && (
             <div style={{
@@ -563,6 +565,7 @@ function normaliseField(f: any) {
     exprMode:     f.exprMode,
     amountCurrency: f.amountCurrency,
     isCalculated:  f.isCalculated !== false,  // default true
+    recalcOnLoad:  !!f.recalcOnLoad,           // true: always recalc on record open, ignore DB value
     expression:   f.expression,
     listValue:    f.listValue,
     liveSearch:   f.liveSearch,
@@ -575,11 +578,18 @@ function normaliseField(f: any) {
     fieldWidth:   f.fieldWidth,
     fieldDecimal: f.fieldDecimal,
     seqColumn:    f.seqColumn,
+    agSourceType: f.agSourceType,
+    agSourceExpr: f.agSourceExpr,
+    agSeqExpr:    f.agSeqExpr,
+    agSeparator:  f.agSeparator,
+    agSourceSQL:  f.agSourceSQL,
+    agSeqSQL:     f.agSeqSQL,
     sourceColumn: f.sourceColumn,
     grandTotal:   f.grandTotal,
     displayTotal: f.displayTotal,
     imgUpload:    f.imgUpload,
     camera:       f.camera,
+    cameraFacing: (f as any).cameraFacing ?? 'back',
     imageMode:    f.imageMode,
     radioGroupList: f.radioGroupList ?? [],
     noLabel:      f.noLabel,

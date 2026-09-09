@@ -27,6 +27,7 @@ export interface IField {
   exprMode?: 'none' | 'expr' | 'sql' | 'amountinwords'  // 'amountinwords' = Indian number to words
   amountCurrency?: string  // currency for amountinwords (INR, USD, EUR, GBP, AED, SAR)
   isCalculated?: boolean   // true (default): readonly, always = expr. false: expr is initial default only; user can override
+  recalcOnLoad?: boolean   // true: always recalculate on record open, ignore stored DB value
   dateMode?: 'date' | 'time' | 'datetime'; dateFormat?: string
   colWith?: number; colspan?: number; row?: number
   mColWith?: number; tColWith?: number
@@ -36,6 +37,12 @@ export interface IField {
   allowSearch?: boolean; allowClear?: boolean
   isActionOnly?: boolean; prefix?: string
   agNumLength?: number; seqColumn?: string; sourceColumn?: string
+  agSourceType?: 'Field' | 'Expression' | 'SQL'
+  agSourceExpr?: string   // Expression mode: comma-sep parts e.g. compcode,finyear,'AP'
+  agSeqExpr?:    string   // Expression mode: sequence field/expression
+  agSeparator?:  string   // Separator between source parts
+  agSourceSQL?:  string   // SQL mode: returns prefix
+  agSeqSQL?:     string   // SQL mode: returns next sequence number
   grandTotal?: boolean; displayTotal?: boolean
   imgUpload?: boolean; camera?: boolean
   imageMode?: 'register' | 'verify' | null
@@ -183,65 +190,240 @@ async function getAutoGenerateValue(
   const unwrap = (v: any): string | null => {
     if (v === null || v === undefined || v === '') return null
     if (typeof v === 'object' && !Array.isArray(v)) {
-      // Option object — use label (display value) as prefix, not the FK integer
       return String(v.label ?? v.value ?? '')
     }
     return String(v)
   }
 
-  const sourceVal = field.sourceColumn ? values[field.sourceColumn] : null
-  const seqVal = field.seqColumn ? values[field.seqColumn] : null
+  const agType = field.agSourceType || 'Field'
+  const sep    = field.agSeparator ?? ''
 
-  // colPrefix — prepended to the number in the generated value
+  // ── Expression mode ────────────────────────────────────────────────────────
+  if (agType === 'Expression') {
+    // Source parts: comma-sep field names or 'quoted strings'
+    const parts = (field.agSourceExpr || '').split(',').map(p => p.trim()).filter(Boolean)
+    if (!parts.length) return null
+    const resolvedParts: string[] = []
+    for (const part of parts) {
+      // Detect quoted literals — straight or curly quotes
+      const isLiteral = (part.startsWith("'") && part.endsWith("'")) ||
+                        (part.startsWith('‘') && part.endsWith('’')) ||
+                        (part.startsWith('"') && part.endsWith('"'))
+      if (isLiteral) {
+        resolvedParts.push(part.slice(1, -1))  // literal string
+      } else {
+        let v = unwrap(values[part])
+        if (v === null || v === undefined || v === '') return null
+        // Strip leading/trailing separator from field values to avoid double-sep
+        // e.g. finyear="/26-27/" → "26-27", etype="E/" → "E"
+        if (sep && v.startsWith(sep)) v = v.slice(sep.length)
+        if (sep && v.endsWith(sep)) v = v.slice(0, -sep.length)
+        resolvedParts.push(v)
+      }
+    }
+    // colPrefix = Source Parts joined with separator
+    const colPrefix = resolvedParts.join(sep)
+    if (!colPrefix) return null
+
+    const tbl = field.tableName.toUpperCase()
+    const col = field.name.toUpperCase()   // AutoGenerate field e.g. DOCID
+
+    // Sequence Column = DB column name WHERE stores the prefix
+    // Sequence expression can be:
+    //   single col: "dprefix" → WHERE dprefix = colPrefix
+    //   multi-part: "compcode,finyear,etype" → seqValue = resolved join → WHERE docidsequence = seqValue
+    const seqRaw = (field.agSeqExpr || '').trim()
+    const isSimpleCol = seqRaw && !seqRaw.includes(',') && !seqRaw.includes("'")
+
+    // Resolve seqValue = Sequence expression evaluated
+    let seqValue = colPrefix  // default
+    if (seqRaw) {
+      const seqParts = seqRaw.split(',').map((p: string) => p.trim()).filter(Boolean)
+      const resolved: string[] = []
+      let seqOk = true
+      for (const part of seqParts) {
+        const isLit = (part.startsWith("'") && part.endsWith("'")) ||
+                      (part.startsWith('‘') && part.endsWith('’')) ||
+                      (part.startsWith('"') && part.endsWith('"'))
+        if (isLit) {
+          resolved.push(part.slice(1, -1))
+        } else {
+          let v2 = unwrap(values[part])
+          if (v2 === null || v2 === '') { seqOk = false; break }
+          if (sep && v2.startsWith(sep)) v2 = v2.slice(sep.length)
+          if (sep && v2.endsWith(sep)) v2 = v2.slice(0, -sep.length)
+          resolved.push(v2)
+        }
+      }
+      if (seqOk) seqValue = resolved.join(sep)
+    }
+
+    // WHERE column: single identifier = seqRaw, multi-part = companion sequence field
+    const seqColName = isSimpleCol ? seqRaw.toUpperCase()
+      : seqRaw ? (field.name + 'sequence').toUpperCase()
+      : null
+
+    // companion prefix field name e.g. docidprefix
+    const pfxCol = (field.name + 'prefix').toUpperCase()
+
+    let sql: string
+    if (seqColName) {
+      // WHERE docidsequence = 'CSS/26-27/E/'
+      // Number = SUBSTR(docid, LENGTH(docidprefix) + 1)
+      sql = [
+        'SELECT COALESCE(',
+        `  MAX(CAST(SUBSTR(${col}, LENGTH(${pfxCol}) + 1) AS INTEGER)),`,
+        '  0',
+        ') + 1 AS MAXNO',
+        `FROM ${tbl}`,
+        `WHERE ${seqColName} = '${seqValue.replace(/'/g, "''")}'`,
+      ].join('\n')
+    } else {
+      // No seqColumn — LIKE scan using docidprefix length
+      sql = [
+        'SELECT COALESCE(',
+        `  MAX(CAST(NULLIF(REGEXP_REPLACE(SUBSTR(${col}, LENGTH(${pfxCol}) + 1), '[^0-9]', '', 'g'), '') AS INTEGER)),`,
+        '  0',
+        ') + 1 AS MAXNO',
+        `FROM ${tbl}`,
+        `WHERE ${col} LIKE '${colPrefix.replace(/'/g, "''")}${sep}%'`,
+      ].join('\n')
+    }
+    try {
+      const res = await queryData(appName, sql, {})
+      const rows: any[] = res.data?.rows ?? res.data?.data ?? []
+      const next = rows.length ? Number(rows[0]['maxno'] ?? rows[0]['MAXNO'] ?? 1) : 1
+      const result = `${colPrefix}${sep}${String(next).padStart(field.agNumLength ?? 0, '0')}`
+      // Set companion fields: {fieldname}prefix and {fieldname}sequence
+      const pfxField = field.name + 'prefix'
+      const seqField = field.name + 'sequence'
+      if (isSimpleCol && seqColName) {
+        // seqField stores colPrefix (WHERE value for next time)
+        ;(getAutoGenerateValue as any)._sideEffects = { [pfxField]: colPrefix, [seqField]: colPrefix }
+      } else {
+        ;(getAutoGenerateValue as any)._sideEffects = { [pfxField]: colPrefix }
+      }
+      return result
+    } catch (e) { console.warn('[AutoGenerate] Expression error:', e); return null }
+  }
+
+  // ── SQL mode ───────────────────────────────────────────────────────────────
+  if (agType === 'SQL') {
+    // agSourceSQL → returns prefix string (e.g. 'CSS/HO/26-27/PUR/09/')
+    // agSeqSQL    → returns WHERE value string (e.g. 'CSS/HO/26-27/PUR/')
+    // Then we run MAX() query: WHERE seqCol = seqValue
+    const srcSQL = (field.agSourceSQL || '').trim()
+    const seqSQL = (field.agSeqSQL   || '').trim()
+    if (!srcSQL) return null
+
+    const extractParams = (sql: string) =>
+      [...sql.matchAll(/:([a-zA-Z_][a-zA-Z0-9_]*)/g)].map(m => m[1])
+
+    const buildBinds = (params: string[]) => {
+      const binds: Record<string, any> = {}
+      for (const p of params) {
+        const v = unwrap(values[p])
+        if (v === null || v === undefined || v === '') return null
+        binds[p] = v
+      }
+      return binds
+    }
+
+    const srcBinds = buildBinds(extractParams(srcSQL))
+    if (srcBinds === null) return null
+
+    try {
+      // 1. Get colPrefix from Source SQL
+      const srcRes = await queryData(appName, srcSQL, srcBinds)
+      const srcRows: any[] = srcRes.data?.rows ?? srcRes.data?.data ?? []
+      if (!srcRows.length) return null
+      const colPrefix = String(Object.values(srcRows[0])[0] ?? '').trim()
+      if (!colPrefix) return null
+
+      // 2. Get seqValue from Sequence SQL (WHERE value)
+      let seqValue = colPrefix  // default = same as prefix
+      if (seqSQL) {
+        const seqBinds = buildBinds(extractParams(seqSQL))
+        if (seqBinds === null) return null
+        const seqRes = await queryData(appName, seqSQL, seqBinds)
+        const seqRows: any[] = seqRes.data?.rows ?? seqRes.data?.data ?? []
+        if (seqRows.length) seqValue = String(Object.values(seqRows[0])[0] ?? colPrefix).trim()
+      }
+
+      // 3. Run MAX() query using companion fields
+      const tbl    = field.tableName.toUpperCase()
+      const col    = field.name.toUpperCase()
+      const pfxCol = (field.name + 'prefix').toUpperCase()
+      const seqCol = (field.name + 'sequence').toUpperCase()
+
+      const maxSQL = `SELECT COALESCE(MAX(CAST(SUBSTR(${col}, LENGTH(${pfxCol}) + 1) AS INTEGER)), 0) + 1 AS MAXNO FROM ${tbl} WHERE ${seqCol} = '${seqValue.replace(/'/g, "''")}'`
+      const maxRes  = await queryData(appName, maxSQL, {})
+      const maxRows: any[] = maxRes.data?.rows ?? maxRes.data?.data ?? []
+      const next = maxRows.length ? Number(maxRows[0]['MAXNO'] ?? maxRows[0]['maxno'] ?? 1) : 1
+
+      const result = `${colPrefix}${sep}${String(next).padStart(field.agNumLength ?? 0, '0')}`
+      // Store colPrefix+sep and seqValue for companion field side effects
+      ;(getAutoGenerateValue as any)._lastSeqValue = seqValue
+      ;(getAutoGenerateValue as any)._lastColPrefixWithSep = colPrefix + sep
+      return result
+    } catch (e) { console.warn('[AutoGenerate] SQL error:', e); return null }
+  }
+
+  // ── Field mode (default) ───────────────────────────────────────────────────
+  const sourceVal = field.sourceColumn ? values[field.sourceColumn] : null
+  const seqFieldVal = field.seqColumn ? values[field.seqColumn] : null
+
+  // colPrefix = Source Parts (prefix for the voucher number)
   const colPrefix = field.sourceColumn
     ? unwrap(sourceVal)
     : (field.prefix ? String(field.prefix) : null)
-
-  // filterPrefix — used in WHERE clause to scope the MAX() query
-  const filterPrefix = field.seqColumn
-    ? unwrap(seqVal)
-    : colPrefix
 
   if (colPrefix === null || colPrefix === '') return null
 
   const tbl = field.tableName.toUpperCase()
   const col = field.name.toUpperCase()
 
-  // Use seqColumn (e.g. PREFIX) as the WHERE filter when available — matches
-  // the Regenerate button SQL: WHERE PREFIX = '...' + LENGTH(PREFIX)+1 offset.
-  // Falls back to LIKE + hardcoded length when no seqColumn is defined.
+  // Sequence column = WHERE column
+  // WHERE value = seqColumn field's actual value (from DB/SQL Select)
+  // e.g. voucher_seq SQL returns 'CSS/HO/26-27/PUR/' → use that as WHERE value
   const seqColName = field.seqColumn ? field.seqColumn.toUpperCase() : null
+  const fieldSep = field.agSeparator ?? ''
+
+  // Field mode: use sourceColumn length directly (no companion prefix field)
+  const srcColName = field.sourceColumn ? field.sourceColumn.toUpperCase() : null
 
   let sql: string
-  if (seqColName && filterPrefix) {
+  if (seqColName) {
+    const lenExpr = srcColName ? `LENGTH(${srcColName})` : `${colPrefix.length}`
+    // WHERE value = seqColumn field value (actual DB value e.g. 'CSS/HO/26-27/PUR/')
+    const whereVal = seqFieldVal !== null && seqFieldVal !== undefined && seqFieldVal !== ''
+      ? String(seqFieldVal)
+      : colPrefix
     sql = [
       'SELECT COALESCE(',
-      `  MAX(CAST(SUBSTR(${col}, LENGTH(${seqColName}) + 1) AS INTEGER)),`,
+      `  MAX(CAST(SUBSTR(${col}, ${lenExpr} + 1) AS INTEGER)),`,
       '  0',
       `) + 1 AS MAXNO`,
       `FROM ${tbl}`,
-      `WHERE ${seqColName} = '${filterPrefix.replace(/'/g, "''")}'`,
+      `WHERE ${seqColName} = '${whereVal.replace(/'/g, "''")}'`,
     ].join('\n')
   } else {
-    const prefixLen = colPrefix.length
-    const wherePart = filterPrefix
-      ? `WHERE ${col} LIKE '${filterPrefix.replace(/'/g, "''")}%'`
-      : ''
+    const prefixWithSep = colPrefix + fieldSep
+    const lenExpr = srcColName ? `LENGTH(${srcColName})` : `${colPrefix.length}`
     sql = [
       'SELECT COALESCE(',
-      `  MAX(CAST(NULLIF(REGEXP_REPLACE(SUBSTR(${col}, ${prefixLen + 1}), '[^0-9]', '', 'g'), '') AS INTEGER)),`,
+      `  MAX(CAST(NULLIF(REGEXP_REPLACE(SUBSTR(${col}, ${lenExpr} + 1), '[^0-9]', '', 'g'), '') AS INTEGER)),`,
       '  0',
-      ') + 1 AS maxno',
+      ') + 1 AS MAXNO',
       `FROM ${tbl}`,
-      wherePart,
-    ].filter(Boolean).join('\n')
+      `WHERE ${col} LIKE '${prefixWithSep.replace(/'/g, "''")}%'`,
+    ].join('\n')
   }
-
   try {
     const res = await queryData(appName, sql, {})
     const rows: any[] = res.data?.rows ?? res.data?.data ?? []
     const next = rows.length ? Number(rows[0]['maxno'] ?? rows[0]['MAXNO'] ?? 1) : 1
-    return `${colPrefix}${String(next).padStart(field.agNumLength ?? 0, '0')}`
+    return `${colPrefix}${fieldSep}${String(next).padStart(field.agNumLength ?? 0, '0')}`
   } catch (e) {
     console.warn('[AutoGenerate] error:', e)
     return null
@@ -2326,7 +2508,7 @@ export class FormService {
       if (existing) return existing
     }
     this._loadDsInFlight.add(fieldName)
-    const promise = queryData(this.appName, sql, params, paramTypes)
+    const promise = queryData(this.appName, sql, params, paramTypes, { fieldname: fieldName } as any)
       .then(res => res.data?.rows ?? res.data?.data ?? [])
       .catch(e => { this._loadDsInFlight.delete(fieldName); this._inflightPromises.delete(fieldName); throw e })
       .finally(() => {
@@ -2437,6 +2619,9 @@ export class FormService {
             let changed = false
             const updates: Record<string, any> = {}
             for (const f of calcFields) {
+              // Skip isCalculated=false date fields on existing records — preserve DB value
+              if (!this.isNew && f.isCalculated === false && f.fieldType === 'date' &&
+                  this.values[f.name] !== null && this.values[f.name] !== undefined && this.values[f.name] !== '') continue
               try {
                 const scope = { ...labelScope, ...updates }
                 const keys = Object.keys(scope).filter(k => /^[a-zA-Z_$][a-zA-Z0-9_$]*$/.test(k))
@@ -2447,7 +2632,6 @@ export class FormService {
                   updates[f.name] = result
                   labelScope[f.name] = result
                   changed = true
-                  console.debug('[Calc re-eval]', f.name, '=', result)
                 }
               } catch { /* skip */ }
             }
@@ -2502,6 +2686,38 @@ export class FormService {
           : (f.sql.sql.match(/:([a-zA-Z_][a-zA-Z0-9_]*)/g) ?? []).map((m: string) => m.slice(1))
         const allParamsReady = effectiveP.every((p: string) => snap[p] !== null && snap[p] !== undefined && snap[p] !== '')
         if (!allParamsReady) continue
+
+        // If no params and all grid row values for this field are already resolved option objects
+        // (server pre-resolved FK) → skip SQL preload, adopt existing value as options
+        if (effectiveP.length === 0) {
+          const gridDocs = this.schema.documents.filter(d => d.asGrid)
+                    const allResolved = gridDocs.every(gd => {
+            const rows: any[] = Array.isArray(this.values[gd.tableName]) ? (this.values[gd.tableName] as any[]) : []
+            const hasField = (gd.fields ?? []).some((gf: any) => gf.name === f.name)
+            if (!hasField) return true
+            return rows.every(row => {
+              const v = row[f.name]
+              return v === null || v === undefined || v === '' || (typeof v === 'object' && 'value' in v)
+            })
+          })
+          if (allResolved) {
+            // Already resolved — collect unique option objects from grid rows
+            const optMap = new Map<string, any>()
+            gridDocs.forEach(gd => {
+              const rows: any[] = Array.isArray(this.values[gd.tableName]) ? (this.values[gd.tableName] as any[]) : []
+              rows.forEach(row => {
+                const v = row[f.name]
+                if (v && typeof v === 'object' && 'value' in v) {
+                  optMap.set(String(v.value), v)
+                }
+              })
+            })
+            if (optMap.size > 0) {
+              this.storeFieldOptions(f.name, Array.from(optMap.values()), '')
+            }
+            continue
+          }
+        }
 
         const boundParams: Record<string, any> = {}
         for (const p of effectiveP) boundParams[p] = snap[p]
@@ -2783,12 +2999,25 @@ export class FormService {
           ): number {
             const allRows: any[] = self.values[tblName] ?? []
             const rows = reverse ? [...allRows].reverse() : allRows
+            // Unwrap Select option objects so user where() callbacks can compare
+            // plain strings: row.itemdesc === itemdesc (not {value,label} === string)
+            const unwrapRow = (row: any) => {
+              const out: any = {}
+              for (const k of Object.keys(row)) {
+                const v = row[k]
+                out[k] = (v && typeof v === 'object' && !Array.isArray(v) && 'value' in v)
+                  ? (v.label ?? v.value ?? v)
+                  : v
+              }
+              return out
+            }
             let sum = 0
             let count = 0
             for (let i = 0; i < rows.length; i++) {
               const row = rows[i]
-              if (till(row, i) || sum >= maxSum || count >= maxCount) break
-              if (where(row, i)) {
+              const flat = unwrapRow(row)
+              if (till(flat, i) || sum >= maxSum || count >= maxCount) break
+              if (where(flat, i)) {
                 const v = row[valueKey]
                 const raw = (v && typeof v === 'object' && 'value' in v) ? v.value : v
                 const num = Number(raw)
@@ -2936,6 +3165,8 @@ export class FormService {
     }
     return true
   }
+
+
   // ── _uploadPendingRegisterImages ──────────────────────────────────────────
   // After saveForm, upload any register image fields that have _pending_: prefix.
   // The _pending_: prefix means: "captured but waiting for recid before upload."
@@ -2945,56 +3176,56 @@ export class FormService {
       return
     }
     const allFields = this.schema.documents.flatMap(d => d.fields)
-    const registerFields = allFields.filter(f => f.imageMode === 'register')
+    // Handle all imgUpload/camera fields with _pending_: prefix (not just imageMode='register')
+    const registerFields = allFields.filter(f =>
+      f.imageMode === 'register' || f.imgUpload || f.camera || (f as any).isImage || f.modeOfEntry === 'Image'
+    )
     if (!registerFields.length) return
 
+    const screenName = this.schema.name
     const updates: Record<string, string> = {}
     for (const f of registerFields) {
       const val = this.values[f.name]
       if (!val || typeof val !== 'string' || !val.startsWith('_pending_:')) continue
       const base64 = val.slice(10)
+      // Detect extension
+      const matchExt = base64.match(/^data:image\/([\w]+);base64,/)
+      const ext = matchExt ? (matchExt[1] === 'jpeg' ? 'jpg' : matchExt[1]) : 'jpg'
+      const fileName = `${f.name}.${ext}`
       try {
         const res = await apiInstance.post(
-          `/api/app-users/${this.appName}/registerimage/${recid}`,
-          { image: base64 }
+          `/api/app-users/${this.appName}/screen/${screenName}/image/${recid}`,
+          { image: base64, fileName },
+          { headers: { 'Content-Type': 'application/json' } }
         )
         if (res.data?.status) {
-          const serverPath = res.data.path as string
-          this.values[f.name] = serverPath
-          updates[f.name] = serverPath
+          this.values[f.name] = res.data.path
+          updates[f.name] = res.data.path
         } else {
           this.values[f.name] = base64
           updates[f.name] = base64
         }
       } catch (e) {
-        console.error(`[registerImage] upload failed:`, e)
+        console.error('[registerImage] upload failed:', e)
         this.values[f.name] = base64
         updates[f.name] = base64
       }
     }
 
-    // Persist the updated paths to DB via the execute endpoint
-    if (Object.keys(updates).length) {
+    // Update DB with image paths using PATCH
+    if (Object.keys(updates).length && recid > 0) {
       try {
-        const tbl = this.schema.documents.find(d => !d.asGrid)?.tableName
-        if (tbl) {
-          const setClause = Object.keys(updates)
-            .map(k => `${k} = :${k}`).join(', ')
-          const params: Record<string, any> = { recid, ...updates }
-          await apiInstance.post(
-            `/api/app-users/${this.appName}/execute`,
-            {
-              sql: `UPDATE ${tbl} SET ${setClause} WHERE recid = :recid`,
-              params,
-            }
-          )
-        }
+        await apiInstance.patch(
+          `/api/app-users/${this.appName}/form/${this.schema.name}/${recid}`,
+          updates
+        )
       } catch (e) {
-        console.warn('[FormService] Failed to persist register image path:', e)
+        console.warn('[registerImage] DB path update failed:', e)
       }
-      this.notify()
     }
   }
+
+
 
   // ── _runApiCalls ──────────────────────────────────────────────────────────
   // Fire all API calls whose triggerEvent matches eventValue.
@@ -4091,12 +4322,23 @@ export class FormService {
         const tbl = doc?.tableName ?? docName
         const allRows: any[] = svc.values[tbl] ?? []
         const rows = reverse ? [...allRows].reverse() : allRows
+        const unwrapRow = (row: any) => {
+          const out: any = {}
+          for (const k of Object.keys(row)) {
+            const v = row[k]
+            out[k] = (v && typeof v === 'object' && !Array.isArray(v) && 'value' in v)
+              ? (v.label ?? v.value ?? v)
+              : v
+          }
+          return out
+        }
         let sum = 0
         let count = 0
         for (let i = 0; i < rows.length; i++) {
           const row = rows[i]
-          if (till(row, i) || sum >= maxSum || count >= maxCount) break
-          if (where(row, i)) {
+          const flat = unwrapRow(row)
+          if (till(flat, i) || sum >= maxSum || count >= maxCount) break
+          if (where(flat, i)) {
             const v = row[valueKey]
             const raw = (v && typeof v === 'object' && 'value' in v) ? v.value : v
             const num = Number(raw)
@@ -4457,6 +4699,15 @@ export class FormService {
       setVariable(name: string, v: any) { (svc.appVars as any)[name] = v },
       getVariable(name: string) { return (svc.appVars as any)[name] },
       save() { svc.saveForm() },
+      saveandclear() {
+        svc.saveForm().then(() => { svc.newForm() }).catch(() => {})
+      },
+      savenew() {
+        svc.saveForm().then(() => { svc.newForm() }).catch(() => {})
+      },
+      clear() { svc.newForm() },
+      new() { svc.newForm() },
+      forceSave: () => svc.forceSave(),
       refresh() { svc.notify() },
       alert(msg: string) { alert(msg) },
       confirm(msg: string) { return window.confirm(msg) },
@@ -5632,6 +5883,14 @@ export class FormService {
           continue
         }
 
+        // For date fields with today()/now() expressions and isCalculated=false:
+        // preserve DB value on existing records (don't overwrite with today's date)
+        if (!this.isNew && f.isCalculated === false &&
+            f.fieldType === 'date' &&
+            values[f.name] !== null && values[f.name] !== undefined && values[f.name] !== '') {
+          continue
+        }
+
         // Skip re-evaluating isReference expr fields that already have a resolved value:
         // (a) option object {value,label} — set by resolvePendingSelectValues
         // (b) raw numeric FK id — set by server on openForm or partyledger svr fill.
@@ -5653,6 +5912,7 @@ export class FormService {
         // here would show raw IDs instead of labels.
         // Exception: aggregate-dependent expressions (tot* refs) must always re-run.
         if (this._isOpenForm &&
+            !f.recalcOnLoad &&
             (f.modeOfEntry === 'Input' || f.modeOfEntry === 'Fill' ||
              f.modeOfEntry === 'Calculation' ||
              (f.modeOfEntry === 'Select' && f.isReference)) &&
@@ -5747,7 +6007,6 @@ export class FormService {
     const autoFields = this.schema.documents
       .flatMap(d => d.fields)
       .filter(f => f.modeOfEntry === 'AutoGenerate')
-
     if (!autoFields.length) return
 
     // Ensure expression fields (e.g. prefix = 'PO/2025/') are evaluated
@@ -5772,7 +6031,22 @@ export class FormService {
         const isSelfRefresh = changedFields.some(cf => cf === f.name)
         if (isSelfRefresh) { /* fall through — always re-run */ }
         else {
-        const isDirect = changedFields.some(cf => f.sourceColumn === cf || f.seqColumn === cf)
+        // Field mode: direct dep on sourceColumn/seqColumn
+        // Expression mode: direct dep on any field name in agSourceExpr or agSeqExpr
+        const exprSourceFields = (f.agSourceExpr || '').split(',').map((p:string) => p.trim())
+          .filter((p:string) => !p.startsWith("'"))  // skip quoted literals
+        const exprSeqFields = [(f.agSeqExpr || '').trim()].filter(Boolean)
+        // SQL mode: extract :param names from agSourceSQL + agSeqSQL
+        const sqlParamFields = f.agSourceType === 'SQL'
+          ? [...(f.agSourceSQL || '').matchAll(/:([a-zA-Z_][a-zA-Z0-9_]*)/g),
+             ...(f.agSeqSQL   || '').matchAll(/:([a-zA-Z_][a-zA-Z0-9_]*)/g)]
+              .map(m => m[1])
+          : []
+        const isDirect = changedFields.some(cf =>
+          cf === f.sourceColumn || cf === f.seqColumn ||
+          exprSourceFields.includes(cf) || exprSeqFields.includes(cf) ||
+          sqlParamFields.includes(cf)
+        )
         if (!isDirect) {
           // For computed sourceColumn/seqColumn (exprMode:'sql'/'expr'), only re-run
           // if changedField is actually a param/dependency of those computed fields.
@@ -5829,7 +6103,63 @@ export class FormService {
       // ─────────────────────────────────────────────────────────────────────
 
       const val = await getAutoGenerateValue(f, this.appName, currentValues)
-      if (val !== null) updates[f.name!] = val
+      if (val !== null) {
+        updates[f.name!] = val
+
+        // Expression/SQL mode: set companion {name}prefix and {name}sequence fields
+        if (f.agSourceType === 'Expression' || f.agSourceType === 'SQL') {
+          const sep    = f.agSeparator ?? ''
+          const numLen = f.agNumLength ?? 0
+          // colPrefix = Source Parts joined value (val minus trailing sep+number)
+          const colPrefix = numLen > 0
+            ? val.slice(0, val.length - numLen - sep.length)
+            : val
+
+          // seqValue = Sequence Column expression evaluated value
+          // agSeqExpr = "compcode,finyear,etype" → resolve each field → join with sep
+          const seqRaw = (f.agSeqExpr || '').trim()
+          const unwrapVal = (v: any): string => {
+            if (v === null || v === undefined) return ''
+            if (typeof v === 'object' && !Array.isArray(v)) return String(v.label ?? v.value ?? '')
+            return String(v)
+          }
+          let seqValue = colPrefix  // default = same as prefix
+
+          if (f.agSourceType === 'SQL') {
+            // SQL mode: read cached seqValue from last getAutoGenerateValue call
+            seqValue = (getAutoGenerateValue as any)._lastSeqValue ?? colPrefix
+          } else if (seqRaw && !seqRaw.includes(',') && !seqRaw.includes("'")) {
+            // Single column name — use its value directly
+            seqValue = unwrapVal(currentValues[seqRaw])
+          } else if (seqRaw) {
+            // Multiple parts — resolve and join with separator
+            const seqParts = seqRaw.split(',').map((p: string) => p.trim()).filter(Boolean)
+            const resolved: string[] = []
+            for (const part of seqParts) {
+              if (part.startsWith("'") && part.endsWith("'")) {
+                resolved.push(part.slice(1, -1))
+              } else {
+                resolved.push(unwrapVal(currentValues[part]))
+              }
+            }
+            seqValue = resolved.join(sep)
+          }
+
+          const pfxFieldName = f.name + 'prefix'
+          const seqFieldName = f.name + 'sequence'
+          const allSchemaFields = this.schema.documents.flatMap(d => d.fields)
+          // docidprefix = colPrefix + sep (trailing sep included so LENGTH gives correct SUBSTR offset)
+          // e.g. 'CSS/26-27/E/A/' → LENGTH=14 → SUBSTR(docid,15) = '08' ✓
+          if (allSchemaFields.find(sf => sf.name === pfxFieldName)) {
+            const pfxWithSep = f.agSourceType === 'SQL'
+              ? ((getAutoGenerateValue as any)._lastColPrefixWithSep ?? colPrefix + sep)
+              : colPrefix + sep
+            updates[pfxFieldName] = pfxWithSep
+          } + sep
+          // docidsequence = WHERE clause value (Sequence SQL/Expression result)
+          if (allSchemaFields.find(sf => sf.name === seqFieldName)) updates[seqFieldName] = seqValue
+        }
+      }
     }
 
     if (Object.keys(updates).length) {
@@ -6704,7 +7034,7 @@ export class FormService {
             if (sf?.fieldType) ptypes[p] = sf.fieldType
           }
           try {
-            const res = await queryData(this.appName, field.sql.sql.trim().replace(/;+$/, ''), params, ptypes)
+          const res = await queryData(this.appName, field.sql.sql.trim().replace(/;+$/, ''), params, ptypes)
             const opts: any[] = res.data?.rows ?? res.data?.data ?? []
             if (!opts.length) continue
 
@@ -7827,6 +8157,11 @@ export class FormService {
           const cellKey = `${tbl}.${r}.${(field as any).name}`
           if (isDateGridField && trigger === 'onBlur' && !this.userModifiedFields?.has(cellKey)) continue
 
+          // For onBlur: skip validation of cells the user hasn't touched yet,
+          // UNLESS they already have an error (re-validate to clear it if fixed)
+          const existingErr = this.fieldValidationErrors[`${tbl}:${r}:${(field as any).name}`]
+          if (trigger === 'onBlur' && !this.userModifiedFields?.has(cellKey) && !existingErr) continue
+
           const reactive = (field.validation as any[]).filter((v: any) => v.triggerType === trigger)
           const value = rowScope[(field as any).name]
           let err: string | null = null
@@ -7882,6 +8217,31 @@ export class FormService {
         for (const fname of Object.keys(updates)) {
           void this.runSchemeActions(ACTION_EVENT.OnFieldValueChange, fname, undefined, { __noSerialCheck: true })
         }
+        // Re-run onBlur validation so fields dependent on filled values (e.g. rate
+        // depends on bpass) show errors immediately when fill source changes.
+        // Mark any grid fields with onBlur validators that reference filled field names
+        // as needing validation (so the skip-unmodified guard doesn't block them).
+        const filledNames = new Set(Object.keys(updates))
+        const gridDocs2 = this.schema.documents.filter(d => d.asGrid)
+        for (const gDoc of gridDocs2) {
+          const tbl2 = gDoc.tableName
+          const gRows2: any[] = Array.isArray(this.values[tbl2]) ? (this.values[tbl2] as any[]) : []
+          for (let ri = 0; ri < gRows2.length; ri++) {
+            for (const gf of (gDoc.fields ?? [])) {
+              const validators = Array.isArray(gf.validation) ? gf.validation : []
+              const hasOnBlur = validators.some((v: any) => v.triggerType === 'onBlur')
+              if (!hasOnBlur) continue
+              // Check if validator expression references any filled field
+              const expr = validators.find((v: any) => v.triggerType === 'onBlur')?.expression ?? ''
+              const refsFilled = [...filledNames].some(fn => expr.includes(fn))
+              if (refsFilled) {
+                if (!this.userModifiedFields) this.userModifiedFields = new Set()
+                this.userModifiedFields.add(`${tbl2}.${ri}.${gf.name}`)
+              }
+            }
+          }
+        }
+        if (this._runReactiveValidation('onBlur')) this.notify()
       }
     } else if (fieldLevelFills.length > 0 && (!newValue || typeof newValue !== 'object')) {
       // Clear fill targets when source is cleared
@@ -8696,6 +9056,33 @@ export class FormService {
         values[k] = coerceValue(v)
       }
     }
+    // ── Pre-populate fieldOptions from server-resolved FK objects ─────────────
+    // If server returned { value, label } objects for Select fields (grid or header),
+    // collect unique options and store them so SmartField can skip SQL fetch.
+    const allSelectFields = this.schema.documents.flatMap(d => d.fields).filter(f =>
+      f.modeOfEntry === 'Select' && f.selectMode === 'sql'
+    )
+    for (const f of allSelectFields) {
+      const doc = this.schema.documents.find(d => d.fields.some(df => df.name === f.name))
+      const optMap = new Map<string, any>()
+      if (doc?.asGrid) {
+        // Collect from all grid rows
+        const rows: any[] = (values[doc.tableName] as any[]) ?? []
+        rows.forEach(row => {
+          const v = row[f.name]
+          if (v && typeof v === 'object' && 'value' in v) optMap.set(String((v as any).value), v)
+          else if (v && typeof v === 'string') optMap.set(v, { value: v, label: v })
+        })
+      } else {
+        // Header field
+        const v = values[f.name]
+        if (v && typeof v === 'object' && 'value' in v) optMap.set(String((v as any).value), v)
+        else if (v && typeof v === 'string' && v.trim()) optMap.set(v, { value: v, label: v })
+      }
+      if (optMap.size > 0) {
+        this.storeFieldOptions(f.name, Array.from(optMap.values()), '')
+      }
+    }
     // Ensure grid tables that weren't in the response are initialised as empty arrays
     for (const doc of this.schema.documents.filter(d => d.asGrid)) {
       if (!values[doc.tableName]) values[doc.tableName] = []
@@ -8848,8 +9235,9 @@ export class FormService {
     // for numeric/date fields so PostgreSQL never receives "" for a typed column.
     const unwrap = (v: any, field?: IField) => {
       if (v === null || v === undefined) return null
-      // _pending_: register image — don't save base64 to DB, save null until upload completes
-      if (typeof v === 'string' && v.startsWith('_pending_:')) return null
+      // _pending_: register image — pass to server which saves file and stores path
+      // Server's processImageFields() handles this prefix
+      // _grid_img_: prefix = grid image — pass as-is to server which handles save
       if (typeof v === 'object' && 'value' in v) {
         const unwrapped = v.value
         // Coerce empty FK value to null
@@ -9012,6 +9400,13 @@ export class FormService {
   }
 
   // ── saveForm ──────────────────────────────────────────────────────────────
+  // forceSave — bypasses modified check, used by OnDataLoad to save recalculated values
+  async forceSave() {
+    if (this.isSaving) return
+    this.modified = true   // mark modified so canSave passes
+    try { await this.saveForm() } catch(e) { this.modified = false; throw e }
+  }
+
   async saveForm() {
     if (this.readonly) throw new Error('Form is read-only')
     if (!this.canSave) throw new Error('Save not allowed')

@@ -62,7 +62,7 @@ export default function AppParameterModal({ open, parameters, onOk, onLogout, au
   const [errors,     setErrors]     = useState<Record<string, string>>({})
   const [submitting, setSubmitting] = useState(false)
 
-  const primary = appService.profile?.theme?.light?.primary || '#0d5eaa'
+  const primary = (getComputedStyle(document.documentElement).getPropertyValue('--css-primary').trim()) || (window as any).__cssAppPrimary || appService.profile?.theme?.light?.primary || '#0d5eaa'
 
   // ── On open: resolve hidden params first, THEN load visible options ─────────
   useLayoutEffect(() => {
