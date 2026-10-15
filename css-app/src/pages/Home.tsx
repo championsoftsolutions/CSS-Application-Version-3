@@ -1,10 +1,11 @@
-import { useState, useEffect, useCallback, useLayoutEffect, useRef, createContext, useContext, startTransition } from 'react'
+import React, { useState, useEffect, useCallback, useLayoutEffect, useRef, createContext, useContext, startTransition } from 'react'
 import { createPortal } from 'react-dom'
 import { useNavigate, useLocation } from 'react-router-dom'
 import toast from 'react-hot-toast'
+import MfaStep, { type MfaChallenge } from './login/MfaStep'
 import { useAuthStore } from '../store/auth'
 import { useAppService, useMenu } from '../services/AppServiceContext'
-import { logoutApp, checkSession, apiInstance } from '../api'
+import { logoutApp, checkSession, apiInstance, csrfHeader } from '../api'
 import { on } from '../services/eventBus'
 import CSSLogo from '../components/CSSLogo'
 import FormPreview from '../form/FormPreview'
@@ -16,9 +17,12 @@ import ConfirmDialog from '../components/ConfirmDialog'
 import ChangePasswordDialog from '../components/ChangePasswordDialog'
 import ReportViewer, { type LinkClickInfo } from './ReportViewer'
 import CompositePage from './CompositePage'
+import AIAgent from './AIAgent'
 import DashboardViewer from './DashboardViewer'
 import CViewViewer from './cview'
 import PrivacyNoticePanel from '../components/PrivacyNoticePanel'
+import { NexGenWord, PRODUCT_TAGLINE } from './login/brand'
+import Calculator from '../components/Calculator'
 
 // ── Types ─────────────────────────────────────────────────────────────────────
 export interface MenuItem {
@@ -26,6 +30,7 @@ export interface MenuItem {
   caption: string
   visible: string
   type: 'h' | 'p'
+  orientation?: string
   pagetype: string
   pagecat: string
   parent: string | null
@@ -117,6 +122,19 @@ function FlyoutSiblings({ items, activePageName, onSelect, primary, depth = 0, c
   const [openName, setOpenName] = useState<string | null>(null)
   const closeLevel = useCallback(() => setOpenName(null), [])
   const closeAllLevels = useCallback(() => { setOpenName(null); closeAll?.() }, [closeAll])
+
+  // Close this level's flyout when another flyout at any level opens
+  useEffect(() => {
+    const handler = (e: Event) => {
+      const detail = (e as CustomEvent).detail
+      // Only close if the opening item is not one of our own children
+      if (!items.find(item => item.name === detail?.name)) {
+        setOpenName(null)
+      }
+    }
+    window.addEventListener('css:closeFlyouts', handler)
+    return () => window.removeEventListener('css:closeFlyouts', handler)
+  }, [items])
   return (
     <>
       {items.map(child => (
@@ -143,6 +161,7 @@ function FlyoutMenuItem({ item, activePageName, onSelect, primary, depth = 0, cl
 }) {
   const hasChildren = (item.children?.length ?? 0) > 0
   const open = !!isOpen
+  const [accordionOpen, setAccordionOpen] = useState(false)
   const [popupPos, setPopupPos] = useState({ top: 0, left: 0 })
   const itemRef = useRef<HTMLDivElement>(null)
   const isActive = item.pagecat === activePageName || item.name === activePageName
@@ -175,9 +194,37 @@ function FlyoutMenuItem({ item, activePageName, onSelect, primary, depth = 0, cl
       }
       onToggle?.(item.name)         // open this + close any open sibling
     } else {
-      closeAll?.()                  // leaf: close the whole cascade, then navigate
+      window.dispatchEvent(new CustomEvent('css:closeFlyouts', { detail: { name: '__leaf__' } }))
+      closeAll?.()
       onSelect(item)
     }
+  }
+
+  // Vertical = accordion inline expand in sidebar
+  if (item.orientation === 'vertical' && hasChildren) {
+    return (
+      <div>
+        <div onClick={() => setAccordionOpen(o => !o)} style={{
+          display: 'flex', alignItems: 'center', gap: 10,
+          padding: '9px 16px', cursor: 'pointer',
+          background: accordionOpen ? '#f3f4f6' : 'transparent',
+          color: '#374151', fontSize: 13, fontWeight: 400,
+          borderLeft: '3px solid transparent',
+          transition: 'background .1s',
+        }}>
+          <span style={{ color: accordionOpen ? primary : primary + 'aa', flexShrink: 0 }}><FolderIcon open={accordionOpen} /></span>
+          <span style={{ flex: 1, overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }} onMouseEnter={(e:any)=>{ const el=e.currentTarget; el.title = el.scrollWidth > el.clientWidth ? (item.caption||item.name) : '' }}>
+            {item.caption || item.name}
+          </span>
+        </div>
+        {accordionOpen && (
+          <div style={{ paddingLeft: 12 }}>
+            <FlyoutSiblings items={item.children!} activePageName={activePageName}
+              onSelect={onSelect} primary={primary} depth={depth + 1} closeAll={closeAll} />
+          </div>
+        )}
+      </div>
+    )
   }
 
   return (
@@ -201,7 +248,7 @@ function FlyoutMenuItem({ item, activePageName, onSelect, primary, depth = 0, cl
         <span style={{ color: isActive ? primary : primary + 'aa', flexShrink: 0 }}>
           {hasChildren ? <FolderIcon open={open} /> : <PageIcon pagetype={item.pagetype} />}
         </span>
-        <span style={{ flex: 1, overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>
+        <span style={{ flex: 1, overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }} onMouseEnter={(e:any)=>{ const el=e.currentTarget; el.title = el.scrollWidth > el.clientWidth ? (item.caption||item.name) : '' }}>
           {item.caption || item.name}
         </span>
         {hasChildren ? (
@@ -238,7 +285,8 @@ function FlyoutMenuItem({ item, activePageName, onSelect, primary, depth = 0, cl
           onMouseDown={e => e.stopPropagation()}
         >
           <FlyoutSiblings items={item.children!} activePageName={activePageName}
-            onSelect={onSelect} primary={primary} depth={depth + 1} closeAll={closeAll} />
+            onSelect={onSelect} primary={primary} depth={depth + 1}
+            closeAll={() => { closeLevel?.(); closeAll?.() }} />
         </div>,
         document.body
       )}
@@ -296,7 +344,7 @@ function MobileTreeItem({ item, activePageName, onSelect, primary, depth = 0, cl
       <span style={{ color: isActive ? primary : primary + 'aa', flexShrink: 0 }}>
         <PageIcon pagetype={item.pagetype} />
       </span>
-      <span style={{ flex: 1, overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>
+      <span style={{ flex: 1, overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }} onMouseEnter={(e:any)=>{ const el=e.currentTarget; el.title = el.scrollWidth > el.clientWidth ? (item.caption||item.name) : '' }}>
         {item.caption || item.name}
       </span>
       {fav && (
@@ -489,16 +537,18 @@ function TabBar({ tabs, activeId, onSelect, onClose, primary }: {
 // ── PopupDialog — draggable + resizable floating window ───────────────────────
 interface PopupDialogProps {
   title: string
-  onClose: () => void          // ✕ / Close — never triggers refresh
+  onClose: () => void
   isReport: boolean
   children: React.ReactNode
-  saveDisabled?: boolean       // true when form has no unsaved changes
+  saveDisabled?: boolean
+  initialWidth?: number
+  initialHeight?: number
 }
 
-function PopupDialog({ title, onClose, isReport, children, saveDisabled = false }: PopupDialogProps) {
+function PopupDialog({ title, onClose, isReport, children, saveDisabled = false, initialWidth, initialHeight }: PopupDialogProps) {
   const MIN_W = 400; const MIN_H = 300
-  const initW = Math.round(window.innerWidth  * 0.92)
-  const initH = Math.round(window.innerHeight * 0.90)
+  const initW = initialWidth  ? Math.min(initialWidth,  window.innerWidth  - 20) : Math.round(window.innerWidth  * 0.92)
+  const initH = initialHeight ? Math.min(initialHeight, window.innerHeight - 20) : Math.round(window.innerHeight * 0.90)
   const initX = Math.round((window.innerWidth  - initW) / 2)
   const initY = Math.round((window.innerHeight - initH) / 2)
 
@@ -688,13 +738,14 @@ function PopupDialog({ title, onClose, isReport, children, saveDisabled = false 
 
 // ── TabContent — renders the page for one tab ─────────────────────────────────
 // ── Tab content renderer ───────────────────────────────────────────────────────
-function TabContent({ tab, onOpenTab, onCaptionChange }: {
+const TabContent = React.memo(function TabContent({ tab, onOpenTab, onCaptionChange }: {
   tab: PageTab
   onOpenTab: (type: string, name: string, params: Record<string,any>, popUp: boolean, refOnClose: boolean, lcate?: string) => void
   onCaptionChange: (caption: string) => void
 }) {
   const svc = useAppService()
-  const [popup, setPopup] = useState<{ page: any; params: Record<string,any>; lcate: string; refOnClose: boolean; _key: number } | null>(null)
+  const { app: tabApp } = useAuthStore()
+  const [popup, setPopup] = useState<{ page: any; params: Record<string,any>; lcate: string; refOnClose: boolean; _key: number; popupWidth?: number; popupHeight?: number } | null>(null)
   const [refreshSignal, setRefreshSignal] = useState(0)
   const popupOpenCount = useRef(0)
   const [popupModified, setPopupModified] = useState(false)
@@ -748,7 +799,7 @@ function TabContent({ tab, onOpenTab, onCaptionChange }: {
           // This ensures FormPreview fully remounts even when the same form
           // is reopened (same page object, same schema.name) with different params.
           popupOpenCount.current += 1
-          setPopup({ page, params: info.params, lcate: info.lcate, refOnClose: info.refOnClose, _key: popupOpenCount.current })
+          setPopup({ page, params: info.params, lcate: info.lcate, refOnClose: info.refOnClose, _key: popupOpenCount.current, popupWidth: info.popupWidth, popupHeight: info.popupHeight })
           setPopupModified(false)
         })
       } else {
@@ -775,7 +826,9 @@ function TabContent({ tab, onOpenTab, onCaptionChange }: {
   }
   return (
     <div style={{ flex: 1, display: 'flex', flexDirection: 'column', overflow: 'auto' }}>
-      {tab.page?._composite
+      {tab.page?._aiAgent
+        ? (() => { try { return <AIAgent primary='#0747bd' app={tabApp || ''} /> } catch(e) { return <div style={{padding:20,color:'red'}}>AIAgent Error: {String(e)}</div> } })()
+        : tab.page?._composite
         ? <CompositePage config={tab.page._composite} onExternalLink={handleLinkClick} />
         : tab.page?._dashboard
         ? <DashboardViewer dashboardId={tab.page._dashboardId} />
@@ -826,10 +879,16 @@ function TabContent({ tab, onOpenTab, onCaptionChange }: {
         <PopupDialog
           title={popup.page?.rcaption || popup.page?.caption || popup.page?.name || ''}
           onClose={() => closePopup(false)}
+          initialWidth={popup.popupWidth}
+          initialHeight={popup.popupHeight}
           isReport={popup.page?._pageType === 'Report'}
           saveDisabled={popup.page?._pageType !== 'Report' && !popupModified}>
           {popup.page?._pageType === 'Report'
-            ? <ReportViewer report={{ ...popup.page, paramData: (popup.page?.paramData ?? []).map((p: any) => ({ ...p, paramDefaultValue: popup.params[p.paramName] ?? p.paramDefaultValue })) }} />
+            // Link / report action → Popup: the passed params win (autoRun + feedParams, like a Tab) — not the
+            // values remembered from the report's last run, nor its Parameter Expression
+            ? <ReportViewer key={popup._key} report={{ ...popup.page, paramData: (popup.page?.paramData ?? []).map((p: any) => ({ ...p, paramDefaultValue: popup.params?.[p.paramName] ?? p.paramDefaultValue })) }}
+                onLinkClick={handleLinkClick}
+                {...(popup.params && Object.keys(popup.params).length ? { autoRun: true, feedParams: popup.params } : {})} />
             : <FormPreview
                 key={popup._key}
                 page={popup.page}
@@ -846,8 +905,10 @@ function TabContent({ tab, onOpenTab, onCaptionChange }: {
       )}
     </div>
   )
-}
+})
 
+// Stable memo wrapper — onCaptionChange is inline so use tab.id for key instead
+const TabContentMemo = TabContent
 // ── Empty state ───────────────────────────────────────────────────────────────
 function EmptyState() {
   const svc = useAppService()
@@ -874,11 +935,17 @@ function EmptyState() {
       alignItems: 'center', justifyContent: 'center',
       flexDirection: 'column', gap: 12, color: '#9ca3af'
     }}>
-      <CSSLogo size={52} />
-      <div style={{ fontSize: 15, fontWeight: 600, color: '#6b7280', marginTop: 4, textAlign: 'center' }}>
+      <CSSLogo size={56} />
+      {/* NexGen brand (follows the theme colour) + tagline */}
+      <div style={{ display: 'flex', flexDirection: 'column', alignItems: 'center', gap: 6, marginTop: 2 }}>
+        <NexGenWord color="var(--css-primary, #0d5eaa)" size={34} />
+        <div style={{ fontSize: 12.5, fontStyle: 'italic', fontWeight: 500, color: 'var(--css-primary, #0d5eaa)', opacity: .85, letterSpacing: '.2px', marginTop: 6 }}>
+          {PRODUCT_TAGLINE}
+        </div>
+      </div>
+      <div style={{ fontSize: 14, fontWeight: 500, color: '#6b7280', marginTop: 10, textAlign: 'center' }}>
         Select a screen from the menu
       </div>
-      <div style={{ fontSize: 11, letterSpacing: '0.08em', textAlign: 'center' }}>CSS Enterprise App</div>
     </div>
   )
 }
@@ -927,19 +994,20 @@ export default function Home() {
     onNo: () => void
   } | null>(null)
   // Global popup opened from action scripts via openReport/openScreen(..., {popUp:true})
-  const [scriptPopup, setScriptPopup] = useState<{ page: any; params: Record<string, any>; ltype: string } | null>(null)
+  const [scriptPopup, setScriptPopup] = useState<{ page: any; params: Record<string, any>; ltype: string; popupWidth?: number; popupHeight?: number } | null>(null)
   const [menuLoading, setMenuLoading] = useState(false)
   const [sidebarOpen, setSidebarOpen] = useState(window.innerWidth > 900)
+
   const [isMobile, setIsMobile]       = useState(window.innerWidth <= 900 || /Mobi|Android/i.test(navigator.userAgent))
 
-  // ── Session validity polling — detects kick/deactivation every 60s ──────────
+  // ── Session validity polling — detects kick/deactivation every 10s ──────────
   useEffect(() => {
     if (!app) return
     const poll = async () => {
       try { await checkSession(app) } catch { /* interceptor handles USER_INACTIVE → logout */ }
     }
     poll()
-    const id = setInterval(poll, 60_000)
+    const id = setInterval(poll, 10_000)
     return () => clearInterval(id)
   }, [app])
 
@@ -1236,6 +1304,8 @@ export default function Home() {
   const [searchText, setSearchText] = useState('')
   const [searchResults, setSearchResults] = useState<any[]>([])
   const [searchOpen, setSearchOpen] = useState(false)
+  const [searchHi, setSearchHi] = useState(0)            // keyboard-highlighted result (↑ ↓ Enter)
+  const searchListRef = useRef<HTMLDivElement>(null)
   const [varTick, setVarTick] = useState(0)
 
   // ── User-menu / confirm-dialog state ──────────────────────────────────────
@@ -1244,6 +1314,95 @@ export default function Home() {
   // so destructive actions need explicit confirmation. ChangePassword opens
   // its own dialog with old/new/confirm fields.
   const [userMenuOpen,    setUserMenuOpen]    = useState(false)
+  // Calculator: Alt+C → Windows Calculator (built-in elsewhere); Alt+Shift+C → built-in on any system
+  const [calcOpen, setCalcOpen] = useState(false)
+  useEffect(() => {
+    const isWindows = /Windows NT/i.test(navigator.userAgent)
+    const openSystemCalc = () => {
+      // via a hidden frame — opening ms-calculator: from the page itself can fire 'beforeunload'
+      // (like mailto: links), and that would sign the user out
+      const f = document.createElement('iframe')
+      f.style.display = 'none'; f.src = 'ms-calculator:'
+      document.body.appendChild(f)
+      setTimeout(() => f.remove(), 2000)
+      toast('Opening Calculator…  (Alt+Shift+C: built-in calculator)', { icon: '🧮', duration: 2500 })
+    }
+    const onKey = (e: KeyboardEvent) => {
+      if (!e.altKey || e.ctrlKey || e.metaKey || (e.key || '').toLowerCase() !== 'c' && e.code !== 'KeyC') return
+      e.preventDefault()
+      if (e.shiftKey || !isWindows) setCalcOpen(o => !o)
+      else openSystemCalc()
+    }
+    window.addEventListener('keydown', onKey, true)
+    return () => window.removeEventListener('keydown', onKey, true)
+  }, [])
+  // Developer Mode (css-app → css-dev handoff): css-dev's 2FA step, when it applies
+  const [devMfa, setDevMfa] = useState<MfaChallenge | null>(null)
+  // Switch Application: pick another application → sign out here → its login page (username filled in)
+  const [switchOpen, setSwitchOpen]   = useState(false)
+  const [switchApps, setSwitchApps]   = useState<{ lable: string }[] | null>(null)
+  const [switchQ, setSwitchQ]         = useState('')
+  const openSwitchApp = () => {
+    setSwitchOpen(true); setSwitchQ(''); setSwitchApps(null); setSwitchTarget(null); setSwitchPwd(''); setSwitchErr(null); setSwitchMfa(null)
+    ;(svc as any).getAppList().then(({ apps }: any) => setSwitchApps(apps ?? [])).catch(() => setSwitchApps([]))
+  }
+  // step 2: password (and 2FA) for the chosen application, checked BEFORE leaving this one
+  const [switchTarget, setSwitchTarget] = useState<string | null>(null)
+  const [switchPwd, setSwitchPwd]       = useState('')
+  const [switchErr, setSwitchErr]       = useState<string | null>(null)
+  const [switchBusy, setSwitchBusy]     = useState(false)
+  const [switchMfa, setSwitchMfa]       = useState<MfaChallenge | null>(null)
+  const switchUser = String(svc.variables?.username ?? (user as any)?.username ?? '')
+  /** signed in to the target: close this session, then the target opens (its login rules finish invisibly) */
+  const finishSwitch = async (target: string, data: any) => {
+    try { if (app) await logoutApp(app) } catch { /* never block */ }
+    svc.logout(); logout()
+    try {
+      sessionStorage.setItem('css-app-appname', target)
+      sessionStorage.setItem('css-app-switch', JSON.stringify({ app: target, data }))   // single use, read by the login page
+    } catch { /* ignore */ }
+    window.location.href = `/app/${encodeURIComponent(target)}?switch=1`
+  }
+  const switchSignIn = async () => {
+    if (!switchTarget || !switchPwd) return
+    setSwitchBusy(true); setSwitchErr(null)
+    try {
+      // plain request: no session token of THIS app, no auto-logout interceptors
+      const r = await fetch(`/api/app-users/${encodeURIComponent(switchTarget)}/login`, {
+        method: 'POST', credentials: 'same-origin', headers: { 'Content-Type': 'application/json', ...csrfHeader() }, body: JSON.stringify({ username: switchUser, password: switchPwd }),
+      })
+      const data = await r.json().catch(() => ({}))
+      if (!r.ok || (!data?.token && !data?.mfaRequired)) { setSwitchErr(data?.message || data?.error || `Sign-in failed (${r.status})`); return }
+      if (data.mfaRequired) { setSwitchMfa({ app: switchTarget, username: data.user?.username ?? switchUser, stage: data.mfaStage, mfaToken: data.mfaToken } as MfaChallenge); return }
+      await finishSwitch(switchTarget, data)
+    } catch (e: any) { setSwitchErr(e?.message || 'Sign-in failed') }
+    finally { setSwitchBusy(false) }
+  }
+  /** Open css-dev in a new tab, signed in as this user (one-time code; css-dev's 2FA applies). */
+  const openDevTab = (data: { handoffCode: string; devUrl?: string | null }) => {
+    const base = (data.devUrl || `${window.location.origin}/develop/`).replace(/\/?$/, '/')
+    const url = `${base}login?handoff=${encodeURIComponent(data.handoffCode)}&app=${encodeURIComponent(String(svc.appName || ''))}`
+    const win = window.open(url, '_blank')
+    if (!win) {   // popup blocked — let the user open it with a click
+      toast((t) => (
+        <span>css-dev is ready —{' '}
+          <a href={url} target="_blank" rel="noopener noreferrer" onClick={() => toast.dismiss(t.id)} style={{ fontWeight: 700 }}>Open css-dev</a>
+        </span>
+      ), { duration: 55_000 })
+    }
+  }
+  const startDeveloperMode = async () => {
+    try {
+      const { data } = await apiInstance.post(`/api/app-users/${svc.appName}/dev-handoff`, {})
+      if (data?.mfaRequired) {
+        setDevMfa({ app: svc.appName, username: data.user?.username ?? '', stage: data.mfaStage, mfaToken: data.mfaToken } as MfaChallenge)
+        return
+      }
+      if (data?.handoffCode) openDevTab(data)
+    } catch (e: any) {
+      toast.error(e?.response?.data?.message || e?.message || 'Developer Mode is not available')
+    }
+  }
   const [, setThemeKey]        = useState(0)  // forces re-render on theme change
   const [logoutConfirm,   setLogoutConfirm]   = useState(false)
   const [paramConfirm,    setParamConfirm]    = useState(false)
@@ -1456,6 +1615,13 @@ export default function Home() {
     const dp = (location.state as any)?.defaultPage
     if (!dp?.type || !dp?.name) return
     defaultPageHandled.current = true
+    // Same permissions as the menu: open the default page only if the user may open that screen
+    // (unrestricted users, or view / new access for it)
+    const perms = (svc as any).getScreenPerms?.(String(dp.name))
+    if (perms && !perms.canView && !perms.canNew) {
+      toast.error(`Default page "${dp.name}" is not in your permissions — ask the administrator.`)
+      return
+    }
     // Wait a tick for openPageTab to be ready
     setTimeout(() => {
       const ltypeMap: Record<string, string> = {
@@ -1468,12 +1634,11 @@ export default function Home() {
 
   // form.openReport(name, params) / form.openScreen(...) / form.navigate(...).
   useEffect(() => {
-    svc.onOpenPage = async (ltype: 'screen' | 'report', name: string, params: Record<string, any> = {}, popUp?: boolean) => {
+    svc.onOpenPage = async (ltype: 'screen' | 'report', name: string, params: Record<string, any> = {}, popUp?: boolean, popupSize?: { width?: number; height?: number }) => {
       const hasParams = params && Object.keys(params).length > 0
       if (popUp) {
         try {
           const page = await svc.loadPage(name, ltype === 'report' ? 'report' : 'screen')
-          // Pre-fill paramData with dashboard params (case-insensitive key match)
           if (ltype === 'report' && page?.paramData) {
             page.paramData = page.paramData.map((p: any) => {
               const k = Object.keys(params).find(pk =>
@@ -1482,7 +1647,7 @@ export default function Home() {
               return { ...p, paramDefaultValue: k ? params[k] : p.paramDefaultValue }
             })
           }
-          setScriptPopup({ page, params, ltype })
+          setScriptPopup({ page, params, ltype, popupWidth: popupSize?.width, popupHeight: popupSize?.height })
         } catch {
           toast.error(`Failed to open "${name}"`)
         }
@@ -1697,6 +1862,17 @@ export default function Home() {
     svc.logout(); logout(); window.location.href = lastApp ? `/app/${lastApp}` : '/app/login'
   }, [svc, logout, navigate, app])
 
+  // ── Browser close / refresh → logout via sendBeacon ──────────────────────────
+  useEffect(() => {
+    if (!app || !token) return
+    const handleUnload = () => {
+      const url = `/api/app-users/${app}/logout?_t=${encodeURIComponent(token)}`
+      navigator.sendBeacon(url, new Blob([JSON.stringify({})], { type: 'application/json' }))
+    }
+    window.addEventListener('beforeunload', handleUnload)
+    return () => window.removeEventListener('beforeunload', handleUnload)
+  }, [app, token])
+
   // ── Idle Session — auto-logout after inactivity (Settings → Others) ─────────
   useEffect(() => {
     const others: any = (svc.appProperties as any)?.others
@@ -1857,7 +2033,31 @@ export default function Home() {
     }
   }, [svc])
 
-  const SIDEBAR_W = 260
+  const [sidebarWidth, setSidebarWidth] = useState(() => {
+    const saved = localStorage.getItem('css_sidebar_width')
+    return saved ? Number(saved) : 260
+  })
+  const isResizing = useRef(false)
+
+  const startResize = (e: React.MouseEvent) => {
+    e.preventDefault()
+    isResizing.current = true
+    const startX = e.clientX
+    const startW = sidebarWidth
+    const onMove = (ev: MouseEvent) => {
+      if (!isResizing.current) return
+      const newW = Math.min(400, Math.max(160, startW + ev.clientX - startX))
+      setSidebarWidth(newW)
+    }
+    const onUp = () => {
+      isResizing.current = false
+      setSidebarWidth(w => { localStorage.setItem('css_sidebar_width', String(w)); return w })
+      window.removeEventListener('mousemove', onMove)
+      window.removeEventListener('mouseup', onUp)
+    }
+    window.addEventListener('mousemove', onMove)
+    window.addEventListener('mouseup', onUp)
+  }
   // const activeTab = tabs.find(t => t.id === activeTabId) ?? null
 
   return (
@@ -1887,11 +2087,12 @@ export default function Home() {
               <CSSLogo size={28} />
             </div>
           </div>
-          <span className="css-app-name" style={{
-            color: '#fff', fontSize: 15, fontWeight: 700,
-            letterSpacing: '1px', padding: '0 14px', whiteSpace: 'nowrap'
+          {/* NexGen brand (white on the theme-coloured bar); the application name is shown on the right */}
+          <span className="css-app-name" title={app ? `NexGen · ${app}` : 'NexGen'} style={{
+            color: '#fff', padding: '0 14px', whiteSpace: 'nowrap', display: 'flex', alignItems: 'center', height: '100%'
           }}>
-            C S S &nbsp;{app}
+            {/* optical centring: the g's tail hangs below the line, so lift the mark a little */}
+            <span style={{ display: 'inline-flex', transform: 'translateY(-3.5px)' }}><NexGenWord color="#fff" size={21} /></span>
           </span>
         </div>
 
@@ -1931,12 +2132,32 @@ export default function Home() {
                   String(r.caption ?? '').toUpperCase().includes(q.toUpperCase())
                 )
                 setSearchResults(results)
+                setSearchHi(0)
                 setSearchOpen(true)
               } else {
                 setSearchResults([]); setSearchOpen(false)
               }
             }}
             onBlur={() => setTimeout(() => setSearchOpen(false), 180)}
+            onKeyDown={e => {
+              const n = searchResults.length
+              if (e.key === 'ArrowDown' || e.key === 'ArrowUp') {
+                if (!n) return
+                e.preventDefault()
+                if (!searchOpen) { setSearchOpen(true); return }
+                const next = (searchHi + (e.key === 'ArrowDown' ? 1 : -1) + n) % n
+                setSearchHi(next)
+                searchListRef.current?.querySelector<HTMLElement>(`[data-si="${next}"]`)?.scrollIntoView({ block: 'nearest' })
+              } else if (e.key === 'Enter') {
+                const item = searchOpen ? searchResults[searchHi] : undefined
+                if (!item) return
+                e.preventDefault()
+                setSearchText(''); setSearchOpen(false)
+                handleSelectMenu(item as MenuItem)
+              } else if (e.key === 'Escape') {
+                setSearchOpen(false)
+              }
+            }}
             style={{
               width: 200, padding: '5px 32px 5px 10px',
               border: '1px solid rgba(255,255,255,.3)', borderRadius: 4,
@@ -1951,13 +2172,13 @@ export default function Home() {
           }}>🔍</span>
 
           {searchOpen && searchResults.length > 0 && (
-            <div style={{
+            <div ref={searchListRef} role="listbox" style={{
               position: 'absolute', top: '110%', right: 0, width: 300,
               background: '#fff', borderRadius: 6, boxShadow: '0 8px 24px rgba(0,0,0,.18)',
               border: '1px solid #e5e7eb', zIndex: 200, maxHeight: 300, overflowY: 'auto'
             }}>
-              {searchResults.map((item: any) => (
-                <div key={item.name}
+              {searchResults.map((item: any, si: number) => (
+                <div key={item.name} data-si={si} role="option" aria-selected={si === searchHi}
                   onMouseDown={() => {
                     setSearchText(''); setSearchOpen(false)
                     handleSelectMenu(item as MenuItem)
@@ -1965,10 +2186,11 @@ export default function Home() {
                   style={{
                     padding: '9px 14px', cursor: 'pointer', fontSize: 13,
                     color: '#374151', borderBottom: '1px solid #f3f4f6',
-                    display: 'flex', alignItems: 'center', gap: 8
+                    display: 'flex', alignItems: 'center', gap: 8,
+                    background: si === searchHi ? (primary + '14') : '#fff',
+                    boxShadow: si === searchHi ? `inset 3px 0 0 ${primary}` : 'none',
                   }}
-                  onMouseEnter={e => (e.currentTarget.style.background = '#f9fafb')}
-                  onMouseLeave={e => (e.currentTarget.style.background = '#fff')}
+                  onMouseEnter={() => setSearchHi(si)}
                 >
                   <span style={{ color: primary + 'bb', flexShrink: 0 }}>
                     <PageIcon pagetype={item.pagetype ?? 'Screen'} />
@@ -2199,6 +2421,35 @@ export default function Home() {
             )}
           </div>}
 
+        {/* AI Agent button — shown only when aiAgent:true in app security settings AND user has Build Access */}
+        {(svc.appProperties as any)?.others?.aiAgent === true && (user as any)?.build === 'T' && (
+        <button
+          onClick={() => {
+            const existing = tabs.find(t => t.pageName === '__ai_agent__')
+            if (existing) { setActiveTabId(existing.id); return }
+            const tabId = `tab_${Date.now()}`
+            setTabs(prev => [...prev, {
+              id: tabId, pageName: '__ai_agent__', caption: '🤖 AI Agent',
+              pagetype: 'Screen', page: { _aiAgent: true }, loading: false,
+            }])
+            setActiveTabId(tabId)
+          }}
+          title="AI Agent — Generate Forms & Reports"
+          style={{
+            background: 'none', border: 'none', cursor: 'pointer',
+            color: '#fff', padding: '0 14px', height: '100%',
+            display: 'flex', alignItems: 'center', gap: 6,
+            fontSize: 13, fontWeight: 600, fontFamily: 'inherit',
+            borderLeft: '1px solid rgba(255,255,255,.15)',
+            transition: 'background .15s', flexShrink: 0,
+          }}
+          onMouseEnter={e => e.currentTarget.style.background = 'rgba(255,255,255,.1)'}
+          onMouseLeave={e => e.currentTarget.style.background = 'transparent'}
+        >
+          🤖 <span style={{ fontSize: 12 }}>AI Agent</span>
+        </button>
+        )}
+
         {/* Avatar + username */}
         <div ref={avatarRef} style={{
           display: 'flex', alignItems: 'center', gap: 6,
@@ -2245,13 +2496,14 @@ export default function Home() {
 
         {/* ── Sidebar ── */}
         <div className={`css-sidebar${sidebarOpen ? '' : ' css-sidebar-closed'}`} style={{
-          width: sidebarOpen ? SIDEBAR_W : 0, flexShrink: 0,
-          overflow: 'hidden', background: '#fff', borderRight: '1px solid #e5e7eb',
-          display: 'flex', flexDirection: 'column', transition: 'width .2s ease',
-          boxShadow: sidebarOpen ? '2px 0 8px rgba(0,0,0,.06)' : 'none'
+          width: sidebarOpen ? sidebarWidth : 0, flexShrink: 0,
+          overflow: 'hidden', background: '#fff', borderRight: 'none',
+          display: 'flex', flexDirection: 'column', transition: isResizing.current ? 'none' : 'width .2s ease',
+          boxShadow: sidebarOpen ? '2px 0 8px rgba(0,0,0,.06)' : 'none',
+          position: 'relative'
         }}>
           <div style={{
-            width: SIDEBAR_W, flex: 1, display: 'flex',
+            width: sidebarWidth, flex: 1, display: 'flex',
             flexDirection: 'column', overflow: 'hidden'
           }}>
 
@@ -2368,6 +2620,17 @@ export default function Home() {
               )}
             </div>
           </div>
+          {/* Resize handle */}
+          {sidebarOpen && (
+            <div onMouseDown={startResize} style={{
+              position:'absolute', top:0, right:0, width:4, height:'100%',
+              cursor:'col-resize', zIndex:10,
+              background:'transparent',
+            }}
+            onMouseEnter={(e:any)=>e.currentTarget.style.background='#e5e7eb'}
+            onMouseLeave={(e:any)=>e.currentTarget.style.background='transparent'}
+            />
+          )}
         </div>
 
         {/* ── Content: tab bar + active tab ── */}
@@ -2403,7 +2666,8 @@ export default function Home() {
                 minHeight: 0,
                 WebkitOverflowScrolling: 'touch',
               } as React.CSSProperties}>
-                <TabContent
+                <TabContentMemo
+                  key={tab.id}
                   tab={tab}
                   onOpenTab={openPageTab}
                   onCaptionChange={caption => setTabs(prev => prev.map(t => t.id === tab.id ? { ...t, caption } : t))}
@@ -2426,6 +2690,99 @@ export default function Home() {
         onLogout={handleLogout}
       />
 
+      {/* ── Built-in calculator (Alt+Shift+C; Alt+C where there is no Windows Calculator) ── */}
+      {calcOpen && <Calculator primary={primaryRef.current || '#0d5eaa'} onClose={() => setCalcOpen(false)} />}
+
+      {/* ── Switch Application: pick another application ── */}
+      {switchOpen && (
+        <div role="dialog" aria-modal="true" aria-label="Switch Application" onClick={() => setSwitchOpen(false)}
+          style={{ position: 'fixed', inset: 0, zIndex: 5000, background: 'rgba(15,23,42,.45)', display: 'flex', alignItems: 'center', justifyContent: 'center', padding: 16 }}>
+          <div onClick={e => e.stopPropagation()} style={{ width: 'min(420px, 100%)', maxHeight: '80vh', display: 'flex', flexDirection: 'column', background: '#fff', borderRadius: 12, boxShadow: '0 24px 60px rgba(0,0,0,.3)', overflow: 'hidden' }}>
+            <div style={{ padding: '14px 16px 8px', display: 'flex', alignItems: 'center' }}>
+              <div style={{ fontWeight: 700, fontSize: 15, color: '#111827', flex: 1 }}>Switch Application</div>
+              <button onClick={() => setSwitchOpen(false)} aria-label="Close" style={{ border: 'none', background: 'none', fontSize: 18, cursor: 'pointer', color: '#6b7280' }}>✕</button>
+            </div>
+            {switchTarget && switchMfa ? (
+              <div className="css-mfa-card" style={{ padding: '4px 16px 16px', ['--bg3' as any]: '#f3f4f6', ['--blue' as any]: primaryRef.current || '#0d5eaa', ['--border' as any]: '#e5e7eb',
+                ['--font' as any]: 'inherit', ['--mono' as any]: "'JetBrains Mono', Consolas, monospace", ['--text' as any]: '#111827', ['--text2' as any]: '#4b5563', ['--text3' as any]: '#9ca3af' }}>
+                <style>{'.css-mfa-card, .css-mfa-card *{box-sizing:border-box}'}</style>
+                <MfaStep challenge={switchMfa} cancelLabel="← Back"
+                  onCancel={() => setSwitchMfa(null)}
+                  onSuccess={(data: any) => { if (data?.token) void finishSwitch(switchTarget, data); else setSwitchErr('Sign-in failed') }} />
+              </div>
+            ) : switchTarget ? (
+              <form onSubmit={e => { e.preventDefault(); void switchSignIn() }} style={{ padding: '4px 16px 16px', display: 'grid', gap: 10 }}>
+                <div style={{ fontSize: 13, color: '#374151' }}>Sign in to <b>{switchTarget}</b> as <b>{switchUser}</b></div>
+                <input type="password" autoFocus value={switchPwd} onChange={e => { setSwitchPwd(e.target.value); setSwitchErr(null) }} placeholder="Password" autoComplete="current-password"
+                  style={{ width: '100%', boxSizing: 'border-box', padding: '9px 11px', border: `1px solid ${switchErr ? '#ef4444' : '#d1d5db'}`, borderRadius: 8, fontSize: 14 }} />
+                {switchErr && <div role="alert" style={{ fontSize: 12.5, color: '#b91c1c' }}>{switchErr}</div>}
+                <div style={{ fontSize: 11.5, color: '#6b7280' }}>You stay signed in to <b>{app}</b> until this sign-in succeeds.</div>
+                <div style={{ display: 'flex', gap: 8, justifyContent: 'flex-end' }}>
+                  <button type="button" onClick={() => { setSwitchTarget(null); setSwitchPwd(''); setSwitchErr(null) }} style={{ padding: '7px 14px', border: '1px solid #d1d5db', borderRadius: 8, background: '#fff', cursor: 'pointer' }}>← Back</button>
+                  <button type="submit" disabled={!switchPwd || switchBusy} style={{ padding: '7px 16px', border: 'none', borderRadius: 8, background: primaryRef.current || '#0d5eaa', color: '#fff', fontWeight: 600, cursor: switchBusy ? 'wait' : 'pointer', opacity: !switchPwd ? .6 : 1 }}>{switchBusy ? 'Signing in…' : 'Sign in'}</button>
+                </div>
+              </form>
+            ) : (<>
+            <div style={{ padding: '0 16px 8px', fontSize: 12, color: '#6b7280' }}>
+              Choose an application — you sign in to it here, without leaving <b>{app}</b> until it succeeds.</div>
+            {(switchApps?.length ?? 0) > 8 && (
+              <div style={{ padding: '0 16px 8px' }}>
+                <input autoFocus value={switchQ} onChange={e => setSwitchQ(e.target.value)} placeholder="Search application…"
+                  style={{ width: '100%', boxSizing: 'border-box', padding: '7px 10px', border: '1px solid #d1d5db', borderRadius: 7, fontSize: 13 }} />
+              </div>
+            )}
+            <div style={{ overflowY: 'auto', padding: '0 8px 10px' }}>
+              {switchApps === null ? <div style={{ padding: 12, fontSize: 13, color: '#6b7280' }}>Loading…</div>
+                : switchApps.filter(a => !switchQ.trim() || a.lable.toLowerCase().includes(switchQ.trim().toLowerCase())).map(a => {
+                  const current = String(a.lable).toLowerCase() === String(app ?? '').toLowerCase()
+                  return (
+                    <button key={a.lable} disabled={current} onClick={() => { setSwitchTarget(a.lable); setSwitchPwd(''); setSwitchErr(null) }}
+                      style={{ display: 'flex', alignItems: 'center', gap: 10, width: '100%', textAlign: 'left', padding: '9px 10px', border: 'none', borderRadius: 8,
+                        background: current ? '#f3f4f6' : 'transparent', cursor: current ? 'default' : 'pointer', fontSize: 13.5, color: '#111827' }}
+                      onMouseEnter={e => { if (!current) e.currentTarget.style.background = '#eef2ff' }}
+                      onMouseLeave={e => { if (!current) e.currentTarget.style.background = 'transparent' }}>
+                      <span style={{ width: 28, height: 28, borderRadius: 7, display: 'flex', alignItems: 'center', justifyContent: 'center', fontWeight: 700, fontSize: 12,
+                        background: current ? '#e5e7eb' : (primaryRef.current || '#0d5eaa'), color: current ? '#6b7280' : '#fff' }}>{a.lable.slice(0, 2).toUpperCase()}</span>
+                      <span style={{ flex: 1 }}>{a.lable}</span>
+                      {current && <span style={{ fontSize: 11, color: '#6b7280' }}>current</span>}
+                    </button>
+                  )
+                })}
+              {switchApps !== null && switchApps.length === 0 && <div style={{ padding: 12, fontSize: 13, color: '#6b7280' }}>No applications found.</div>}
+            </div>
+            </>)}
+          </div>
+        </div>
+      )}
+
+      {/* ── Developer Mode: css-dev two-factor step ── */}
+      {devMfa && (
+        <div role="dialog" aria-modal="true" aria-label="Developer Mode — two-factor authentication"
+          style={{ position: 'fixed', inset: 0, zIndex: 5000, background: 'rgba(15,23,42,.55)', display: 'flex', alignItems: 'center', justifyContent: 'center', padding: 16 }}>
+          <style>{'.css-mfa-card, .css-mfa-card *{box-sizing:border-box}'}</style>
+          <div className="css-mfa-card" style={{
+            width: 'min(420px, 100%)', maxHeight: '92vh', overflowY: 'auto', background: '#fff', borderRadius: 14, padding: '22px 22px 18px',
+            boxShadow: '0 24px 60px rgba(0,0,0,.35)', color: '#111827',
+            ['--bg3' as any]: '#f3f4f6', ['--blue' as any]: primaryRef.current || '#0d5eaa', ['--border' as any]: '#e5e7eb',
+            ['--font' as any]: 'inherit', ['--mono' as any]: "'JetBrains Mono', Consolas, monospace",
+            ['--text' as any]: '#111827', ['--text2' as any]: '#4b5563', ['--text3' as any]: '#9ca3af',
+          }}>
+            <div style={{ fontSize: 12, color: '#6b7280', marginBottom: 10 }}>Developer Mode (css-dev) — verify to continue</div>
+            <MfaStep
+              challenge={devMfa}
+              allowBackup
+              cancelLabel="Cancel"
+              onCancel={() => setDevMfa(null)}
+              onSuccess={(data: any) => {
+                setDevMfa(null)
+                if (data?.handoffCode) openDevTab(data)
+                else toast.error('Developer Mode could not be started')
+              }}
+            />
+          </div>
+        </div>
+      )}
+
       {/* ── User menu (avatar dropdown) ── */}
       <UserMenu
         open={userMenuOpen}
@@ -2440,6 +2797,8 @@ export default function Home() {
         })()}
         onLogoutSession={() => openPageTab('screen', 'slogou', {}, false, false)}
         onChangePassword={() => setChangePwdOpen(true)}
+        onDeveloperMode={String(svc.variables?.build ?? '').toUpperCase() === 'T' ? startDeveloperMode : undefined}
+        onSwitchApp={openSwitchApp}
         onLogout={() => setLogoutConfirm(true)}
         onClose={() => setUserMenuOpen(false)}
           onThemeChange={(color: string) => {
@@ -2503,7 +2862,9 @@ export default function Home() {
         <PopupDialog
           title={scriptPopup.page?.rcaption || scriptPopup.page?.caption || scriptPopup.page?.name || ''}
           onClose={() => setScriptPopup(null)}
-          isReport={scriptPopup.ltype === 'report'}>
+          isReport={scriptPopup.ltype === 'report'}
+          initialWidth={scriptPopup.popupWidth}
+          initialHeight={scriptPopup.popupHeight}>
           {scriptPopup.ltype === 'report'
             ? <ReportViewer
                 report={{ ...scriptPopup.page, paramData: (scriptPopup.page?.paramData ?? []).map((p: any) => ({ ...p, paramDefaultValue: scriptPopup.params?.[p.paramName] ?? p.paramDefaultValue })) }}

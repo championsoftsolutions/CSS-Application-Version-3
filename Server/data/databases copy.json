@@ -1,0 +1,150 @@
+{
+   "display": [
+      {
+         "lable": "Accounts",
+         "dbtype": "postgres",
+         "server": "localhost",
+         "service": "postgres",
+         "user": "accountsweb",
+         "password": "",
+         "status": "ok"
+      },
+      {
+         "lable": "TESTPG",
+         "server": "localhost",
+         "service": "postgres",
+         "user": "testpg",
+         "password": "",
+         "status": "ok",
+         "dbtype": "postgres"
+      },
+      {
+         "lable": "AccountsORA",
+         "server": "localhost",
+         "service": "xe",
+         "user": "accounts",
+         "password": "",
+         "status": "ok",
+         "dbtype": "oracle",
+         "port": "1521"
+      },
+      {
+         "lable": "GaramtServer",
+         "server": "bss.access3.in",
+         "service": "postgres",
+         "user": "pggarment",
+         "password": "",
+         "status": "ok",
+         "dbtype": "postgres",
+         "linked": true
+      },
+      {
+         "lable": "BSS",
+         "server": "localhost",
+         "service": "postgres",
+         "user": "bss",
+         "password": "",
+         "status": "ok",
+         "dbtype": "postgres"
+      },
+      {
+         "lable": "BSSGarment",
+         "server": "bss.access3.in",
+         "service": "xe",
+         "user": "cssgar",
+         "password": "",
+         "status": "ok",
+         "dbtype": "oracle",
+         "port": "1521"
+      },
+      {
+         "lable": "GarmentORA",
+         "server": "localhost",
+         "service": "xe",
+         "user": "garmentord",
+         "password": "",
+         "status": "ok",
+         "dbtype": "oracle",
+         "port": "1521"
+      },
+      {
+         "lable": "Asset",
+         "server": "localhost",
+         "service": "postgres",
+         "user": "pgasset",
+         "password": "",
+         "status": "ok",
+         "dbtype": "postgres"
+      },
+      {
+         "lable": "Carloo",
+         "server": "localhost",
+         "service": "postgres",
+         "user": "cargarment",
+         "password": "",
+         "status": "ok",
+         "dbtype": "postgres"
+      },
+      {
+         "lable": "Garment",
+         "server": "localhost",
+         "service": "postgres",
+         "user": "pggarment",
+         "password": "",
+         "status": "ok",
+         "dbtype": "postgres"
+      }
+   ],
+   "database": [
+      {
+         "user": "accountsweb",
+         "password": "csslog",
+         "connectString": "host=localhost port=5432 dbname=postgres"
+      },
+      {
+         "user": "testpg",
+         "password": "csslog",
+         "connectString": "host=localhost port=5432 dbname=postgres"
+      },
+      {
+         "user": "accounts",
+         "password": "log",
+         "connectString": "host=localhost port=1521 dbname=xe"
+      },
+      {
+         "user": "pggarment",
+         "password": "cssadmin",
+         "connectString": "host=bss.access3.in port=5432 dbname=postgres"
+      },
+      {
+         "user": "bss",
+         "password": "csslog",
+         "connectString": "host=localhost port=5432 dbname=postgres"
+      },
+      {
+         "user": "cssgar",
+         "password": "log",
+         "connectString": "host=bss.access3.in port=1521 dbname=xe"
+      },
+      {
+         "user": "garmentord",
+         "password": "log",
+         "connectString": "host=localhost port=1521 dbname=xe"
+      },
+      {
+         "user": "pgasset",
+         "password": "csslog",
+         "connectString": "host=localhost port=5432 dbname=postgres"
+      },
+      {
+         "user": "cargarment",
+         "password": "csslog",
+         "connectString": "host=localhost port=5432 dbname=postgres"
+      },
+      {
+         "user": "pggarment",
+         "password": "csslog",
+         "connectString": "host=localhost port=5432 dbname=postgres"
+      }
+   ]
+}

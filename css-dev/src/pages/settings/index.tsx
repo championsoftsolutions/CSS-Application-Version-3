@@ -2,6 +2,7 @@ import { useState, useEffect, useCallback } from 'react'
 import toast from 'react-hot-toast'
 import { useAuthStore } from '../../store/auth'
 import { getAppProps, saveAppProps, execPlugin } from '../../api'
+import StartupSqlPanel from './StartupSqlPanel'
 
 // ── Types ─────────────────────────────────────────────────────────────────────
 type TabId = 'General' | 'Application Parameters' | 'Mail Settings' | 'Styles'
@@ -44,6 +45,8 @@ interface AppProps {
   mail:       MailConfig
   others:     OthersConfig
   version:    string
+  startupSql?:        string    // run by css-app after login, before parameters / variables
+  startupSqlEnabled?: boolean
 }
 
 // ── Email service presets ─────────────────────────────────────────────────────
@@ -186,7 +189,7 @@ export default function SettingsPage() {
       ) : (
         <div style={{ flex: 1, overflow: 'auto' }}>
           {activeTab === 'General'                && <GeneralTab    props={props} setProps={setProps} />}
-          {activeTab === 'Application Parameters' && <ParametersTab props={props} setProps={setProps} />}
+          {activeTab === 'Application Parameters' && <ParametersArea props={props} setProps={setProps} app={app ?? ''} />}
           {activeTab === 'Mail Settings'          && <MailTab       props={props} setProps={setProps} app={app || ''} />}
           {activeTab === 'Styles'                 && <PlaceholderTab label="Styles" />}
         </div>
@@ -213,6 +216,29 @@ function GeneralTab({ props, setProps }: { props: AppProps; setProps: React.Disp
         <p style={{ marginTop: 10, fontSize: 13, color: '#9ca3af', lineHeight: 1.6 }}>
           This is the title of your application. It will be used in the header of the application.
         </p>
+      </div>
+    </div>
+  )
+}
+
+// ── Application Parameters: sub-tabs "Parameters" and "Run SQL" ───────────────
+function ParametersArea({ props, setProps }: { props: AppProps; setProps: React.Dispatch<React.SetStateAction<AppProps>>; app?: string }) {
+  const [sub, setSub] = useState<'params' | 'sql'>('params')
+  const tab = (id: 'params' | 'sql', label: string) => (
+    <button onClick={() => setSub(id)} style={{ padding: '8px 14px', border: 'none', background: 'none', cursor: 'pointer', fontSize: 13,
+      fontWeight: sub === id ? 700 : 500, color: sub === id ? '#111827' : '#6b7280', borderBottom: `2px solid ${sub === id ? '#111827' : 'transparent'}` }}>{label}</button>
+  )
+  return (
+    <div style={{ display: 'flex', flexDirection: 'column', height: '100%' }}>
+      <div style={{ display: 'flex', gap: 4, borderBottom: '1px solid #e5e7eb', padding: '0 12px', flexShrink: 0 }}>
+        {tab('params', 'Parameters')}
+        {tab('sql', 'Startup SQL (runs in css-app before parameters)')}
+      </div>
+      <div style={{ flex: 1, minHeight: 0 }}>
+        {sub === 'params' ? <ParametersTab props={props} setProps={setProps} />
+          : <StartupSqlPanel value={props.startupSql ?? ''} enabled={props.startupSqlEnabled !== false}
+              onChange={v => setProps(p => ({ ...p, startupSql: v }))}
+              onEnabled={v => setProps(p => ({ ...p, startupSqlEnabled: v }))} />}
       </div>
     </div>
   )

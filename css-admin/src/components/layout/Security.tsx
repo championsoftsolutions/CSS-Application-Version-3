@@ -18,6 +18,7 @@ interface OthersConfig {
   notifications:     boolean
   chat:              boolean
   esslEnabled:       boolean
+  aiAgent:           boolean
 }
 
 const DEFAULT_OTHERS: OthersConfig = {
@@ -27,6 +28,7 @@ const DEFAULT_OTHERS: OthersConfig = {
   notifications: false,
   chat: false,
   esslEnabled: false,
+  aiAgent: false,
 }
 
 // Shared input style (admin dark theme via CSS vars)
@@ -240,6 +242,19 @@ export default function Security() {
                 <div style={{ fontSize: 12, color: 'var(--text3)', marginTop: 2 }}>Enable WhatsApp-style chat icon (requires com.css.chat plugin)</div>
               </div>
               <Toggle value={others.chat ?? false} onChange={v => set({ chat: v })} />
+            </div>
+          </Card>
+          )}
+
+          {/* AI Agent — superadmin only */}
+          {isSuperAdmin && (
+          <Card style={{ padding: 0, overflow: 'hidden' }}>
+            <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', padding: '16px 20px' }}>
+              <div>
+                <div style={{ fontSize: 14, fontWeight: 600, color: 'var(--text)' }}>🤖 AI Agent</div>
+                <div style={{ fontSize: 12, color: 'var(--text3)', marginTop: 2 }}>Enable AI Agent button in the application toolbar</div>
+              </div>
+              <Toggle value={others.aiAgent ?? false} onChange={v => set({ aiAgent: v })} />
             </div>
           </Card>
           )}

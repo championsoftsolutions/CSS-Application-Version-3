@@ -4,6 +4,13 @@ import axios from 'axios'
 // Token is read from sessionStorage matching Oracle's sessionStorage.setItem("token",...)
 export const apiInstance = axios.create({ baseURL: '/' })
 
+/** CSRF double-submit header (csrf_token cookie → X-CSRF-Token) for plain fetch() POSTs;
+ *  the server rejects state-changing requests without it when CSRF_ENFORCE=true. */
+export const csrfHeader = (): Record<string, string> => {
+  const t = document.cookie.split('; ').find(c => c.startsWith('csrf_token='))?.split('=')[1]
+  return t ? { 'X-CSRF-Token': t } : {}
+}
+
 apiInstance.interceptors.request.use(cfg => {
   // Primary: sessionStorage (set at login)
   // Fallback: Zustand persist store in localStorage (survives file-dialog focus loss)
@@ -36,9 +43,12 @@ apiInstance.interceptors.response.use(
     if (err.response?.status === 403 && err.response?.data?.status === false) {
       return Promise.resolve(err.response)
     }
-    // Admin deactivated this user mid-session — force logout immediately
+    // Admin deactivated this user mid-session or killed the session — force logout immediately
     if (err.response?.status === 403 && err.response?.data?.code === 'USER_INACTIVE') {
-      const msg = err.response.data.message || 'Your account has been deactivated.'
+      const reason = err.response.data.reason
+      const msg = reason === 'session_expired'
+        ? 'Your session has been terminated by an administrator.'
+        : (err.response.data.message || 'Your account has been deactivated.')
       alert(msg)
       const lastApp = sessionStorage.getItem('css-app-appname')
       sessionStorage.clear()
@@ -55,6 +65,12 @@ export const getApps = () => apiInstance.get('/api/v3/app/apps/Application')
 // ── Login  (mirrors Oracle POST /:appname/login/buildusers) ──────────────────
 export const loginApp = (app: string, username: string, password: string) =>
   apiInstance.post(`/api/app-users/${app}/login`, { username, password })
+
+/** 2FA (TOTP) after the password — users with "2FA for css-app" (css-admin → Users) */
+export const mfaSetup  = (app: string, mfaToken: string) =>
+  apiInstance.post(`/api/app-users/${app}/mfa/setup`, { mfaToken })
+export const mfaVerify = (app: string, mfaToken: string, body: { code?: string; backupCode?: string }) =>
+  apiInstance.post(`/api/app-users/${app}/mfa/verify`, { mfaToken, ...body })
 
 // ── Logout  (removes the user's cssconnections row) ──────────────────────────
 export const logoutApp = (app: string) =>
@@ -88,13 +104,17 @@ export const getAppProps = (app: string) =>
 // In-flight dedup: identical requests that fire before the first one resolves share one Promise.
 // Keyed by app+sql+params so only truly identical requests are deduplicated.
 const _queryInflight = new Map<string, Promise<any>>()
+// params in a stable key order (the same params built in another order are still the same request)
+const _sortedJson = (o: Record<string, any>) => JSON.stringify(Object.keys(o).sort().reduce((a: any, k) => { a[k] = o[k]; return a }, {}))
 export const queryData = (app: string, sql: string, params?: Record<string, any>, paramTypes?: Record<string, string>, extra?: { search?: string; searchCols?: string[]; limit?: number; fieldname?: string }) => {
-  // Only dedup plain selects with no extra (live search etc must always fire)
-  if (!extra) {
-    const key = app + '|' + sql.trim() + '|' + JSON.stringify(params ?? {})
+  // Dedup identical selects — also when extra only names the field (fieldname: logging, not a different query);
+  // live search (search / searchCols / limit) must always fire
+  const onlyName = !!extra && extra.search === undefined && !extra.searchCols?.length && extra.limit === undefined
+  if (!extra || onlyName) {
+    const key = app + '|' + sql.trim() + '|' + _sortedJson(params ?? {})
     const inflight = _queryInflight.get(key)
     if (inflight) return inflight
-    const promise = apiInstance.post(`/api/app-users/${app}/query`, { sql, params: params ?? {}, paramTypes: paramTypes ?? {} })
+    const promise = apiInstance.post(`/api/app-users/${app}/query`, { sql, params: params ?? {}, paramTypes: paramTypes ?? {}, ...(onlyName ? { fieldname: extra!.fieldname } : {}) })
     _queryInflight.set(key, promise)
     promise.finally(() => setTimeout(() => _queryInflight.delete(key), 500))
     return promise

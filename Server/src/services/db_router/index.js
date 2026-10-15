@@ -13,12 +13,12 @@
 const fs   = require('fs');
 const path = require('path');
 
-const DB_JSON = path.join(process.env.APP_ROOT || process.cwd(), 'data/databases.json');
+const getDbJsonPath = () => path.join(process.env.APP_ROOT || path.dirname(process.execPath) || process.cwd(), 'data/databases.json');
 
 // ── Config resolver ───────────────────────────────────────────────────────────
 function resolveDbType(appName) {
   try {
-    const { display, database } = JSON.parse(fs.readFileSync(DB_JSON, 'utf8'));
+    const { display, database } = JSON.parse(fs.readFileSync(getDbJsonPath(), 'utf8'));
     const idx = display.findIndex(d => d.lable === appName);
     if (idx === -1) return 'postgres';
     const d = display[idx];

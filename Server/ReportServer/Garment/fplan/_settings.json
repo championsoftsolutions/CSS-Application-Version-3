@@ -1,0 +1,7 @@
+{
+  "reports": {
+    "Test_FReport": {
+      "output": "pdf"
+    }
+  }
+}

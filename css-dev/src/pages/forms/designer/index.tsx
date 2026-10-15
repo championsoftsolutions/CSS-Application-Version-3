@@ -1,5 +1,5 @@
 import React, { useState, useCallback, useEffect, useRef } from 'react'
-import { executeSQL, saveFormFull } from '../../../api'
+import { executeSQL, saveFormFull, getAppProps, getPartitionStatus, convertPartition } from '../../../api'
 import { createPortal } from 'react-dom'
 import toast from 'react-hot-toast'
 import {
@@ -12,7 +12,9 @@ import ActionPanel from '../ActionPanel'
 import FillGridPanel from '../FillGridPanel'
 import PostPanel from '../PostPanel'
 import MDMapPanel from '../MDMapPanel'
+import PrintTab from '../print/PrintTab'
 import MonacoEditor from '@monaco-editor/react'
+import { useEditLock, EditLockBanner } from '../../../hooks/useEditLock'
 
 // ── parseExpressionVars ───────────────────────────────────────────────────────
 // Extracts variable references from an expression string.
@@ -38,6 +40,36 @@ function parseExpressionVars(expr: string): string[] {
 }
 
 // ── syncFieldRelations ────────────────────────────────────────────────────────
+// ── Field references — what else uses a field (shown before deleting it) ───────
+export interface FieldRef { dc: string; field: string; caption: string; uses: string[]; fixable: boolean }
+function findFieldReferences(docs: IDocumentData[], name: string, ownKey?: string): FieldRef[] {
+  const n = String(name || '').trim()
+  if (!n) return []
+  const word = new RegExp(`(^|[^A-Za-z0-9_$.])${n.replace(/[$]/g, '\\$')}(?![A-Za-z0-9_])`, 'i')
+  const param = new RegExp(`:${n}(?![A-Za-z0-9_])`, 'i')
+  const out: FieldRef[] = []
+  for (const d of docs) {
+    for (const f of d.fields as any[]) {
+      if (f.key === ownKey || f.name === n) continue
+      const uses: string[] = []
+      let fixable = false
+      const rels = ((f.relations ?? []) as any[]).filter(r => String(r.mapField).toLowerCase() === n.toLowerCase())
+      if (rels.length) { uses.push(`relation (${[...new Set(rels.map(r => r.type))].join(', ')})`); fixable = true }
+      if (f.exprMode === 'expr' && f.expression && word.test(String(f.expression))) uses.push(`expression: ${String(f.expression).slice(0, 60)}`)
+      if (f.sql?.sql && param.test(String(f.sql.sql))) uses.push(`SQL parameter :${n}`)
+      if (f.modeOfEntry === 'Fill' && String(f.fillSource || '').toLowerCase() === n.toLowerCase()) uses.push('Fill source')
+      if (f.modeOfEntry === 'AutoGenerate' && [f.sourceColumn, f.seqColumn].some((c: any) => String(c || '').toLowerCase() === n.toLowerCase())) uses.push('AutoGenerate column')
+      if (uses.length) out.push({ dc: d.name, field: f.name, caption: f.caption || f.name, uses, fixable })
+    }
+    // DC-level conditions
+    const dd: any = d
+    for (const [k, label] of [['popOpenControl', 'PopUp Open Validation'], ['popOkControl', 'PopUp OK Validation']] as const) {
+      if (dd[k] && word.test(String(dd[k]))) out.push({ dc: d.name, field: `(${d.name})`, caption: d.caption || d.name, uses: [`${label}: ${String(dd[k]).slice(0, 60)}`], fixable: false })
+    }
+  }
+  return out
+}
+
 // Pure function — mirrors makeReaction + updateRelations from Oracle FieldScope.
 // Computes what relations the field should have based on its current config,
 // diffs against existing relations, and returns the updated field.
@@ -139,7 +171,7 @@ function syncFieldRelations(
 }
 
 // ── Constants ─────────────────────────────────────────────────────────────────
-const TOP_TABS_BASE = ['Documents', 'Action', 'Fill', 'Post', 'Map', 'DataStore', 'Functions', 'Properties', 'Styles', 'Schema', 'Preview']
+const TOP_TABS_BASE = ['Documents', 'Action', 'Fill', 'Post', 'Map', 'Print', 'DataStore', 'Functions', 'Properties', 'Styles', 'Schema', 'Preview']
 const DOC_SUBTABS = ['Fields', 'Properties', 'Styles']
 const FIELD_TABS = ['Field Info', 'Appearance', 'Data Source', 'Expression', 'Validation', 'Events', 'Pop Events', 'Styles']
 const LAYOUTS: IFormBase['layout'][] = ['default', 'tabbed', 'header-tabbed-footer']
@@ -173,6 +205,8 @@ interface Props {
 }
 
 export default function FormDesigner({ formName, formCaption, initialData, onClose, onSave, onDelete, onOpenForm }: Props) {
+  // Another developer (or another tab) has this form open → read-only, Save disabled
+  const editLock = useEditLock('form', initialData ? formName : null)
   const { user, app: appName } = useAuthStore()
 
   // ── Build initial form matching TransScreen pattern ───────────────────────
@@ -560,6 +594,8 @@ export default function FormDesigner({ formName, formCaption, initialData, onClo
     allDocs ? (allDocs[0]?.groups?.[0]?.id ?? null) : defaultGrp.id
   )
   const [activeField, setActiveField] = useState<IField | null>(null)
+  // Delete-field confirmation when other fields depend on it
+  const [delAsk, setDelAsk] = useState<{ gid: string | number; key: string; name: string; caption: string; refs: FieldRef[] } | null>(null)
   const isNew = true
 
   // ── Import Old Version ────────────────────────────────────────────────────
@@ -990,18 +1026,45 @@ export default function FormDesigner({ formName, formCaption, initialData, onClo
     })
   }, [activeDoc])
 
-  const deleteField = (gid: string | number, fieldKey: string) => {
-    updateDoc({
-      fields: doc.fields.filter(f => f.key !== fieldKey),
-      groups: doc.groups.map(g =>
-        g.id === gid ? { ...g, items: g.items.filter(item => item.id !== fieldKey) } : g
-      ),
+  /** Remove the field and every relation that points to it (all DCs); refresh relatedFields. */
+  const doDeleteField = (gid: string | number, fieldKey: string) => {
+    const victim = doc.fields.find(f => f.key === fieldKey)
+    const vname = String(victim?.name ?? '').toLowerCase()
+    setDocs(prev => {
+      const cleanRel = (rels: any[] | undefined) => (rels ?? []).filter(r =>
+        String(r.mapField ?? '').toLowerCase() !== vname && String(r.srcField ?? '').toLowerCase() !== vname)
+      const step1 = prev.map((d, i) => {
+        const fields = (i === activeDoc ? d.fields.filter(f => f.key !== fieldKey) : d.fields)
+          .map(f => ({ ...f, relations: cleanRel(f.relations) }))
+        const groups = d.groups.map(g => ({
+          ...g,
+          items: (i === activeDoc && g.id === gid ? g.items.filter(item => item.id !== fieldKey) : g.items)
+            .map(item => item.field ? { ...item, field: { ...item.field, relations: cleanRel(item.field.relations) } } : item),
+        }))
+        return { ...d, fields, groups }
+      })
+      // relatedFields = all relations whose mapField is this field (same rule as updateField)
+      const allRel = step1.flatMap(d => d.fields.flatMap(f => f.relations ?? []))
+      return step1.map(d => ({
+        ...d,
+        fields: d.fields.map(f => ({ ...f, relatedFields: allRel.filter(r => r.mapField === f.name) })),
+        groups: d.groups.map(g => ({ ...g, items: g.items.map(item => item.field
+          ? { ...item, field: { ...item.field, relatedFields: allRel.filter(r => r.mapField === item.field!.name) } } : item) })),
+      }))
     })
     if (activeField?.key === fieldKey) setActiveField(null)
+  }
+  const deleteField = (gid: string | number, fieldKey: string) => {
+    const victim = doc.fields.find(f => f.key === fieldKey)
+    if (!victim) return
+    const refs = findFieldReferences(docs, victim.name, victim.key)
+    if (!refs.length) { doDeleteField(gid, fieldKey); return }
+    setDelAsk({ gid, key: fieldKey, name: victim.name, caption: victim.caption || victim.name, refs })
   }
 
   // ── Save — assembles full IFormBase matching TransScreen output ──────────────
   const handleSave = () => {
+    if (editLock.readOnly) { toast.error(`${editLock.message} — not saved`); return }
     // If this is a Copy To form, validate that all tableNames have been changed from dcname
     if (isCopyForm) {
       const unchanged = docs.filter(doc => (doc.tableName ?? '').trim() === doc.name)
@@ -1237,21 +1300,69 @@ export default function FormDesigner({ formName, formCaption, initialData, onClo
             >🗑 Clear Events</button>
           )}
           {onDelete && initialData && (
-            <button onClick={async () => {
+            <button disabled={editLock.readOnly} title={editLock.readOnly ? editLock.message : undefined} onClick={async () => {
               if (!window.confirm(`Delete form "${formCaption || formName}"? This cannot be undone.`)) return
               await onDelete()
             }} style={{
               padding: '7px 18px', borderRadius: 7, border: '1.5px solid #dc2626',
-              background: '#fff', color: '#dc2626', fontSize: 13, fontWeight: 600, cursor: 'pointer',
+              background: '#fff', color: '#dc2626', fontSize: 13, fontWeight: 600, cursor: editLock.readOnly ? 'not-allowed' : 'pointer',
+              opacity: editLock.readOnly ? 0.45 : 1,
             }}>🗑 Delete</button>
           )}
-          <button onClick={handleSave} style={{
+          <button onClick={handleSave} disabled={editLock.readOnly} title={editLock.readOnly ? editLock.message : undefined} style={{
             padding: '7px 18px', borderRadius: 7, border: 'none',
-            background: '#111', color: '#fff', fontSize: 13, fontWeight: 600, cursor: 'pointer',
+            background: editLock.readOnly ? '#9ca3af' : '#111', color: '#fff', fontSize: 13, fontWeight: 600,
+            cursor: editLock.readOnly ? 'not-allowed' : 'pointer',
             display: 'flex', alignItems: 'center', gap: 6,
-          }}>💾 Save</button>
+          }}>{editLock.readOnly ? '🔒 Save' : '💾 Save'}</button>
         </div>
       </div>
+      <EditLockBanner lock={editLock} />
+      {delAsk && (
+        <div onMouseDown={e => { if (e.target === e.currentTarget) setDelAsk(null) }}
+          style={{ position: 'fixed', inset: 0, background: 'rgba(15,23,42,.45)', zIndex: 4000, display: 'flex', alignItems: 'center', justifyContent: 'center' }}>
+          <div role="dialog" style={{ background: '#fff', borderRadius: 10, width: 'min(620px, 94vw)', maxHeight: '80vh', display: 'flex', flexDirection: 'column',
+            boxShadow: '0 18px 50px rgba(0,0,0,.3)', fontFamily: 'inherit' }}>
+            <div style={{ padding: '14px 18px', borderBottom: '1px solid #e5e7eb' }}>
+              <div style={{ fontSize: 15, fontWeight: 700, color: '#b91c1c' }}>⚠ Delete field "{delAsk.caption}" ({delAsk.name})?</div>
+              <div style={{ fontSize: 12, color: '#6b7280', marginTop: 4 }}>
+                {delAsk.refs.length} other {delAsk.refs.length === 1 ? 'place uses' : 'places use'} this field:
+              </div>
+            </div>
+            <div style={{ overflow: 'auto', padding: '8px 18px' }}>
+              <table style={{ width: '100%', borderCollapse: 'collapse', fontSize: 12, color: '#111827' }}>
+                <thead><tr style={{ textAlign: 'left', color: '#6b7280' }}>
+                  <th style={{ padding: '6px 4px', borderBottom: '1px solid #e5e7eb' }}>DC</th>
+                  <th style={{ padding: '6px 4px', borderBottom: '1px solid #e5e7eb' }}>Field</th>
+                  <th style={{ padding: '6px 4px', borderBottom: '1px solid #e5e7eb' }}>Uses it in</th>
+                </tr></thead>
+                <tbody>{delAsk.refs.map((r, i) => (
+                  <tr key={i}>
+                    <td style={{ padding: '6px 4px', borderBottom: '1px solid #f3f4f6', fontFamily: 'monospace' }}>{r.dc}</td>
+                    <td style={{ padding: '6px 4px', borderBottom: '1px solid #f3f4f6' }}><b>{r.caption}</b> <span style={{ color: '#9ca3af', fontFamily: 'monospace' }}>{r.field}</span></td>
+                    <td style={{ padding: '6px 4px', borderBottom: '1px solid #f3f4f6' }}>
+                      {r.uses.map((u, k) => <div key={k} style={{ color: u.startsWith('relation') ? '#374151' : '#b45309' }}>{u.startsWith('relation') ? '🔗 ' : '✎ '}{u}</div>)}
+                    </td>
+                  </tr>))}
+                </tbody>
+              </table>
+              <div style={{ fontSize: 12, color: '#374151', lineHeight: 1.6, marginTop: 10, background: '#f9fafb', borderRadius: 6, padding: '8px 10px' }}>
+                🔗 <b>Relations</b> to "{delAsk.name}" are removed automatically.<br />
+                ✎ <b>Expressions, SQL, Fill / AutoGenerate and popup validations</b> still mention "{delAsk.name}" — change them after deleting,
+                or they will fail at run time.
+              </div>
+            </div>
+            <div style={{ display: 'flex', justifyContent: 'flex-end', gap: 8, padding: '12px 18px', borderTop: '1px solid #e5e7eb' }}>
+              <button onClick={() => setDelAsk(null)} autoFocus
+                style={{ padding: '7px 16px', borderRadius: 7, border: '1px solid #d1d5db', background: '#fff', fontSize: 13, cursor: 'pointer' }}>Cancel</button>
+              <button onClick={() => { const a = delAsk; setDelAsk(null); doDeleteField(a.gid, a.key); toast.success(`Deleted "${a.name}" and its relations`) }}
+                style={{ padding: '7px 16px', borderRadius: 7, border: 'none', background: '#dc2626', color: '#fff', fontSize: 13, fontWeight: 600, cursor: 'pointer' }}>
+                Delete field
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
 
       {/* ── Main tabs ── */}
       <div style={{ display: 'flex', alignItems: 'center', gap: 2, padding: '0 16px', borderBottom: '1px solid #e5e7eb', flexShrink: 0, overflowX: 'auto' }}>
@@ -1681,7 +1792,7 @@ export default function FormDesigner({ formName, formCaption, initialData, onClo
                     <div style={{ flex: 1, overflowY: 'auto', padding: '20px 24px' }}>
                       {fieldTab === 'Field Info' && <FieldInfoPanel field={activeField} onChange={updateField} docs={docs} fieldKey={activeField.key} />}
                       {fieldTab === 'Appearance' && <AppearancePanel field={activeField} onChange={updateField} docs={docs} />}
-                      {fieldTab === 'Data Source' && <DataSourcePanel field={activeField} onChange={updateField} />}
+                      {fieldTab === 'Data Source' && <DataSourcePanel field={activeField} onChange={updateField} docs={docs} />}
                       {fieldTab === 'Expression' && <ExpressionPanel field={activeField} onChange={updateField} docs={docs} />}
                       {fieldTab === 'Validation' && <ValidationPanel field={activeField} onChange={updateField} />}
                       {fieldTab === 'Events' && <EventsPanel field={activeField} onChange={updateField} />}
@@ -1737,7 +1848,7 @@ export default function FormDesigner({ formName, formCaption, initialData, onClo
           )}
         </div>
       ) : topTab === 'Properties' ? (
-        <PropertiesPanel form={form} onChange={setForm} layouts={LAYOUTS} viewModes={VIEW_MODES} />
+        <PropertiesPanel form={form} onChange={setForm} layouts={LAYOUTS} viewModes={VIEW_MODES} docs={docs} />
       ) : topTab === 'Schema' ? (
         <SchemaPanel form={form} docs={docs} formName={formName} />
       ) : topTab === 'Action' ? (
@@ -1748,6 +1859,8 @@ export default function FormDesigner({ formName, formCaption, initialData, onClo
         <PostPanel form={form} onFormChange={setForm} docs={docs} />
       ) : topTab === 'Map' ? (
         <MDMapPanel form={form} onFormChange={setForm} docs={docs} />
+      ) : topTab === 'Print' ? (
+        <PrintTab form={form} onFormChange={setForm} docs={docs} />
       ) : topTab === 'Functions' ? (
         <FunctionsPanel form={form} onFormChange={setForm} />
       ) : topTab === 'Styles' ? (
@@ -2493,12 +2606,71 @@ function DCPropertiesPanel({ doc, docs, setDocs, activeDoc, advancedMode }: {
                   { label: 'Allow Changes', key: 'allowChanges' },
                   { label: 'Allow Del Row', key: 'allowDelRow' },
                   { label: 'Allow Empty', key: 'allowEmpty' },
+                  ...(doc.asGrid ? [
+                    { label: '⤓ Allow Export (Excel)', key: 'allowExport' },
+                    { label: '⤒ Allow Import (Excel / CSV)', key: 'allowImport' },
+                  ] as const : []),
                 ] as const).map(f => (
                   <div key={f.key} style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
-                    <DCTog value={(doc as any)[f.key]} onChange={v => patch({ [f.key]: v } as any)} />
+                    <DCTog value={!!(doc as any)[f.key]} onChange={v => patch({ [f.key]: v } as any)} />
                     <span style={{ fontSize: 12, color: '#374151' }}>{f.label}</span>
                   </div>
                 ))}
+                {/* Group totals: consecutive rows with the same key value get a Total row (display only) */}
+                {doc.asGrid && (() => {
+                  const flds = (doc.fields ?? []).filter((f: any) => f?.name)
+                  const nums = flds.filter((f: any) => f.fieldType === 'numeric')
+                  const sel: string[] = String((doc as any).groupTotalFields ?? '').split(',').map((x: string) => x.trim()).filter(Boolean)
+                  return (
+                    <div style={{ gridColumn: '1 / -1', border: '1px dashed #cbd5e1', borderRadius: 8, padding: '8px 10px', display: 'grid', gap: 8 }}>
+                      <div style={{ fontSize: 12, fontWeight: 600, color: '#374151' }}>Group totals <span style={{ fontWeight: 400, color: '#6b7280' }}>— a Total row after each group of rows (display only, not saved)</span></div>
+                      <div style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
+                        <span style={{ fontSize: 12, color: '#374151', width: 130, flexShrink: 0 }}>Group Key Column</span>
+                        <select value={(doc as any).groupKeyField || ''} onChange={e => patch({ groupKeyField: e.target.value } as any)} style={{ ...pinp, width: 260 }}>
+                          <option value="">— none (no group totals) —</option>
+                          {flds.map((f: any) => <option key={f.name} value={f.name}>{f.caption || f.name} ({f.name})</option>)}
+                        </select>
+                      </div>
+                      {(doc as any).groupKeyField && (<>
+                        <div style={{ display: 'flex', alignItems: 'flex-start', gap: 8 }}>
+                          <span style={{ fontSize: 12, color: '#374151', width: 130, flexShrink: 0, paddingTop: 2 }}>Group Total Columns</span>
+                          <div style={{ display: 'flex', flexWrap: 'wrap', gap: '4px 12px' }}>
+                            {nums.length === 0 && <span style={{ fontSize: 12, color: '#9ca3af' }}>no numeric fields</span>}
+                            {nums.map((f: any) => (
+                              <label key={f.name} style={{ fontSize: 12, color: '#374151', display: 'flex', alignItems: 'center', gap: 4, cursor: 'pointer' }}>
+                                <input type="checkbox" checked={sel.includes(f.name)}
+                                  onChange={e => patch({ groupTotalFields: (e.target.checked ? [...sel, f.name] : sel.filter(x => x !== f.name)).join(',') } as any)} />
+                                {f.caption || f.name}
+                              </label>
+                            ))}
+                            <span style={{ fontSize: 11, color: '#9ca3af', width: '100%' }}>none ticked → the fields marked Display Total</span>
+                          </div>
+                        </div>
+                        <div style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
+                          <span style={{ fontSize: 12, color: '#374151', width: 130, flexShrink: 0 }}>Total Label Column</span>
+                          <select value={(doc as any).groupLabelField || ''} onChange={e => patch({ groupLabelField: e.target.value } as any)} style={{ ...pinp, width: 260 }}>
+                            <option value="">— the column after the key column —</option>
+                            {flds.map((f: any) => <option key={f.name} value={f.name}>{f.caption || f.name} ({f.name})</option>)}
+                          </select>
+                        </div>
+                        <div style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
+                          <span style={{ fontSize: 12, color: '#374151', width: 130, flexShrink: 0 }}>Total Label</span>
+                          <input value={(doc as any).groupTotalLabel ?? ''} placeholder="Total" onChange={e => patch({ groupTotalLabel: e.target.value } as any)} style={{ ...pinp, width: 160 }} />
+                        </div>
+                      </>)}
+                    </div>
+                  )
+                })()}
+                {doc.asGrid && (doc as any).allowImport && (
+                  <div style={{ display: 'flex', alignItems: 'center', gap: 8, gridColumn: '1 / -1' }}>
+                    <span style={{ fontSize: 12, color: '#374151', flexShrink: 0 }}>Import mode</span>
+                    <select value={(doc as any).importMode || 'append'} onChange={e => patch({ importMode: e.target.value } as any)}
+                      style={{ ...pinp, width: 260 }}>
+                      <option value="append">Append — add the file's rows after the existing rows</option>
+                      <option value="replace">Replace — remove existing rows first (asks to confirm)</option>
+                    </select>
+                  </div>
+                )}
                 <div style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
                   <span style={{ fontSize: 12, color: '#374151', flexShrink: 0 }}>Height</span>
                   <input type="number" value={doc.height} onChange={e => patch({ height: parseInt(e.target.value) || 0 })}
@@ -2757,7 +2929,10 @@ function FieldInfoPanel({
           { label: 'Number', value: FieldType.numeric },
           { label: 'Date', value: FieldType.date },
           { label: 'Boolean', value: FieldType.binary },
-        ]} />
+        ]} disabled={field.modeOfEntry !== InputType.Fill} />
+        {field.modeOfEntry !== InputType.Fill && (
+          <div style={{ fontSize: 11, color: '#9ca3af', marginTop: 3 }}>Field Type can be changed only when Mode Of Entry is Fill</div>
+        )}
       </Row>
       <Row label="Mode Of Entry">
         <Sel value={field.modeOfEntry} onChange={v => set('modeOfEntry', v as InputType)}
@@ -2783,11 +2958,17 @@ function FieldInfoPanel({
       </Row>
       <Row label="Allow Duplicate" hidden={!field.saveControl}>
         <Toggle value={field.allowDuplicate} onChange={v => {
-          onChange({ ...field, allowDuplicate: v, allowEmpty: v ? field.allowEmpty : false })
+          // Select + isReference + allowDuplicate=false → auto-enable cindex
+          const isSelectRef = field.modeOfEntry === InputType.Select && field.isReference
+          const autoIdx = !v && isSelectRef
+          onChange({ ...field, allowDuplicate: v, allowEmpty: v ? field.allowEmpty : false, cindex: autoIdx || !!field.cindex })
         }} />
       </Row>
       <Row label="Allow Empty" hidden={!field.saveControl}>
         <Toggle value={field.allowEmpty} disabled={!field.allowDuplicate} onChange={v => set('allowEmpty', v)} />
+      </Row>
+      <Row label="Create Index" hidden={!field.saveControl}>
+        <Toggle value={!!field.cindex} onChange={v => set('cindex' as any, v)} />
       </Row>
       <Row label="🔒 PII (Personal Data)" hidden={false}>
         <Toggle value={!!(field as any).isPII} onChange={v => set('isPII' as any, v)} />
@@ -3020,6 +3201,18 @@ function AppearancePanel({ field, onChange, docs }: { field: IField; onChange: (
       <Row label="Colspan" hidden={true}>
         <Num value={field.colspan} onChange={v => set('colspan', v)} min={1} max={12} />
       </Row>
+      <Row label="Focus Hint">
+        <div style={{ width: '100%' }}>
+          <textarea value={(field as any).focusHint ?? ''} onChange={e => set('focusHint' as any, e.target.value as any)} rows={5}
+            placeholder={'-----------------------------\nGRN Qty        = :grnqty\nCancel Qty     = :canqty\nReturn GRN Qty = :cretqty\n-----------------------------'}
+            style={{ width: '100%', boxSizing: 'border-box', padding: '6px 8px', border: '1px solid #d1d5db', borderRadius: 6,
+              fontFamily: "'JetBrains Mono', monospace", fontSize: 12, resize: 'vertical', lineHeight: 1.45 }} />
+          <div style={{ fontSize: 11, color: '#6b7280', marginTop: 3, lineHeight: 1.45 }}>
+            Shown next to the field in css-app while the cursor is in it. <code>:fieldname</code> is replaced by that field's
+            current value (in a grid: the same row's value first, then the header). Lines and spaces are kept as typed.
+          </div>
+        </div>
+      </Row>
 
     </div>
   )
@@ -3074,7 +3267,7 @@ function setupCssExprLanguage(monaco: any) {
         ...__exprData.funcs.map(fn => ({
           label: fn.label,
           kind: K.Function,
-          detail: 'EXPR_BUILTINS',
+          detail: (fn as any).hint || 'EXPR_BUILTINS',
           insertText: fn.code,
           insertTextRules: snippetRule,
           range,
@@ -3098,7 +3291,7 @@ function ExprHelperBar({ fields, funcs, onInsert }: {
   }
   const items = tab === 'fields'
     ? fields.map(f => ({ key: f.name, label: f.name, code: f.name }))
-    : funcs.map(f => ({ key: f.label, label: f.label, code: f.code }))
+    : funcs.map(f => ({ key: f.label, label: f.label, code: f.code, hint: (f as any).hint as string | undefined }))
   return (
     <div style={{ marginTop: 8, border: '1px solid #e5e7eb', borderRadius: 8, overflow: 'hidden' }}>
       <div style={{ display: 'flex', borderBottom: '1px solid #e5e7eb' }}>
@@ -3117,7 +3310,7 @@ function ExprHelperBar({ fields, funcs, onInsert }: {
         {items.length === 0
           ? <span style={{ fontSize: 11, color: '#9ca3af', fontStyle: 'italic' }}>none</span>
           : items.map(it => (
-            <button key={it.key} title={it.code} style={chip}
+            <button key={it.key} title={(it as any).hint ? `${(it as any).hint}\n\n${it.code}` : it.code} style={chip}
               onClick={() => onInsert(it.code)}
               onMouseEnter={e => { e.currentTarget.style.borderColor = '#0747bd'; e.currentTarget.style.color = '#0747bd' }}
               onMouseLeave={e => { e.currentTarget.style.borderColor = '#d1d5db'; e.currentTarget.style.color = '#374151' }}>
@@ -3132,6 +3325,62 @@ function ExprHelperBar({ fields, funcs, onInsert }: {
 }
 
 // ── Expression Panel — Monaco editor for SQL/expr modes ──────────────────────
+// "Params detected" chips: each :param with the DC(s) that have a field of that name; none → red ⚠
+// (that param will be empty / null at run time). ":name*" (optional) is matched without the "*".
+// Application variables: built-in (login) ones + Settings → Application Parameters (loaded once per app)
+const BUILTIN_APP_VARS = ['username', 'userrole', 'usergroup', 'appname', 'permissions']
+const _appVarCache: Record<string, Promise<string[]>> = {}
+function useAppVarNames(): Set<string> {
+  const app = useAuthStore(s => s.app)
+  const [names, setNames] = useState<string[]>([])
+  useEffect(() => {
+    if (!app) return
+    _appVarCache[app] = _appVarCache[app] ?? getAppProps(app)
+      .then(r => ((r.data?.appprops?.parameters ?? r.data?.parameters ?? []) as any[]).filter(p => p?.name).map(p => String(p.name)))
+      .catch(() => [] as string[])
+    let live = true
+    _appVarCache[app].then(n => { if (live) setNames(n) })
+    return () => { live = false }
+  }, [app])
+  return new Set([...BUILTIN_APP_VARS, ...names].map(n => n.toLowerCase()))
+}
+
+function ParamChips({ names, docs }: { names: string[]; docs?: IDocumentData[] }) {
+  const appVars = useAppVarNames()
+  if (!names.length) return null
+  const where = new Map<string, string[]>()
+  ;(docs ?? []).forEach(d => (d.fields ?? []).forEach(f => {
+    const k = String(f.name ?? '').toLowerCase(); if (!k) return
+    const dc = String((d as any).name || (d as any).dcName || d.caption || '')
+    const arr = where.get(k) ?? []; if (dc && !arr.includes(dc)) arr.push(dc); where.set(k, arr)
+  }))
+  return (
+    <div style={{ display: 'flex', gap: 6, flexWrap: 'wrap', alignItems: 'center' }}>
+      <span style={{ fontSize: 11, color: '#6b7280' }}>Params detected:</span>
+      {names.map((n, i) => {
+        const bare = n.replace(/\*$/, '')
+        const dcs = where.get(bare.toLowerCase())
+        const isApp = appVars.has(bare.toLowerCase())
+        const missing = !dcs && !isApp
+        return (
+          <span key={`${n}_${i}`} title={missing ? `No field "${bare}" in this form and no application variable` : [dcs ? `${bare} — ${dcs.join(', ')}` : '', isApp ? 'application variable' : ''].filter(Boolean).join(' · ')} style={{
+            display: 'inline-flex', alignItems: 'center', gap: 5,
+            fontSize: 11, padding: '2px 8px', borderRadius: 4,
+            background: missing ? '#fee2e2' : '#fef3c7', color: missing ? '#b91c1c' : '#92400e',
+            border: missing ? '1px solid #fca5a5' : '1px solid transparent',
+            fontFamily: "'JetBrains Mono', monospace", fontWeight: 600,
+          }}>
+            :{n}
+            {missing && <span>⚠ no field</span>}
+            {dcs && <span style={{ fontWeight: 500, fontSize: 10, padding: '0 5px', borderRadius: 3, background: 'rgba(146,64,14,.12)' }}>{dcs.join(', ')}</span>}
+            {!dcs && isApp && <span style={{ fontWeight: 600, fontSize: 10, padding: '0 5px', borderRadius: 3, background: '#dbeafe', color: '#1d4ed8' }}>app</span>}
+          </span>
+        )
+      })}
+    </div>
+  )
+}
+
 function ExpressionPanel({ field, onChange, docs }: { field: IField; onChange: (f: IField) => void; docs: IDocumentData[] }) {
   const set = <K extends keyof IField>(k: K, v: IField[K]) => onChange({ ...field, [k]: v })
   const isFill = field.modeOfEntry === InputType.Fill
@@ -3179,30 +3428,51 @@ function ExpressionPanel({ field, onChange, docs }: { field: IField; onChange: (
       .map(f => [f.name, { name: f.name, caption: f.caption }])
   ).values())
   // All EXPR_BUILTINS
-  const EXPR_FUNCS: { label: string; code: string }[] = [
-    { label: 'today',      code: 'today()' },
-    { label: 'now',        code: 'now()' },
-    { label: 'year',       code: 'year()' },
-    { label: 'month',      code: 'month()' },
-    { label: 'formatDate', code: "formatDate(today(), 'DD/MM/YYYY')" },
-    { label: 'addToDate',  code: 'addToDate(today(), 1)' },
-    { label: 'addToMonth', code: 'addToMonth(today(), 1)' },
-    { label: 'addToYear',  code: 'addToYear(today(), 1)' },
-    { label: 'dayOf',      code: 'dayOf(today())' },
-    { label: 'monthOf',    code: 'monthOf(today())' },
-    { label: 'yearOf',     code: 'yearOf(today())' },
-    { label: 'dateDiff',   code: 'dateDiff(date1, date2)' },
-    { label: 'mmYY',       code: 'mmYY(today())' },
-    { label: 'yyMM',       code: 'yyMM(today())' },
-    { label: 'mmYYYY',     code: 'mmYYYY(today())' },
-    { label: 'upper',      code: 'upper(s)' },
-    { label: 'lower',      code: 'lower(s)' },
-    { label: 'concat',     code: 'concat(a, b)' },
-    { label: 'padStart',   code: "padStart(n, 4, '0')" },
-    { label: 'randomNo',   code: 'randomNo(15)' },
-    { label: 'roundTo',    code: 'roundTo(v, 2)' },
-    { label: 'toNum',      code: 'toNum(v)' },
-    { label: 'total',      code: 'total(values)' },
+  // Everything the css-app expression engine understands (EXPR_BUILTINS + row helpers).
+  // hint = chip tooltip / autocomplete detail.
+  const firstGrid = (((docs ?? []) as any[]).find(d => d.asGrid || d.asPopGrid)?.name) || 'dc2'
+  const EXPR_FUNCS: { label: string; code: string; hint?: string }[] = [
+    // ── Dates ──
+    { label: 'today',      code: 'today()',                          hint: "Today's date" },
+    { label: 'now',        code: 'now()',                            hint: 'Current date and time' },
+    { label: 'year',       code: 'year()',                           hint: 'Current year (2026)' },
+    { label: 'month',      code: 'month()',                          hint: 'Current month (1–12)' },
+    { label: 'formatDate', code: "formatDate(today(), 'DD/MM/YYYY')", hint: 'Date → text in a format' },
+    { label: 'addToDate',  code: 'addToDate(today(), 1)',            hint: 'Add / subtract days' },
+    { label: 'addToMonth', code: 'addToMonth(today(), 1)',           hint: 'Add / subtract months' },
+    { label: 'addToYear',  code: 'addToYear(today(), 1)',            hint: 'Add / subtract years' },
+    { label: 'dayOf',      code: 'dayOf(today())',                   hint: 'Day of a date (1–31)' },
+    { label: 'monthOf',    code: 'monthOf(today())',                 hint: 'Month of a date (1–12)' },
+    { label: 'yearOf',     code: 'yearOf(today())',                  hint: 'Year of a date' },
+    { label: 'dateDiff',   code: 'dateDiff(date1, date2)',           hint: 'Days between two dates' },
+    { label: 'toDate',     code: 'toDate(v)',                        hint: 'Date → number for comparing: toDate(shipdate) < toDate(podate)' },
+    { label: 'mmYY',       code: 'mmYY(today())',                    hint: 'MMYY text (0926) — doc-number prefixes' },
+    { label: 'yyMM',       code: 'yyMM(today())',                    hint: 'YYMM text (2609)' },
+    { label: 'mmYYYY',     code: 'mmYYYY(today())',                  hint: 'MMYYYY text (092026)' },
+    // ── Text ──
+    { label: 'upper',      code: 'upper(s)',                         hint: 'UPPER CASE' },
+    { label: 'lower',      code: 'lower(s)',                         hint: 'lower case' },
+    { label: 'concat',     code: 'concat(a, b)',                     hint: 'Join values (any number of arguments)' },
+    { label: 'padStart',   code: "padStart(n, 4, '0')",              hint: 'Left-pad: 7 → 0007' },
+    { label: 'randomNo',   code: 'randomNo(15)',                     hint: 'Random key (set once for a new row)' },
+    // ── Numbers ──
+    { label: 'roundTo',    code: 'roundTo(v, 2)',                    hint: 'Round to N decimals' },
+    { label: 'toNum',      code: 'toNum(v)',                         hint: 'Text / empty → number (0)' },
+    { label: 'total',      code: 'total(values)',                    hint: 'Sum of a list of values' },
+    { label: 'amountInWords', code: 'amountInWords(v)',              hint: "Amount in words (Lakh/Crore); amountInWords(v, 'USD')" },
+    { label: 'express',    code: 'express(formula)',                 hint: 'Evaluate a formula stored in a field' },
+    // ── Grid rows ──
+    { label: 'getRowValue', code: "getRowValue('field', $rowIndex - 1)", hint: 'Value of another row of this grid (previous row: $rowIndex - 1)' },
+    { label: '$rowIndex',  code: '$rowIndex',                        hint: 'Index of this row (0-based) — for getRowValue' },
+    { label: 'sumWhere',   code: `${firstGrid}.sumWhere('matchField', value, 'qtyField')`, hint: 'Sum qtyField of a grid where matchField = value' },
+    { label: 'sumWhereTill', code: `${firstGrid}.sumWhereTill('qtyField', (r) => r.field == value, (r) => false)`, hint: 'Running sum with where / till conditions' },
+    // Row position (grid / sub-grid rows): in a pop-up sub-grid, rowNo counts within its parent
+    { label: 'rowNo',          code: 'rowNo',          hint: "This row's number (sub-grid: within its parent)" },
+    { label: 'rowIndex',       code: 'rowIndex',       hint: 'Same as rowNo, 0-based' },
+    { label: 'runningRowNo',   code: 'runningRowNo',   hint: 'Number continuing across parents: 1,2,3 then 4,5,6,7' },
+    { label: 'parentRowNo',    code: 'parentRowNo',    hint: "Parent grid row's number (sub-grid rows)" },
+    { label: 'parentRowIndex', code: 'parentRowIndex', hint: "Parent grid row's number, 0-based" },
+    ...((docs ?? []) as any[]).filter(d => d.asGrid || d.asPopGrid).map(d => ({ label: `row${d.name}`, code: `row${d.name}`, hint: `Row number at level ${d.name} (${d.caption || d.name})` })),
   ]
   // Keep the completion provider's data current for this field/form
   React.useEffect(() => { __exprData = { fields: allExprFields, funcs: EXPR_FUNCS } })
@@ -3322,18 +3592,8 @@ function ExpressionPanel({ field, onChange, docs }: { field: IField; onChange: (
 
           {/* Params detected */}
           {(field.sql?.params ?? []).length > 0 && (
-            <div style={{ marginTop: 6, display: 'flex', gap: 6, flexWrap: 'wrap', alignItems: 'center' }}>
-              <span style={{ fontSize: 11, color: '#6b7280' }}>Params detected:</span>
-              {(field.sql.params as any[]).map((p, pi) => {
-                const pName = typeof p === 'string' ? p : (p?.paramName ?? String(pi))
-                return (
-                  <span key={`${pName}_${pi}`} style={{
-                    fontSize: 11, padding: '2px 8px', borderRadius: 4,
-                    background: '#fef3c7', color: '#92400e',
-                    fontFamily: "'JetBrains Mono', monospace", fontWeight: 600,
-                  }}>:{pName}</span>
-                )
-              })}
+            <div style={{ marginTop: 6 }}>
+              <ParamChips docs={docs} names={(field.sql.params as any[]).map((p, pi) => typeof p === 'string' ? p : (p?.paramName ?? String(pi)))} />
             </div>
           )}
 
@@ -3590,7 +3850,8 @@ function ExpressionPanel({ field, onChange, docs }: { field: IField; onChange: (
 
 const DB_TRIGGER_PLACEHOLDER = `  -- Use NEW.column_name and OLD.column_name (like Oracle :NEW/:OLD)
   -- Raise an error with: RAISE EXCEPTION 'Your error message here';
-  -- Return NEW for BEFORE row triggers (required).
+  -- Return NEW for BEFORE row triggers (required). In DELETE triggers NEW is NULL:
+  -- use RETURN OLD (on save, RETURN NEW becomes RETURN COALESCE(NEW, OLD) automatically).
   -- Example:
   IF (NEW.qty - OLD.billqty) < 0 AND NEW.qty != OLD.billqty THEN
     RAISE EXCEPTION 'GRN Qty Cannot Less Than Billed Qty';
@@ -3648,7 +3909,7 @@ function DbTriggersPanel({
 CREATE OR REPLACE FUNCTION ${fnName}()
 RETURNS TRIGGER LANGUAGE plpgsql AS $$
 BEGIN
-${t.body || '  -- (empty body)'}
+${/DELETE/i.test(String(t.triggerOps || '')) ? String(t.body || '  -- (empty body)').replace(/RETURN\s+NEW\s*;/gi, 'RETURN COALESCE(NEW, OLD);') : (t.body || '  -- (empty body)')}
 END;
 $$;
 
@@ -4116,7 +4377,7 @@ function MultiColumnSelect({ columns, selected, onChange, placeholder }: {
 }
 
 // ── Data Source Panel — shown only when modeOfEntry === Select ────────────────
-function DataSourcePanel({ field, onChange }: { field: IField; onChange: (f: IField) => void }) {
+function DataSourcePanel({ field, onChange, docs }: { field: IField; onChange: (f: IField) => void; docs?: IDocumentData[] }) {
   const set = <K extends keyof IField>(k: K, v: IField[K]) => onChange({ ...field, [k]: v })
   const setSQL = (k: keyof IField['sql'], v: any) => onChange({ ...field, sql: { ...field.sql, [k]: v } })
   const isSQL = field.selectMode === 'sql'
@@ -4235,6 +4496,9 @@ function DataSourcePanel({ field, onChange }: { field: IField; onChange: (f: IFi
               />
             </div>
 
+            {/* Params detected — with the DC of each field; red when the form has no field of that name */}
+            <ParamChips docs={docs} names={Array.from(new Set(Array.from(String(field.sql?.sql ?? '').matchAll(/:([a-zA-Z_][a-zA-Z0-9_]*)\*?/g)).map(m => m[1])))} />
+
             {/* Run bar */}
             <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', padding: '6px 10px', background: '#f9fafb', borderRadius: 6, border: '1px solid #e5e7eb' }}>
               <span style={{ fontSize: 12, fontFamily: "'JetBrains Mono', monospace", color: runResult === null ? '#9ca3af' : runResult.status ? '#16a34a' : '#dc2626' }}>
@@ -4293,7 +4557,9 @@ function DataSourcePanel({ field, onChange }: { field: IField; onChange: (f: IFi
 
       <Row label="Is Reference" hidden={!isSQL}>
         <Toggle value={!!field.isReference} onChange={v => {
-          onChange({ ...field, isReference: v, sql: { ...field.sql, sourceField: '', sourceTable: '' } })
+          // isReference=true + allowDuplicate=false → auto-enable cindex
+          const autoIdx = v && field.allowDuplicate === false
+          onChange({ ...field, isReference: v, cindex: autoIdx || !!field.cindex, sql: { ...field.sql, sourceField: '', sourceTable: '' } })
         }} />
       </Row>
       <Row label="Reference Table" hidden={!hasRef}>
@@ -5582,10 +5848,113 @@ function EventRowsEditor({ events, rows, onChange }: {
 }
 
 // ── Properties Panel (form-level) — two-column layout ────────────────────────
-function PropertiesPanel({ form, onChange, layouts, viewModes }: {
+/** Table Partition → convert tables that already exist (created before the option was switched on). */
+function PartitionConvert({ formName }: { formName: string }) {
+  const app = useAuthStore(s => s.app)
+  const [st, setSt] = useState<any>(null)
+  const [busy, setBusy] = useState(false)
+  const [ask, setAsk] = useState<null | 'drop' | 'rename'>(null)
+  const [result, setResult] = useState<any>(null)
+  const load = async () => {
+    if (!app || !formName) return
+    setBusy(true); setResult(null)
+    try { const r = await getPartitionStatus(app, formName); setSt(r.data) }
+    catch (e: any) { setSt({ status: false, message: e?.response?.data?.message || e?.message }) }
+    finally { setBusy(false) }
+  }
+  const run = async (mode: 'drop' | 'rename') => {
+    setAsk(null); setBusy(true)
+    try { const r = await convertPartition(app!, formName, mode); setResult(r.data); toast.success('Tables converted to partitioned tables'); const s2 = await getPartitionStatus(app!, formName); setSt(s2.data) }
+    catch (e: any) { setResult({ status: false, message: e?.response?.data?.message || e?.message }); toast.error('Conversion failed — nothing was changed') }
+    finally { setBusy(false) }
+  }
+  const b = (primary: string | null, disabled: boolean): React.CSSProperties => ({ padding: '6px 12px', borderRadius: 6, fontSize: 12, fontWeight: 600,
+    cursor: disabled ? 'not-allowed' : 'pointer', opacity: disabled ? 0.45 : 1, border: primary ? 'none' : '1px solid #d1d5db', background: primary || '#fff', color: primary ? '#fff' : '#374151' })
+  const tables: any[] = st?.tables ?? []
+  const done = tables[0]?.partitioned
+  return (
+    <div style={{ gridColumn: '1 / -1', border: '1px dashed #cbd5e1', borderRadius: 8, padding: 12, fontSize: 12, color: '#374151' }}>
+      <div style={{ display: 'flex', alignItems: 'center', gap: 10 }}>
+        <b style={{ color: '#111827' }}>Existing tables</b>
+        <span style={{ color: '#6b7280' }}>Save the form first, then convert tables created before Table Partition was switched on.</span>
+        <span style={{ flex: 1 }} />
+        <button style={b(null, busy)} disabled={busy} onClick={load}>{busy ? 'Working…' : st ? '↻ Check again' : 'Check tables'}</button>
+      </div>
+      {st && st.status === false && <div style={{ color: '#b91c1c', marginTop: 8 }}>{st.message}</div>}
+      {st && st.status !== false && (<>
+        <table style={{ width: '100%', borderCollapse: 'collapse', marginTop: 10 }}>
+          <thead><tr style={{ textAlign: 'left', color: '#6b7280' }}>{['Table', 'DC', 'Partition column', 'Rows', 'State', 'Notes'].map(h => <th key={h} style={{ padding: '4px 6px', borderBottom: '1px solid #e5e7eb' }}>{h}</th>)}</tr></thead>
+          <tbody>{tables.map(t => (
+            <tr key={t.table}>
+              <td style={{ padding: '4px 6px', fontFamily: 'monospace' }}>{t.table}</td><td style={{ padding: '4px 6px' }}>{t.dc}</td>
+              <td style={{ padding: '4px 6px', fontFamily: 'monospace' }}>{t.pcol}</td><td style={{ padding: '4px 6px' }}>{t.rows}</td>
+              <td style={{ padding: '4px 6px', color: t.partitioned ? '#15803d' : t.exists ? '#b45309' : '#6b7280' }}>{t.partitioned ? '✓ partitioned' : t.exists ? 'not partitioned' : 'not created'}</td>
+              <td style={{ padding: '4px 6px', color: '#6b7280' }}>
+                {[t.orphanRows ? `${t.orphanRows} row(s) without a header — not copied` : '',
+                  t.externalFks?.length ? `FK from ${t.externalFks.map((f: any) => f.from_table).join(', ')} will be removed` : '',
+                  t.views?.length ? `used by view ${t.views.join(', ')}` : ''].filter(Boolean).join(' · ')}
+              </td>
+            </tr>))}</tbody>
+        </table>
+        {st.blockers?.length > 0 && <div style={{ color: '#b91c1c', marginTop: 8 }}>{st.blockers.map((x: string, i: number) => <div key={i}>✗ {x}</div>)}</div>}
+        {!done && (
+          <div style={{ display: 'flex', gap: 8, marginTop: 10, alignItems: 'center' }}>
+            <button style={b('#b91c1c', busy || !st.canDrop)} disabled={busy || !st.canDrop} onClick={() => setAsk('drop')}
+              title={st.canDrop ? '' : 'Only when every form table is empty'}>① Drop &amp; recreate (empty tables only)</button>
+            <button style={b('#1d4ed8', busy || !st.canRename)} disabled={busy || !st.canRename} onClick={() => setAsk('rename')}>② Rename &amp; copy records</button>
+            {!st.canDrop && st.canRename && <span style={{ color: '#6b7280' }}>Drop needs empty tables — the form holds {st.totalRows} row(s).</span>}
+          </div>
+        )}
+      </>)}
+      {result && (
+        <div style={{ marginTop: 10, padding: '8px 10px', borderRadius: 6, background: result.status === false ? '#fef2f2' : '#f0fdf4', color: result.status === false ? '#991b1b' : '#166534', lineHeight: 1.6 }}>
+          {result.status === false ? result.message : (<>
+            <div>✓ Converted ({result.mode === 'drop' ? 'drop & recreate' : 'rename & copy'}). Partitions: {(result.partitions || []).join(', ') || 'DEFAULT only (created per value on save)'}</div>
+            {Object.entries(result.copied || {}).map(([t, c]: any) => <div key={t}>{t}: {c.copied} of {c.original} row(s) copied{c.skippedOrphans ? ` — ${c.skippedOrphans} row(s) without a header kept only in the backup` : ''}</div>)}
+            {Object.keys(result.backups || {}).length > 0 && <div>Backups (drop them when no longer needed): {Object.values(result.backups).join(', ')}</div>}
+            {(result.removedFks || []).length > 0 && <div>Removed FK(s): {result.removedFks.join(', ')}</div>}
+            {(result.notes || []).map((n: string, i: number) => <div key={i}>Note: {n}</div>)}
+          </>)}
+        </div>
+      )}
+      {ask && (
+        <div onMouseDown={e => { if (e.target === e.currentTarget) setAsk(null) }} style={{ position: 'fixed', inset: 0, background: 'rgba(15,23,42,.45)', zIndex: 4000, display: 'flex', alignItems: 'center', justifyContent: 'center' }}>
+          <div role="dialog" style={{ background: '#fff', borderRadius: 10, width: 'min(560px, 94vw)', padding: 18, color: '#111827', fontSize: 13, lineHeight: 1.6, boxShadow: '0 18px 50px rgba(0,0,0,.3)' }}>
+            <div style={{ fontWeight: 700, fontSize: 15, marginBottom: 8 }}>{ask === 'drop' ? 'Drop & recreate the form tables?' : 'Rename & copy the form tables?'}</div>
+            {ask === 'drop'
+              ? <div>The (empty) tables {tables.map(t => t.table).join(', ')} are dropped and created again as partitioned tables.</div>
+              : <div>The tables {tables.map(t => t.table).join(', ')} are renamed to <code>…_bak_&lt;date&gt;</code> (kept as a backup), new partitioned tables are created and all {st?.totalRows} row(s) copied.</div>}
+            <div style={{ color: '#6b7280', marginTop: 6 }}>Runs in one transaction — if anything fails, nothing is changed. Nobody should be entering data in this form while it runs.</div>
+            <div style={{ display: 'flex', justifyContent: 'flex-end', gap: 8, marginTop: 14 }}>
+              <button style={b(null, false)} onClick={() => setAsk(null)} autoFocus>Cancel</button>
+              <button style={b(ask === 'drop' ? '#b91c1c' : '#1d4ed8', false)} onClick={() => run(ask)}>{ask === 'drop' ? 'Drop & recreate' : 'Rename & copy'}</button>
+            </div>
+          </div>
+        </div>
+      )}
+    </div>
+  )
+}
+
+/** Loads the application's parameter / variable names (Settings → Application Parameters) once. */
+function PartitionParamNames({ onLoad }: { onLoad: (names: { name: string; kind: string }[]) => void }) {
+  const app = useAuthStore(s => s.app)
+  useEffect(() => {
+    if (!app) return
+    getAppProps(app).then(r => {
+      const ps: any[] = r.data?.appprops?.parameters ?? r.data?.parameters ?? []
+      onLoad(ps.filter(p => p?.name).map(p => ({ name: String(p.name), kind: p.type === 'variable' ? 'variable' : 'parameter' })))
+    }).catch(() => {})
+  }, [app])  // eslint-disable-line react-hooks/exhaustive-deps
+  return null
+}
+
+function PropertiesPanel({ form, onChange, layouts, viewModes, docs = [] }: {
   form: IFormBase; onChange: (f: IFormBase) => void
   layouts: IFormBase['layout'][]; viewModes: IFormBase['viewMode'][]
+  docs?: IDocumentData[]
 }) {
+  const [appParamNames, setAppParamNames] = useState<{ name: string; kind: string }[]>([])
   const set = <K extends keyof IFormBase>(k: K, v: IFormBase[K]) => onChange({ ...form, [k]: v })
 
   // Shared input style for this panel
@@ -5627,7 +5996,7 @@ function PropertiesPanel({ form, onChange, layouts, viewModes }: {
     [
       { key: 'showSearch', label: 'Search' },
       { key: 'showTask', label: 'Task' },
-      { key: null, label: '' },
+      { key: 'allowCancel', label: 'Cancel' },   // form-level: opened records get a Cancel button
     ],
   ] as const
 
@@ -5729,11 +6098,14 @@ function PropertiesPanel({ form, onChange, layouts, viewModes }: {
               <div key={ri} style={{ display: 'grid', gridTemplateColumns: '1fr 1fr 1fr', gap: '10px 24px', marginBottom: ri < BTN_GRID.length - 1 ? 10 : 0 }}>
                 {row.map(btn => btn.key ? (
                   <div key={btn.key} style={{ display: 'flex', alignItems: 'center', gap: 10 }}>
-                    <ToggleBlue
-                      value={(form.buttons as any)[btn.key]}
-                      onChange={v => set('buttons', { ...form.buttons, [btn.key!]: v })}
-                    />
-                    <span style={{ fontSize: 13, color: '#374151' }}>{btn.label}</span>
+                    {btn.key === 'allowCancel'
+                      // Cancel is a form property (the server checks it), not a toolbar button flag
+                      ? <ToggleBlue value={!!(form as any).allowCancel} onChange={v => onChange({ ...form, allowCancel: v } as any)} />
+                      : <ToggleBlue
+                          value={(form.buttons as any)[btn.key]}
+                          onChange={v => set('buttons', { ...form.buttons, [btn.key!]: v })}
+                        />}
+                    <span style={{ fontSize: 13, color: '#374151' }} title={btn.key === 'allowCancel' ? 'Opened records get a Cancel button: the record (and what it posted) is marked cancel = T and becomes read-only' : undefined}>{btn.label}</span>
                   </div>
                 ) : <div key="empty" />)}
               </div>
@@ -5747,6 +6119,7 @@ function PropertiesPanel({ form, onChange, layouts, viewModes }: {
               { label: 'Delete Expression', key: 'delCtrl' },
               { label: 'ReadOnly Expression', key: 'readonlyCtrl' },
               { label: 'Search Filter', key: 'filterData' },
+              { label: 'Cancel Expression — empty or true: Cancel allowed (needs the Cancel button on)', key: 'cancelCtrl' },
             ].map(f => (
               <div key={f.key}>
                 <div style={{ fontSize: 13, color: '#374151', marginBottom: 6 }}>{f.label}</div>
@@ -5901,6 +6274,78 @@ function PropertiesPanel({ form, onChange, layouts, viewModes }: {
         </div>
       </div>
 
+
+      {/* ── Table Partition (PostgreSQL) ─────────────────────────────────────── */}
+      <PartitionParamNames onLoad={setAppParamNames} />
+      {(() => {
+        const part: any = (form as any).partition ?? {}
+        const setPart = (patch: Record<string, any>) => onChange({ ...form, partition: { ...part, ...patch } } as any)
+        const master = docs.find(d => !(d as any).asGrid && !(d as any).asPopGrid) ?? docs[0]
+        const fields = (master?.fields ?? []).filter((f: any) => f.saveControl !== false && f.name !== 'recid')
+        const pf: any = fields.find((f: any) => f.name === part.field)
+        const grids = docs.filter(d => d !== master)
+        const isRange = part.method === 'range'
+        const rangeTypeOk = !pf || !isRange || ['date', 'datetime'].includes(String(pf.fieldType))
+        return (
+          <div style={{ marginTop: 16, border: '1px solid #e5e7eb', borderRadius: 10, padding: 16, background: '#fff' }}>
+            <div style={{ display: 'flex', alignItems: 'center', gap: 12 }}>
+              <b style={{ fontSize: 14, color: '#111827' }}>Table Partition</b>
+              <ToggleBlue value={!!part.enabled} onChange={v => setPart({ enabled: v, method: part.method || 'list' })} />
+              <span style={{ fontSize: 12, color: '#6b7280' }}>PostgreSQL only · applied when the tables are first created</span>
+            </div>
+            {part.enabled && (
+              <div style={{ display: 'grid', gridTemplateColumns: isRange ? '1fr 1fr 1fr' : '1fr 1fr', gap: 12, marginTop: 14 }}>
+                <label style={{ fontSize: 12, color: '#374151' }}>Partition Method
+                  <select style={{ ...psel, marginTop: 4 }} value={part.method || 'list'} onChange={e => setPart({ method: e.target.value })}>
+                    <option value="list">List — one partition per value (e.g. finyear)</option>
+                    <option value="range">Range — by date (monthly / yearly)</option>
+                  </select>
+                </label>
+                <label style={{ fontSize: 12, color: '#374151' }}>Partition Field ({master?.name ?? 'dc1'})
+                  <select style={{ ...psel, marginTop: 4 }} value={part.field || ''} onChange={e => setPart({ field: e.target.value })}>
+                    <option value="">— Select field —</option>
+                    {fields.map((f: any) => <option key={f.name} value={f.name}>{f.name} — {f.caption || f.name} ({f.fieldType})</option>)}
+                  </select>
+                </label>
+                {isRange && (
+                  <label style={{ fontSize: 12, color: '#374151' }}>Range Interval
+                    <select style={{ ...psel, marginTop: 4 }} value={part.interval || 'month'} onChange={e => setPart({ interval: e.target.value })}>
+                      <option value="month">Monthly</option>
+                      <option value="year">Yearly</option>
+                    </select>
+                  </label>
+                )}
+                <label style={{ gridColumn: '1 / -1', fontSize: 12, color: '#374151' }}>ListView / Search filter — application parameter or variable
+                  <input style={{ ...pinp, marginTop: 4, fontFamily: "'JetBrains Mono', monospace" }} list="css-part-filter-vars"
+                    value={part.filterVar || ''} placeholder="e.g. login_finyear — empty = all partitions"
+                    onChange={e => setPart({ filterVar: e.target.value.trim() })} />
+                  <datalist id="css-part-filter-vars">
+                    {appParamNames.map(p => <option key={p.name} value={p.name}>{p.kind}</option>)}
+                  </datalist>
+                  <span style={{ display: 'block', marginTop: 4, color: '#6b7280' }}>
+                    {part.filterVar
+                      ? <>ListView and Search show only rows where <b>{part.field || 'the partition field'}</b> = the value of <code>{part.filterVar}</code> (e.g. 2025-26) — PostgreSQL then reads only that partition.
+                        {appParamNames.length > 0 && !appParamNames.some(p => p.name === part.filterVar) && <span style={{ color: '#b45309' }}> "{part.filterVar}" is not an application parameter / variable.</span>}</>
+                      : 'Empty: ListView and Search cover every partition.'}
+                  </span>
+                </label>
+                <div style={{ gridColumn: '1 / -1', fontSize: 12, color: '#4b5563', lineHeight: 1.6, background: '#f9fafb', borderRadius: 8, padding: '10px 12px' }}>
+                  {!part.field ? <span style={{ color: '#b45309' }}>Select the partition field.</span> : !rangeTypeOk
+                    ? <span style={{ color: '#b91c1c' }}>Range needs a date field — "{pf.name}" is {pf.fieldType}.</span>
+                    : <>
+                      <div>• <b>{master?.name}</b> table: partitioned by <b>{part.field}</b> ({isRange ? (part.interval === 'year' ? 'yearly' : 'monthly') + ' ranges' : 'one partition per value'}); key becomes <code>(id, {part.field})</code>; <b>{part.field}</b> becomes required.</div>
+                      {grids.map(g => <div key={g.name}>• <b>{g.name}</b> table: gets <code>{part.field}{g.name}</code> (copied from the header on save), partitioned the same way, linked to the header by <code>(id, {part.field})</code>.</div>)}
+                      <div>• "No duplicates" fields become unique within each {part.field} value.</div>
+                      <div>• A partition for a new value is created automatically on save; a DEFAULT partition catches anything else.</div>
+                      <div style={{ color: '#b45309' }}>• Tables that already exist are not converted by a save — use "Existing tables" below.</div>
+                    </>}
+                </div>
+                <PartitionConvert formName={String((form as any).name || '').trim()} />
+              </div>
+            )}
+          </div>
+        )
+      })()}
     </div>
   )
 }

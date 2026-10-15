@@ -12,6 +12,7 @@ const allNav = [
   { to: '/usergroups',   icon: '◉', label: 'User Groups',  roles: ['admin','superadmin'] },
   { to: '/security',     icon: '◆', label: 'Security',       roles: ['admin','superadmin'] },
   { to: '/chatbot',      icon: '🤖', label: 'Chatbot',        roles: ['superadmin'] },
+  { to: '/ai-agent',     icon: '✨', label: 'AI Form Builder', roles: ['superadmin'] },
   { to: '/appsetting',   icon: '⚙', label: 'App Settings',    roles: ['superadmin'] },
   { to: '/licencesettings', icon: '🔑', label: 'Licence',        roles: ['superadmin'] },
   { to: '/scheduler',    icon: '⏱', label: 'Scheduler',       roles: ['superadmin'] },

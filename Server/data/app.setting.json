@@ -1,12 +1,13 @@
 {
-    "companytitle": "CHAMPION SOFT SOLUTIONS",
+    "companytitle": "CHAMPION SOFT SOLUTIONS1",
     "companydescription": "Empowering Businesses with Enterprise Applications",
-    "logoPath": "/app/css-logo.png",
+    "logoPath": "/app/clogo2.png",
     "allowMobile": true,
     "allowDesktop": true,
     "allowTablet": true,
     "messages": [
-        "Welcome To CSS Application"
+        "Welcome To CSS Application",
+        "Hi Saravanan Happy Birth Day"
     ],
     "theme": {
         "light": {
@@ -24,10 +25,12 @@
             "font": "Verdana",
             "fontSize": "16px",
             "background": "#0d5eaa",
-            "color": "white"
+            "color": "#fff"
         }
     },
     "notifications": false,
     "notificationsConfig": {},
-    "backgroundPath": "/app/background.png"
+    "backgroundPath": "",
+    "loginDesign": 5,
+    "loginBackgroundPath": "/app/bg1.jpg"
 }

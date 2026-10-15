@@ -1,4 +1,6 @@
 import { useEffect, useRef } from 'react'
+import { getLoginTime } from '../store/auth'
+import { appService } from '../services/AppService'
 
 interface Props {
   open: boolean
@@ -9,6 +11,10 @@ interface Props {
   primary: string
   onChangePassword: () => void
   onLogout: () => void
+  /** Users with Build access: open css-dev in a new tab, already signed in */
+  onDeveloperMode?: () => void
+  /** pick another application and sign in to it */
+  onSwitchApp?: () => void
   onClose: () => void
   // POS session: when the session is open, offer "Logout Session" (slogou).
   showLogoutSession?: boolean
@@ -27,7 +33,7 @@ interface Props {
  */
 export default function UserMenu({
   open, anchor, username, userrole, version, primary,
-  onChangePassword, onLogout, onClose,
+  onChangePassword, onLogout, onClose, onDeveloperMode, onSwitchApp,
   showLogoutSession, onLogoutSession, onThemeChange, app, currentTheme,
 }: Props) {
   const cardRef = useRef<HTMLDivElement>(null)
@@ -52,6 +58,24 @@ export default function UserMenu({
   }, [open, anchor, onClose])
 
   if (!open || !anchor) return null
+
+  // Login date & time of this session (dd-mm-yyyy hh:mm AM/PM) + how long ago
+  const loginAt = getLoginTime()
+  const p2 = (n: number) => String(n).padStart(2, '0')
+  const loginText = loginAt ? (() => {
+    const h = loginAt.getHours(), h12 = h % 12 || 12
+    return `${p2(loginAt.getDate())}-${p2(loginAt.getMonth() + 1)}-${loginAt.getFullYear()} ${p2(h12)}:${p2(loginAt.getMinutes())} ${h < 12 ? 'AM' : 'PM'}`
+  })() : ''
+  const sinceText = loginAt ? (() => {
+    const mins = Math.max(0, Math.floor((Date.now() - loginAt.getTime()) / 60000))
+    if (mins < 1) return 'just now'
+    if (mins < 60) return `${mins} min ago`
+    const hrs = Math.floor(mins / 60), rem = mins % 60
+    if (hrs < 24) return `${hrs} h${rem ? ` ${rem} min` : ''} ago`
+    const days = Math.floor(hrs / 24)
+    return `${days} day${days > 1 ? 's' : ''} ago`
+  })() : ''
+  const loginTitle = loginAt ? loginAt.toString() : ''
 
   // Compute position relative to the anchor's bounding box. Since the popover
   // uses position: fixed, viewport coordinates are correct.
@@ -99,8 +123,41 @@ export default function UserMenu({
           <div style={{ fontSize: 12, color: '#6b7280', fontStyle: 'italic', marginTop: 2 }}>
             {userrole || ''}
           </div>
+          {loginText && (
+            <div title={loginTitle} style={{ fontSize: 11, color: '#6b7280', marginTop: 4, lineHeight: 1.45 }}>
+              <div style={{ whiteSpace: 'nowrap' }}>🕒 Logged in: <b style={{ color: '#374151', fontWeight: 600 }}>{loginText}</b></div>
+              <div style={{ color: '#9ca3af', paddingLeft: 18 }}>{sinceText}</div>
+            </div>
+          )}
         </div>
       </div>
+
+      {/* ── APPLICATION PARAMETERS (chosen in the Parameter window after login) ── */}
+      {(() => {
+        const vars: Record<string, any> = (appService as any).variables ?? {}
+        const labels: Record<string, string> = (appService as any).paramLabels ?? {}
+        const params = ((appService as any).appProperties?.parameters ?? [])
+          .filter((p: any) => p?.type === 'parameter' && !p.hidden && p.name)
+          .map((p: any) => {
+            const raw = vars[p.name]
+            const text = labels[p.name] ?? (raw && typeof raw === 'object' ? (raw.label ?? raw.value) : raw)
+            return { caption: String(p.title || p.name), text: text === null || text === undefined || text === '' ? '—' : String(text) }
+          })
+        if (!params.length) return null
+        return (
+          <div style={{ padding: '10px 16px', borderBottom: '1px solid #f0f0f0' }}>
+            <div style={{ fontSize: 10, fontWeight: 700, color: '#9ca3af', letterSpacing: '.08em', textTransform: 'uppercase', marginBottom: 6 }}>Application Parameters</div>
+            <div style={{ display: 'grid', gridTemplateColumns: 'auto 1fr', columnGap: 10, rowGap: 4, fontSize: 12 }}>
+              {params.map((p: any) => (
+                <div key={p.caption} style={{ display: 'contents' }}>
+                  <span style={{ color: '#6b7280', whiteSpace: 'nowrap' }}>{p.caption}</span>
+                  <span title={p.text} style={{ color: '#111827', fontWeight: 600, overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>{p.text}</span>
+                </div>
+              ))}
+            </div>
+          </div>
+        )
+      })()}
 
       {/* ── APPEARANCE ── */}
       {onThemeChange && (
@@ -134,6 +191,14 @@ export default function UserMenu({
       )}
 
       {/* ── Actions ── */}
+      {onSwitchApp && (
+        <MenuRow icon={<SwitchIcon />} label="Switch Application"
+          onClick={() => { onClose(); onSwitchApp() }} primary={primary} />
+      )}
+      {onDeveloperMode && (
+        <MenuRow icon={<CodeIcon />} label="Developer Mode"
+          onClick={() => { onClose(); onDeveloperMode() }} primary={primary} />
+      )}
       <MenuRow icon={<LockIcon />} label="Change Password"
         onClick={() => { onClose(); onChangePassword() }} primary={primary} />
       {showLogoutSession && onLogoutSession && (
@@ -181,6 +246,22 @@ function MenuRow({
       <span style={{ display: 'inline-flex', width: 18, color: 'inherit' }}>{icon}</span>
       {label}
     </button>
+  )
+}
+
+function SwitchIcon() {
+  return (
+    <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
+      <polyline points="17 1 21 5 17 9"/><path d="M3 11V9a4 4 0 0 1 4-4h14"/><polyline points="7 23 3 19 7 15"/><path d="M21 13v2a4 4 0 0 1-4 4H3"/>
+    </svg>
+  )
+}
+
+function CodeIcon() {
+  return (
+    <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
+      <polyline points="16 18 22 12 16 6"/><polyline points="8 6 2 12 8 18"/>
+    </svg>
   )
 }
 

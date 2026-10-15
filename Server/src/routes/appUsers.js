@@ -16,6 +16,9 @@ const jwt     = require('jsonwebtoken');
 const crypto  = require('crypto');
 const { Pool } = require('pg');
 const { authenticate } = require('../middleware/auth');
+const mfa = require('../services/mfa');
+const frxRender = require('../services/frxRender');
+const { convertFr3 } = require('../services/fr3Convert');
 const schemaCache = require('../services/schemaCache');
 const { CSS_SQL, resolveDbType } = require('../services/db_router');
 const fs   = require('fs');
@@ -212,9 +215,8 @@ function buildParamSQL(sql, params, paramTypes = {}) {
       if (!(name in paramMap)) {
         paramMap[name] = idx++;
         const raw = params[name] !== undefined ? params[name] : null;
-        // Always pass as a single comma-separated string
         paramValues.push(raw !== null ? String(raw) : null);
-        paramCasts[name] = ''   // ANY(string_to_array(...)) — no extra cast needed
+        paramCasts[name] = '';
       }
       return `= ANY(string_to_array($${paramMap[name]}, ','))`;
     }
@@ -512,6 +514,160 @@ router.get('/apps', (req, res) => {
 });
 
 // ── POST /api/app-users/:app/login ────────────────────────────────────────────
+// ── css-app → css-dev handoff ("Developer Mode" in the css-app user menu) ─────────
+// The signed-in css-app user (Build access) opens css-dev in a new tab without typing the
+// password again. css-dev's 2FA still applies. Only a ONE-TIME code (single use, 60 s) goes to
+// the new tab in the URL; the tab swaps it for its own css-dev session (redeem).
+const _devHandoffs = new Map();   // code → { app, username, tokenPayload, respUser, exp }
+function _issueDevHandoff(p) {
+  const now = Date.now();
+  for (const [k, v] of _devHandoffs) if (v.exp < now) _devHandoffs.delete(k);
+  const code = require('crypto').randomBytes(24).toString('base64url');
+  _devHandoffs.set(code, { app: p.app, username: p.username, tokenPayload: p.tokenPayload, respUser: p.respUser, exp: now + 60_000 });
+  return code;
+}
+
+router.post('/:app/dev-handoff', authenticate, async (req, res, next) => {
+  try {
+    const { app } = req.params;
+    if (!req.user?.username || (req.user.app && req.user.app !== app))
+      return res.status(403).json({ message: 'Sign in to this application first.' });
+    const _dbt = resolveDbType(app);
+    const { rows } = await appQuery(app, CSS_SQL.selectUser(_dbt), [req.user.username]);
+    const user = rows[0];
+    // same checks as a css-dev login
+    if (!user || user.isactive === 'F') return res.status(403).json({ message: 'User is not active.' });
+    if (String(user.build ?? '').trim().toUpperCase() !== 'T')
+      return res.status(403).json({ message: 'Build Access not granted. Contact your administrator.', code: 'NO_BUILD_ACCESS' });
+    try {
+      const { getLicencefile } = require('./validateLicence');
+      const expDate = (getLicencefile('Developer') || {}).expDate;
+      if (expDate) {
+        const today = new Date(); today.setHours(0, 0, 0, 0);
+        const expiry = new Date(expDate); expiry.setHours(0, 0, 0, 0);
+        if (today > expiry) return res.status(403).json({ message: `Developer licence expired on ${expiry.toLocaleDateString()}. Please renew your licence.`, code: 'LICENCE_EXPIRED' });
+      }
+    } catch (_) {}
+    const { tokenPayload, respUser } = await buildLoginIdentity(app, user, _dbt);
+    const pending = { app, username: user.username, tokenPayload, respUser, handoff: true };
+    if (mfa.isRequiredForDev()) {
+      const lockUntil = mfa.lockState(app, user.username);
+      if (lockUntil) return res.status(429).json({ message: `Too many wrong codes. Try again after ${new Date(lockUntil).toLocaleTimeString()}.`, code: 'MFA_LOCKED' });
+      const stage = mfa.isEnabled(app, user.username) ? 'verify' : 'setup';
+      logger.security('DEV_HANDOFF_MFA_PENDING', { username: user.username, app, stage, ip: req.clientIp || req.ip });
+      return res.json({ mfaRequired: true, mfaStage: stage, mfaToken: mfa.signPending({ ...pending, stage }), user: { username: user.username }, app });
+    }
+    logger.security('DEV_HANDOFF', { username: user.username, app, ip: req.clientIp || req.ip });
+    res.json({ handoffCode: _issueDevHandoff(pending), devUrl: process.env.CSS_DEV_URL || null });
+  } catch (err) { next(err); }
+});
+
+// css-dev (new tab): one-time code → css-dev session (same token a css-dev login issues)
+router.post('/:app/dev-handoff/redeem', (req, res) => {
+  const { app } = req.params;
+  const code = String(req.body?.code || '');
+  const h = _devHandoffs.get(code);
+  _devHandoffs.delete(code);                     // single use, valid or not
+  if (!h || h.exp < Date.now() || h.app !== app)
+    return res.status(401).json({ message: 'This Developer Mode link has expired. Open Developer Mode again from css-app.', code: 'HANDOFF_EXPIRED' });
+  const token = jwt.sign({ ...h.tokenPayload, client: 'dev', amr: ['handoff'] }, process.env.JWT_SECRET || 'css-secret', { expiresIn: '8h' });
+  logger.security('LOGIN_SUCCESS', { username: h.username, app, ip: req.clientIp || req.ip, via: 'css-app handoff' });
+  res.json({ token, user: h.respUser, app });
+});
+
+/** Token payload + response user for a signed-in user (permissions resolved from user
+ *  groups / roles). Shared by the login and the css-app → css-dev handoff, so both
+ *  produce exactly the same session. */
+async function buildLoginIdentity(app, user, _dbt) {
+  // ── Resolve effective permissions ────────────────────────────────────────
+  // user.userrole may name either:
+  //   (a) a User Group (cssusergroups.groupname) — expands to its userroles CSV
+  //       → unioned cssuseraccess.tscreen[] across those role names
+  //   (b) a single role (one rollname value in cssuseraccess) — direct lookup
+  //   (c) 'admin' or 'default' — wildcard, no filtering (full menu)
+  // The result is baked into the JWT so each request can gate menu items
+  // without a second DB round-trip.
+  //
+  // Unrestricted check inspects BOTH userrole and usergroup so users assigned
+  // to the 'default' group (a common app-bootstrap default) see the full menu
+  // without needing every screen explicitly listed in cssuseraccess. The
+  // value comparison is case-insensitive and trimmed for resilience against
+  // whitespace stored in CHARACTER-typed columns.
+  const unrestrictedNames = new Set(['admin', 'default']);
+  const userroleNorm  = String(user.userrole  ?? '').trim().toLowerCase();
+  const usergroupNorm = String(user.usergroup ?? '').trim().toLowerCase();
+  const isUnrestricted = unrestrictedNames.has(userroleNorm)
+                      || unrestrictedNames.has(usergroupNorm);
+
+  let effectiveRoles = [];
+  let effectiveScreens = [];
+  let groupKind = 'role';                  // 'group' | 'role' | 'admin' | 'none'
+  if (isUnrestricted) {
+    groupKind = 'admin';                   // full-access marker; client treats as wildcard
+  } else if (user.userrole) {
+    // Try as group first
+    const grpRes = await appQuery(app, CSS_SQL.selectUserGroups(_dbt), [String(user.userrole).trim()]);
+    if (grpRes.rows.length) {
+      groupKind = 'group';
+      effectiveRoles = String(grpRes.rows[0].userroles)
+        .split(',').map(s => s.trim()).filter(Boolean);
+    } else {
+      // Fall back to direct role assignment
+      groupKind = 'role';
+      effectiveRoles = [user.userrole];
+    }
+    if (effectiveRoles.length) {
+      // CSS_SQL.selectRoleAccess builds DB-native IN clause for all DB types
+      const accRes = await appQuery(app,
+        CSS_SQL.selectRoleAccess(_dbt, effectiveRoles),
+        effectiveRoles
+      );
+      // Build per-screen permission objects; merge duplicate screen rows with OR
+      const screenMap = new Map();
+      for (const r of accRes.rows) {
+        if (!r.tscreen) continue;
+        const s = r.tscreen.trim();
+        const prev = screenMap.get(s);
+        if (prev) {
+          // OR-merge: if any role grants a permission, user gets it
+          screenMap.set(s, {
+            screen: s,
+            canNew:    prev.canNew    || r.can_new    !== false,
+            canView:   prev.canView   || r.can_view   !== false,
+            canEdit:   prev.canEdit   || r.can_edit   !== false,
+            canDelete: prev.canDelete || r.can_delete !== false,
+            canAll:    prev.canAll    || r.can_all    !== false,
+          });
+        } else {
+          screenMap.set(s, {
+            screen: s,
+            canNew:    r.can_new    !== false,
+            canView:   r.can_view   !== false,
+            canEdit:   r.can_edit   !== false,
+            canDelete: r.can_delete !== false,
+            canAll:    r.can_all    !== false,
+          });
+        }
+      }
+      effectiveScreens = Array.from(screenMap.values());
+    }
+  }
+
+  const tokenPayload = {
+    username: user.username, userrole: user.userrole, app,
+    // usergroup is included so per-request middleware (e.g. the menu
+    // filter) can recognise unrestricted users (admin/default) without
+    // a DB lookup.
+    usergroup: user.usergroup,
+    permissions: groupKind === 'admin' ? '*' : effectiveScreens,
+    groupKind,
+  };
+
+  const { password: _pw, ...safeUser } = user;
+  const respUser = { ...safeUser, permissions: groupKind === 'admin' ? '*' : effectiveScreens, groupKind, roles: effectiveRoles, defaultpage: user.defaultpage ?? '' };
+  return { tokenPayload, respUser };
+}
+
 router.post('/:app/login', async (req, res, next) => {
   try {
     const { app } = req.params;
@@ -664,6 +820,16 @@ router.post('/:app/login', async (req, res, next) => {
     const isSessionExempt = SESSION_EXEMPT_USERS.includes(String(user.username ?? '').trim().toLowerCase());
     if (!isDevClient && !isSessionExempt) {
       try {
+        // First: auto-clean stale sessions (no activity for > 30 minutes)
+        // This handles browser-close without logout scenarios
+        const staleCleanSql = {
+          postgres: `DELETE FROM cssconnections WHERE username = $1 AND logintime < NOW() - INTERVAL '30 minutes'`,
+          oracle:   `DELETE FROM cssconnections WHERE username = :b1 AND logintime < SYSDATE - 30/1440`,
+          mssql:    `DELETE FROM cssconnections WHERE username = @p1 AND logintime < DATEADD(minute, -30, GETDATE())`,
+          mysql:    `DELETE FROM cssconnections WHERE username = ? AND logintime < DATE_SUB(NOW(), INTERVAL 30 MINUTE)`,
+        }[_dbt] || `DELETE FROM cssconnections WHERE username = $1 AND logintime < NOW() - INTERVAL '30 minutes'`
+        try { await appQuery(app, staleCleanSql, [user.username]) } catch (_) {}
+
         const connRes = await appQuery(app, CSS_SQL.checkSession(_dbt), [user.username]);
         if ((connRes.rows[0]?.cnt ?? 0) > 0) {
           return res.status(409).json({
@@ -671,100 +837,60 @@ router.post('/:app/login', async (req, res, next) => {
           });
         }
       } catch (e) {
-        // Never lock everyone out on a check failure — log and allow login.
         console.error('[login] cssconnections check failed:', e.message);
       }
     }
 
-    // ── Resolve effective permissions ────────────────────────────────────────
-    // user.userrole may name either:
-    //   (a) a User Group (cssusergroups.groupname) — expands to its userroles CSV
-    //       → unioned cssuseraccess.tscreen[] across those role names
-    //   (b) a single role (one rollname value in cssuseraccess) — direct lookup
-    //   (c) 'admin' or 'default' — wildcard, no filtering (full menu)
-    // The result is baked into the JWT so each request can gate menu items
-    // without a second DB round-trip.
-    //
-    // Unrestricted check inspects BOTH userrole and usergroup so users assigned
-    // to the 'default' group (a common app-bootstrap default) see the full menu
-    // without needing every screen explicitly listed in cssuseraccess. The
-    // value comparison is case-insensitive and trimmed for resilience against
-    // whitespace stored in CHARACTER-typed columns.
-    const unrestrictedNames = new Set(['admin', 'default']);
-    const userroleNorm  = String(user.userrole  ?? '').trim().toLowerCase();
-    const usergroupNorm = String(user.usergroup ?? '').trim().toLowerCase();
-    const isUnrestricted = unrestrictedNames.has(userroleNorm)
-                        || unrestrictedNames.has(usergroupNorm);
+    const { tokenPayload, respUser } = await buildLoginIdentity(app, user, _dbt);
 
-    let effectiveRoles = [];
-    let effectiveScreens = [];
-    let groupKind = 'role';                  // 'group' | 'role' | 'admin' | 'none'
-    if (isUnrestricted) {
-      groupKind = 'admin';                   // full-access marker; client treats as wildcard
-    } else if (user.userrole) {
-      // Try as group first
-      const grpRes = await appQuery(app, CSS_SQL.selectUserGroups(_dbt), [String(user.userrole).trim()]);
-      if (grpRes.rows.length) {
-        groupKind = 'group';
-        effectiveRoles = String(grpRes.rows[0].userroles)
-          .split(',').map(s => s.trim()).filter(Boolean);
-      } else {
-        // Fall back to direct role assignment
-        groupKind = 'role';
-        effectiveRoles = [user.userrole];
+    // ── css-dev: second factor (TOTP) ────────────────────────────────────────
+    // Password is correct, but NO usable JWT is issued yet. The client gets a
+    // 5-minute pending token (signed with a different secret, so authenticate()
+    // rejects it) and must call /:app/mfa/setup + /:app/mfa/verify.
+    // Disable with env CSS_DEV_MFA=off.
+    if (isDevClient && mfa.isRequiredForDev()) {
+      const lockUntil = mfa.lockState(app, user.username);
+      if (lockUntil) {
+        return res.status(429).json({
+          message: `Too many wrong codes. Try again after ${new Date(lockUntil).toLocaleTimeString()}.`,
+          code: 'MFA_LOCKED',
+        });
       }
-      if (effectiveRoles.length) {
-        // CSS_SQL.selectRoleAccess builds DB-native IN clause for all DB types
-        const accRes = await appQuery(app,
-          CSS_SQL.selectRoleAccess(_dbt, effectiveRoles),
-          effectiveRoles
-        );
-        // Build per-screen permission objects; merge duplicate screen rows with OR
-        const screenMap = new Map();
-        for (const r of accRes.rows) {
-          if (!r.tscreen) continue;
-          const s = r.tscreen.trim();
-          const prev = screenMap.get(s);
-          if (prev) {
-            // OR-merge: if any role grants a permission, user gets it
-            screenMap.set(s, {
-              screen: s,
-              canNew:    prev.canNew    || r.can_new    !== false,
-              canView:   prev.canView   || r.can_view   !== false,
-              canEdit:   prev.canEdit   || r.can_edit   !== false,
-              canDelete: prev.canDelete || r.can_delete !== false,
-              canAll:    prev.canAll    || r.can_all    !== false,
-            });
-          } else {
-            screenMap.set(s, {
-              screen: s,
-              canNew:    r.can_new    !== false,
-              canView:   r.can_view   !== false,
-              canEdit:   r.can_edit   !== false,
-              canDelete: r.can_delete !== false,
-              canAll:    r.can_all    !== false,
-            });
-          }
-        }
-        effectiveScreens = Array.from(screenMap.values());
-      }
+      const stage = mfa.isEnabled(app, user.username) ? 'verify' : 'setup';
+      logger.security('LOGIN_MFA_PENDING', { username: user.username, app, stage, ip: req.clientIp || req.ip });
+      return res.json({
+        mfaRequired: true,
+        mfaStage:    stage,
+        mfaToken:    mfa.signPending({ app, username: user.username, stage, tokenPayload, respUser }),
+        user:        { username: user.username },
+        app,
+      });
     }
 
-    const token = jwt.sign(
-      {
-        username: user.username, userrole: user.userrole, app,
-        // usergroup is included so per-request middleware (e.g. the menu
-        // filter) can recognise unrestricted users (admin/default) without
-        // a DB lookup.
-        usergroup: user.usergroup,
-        permissions: groupKind === 'admin' ? '*' : effectiveScreens,
-        groupKind,
-      },
-      process.env.JWT_SECRET || 'css-secret',
-      { expiresIn: '8h' }
-    );
+    // ── css-app: second factor (TOTP) for users with "2FA for css-app" (css-admin → Users) ──
+    // Same enrolment / codes as css-dev (one authenticator entry per user and app); the
+    // pending token is marked client:'app' so the token issued after the code is a NORMAL
+    // css-app token (not a css-dev one).
+    if (!isDevClient && String(user.appmfa ?? 'F').trim().toUpperCase() === 'T') {
+      const lockUntil = mfa.lockState(app, user.username);
+      if (lockUntil) {
+        return res.status(429).json({
+          message: `Too many wrong codes. Try again after ${new Date(lockUntil).toLocaleTimeString()}.`,
+          code: 'MFA_LOCKED',
+        });
+      }
+      const stage = mfa.isEnabled(app, user.username) ? 'verify' : 'setup';
+      logger.security('LOGIN_MFA_PENDING', { username: user.username, app, stage, client: 'app', ip: req.clientIp || req.ip });
+      return res.json({
+        mfaRequired: true,
+        mfaStage:    stage,
+        mfaToken:    mfa.signPending({ app, username: user.username, stage, tokenPayload, respUser, client: 'app', usergroup: user.usergroup ?? null }),
+        user:        { username: user.username },
+        app,
+      });
+    }
 
-    const { password: _pw, ...safeUser } = user;
+    const token = jwt.sign(tokenPayload, process.env.JWT_SECRET || 'css-secret', { expiresIn: '8h' });
 
     // Record the login in cssconnections (logintime defaults to NOW()).
     // Non-blocking: a failure here must never prevent a valid login.
@@ -780,30 +906,194 @@ router.post('/:app/login', async (req, res, next) => {
     logger.security('LOGIN_SUCCESS', { username: user.username, app, ip: req.clientIp || req.ip, role: user.userrole })
     res.json({
       token,
-      user: { ...safeUser, permissions: groupKind === 'admin' ? '*' : effectiveScreens, groupKind, roles: effectiveRoles, defaultpage: user.defaultpage ?? '' },
+      user: respUser,
       app,
     });
 
   } catch (err) { next(err); }
 });
 
-// ── POST /api/app-users/:app/logout ───────────────────────────────────────────
-// Removes the logged-in user's cssconnections row(s). Authenticated so the
-// username comes from the JWT (a user can only clear their own connection).
-router.post('/:app/logout', authenticate, async (req, res) => {
+// ══════════════════════════════════════════════════════════════════════════════
+// css-dev TWO-FACTOR (TOTP) — public: authorised by the pending mfaToken
+// ══════════════════════════════════════════════════════════════════════════════
+/** cssusers.appmfa ("2FA for css-app", css-admin → Users) — add the column once per app. */
+const _appMfaColDone = new Set();
+async function ensureAppMfaColumn(app) {
+  if (_appMfaColDone.has(app)) return;
+  const dbt = String(resolveDbType(app) || 'postgres');
+  const sql = dbt === 'oracle' ? `ALTER TABLE cssusers ADD (appmfa VARCHAR2(1) DEFAULT 'F')`
+            : dbt === 'mssql'  ? `IF COL_LENGTH('cssusers','appmfa') IS NULL ALTER TABLE cssusers ADD appmfa VARCHAR(1) DEFAULT 'F'`
+            : dbt === 'mysql'  ? `ALTER TABLE cssusers ADD COLUMN appmfa VARCHAR(1) DEFAULT 'F'`
+            : `ALTER TABLE cssusers ADD COLUMN IF NOT EXISTS appmfa VARCHAR(1) DEFAULT 'F'`;
+  await appQuery(app, sql).catch(() => {});   // Oracle / MySQL: "already exists" is fine
+  _appMfaColDone.add(app);
+}
+
+function _mfaPending(req, res) {
+  try {
+    return mfa.verifyPending(req.body?.mfaToken, req.params.app);
+  } catch (e) {
+    res.status(401).json({ message: 'Verification session expired. Please sign in again.', code: 'MFA_TOKEN_INVALID' });
+    return null;
+  }
+}
+function _mfaLocked(app, username, res) {
+  const until = mfa.lockState(app, username);
+  if (!until) return false;
+  res.status(429).json({ message: `Too many wrong codes. Try again after ${new Date(until).toLocaleTimeString()}.`, code: 'MFA_LOCKED' });
+  return true;
+}
+async function _mfaIssue(req, res, pending, extra = {}) {
+  // css-app → css-dev handoff: the 2FA step ends in a ONE-TIME code for the new css-dev tab —
+  // css-app never holds a css-dev token
+  if (pending.handoff) {
+    logger.security('DEV_HANDOFF_MFA_OK', { username: pending.username, app: pending.app, ip: req.clientIp || req.ip });
+    // first-time css-dev enrolment: its backup codes (css-dev uses them) are shown once, as on a css-dev login
+    return res.json({ ...extra, handoffCode: _issueDevHandoff(pending), devUrl: process.env.CSS_DEV_URL || null });
+  }
+  const isApp = pending.client === 'app';
+  // css-app: the normal css-app token (no client:'dev'); css-dev: the css-dev token as before
+  const token = jwt.sign(
+    isApp ? { ...pending.tokenPayload, amr: ['pwd', 'otp'] } : { ...pending.tokenPayload, client: 'dev', amr: ['pwd', 'otp'] },
+    process.env.JWT_SECRET || 'css-secret',
+    { expiresIn: '8h' }
+  );
+  if (isApp) {
+    // same as a normal css-app login: record the session (non-blocking)
+    try { await appQuery(pending.app, CSS_SQL.insertConnection(resolveDbType(pending.app)), [pending.username, pending.usergroup ?? null]); }
+    catch (e) { console.error('[login] cssconnections insert failed:', e.message); }
+  }
+  logger.security('LOGIN_SUCCESS', { username: pending.username, app: pending.app, ip: req.clientIp || req.ip, mfa: true, client: isApp ? 'app' : 'dev' });
+  res.json({ token, user: pending.respUser, app: pending.app, ...extra });
+}
+
+// ── POST /api/app-users/:app/mfa/setup — first-time enrolment: QR + key ──────
+router.post('/:app/mfa/setup', async (req, res, next) => {
+  try {
+    const p = _mfaPending(req, res); if (!p) return;
+    if (p.stage !== 'setup' || mfa.isEnabled(p.app, p.username))
+      return res.status(409).json({ message: 'Two-factor authentication is already set up for this user.', code: 'MFA_ALREADY_ENABLED' });
+    if (_mfaLocked(p.app, p.username, res)) return;
+    const data = await mfa.startSetup(p.app, p.username);
+    res.json(data);
+  } catch (err) { next(err); }
+});
+
+// ── POST /api/app-users/:app/mfa/verify — { mfaToken, code } or { mfaToken, backupCode }
+router.post('/:app/mfa/verify', async (req, res, next) => {
+  try {
+    const p = _mfaPending(req, res); if (!p) return;
+    // css-app: backup codes are not accepted (authenticator code only)
+    if (p.client === 'app' && req.body?.backupCode)
+      return res.status(400).json({ message: 'Backup codes are not used for css-app sign-in. Enter the code from your authenticator app.', code: 'MFA_BACKUP_DISABLED' });
+    if (_mfaLocked(p.app, p.username, res)) return;
+    const { code, backupCode } = req.body || {};
+
+    if (p.stage === 'setup') {
+      const r = mfa.completeSetup(p.app, p.username, code);
+      if (!r.ok) {
+        logger.security('LOGIN_FAILED', { reason: `mfa_setup_${r.reason}`, username: p.username, app: p.app, ip: req.clientIp || req.ip });
+        return res.status(401).json({ message: r.reason === 'no_pending_setup' ? 'Setup not started. Please sign in again.' : 'Invalid code. Check the time on your phone and try again.', code: 'MFA_INVALID' });
+      }
+      logger.security('MFA_ENABLED', { username: p.username, app: p.app, ip: req.clientIp || req.ip });
+      // css-app sign-in uses no backup codes (css-dev shows them once at setup)
+      return await _mfaIssue(req, res, p, p.client === 'app' ? {} : { backupCodes: r.backupCodes });
+    }
+
+    const r = mfa.verifyLogin(p.app, p.username, { code, backupCode });
+    if (!r.ok) {
+      logger.security('LOGIN_FAILED', { reason: `mfa_${r.reason}`, username: p.username, app: p.app, ip: req.clientIp || req.ip });
+      if (r.reason === 'not_enrolled')
+        return res.status(409).json({ message: 'Two-factor authentication was reset. Please sign in again to set it up.', code: 'MFA_NOT_ENROLLED' });
+      return res.status(401).json({ message: 'Invalid code.', code: 'MFA_INVALID' });
+    }
+    if (r.usedBackup) logger.security('MFA_BACKUP_USED', { username: p.username, app: p.app, left: r.backupCodesLeft });
+    return await _mfaIssue(req, res, p, { backupCodesLeft: r.backupCodesLeft, usedBackup: !!r.usedBackup });
+  } catch (err) { next(err); }
+});
+
+// ── GET /api/app-users/:app/mfa/status — signed-in user's own 2FA status ─────
+router.get('/:app/mfa/status', authenticate, (req, res, next) => {
+  try {
+    if (req.user?.app !== req.params.app) return res.status(403).json({ message: 'App mismatch.' });
+    res.json(mfa.status(req.params.app, req.user.username));
+  } catch (err) { next(err); }
+});
+
+// ── POST /api/app-users/:app/mfa/backup-codes — { code } → 10 new codes ──────
+// Step-up: needs a current authenticator code. Old backup codes are revoked.
+router.post('/:app/mfa/backup-codes', authenticate, (req, res, next) => {
   try {
     const { app } = req.params;
     const username = req.user?.username;
-    if (username) {
-      const _dbtL = resolveDbType(app);
-    await appQuery(app, CSS_SQL.deleteConnection(_dbtL), [username]);
+    if (!username || req.user?.app !== app) return res.status(403).json({ message: 'App mismatch.' });
+    if (_mfaLocked(app, username, res)) return;
+    const r = mfa.regenerateBackupCodes(app, username, req.body?.code);
+    if (!r.ok) {
+      logger.security('MFA_BACKUP_REGEN_FAILED', { username, app, reason: r.reason, ip: req.clientIp || req.ip });
+      if (r.reason === 'not_enrolled')
+        return res.status(409).json({ message: 'Two-factor authentication is not set up for this user.', code: 'MFA_NOT_ENROLLED' });
+      return res.status(401).json({ message: 'Invalid code. Enter the current code from your authenticator app.', code: 'MFA_INVALID' });
     }
-    res.json({ status: true });
-  } catch (err) {
-    console.error('[logout] cssconnections delete failed:', err.message);
-    res.status(200).json({ status: false, message: err.message });
-  }
+    logger.security('MFA_BACKUP_REGENERATED', { username, app, ip: req.clientIp || req.ip });
+    res.json({ backupCodes: r.backupCodes });
+  } catch (err) { next(err); }
 });
+
+// ── POST /api/app-users/:app/mfa/reset — admin only: { username } ─────────────
+// Lost phone + no backup codes → admin resets; user enrols again on next login.
+router.post('/:app/mfa/reset', authenticate, async (req, res, next) => {
+  try {
+    if (req.user?.groupKind !== 'admin' || req.user?.app !== req.params.app)
+      return res.status(403).json({ message: 'Only an administrator of this app can reset two-factor authentication.' });
+    const username = String(req.body?.username || '').trim();
+    if (!username) return res.status(400).json({ message: 'username is required.' });
+    mfa.resetUser(req.params.app, username);
+    logger.security('MFA_RESET', { username, app: req.params.app, by: req.user.username, ip: req.clientIp || req.ip });
+    res.json({ status: true });
+  } catch (err) { next(err); }
+});
+
+// ── POST /api/app-users/:app/logout ───────────────────────────────────────────
+// Removes the logged-in user's cssconnections row(s). Authenticated so the
+// username comes from the JWT (a user can only clear their own connection).
+router.post('/:app/logout', async (req, res) => {
+  try {
+    const { app } = req.params
+    let username = null
+    // Try query token first (sendBeacon cannot set headers)
+    const queryToken = req.query._t
+    if (queryToken) {
+      try {
+        const jwt = require('jsonwebtoken')
+        const secret = process.env.JWT_SECRET || 'css-secret'
+        const decoded = jwt.verify(String(queryToken), secret)
+        username = decoded?.username
+      } catch { /* invalid token */ }
+    }
+    // Fallback: Authorization header (normal logout)
+    if (!username) {
+      const authHeader = req.headers['authorization'] || ''
+      const bearer = authHeader.startsWith('Bearer ') ? authHeader.slice(7) : null
+      if (bearer) {
+        try {
+          const jwt = require('jsonwebtoken')
+          const secret = process.env.JWT_SECRET || 'css-secret'
+          const decoded = jwt.verify(bearer, secret)
+          username = decoded?.username
+        } catch { /* invalid token */ }
+      }
+    }
+    if (username) {
+      const _dbtL = resolveDbType(app)
+      await appQuery(app, CSS_SQL.deleteConnection(_dbtL), [username])
+    }
+    res.json({ status: true })
+  } catch (err) {
+    console.error('[logout] cssconnections delete failed:', err.message)
+    res.status(200).json({ status: false, message: err.message })
+  }
+})
 
 // ── GET /api/app-users/:app/session ───────────────────────────────────────────
 // Lightweight session validity check — css-app polls this every 60s.
@@ -822,7 +1112,18 @@ router.get('/:app/session', authenticate, async (req, res) => {
     // Also check cssconnections (kicked users have no row)
     const conn = await appQuery(app,
       `SELECT COUNT(*) AS cnt FROM cssconnections WHERE username = $1`, [username]);
-    if ((conn.rows[0]?.cnt ?? 0) === 0) return res.status(403).json({ valid: false, reason: 'session_expired', code: 'USER_INACTIVE' });
+    const connCnt = parseInt(conn.rows[0]?.cnt ?? conn.rows[0]?.CNT ?? '0', 10)
+    if (connCnt === 0) return res.status(403).json({ valid: false, reason: 'session_expired', code: 'USER_INACTIVE' });
+
+    // Update logintime to track last activity (used for stale session cleanup)
+    const _dbtS = resolveDbType(app)
+    const updateActiveSql = {
+      postgres: `UPDATE cssconnections SET logintime = NOW() WHERE username = $1`,
+      oracle:   `UPDATE cssconnections SET logintime = SYSDATE WHERE username = :b1`,
+      mssql:    `UPDATE cssconnections SET logintime = GETDATE() WHERE username = @p1`,
+      mysql:    `UPDATE cssconnections SET logintime = NOW() WHERE username = ?`,
+    }[_dbtS] || `UPDATE cssconnections SET logintime = NOW() WHERE username = $1`
+    try { await appQuery(app, updateActiveSql, [username]) } catch (_) {}
 
     res.json({ valid: true });
   } catch (err) {
@@ -913,23 +1214,49 @@ router.get('/:app/forms/:name/prints', async (req, res, next) => {
   try {
     const { app, name } = req.params;
     const reportServer = process.env.REPORT_SERVER || 'http://127.0.0.1:5000';
+    const prefix = `${app}/${name}/`.toLowerCase();
+    // ReportServer on Windows may return "Garment\fplan\x.frx" — compare with "/" but
+    // keep the ReportServer's own string as `path`, because that is what it prints.
+    const norm = (r) => String(r).replace(/\\/g, '/');
+    const byKey = new Map();   // lower-case "app/form/name" → { path, label }
 
-    const response = await fetch(`${reportServer}/api/report`);
-    if (!response.ok) {
+    let serverOk = false;
+    const useServer = String(process.env.REPORT_ENGINE || 'local').toLowerCase() === 'server';
+    if (useServer) try {
+      const response = await fetch(`${reportServer}/api/report`);
+      if (response.ok) {
+        const data = await response.json();
+        serverOk = true;
+        for (const r of (data?.reports ?? [])) {
+          const n = norm(r);
+          if (!n.toLowerCase().startsWith(prefix)) continue;
+          const label = n.slice(prefix.length).replace(/\.frx$/i, '');
+          if (!label || label.includes('/')) continue;           // skip _backup/ and sub-folders
+          byKey.set(`${prefix}${label.toLowerCase()}`, { path: r, label });
+        }
+      }
+    } catch (_) { /* ReportServer down — fall back to the folder listing below */ }
+
+    // Also list REPORT_FRX_DIR directly, so a report uploaded from css-dev shows
+    // even if the ReportServer caches its list or reports paths differently.
+    const root = process.env.REPORT_FRX_DIR && process.env.REPORT_FRX_DIR.trim();
+    if (root && /^[A-Za-z0-9_-]+$/.test(app) && /^[A-Za-z0-9_-]+$/.test(name)) {
+      const dir = path.join(path.resolve(root), app, name);
+      try {
+        for (const f of fs.readdirSync(dir)) {
+          if (!/\.frx$/i.test(f) || !fs.statSync(path.join(dir, f)).isFile()) continue;
+          const label = f.replace(/\.frx$/i, '');
+          const key = `${prefix}${label.toLowerCase()}`;
+          if (!byKey.has(key)) byKey.set(key, { path: `${app}/${name}/${f}`, label });
+        }
+      } catch (_) { /* folder not created yet */ }
+    }
+
+    if (useServer && !serverOk && byKey.size === 0) {
       return res.status(502).json({ success: false, message: 'Report server unavailable.' });
     }
-    const data = await response.json();
-    const all = data?.reports ?? [];
-
-    const prefix = `${app}/${name}/`;
-    const filtered = all
-      .filter(r => r.startsWith(prefix))
-      .map(r => ({
-        path:  r,
-        label: r.slice(prefix.length).replace(/\.frx$/i, ''),
-      }));
-
-    res.json({ success: true, reports: filtered });
+    const reports = [...byKey.values()].sort((a, b) => a.label.localeCompare(b.label));
+    res.json({ success: true, reports });
   } catch (err) { next(err); }
 });
 
@@ -1150,7 +1477,239 @@ router.post('/:app/qr/login', async (req, res, next) => {
 
 // APP-USER ACCESSIBLE ROUTES — any valid JWT (app-user token OR admin token)
 // ══════════════════════════════════════════════════════════════════════════════
+// ══════════════════════════════════════════════════════════════════════════════
+// FastReport Designer helper (Windows "cssfrx://" protocol) — PUBLIC routes.
+// The credential is a per-report edit ticket (not the user's login JWT), signed
+// with its own secret so it can never be used as a normal API token.
+// Issued by POST /:app/frx/:form/:file/ticket (Build Access required).
+// ══════════════════════════════════════════════════════════════════════════════
+const FRX_TICKET_TTL = process.env.FRX_TICKET_TTL || '4h';
+function _frxTicketSecret() { return `${process.env.JWT_SECRET || 'css-secret'}:frx-ticket`; }
+function _frxTicketVerify(req, res) {
+  try {
+    const d = jwt.verify(String(req.query.t || ''), _frxTicketSecret());
+    if (d.purpose !== 'frx' || d.app !== req.params.app) throw new Error('scope');
+    return d;
+  } catch (e) {
+    res.status(401).json({ message: 'Designer session expired. Click "Open in Designer" again in css-dev.' });
+    return null;
+  }
+}
+// GET /api/app-users/:app/frx-ticket/download?t=…
+router.get('/:app/frx-ticket/download', (req, res, next) => {
+  try {
+    const t = _frxTicketVerify(req, res); if (!t) return;
+    const dir = _frxDir(t.app, t.form);
+    if (!dir) return res.status(501).json({ message: 'REPORT_FRX_DIR is not configured on the server.' });
+    const { base, full } = _frxFile(dir, t.name);
+    if (!fs.existsSync(full)) return res.status(404).json({ message: 'Report not found.' });
+    res.setHeader('Content-Type', 'application/xml; charset=utf-8');
+    res.setHeader('X-Frx-Name', encodeURIComponent(base));
+    // Designer needs a connection: fill empty ones (converted .fr3 / blank reports)
+    let appCfg = null; try { appCfg = resolveApp(t.app); } catch (_) { /* leave as is */ }
+    res.send(frxRender.withDesignConnection(fs.readFileSync(full, 'utf8'), appCfg));
+  } catch (err) { if (err.status) return res.status(err.status).json({ message: err.message }); next(err); }
+});
+// POST /api/app-users/:app/frx-ticket/upload?t=…   body: raw .frx XML
+router.post('/:app/frx-ticket/upload', express.text({ type: () => true, limit: '20mb' }), (req, res, next) => {
+  try {
+    const t = _frxTicketVerify(req, res); if (!t) return;
+    const body = typeof req.body === 'string' ? req.body : Buffer.isBuffer(req.body) ? req.body.toString('utf8') : '';
+    if (!/<Report[\s>]/.test(body.slice(0, 4000))) return res.status(400).json({ message: 'Not a FastReport .frx file (no <Report> root).' });
+    const dir = _frxDir(t.app, t.form);
+    if (!dir) return res.status(501).json({ message: 'REPORT_FRX_DIR is not configured on the server.' });
+    const { base, full } = _frxFile(dir, t.name);
+    fs.mkdirSync(dir, { recursive: true });
+    _frxBackup(dir, full, 'designer');
+    fs.writeFileSync(full, body, 'utf8');
+    logger.security('FRX_UPLOAD', { app: t.app, form: t.form, report: base, by: t.user, via: 'designer-helper', ip: req.clientIp || req.ip });
+    res.json({ status: true, name: base, savedAt: new Date().toISOString() });
+  } catch (err) { if (err.status) return res.status(err.status).json({ message: err.message }); next(err); }
+});
+
 router.use(authenticate);
+
+// ══════════════════════════════════════════════════════════════════════════════
+// FastReport (.frx) file management for css-dev
+// Files live in the ReportServer's reports folder:  <REPORT_FRX_DIR>/<app>/<form>/<name>.frx
+// (the same "<app>/<form>/" layout the /forms/:name/prints listing filters on).
+// Set REPORT_FRX_DIR in .env to that folder. Overwrite / delete keep a copy in _backup/.
+// Only users with Build Access (cssusers.build = 'T') may use these routes.
+// ══════════════════════════════════════════════════════════════════════════════
+const FRX_NAME_RE = /^[A-Za-z0-9_\- ]{1,100}$/;
+const frxUpload = multer({
+  storage: multer.memoryStorage(),
+  limits:  { fileSize: 20 * 1024 * 1024, files: 1 },
+});
+function _frxRoot() {
+  const d = process.env.REPORT_FRX_DIR;
+  return d && d.trim() ? path.resolve(d.trim()) : null;
+}
+function _frxDir(app, form) {
+  const root = _frxRoot();
+  if (!root) return null;
+  if (!/^[A-Za-z0-9_-]+$/.test(app) || !/^[A-Za-z0-9_-]+$/.test(form)) throw Object.assign(new Error('Invalid app or form name.'), { status: 400 });
+  const dir = path.resolve(root, app, form);
+  if (!dir.startsWith(root + path.sep)) throw Object.assign(new Error('Invalid path.'), { status: 400 });
+  return dir;
+}
+function _frxFile(dir, file) {
+  const base = String(file || '').replace(/\.frx$/i, '');
+  if (!FRX_NAME_RE.test(base)) throw Object.assign(new Error('Invalid report name. Use letters, numbers, space, _ or -.'), { status: 400 });
+  return { base, full: path.join(dir, `${base}.frx`) };
+}
+function _frxBackup(dir, full, reason) {
+  if (!fs.existsSync(full)) return;
+  const bdir = path.join(dir, '_backup');
+  fs.mkdirSync(bdir, { recursive: true });
+  const stamp = new Date().toISOString().replace(/[-:T]/g, '').slice(0, 14);
+  fs.copyFileSync(full, path.join(bdir, `${path.basename(full, '.frx')}.${reason}.${stamp}.frx`));
+}
+async function _frxGuard(req, res) {
+  if (!_frxRoot()) {
+    res.status(501).json({ message: 'REPORT_FRX_DIR is not configured on the server (.env). Set it to the ReportServer reports folder.', code: 'FRX_NOT_CONFIGURED' });
+    return false;
+  }
+  if (req.user?.app !== req.params.app) { res.status(403).json({ message: 'App mismatch.' }); return false; }
+  try {
+    const { rows } = await appQuery(req.params.app, `SELECT build FROM cssusers WHERE username = $1`, [req.user.username]);
+    const build = String(rows[0]?.build ?? rows[0]?.BUILD ?? '').trim();
+    if (build !== 'T') { res.status(403).json({ message: 'Build Access required.' }); return false; }
+  } catch (e) {
+    res.status(500).json({ message: 'Could not verify Build Access.' }); return false;
+  }
+  return true;
+}
+
+// GET /api/app-users/:app/frx/:form — list .frx files of a form
+router.get('/:app/frx/:form', async (req, res, next) => {
+  try {
+    if (!(await _frxGuard(req, res))) return;
+    const dir = _frxDir(req.params.app, req.params.form);
+    if (!fs.existsSync(dir)) return res.json({ files: [], dir: path.relative(_frxRoot(), dir), defaultOutput: frxRender.defaultOutput() });
+    const files = fs.readdirSync(dir)
+      .filter(f => /\.frx$/i.test(f) && fs.statSync(path.join(dir, f)).isFile())
+      .map(f => {
+        const st = fs.statSync(path.join(dir, f));
+        const name = f.replace(/\.frx$/i, '');
+        return { name, file: f, size: st.size, modified: st.mtime.toISOString(),
+                 output: frxRender.reportSetting(dir, name).output || 'default' };
+      })
+      .sort((a, b) => a.name.localeCompare(b.name));
+    res.json({ files, dir: path.relative(_frxRoot(), dir), defaultOutput: frxRender.defaultOutput() });
+  } catch (err) { if (err.status) return res.status(err.status).json({ message: err.message }); next(err); }
+});
+
+// GET /api/app-users/:app/frx/:form/:file — download one .frx
+router.get('/:app/frx/:form/:file', async (req, res, next) => {
+  try {
+    if (!(await _frxGuard(req, res))) return;
+    const dir = _frxDir(req.params.app, req.params.form);
+    const { base, full } = _frxFile(dir, req.params.file);
+    if (!fs.existsSync(full)) return res.status(404).json({ message: 'Report not found.' });
+    res.setHeader('Content-Type', 'application/xml; charset=utf-8');
+    res.setHeader('Content-Disposition', `attachment; filename="${encodeURIComponent(base)}.frx"`);
+    let appCfg = null; try { appCfg = resolveApp(req.params.app); } catch (_) { /* leave as is */ }
+    res.send(frxRender.withDesignConnection(fs.readFileSync(full, 'utf8'), appCfg));
+  } catch (err) { if (err.status) return res.status(err.status).json({ message: err.message }); next(err); }
+});
+
+// POST /api/app-users/:app/frx/:form — upload (multipart: file, optional name). Overwrite keeps a backup.
+router.post('/:app/frx/:form', frxUpload.single('file'), async (req, res, next) => {
+  try {
+    if (!(await _frxGuard(req, res))) return;
+    if (!req.file) return res.status(400).json({ message: 'No file uploaded.' });
+    const text = req.file.buffer.toString('utf8');
+    if (!/<Report[\s>]/.test(text.slice(0, 4000))) return res.status(400).json({ message: 'Not a FastReport .frx file (no <Report> root).' });
+    const dir = _frxDir(req.params.app, req.params.form);
+    const { base, full } = _frxFile(dir, req.body?.name || req.file.originalname);
+    fs.mkdirSync(dir, { recursive: true });
+    const existed = fs.existsSync(full);
+    _frxBackup(dir, full, 'replaced');
+    fs.writeFileSync(full, req.file.buffer);
+    logger.security('FRX_UPLOAD', { app: req.params.app, form: req.params.form, report: base, replaced: existed, by: req.user.username });
+    res.json({ status: true, name: base, replaced: existed });
+  } catch (err) { if (err.status) return res.status(err.status).json({ message: err.message }); next(err); }
+});
+
+// POST /api/app-users/:app/frx/:form/import-fr3 — multipart: file (.fr3), optional name
+// Converts an old Axpert / FastReport VCL report to .frx, saves it, then lets the
+// renderer fill the data-source columns from this app's database.
+router.post('/:app/frx/:form/import-fr3', frxUpload.single('file'), async (req, res, next) => {
+  try {
+    if (!(await _frxGuard(req, res))) return;
+    if (!req.file) return res.status(400).json({ message: 'No file uploaded.' });
+    const text = req.file.buffer.toString('utf8').replace(/^\uFEFF/, '');
+    const dir = _frxDir(req.params.app, req.params.form);
+    const { base, full } = _frxFile(dir, (req.body?.name || req.file.originalname).replace(/\.fr3$/i, ''));
+    let appCfg = null; try { appCfg = resolveApp(req.params.app); } catch (_) { /* default oracle */ }
+
+    let conv;
+    try { conv = convertFr3(text, { dbtype: appCfg?.dbtype || 'oracle', name: base }); }
+    catch (e) { return res.status(e.status || 400).json({ message: e.message }); }
+
+    fs.mkdirSync(dir, { recursive: true });
+    const existed = fs.existsSync(full);
+    _frxBackup(dir, full, 'replaced');
+    fs.writeFileSync(full, conv.frx, 'utf8');
+
+    // Columns from the database (needs the renderer; failures are reported, file still saved)
+    const sch = await frxRender.refreshSchema({ reportFile: full, appCfg });
+    const warnings = [...conv.warnings];
+    if (!sch.ok) warnings.unshift(`Columns could not be read from the database: ${String(sch.error).split(/\r?\n/)[0]} — open the report in the Designer and fix the query.`);
+    logger.security('FRX_IMPORT_FR3', { app: req.params.app, form: req.params.form, report: base, replaced: existed, by: req.user.username, warnings: warnings.length });
+    res.json({ status: true, name: base, replaced: existed, stats: conv.stats, schema: sch.ok ? 'ok' : 'failed', warnings });
+  } catch (err) { if (err.status) return res.status(err.status).json({ message: err.message }); next(err); }
+});
+
+// PUT /api/app-users/:app/frx/:form/:file/settings — { output: 'default' | 'pdf' | 'html' }
+router.put('/:app/frx/:form/:file/settings', async (req, res, next) => {
+  try {
+    if (!(await _frxGuard(req, res))) return;
+    const output = String(req.body?.output || 'default').toLowerCase();
+    if (!['default', 'pdf', 'html'].includes(output)) return res.status(400).json({ message: 'output must be default, pdf or html.' });
+    const dir = _frxDir(req.params.app, req.params.form);
+    const { base, full } = _frxFile(dir, req.params.file);
+    if (!fs.existsSync(full)) return res.status(404).json({ message: 'Report not found.' });
+    frxRender.setReportOutput(dir, base, output);
+    logger.security('FRX_SETTINGS', { app: req.params.app, form: req.params.form, report: base, output, by: req.user.username });
+    res.json({ status: true, output });
+  } catch (err) { if (err.status) return res.status(err.status).json({ message: err.message }); next(err); }
+});
+
+// POST /api/app-users/:app/frx/:form/:file/ticket — edit ticket for the Windows helper
+// Returns the cssfrx:// link css-dev opens. body: { server } = css-dev's origin.
+router.post('/:app/frx/:form/:file/ticket', async (req, res, next) => {
+  try {
+    if (!(await _frxGuard(req, res))) return;
+    const dir = _frxDir(req.params.app, req.params.form);
+    const { base, full } = _frxFile(dir, req.params.file);
+    if (!fs.existsSync(full)) return res.status(404).json({ message: 'Report not found.' });
+    const ticket = jwt.sign(
+      { purpose: 'frx', app: req.params.app, form: req.params.form, name: base, user: req.user.username },
+      _frxTicketSecret(), { expiresIn: FRX_TICKET_TTL });
+    const server = String(req.body?.server || '').replace(/\/+$/, '');
+    if (!/^https?:\/\/[^\s/]+$/i.test(server)) return res.status(400).json({ message: 'Invalid server origin.' });
+    const q = new URLSearchParams({ t: ticket, s: server, a: req.params.app, f: req.params.form, n: base });
+    logger.security('FRX_TICKET', { app: req.params.app, form: req.params.form, report: base, by: req.user.username });
+    res.json({ url: `cssfrx://open/?${q.toString()}`, expiresIn: FRX_TICKET_TTL });
+  } catch (err) { if (err.status) return res.status(err.status).json({ message: err.message }); next(err); }
+});
+
+// DELETE /api/app-users/:app/frx/:form/:file — delete (a copy is kept in _backup/)
+router.delete('/:app/frx/:form/:file', async (req, res, next) => {
+  try {
+    if (!(await _frxGuard(req, res))) return;
+    const dir = _frxDir(req.params.app, req.params.form);
+    const { base, full } = _frxFile(dir, req.params.file);
+    if (!fs.existsSync(full)) return res.status(404).json({ message: 'Report not found.' });
+    _frxBackup(dir, full, 'deleted');
+    fs.unlinkSync(full);
+    try { frxRender.setReportOutput(dir, base, 'default'); } catch (_) { /* no settings file */ }
+    logger.security('FRX_DELETE', { app: req.params.app, form: req.params.form, report: base, by: req.user.username });
+    res.json({ status: true });
+  } catch (err) { if (err.status) return res.status(err.status).json({ message: err.message }); next(err); }
+});
 
 // ── POST /api/app-users/:app/attachments/share ────────────────────────────────
 // Generate a short-lived share URL for an attachment (for use in emails).
@@ -1388,6 +1947,7 @@ router.get('/:app/forms', async (req, res, next) => {
 async function ensurePagedataColumn(app) {
   if (ensurePagedataColumn._done.has(app)) return;
   await appQuery(app, `ALTER TABLE csspages ADD COLUMN IF NOT EXISTS pagedata TEXT`);
+  await appQuery(app, `ALTER TABLE csspages ADD COLUMN IF NOT EXISTS orientation VARCHAR(20)`).catch(() => {});
   ensurePagedataColumn._done.add(app);
 }
 ensurePagedataColumn._done = new Set();
@@ -1485,6 +2045,13 @@ router.delete('/:app/pages/:name', authenticate, async (req, res, next) => {
       dataTableRows = rows;
     } catch { /* cssdocuments may not exist */ }
 
+    // ── 1b. Auto-migrate cssdcfields — add new columns when missing ─────────────
+    if (_fsDbt !== 'oracle') {
+      await appQuery(app,
+        `ALTER TABLE cssdcfields ADD COLUMN IF NOT EXISTS cindex boolean DEFAULT false`
+      ).catch(() => {});
+    }
+
     // ── 2. Delete all metadata ─────────────────────────────────────────────────
     // cssdcfields — field-level metadata
     await appQuery(app, `DELETE FROM cssdcfields  WHERE TRIM(tscreen) = $1`, [name]).catch(() => {});
@@ -1555,6 +2122,10 @@ router.get('/:app/forms/:name', async (req, res, next) => {
     const data = form.datafile ? JSON.parse(form.datafile) : { name: form.name, caption: form.caption, layout: form.layout };
     // Inject tscid from the DB row so the frontend always has the correct ID
     data.tscId = form.tscid;
+    // Table Partition actually in place (tables really partitioned — not just switched on):
+    // { field, cols: { table: partition column } } — css-app adds it to grid joins (Search)
+    const _pi = await getFormPartition(req.params.app, String(form.name || '').trim()).catch(() => null);
+    if (_pi) data.partitionActive = { field: _pi.field, cols: Object.fromEntries(_pi.cols) };
 
     // Trim all top-level string fields — Oracle CHAR columns pad values with
     // trailing spaces to the column width (e.g. caption CHAR(255) → 247 spaces).
@@ -1602,21 +2173,137 @@ router.get('/:app/forms/:name', async (req, res, next) => {
 });
 
 
+// ── Startup SQL — written in css-dev (Settings → Application Parameters → Startup SQL),
+// saved in <App>_appprops.json, run by css-app after login BEFORE parameters / variables.
+// The browser never sends SQL: this endpoint only runs the script saved on the server.
+// Database-level operations are refused, statements run in order and every run is logged.
+
+function splitSqlScript(text) {
+  const src = String(text || '').replace(/\r\n/g, '\n')
+  if (/^\s*\/\s*$/m.test(src)) {
+    return src.split(/^\s*\/\s*$/m).map(x => x.trim()).filter(Boolean)
+      .map(x => /^\s*(declare|begin|create\s+(or\s+replace\s+)?(procedure|function|trigger|package|type))\b/i.test(x) ? x : x.replace(/;\s*$/, ''))
+  }
+  const out = []; let cur = ''; let i = 0; const n = src.length
+  while (i < n) {
+    const c = src[i], d = src[i + 1]
+    if (c === '-' && d === '-') { const e = src.indexOf('\n', i); const j = e < 0 ? n : e; cur += src.slice(i, j); i = j; continue }
+    if (c === '/' && d === '*') { const e = src.indexOf('*/', i + 2); const j = e < 0 ? n : e + 2; cur += src.slice(i, j); i = j; continue }
+    if (c === "'" || c === '"') {
+      let j = i + 1
+      while (j < n) { if (src[j] === c) { if (src[j + 1] === c) { j += 2; continue } break } j++ }
+      cur += src.slice(i, j + 1); i = j + 1; continue
+    }
+    if (c === '$') {
+      const m = src.slice(i).match(/^\$[A-Za-z_]*\$/)
+      if (m) { const tag = m[0]; const e = src.indexOf(tag, i + tag.length); const j = e < 0 ? n : e + tag.length; cur += src.slice(i, j); i = j; continue }
+    }
+    if (c === ';') { if (cur.trim()) out.push(cur.trim()); cur = ''; i++; continue }
+    cur += c; i++
+  }
+  if (cur.trim()) out.push(cur.trim())
+  // drop statements that are only comments
+  return out.filter(st => st.replace(/--[^\n]*/g, '').replace(/\/\*[\s\S]*?\*\//g, '').trim())
+}
+
+/** Replace {username}/{appname} in one statement: text inside '…', identifier-safe elsewhere. */
+function fillTokens(st, vals) {
+  let out = '', i = 0, inStr = false
+  while (i < st.length) {
+    const c = st[i]
+    if (c === "'") { if (inStr && st[i + 1] === "'") { out += "''"; i += 2; continue } inStr = !inStr; out += c; i++; continue }
+    const m = c === '{' ? st.slice(i).match(/^\{(username|appname)\}/i) : null
+    if (m) {
+      const v = String(vals[m[1].toLowerCase()] ?? '')
+      out += inStr ? v.replace(/'/g, "''") : (v.replace(/[^A-Za-z0-9_]/g, '_') || '_')
+      i += m[0].length; continue
+    }
+    out += c; i++
+  }
+  return out
+}
+
+/** {username}/{appname} in any SQL sent by css-app / css-dev: filled from the TOKEN (never from the
+ *  request body), text inside '…', identifier-safe elsewhere — same rule as Startup SQL. */
+function sqlTokens(sql, req) {
+  if (!sql || !/\{(username|appname)\}/i.test(sql)) return sql
+  return fillTokens(String(sql), { username: req.user?.username ?? '', appname: req.params?.app ?? req.user?.app ?? '' })
+}
+
+function sqlKind(st) {
+  const t = st.replace(/--[^\n]*/g, '').replace(/\/\*[\s\S]*?\*\//g, '').trim()
+  const m = t.match(/^(create\s+or\s+replace\s+\w+|create\s+\w+|alter\s+\w+|drop\s+\w+|truncate|insert|update|delete|merge|select|with|comment|begin|declare)/i)
+  return m ? m[1].replace(/\s+/g, ' ').toUpperCase() : (t.split(/\s+/)[0] || '').toUpperCase()
+}
+
+/** Reason the statement is refused ('' = allowed). */
+function sqlRefusal(st) {
+  const t = st.replace(/--[^\n]*/g, ' ').replace(/\/\*[\s\S]*?\*\//g, ' ')
+  if (/^\s*(drop|create|alter)\s+(database|schema|user|role|tablespace|extension|server)\b/i.test(t)) return 'database-level objects are managed by the DBA'
+  if (/^\s*alter\s+system\b|^\s*shutdown\b|^\s*(grant|revoke)\b/i.test(t)) return 'privileges / system settings are managed by the DBA'
+  if (/\bcopy\b[\s\S]*\bprogram\b/i.test(t)) return 'COPY … PROGRAM runs server commands'
+  if (/\b(pg_read_file|pg_read_binary_file|pg_ls_dir|lo_import|lo_export|dblink|utl_file|dbms_scheduler|xp_cmdshell)\b/i.test(t)) return 'server file / command functions are not allowed'
+  if (/\bcssusers\b/i.test(t) && !/^\s*(select|with)\b/i.test(t)) return 'users are managed in css-admin'
+  return ''
+}
+
+router.post('/:app/startup-sql', async (req, res, next) => {
+  try {
+    const app = req.params.app
+    const username = req.user?.username
+    if (!username || (req.user?.app && req.user.app !== app)) return res.status(403).json({ status: false, message: 'App mismatch.' })
+    const propsPath = path.join(process.env.APP_ROOT || process.cwd(), 'Webservicefiles', `${app}_appprops.json`)
+    let props = {}
+    try { props = JSON.parse(fs.readFileSync(propsPath, 'utf8')) } catch { /* no props file */ }
+    const script = String(props.startupSql || '')
+    if (!script.trim() || props.startupSqlEnabled === false) return res.json({ status: true, ran: 0, total: 0 })
+
+    // {username} / {appname} = the LOGGED-IN user (from the token) and this app. Filled in AFTER
+    // splitting (a value can never create a new statement), and by where the token sits:
+    //   inside '…'  → text, quotes doubled      e.g.  WHERE username = '{username}'
+    //   anywhere else → a name: letters, digits, _ only (others → _)   e.g.  {username}_company_list
+    const statements = splitSqlScript(script).map(st => fillTokens(st, { username, appname: app }))
+    const refused = statements.map((st, i) => ({ i, reason: sqlRefusal(st) })).filter(x => x.reason)
+    if (refused.length) {
+      logger.security('STARTUP_SQL_REFUSED', { username, app, statements: refused.map(r => ({ n: r.i + 1, kind: sqlKind(statements[r.i]), reason: r.reason })) })
+      return res.status(400).json({ status: false, ran: 0, total: statements.length,
+        message: `Startup SQL statement ${refused[0].i + 1} is not allowed: ${refused[0].reason}. Nothing was run.` })
+    }
+    const results = []
+    for (let i = 0; i < statements.length; i++) {
+      const st = statements[i], kind = sqlKind(st), t0 = Date.now()
+      try {
+        const r = await appQuery(app, st, [])
+        results.push({ n: i + 1, kind, ok: true, ms: Date.now() - t0, rows: r?.rowCount ?? r?.rowsAffected ?? null })
+      } catch (e) {
+        results.push({ n: i + 1, kind, ok: false, ms: Date.now() - t0, error: String(e?.message || e) })
+        break                                   // later statements usually depend on earlier ones
+      }
+    }
+    const failed = results.filter(r => !r.ok)
+    ;(failed.length ? logger.security : logger.info).call(logger, 'STARTUP_SQL_RUN', { username, app, ran: results.length, of: statements.length, failed: failed.length, statements: results })
+    res.json({ status: failed.length === 0, total: statements.length, ran: results.length,
+      error: failed.length ? `Startup SQL statement ${failed[0].n} (${failed[0].kind}) failed: ${failed[0].error}` : undefined })
+  } catch (err) { next(err) }
+})
+
 // ── POST /api/app-users/:app/execute-sql ─────────────────────────────────────
 // Executes a SELECT query against the app schema and returns column metadata
 // (mirrors Oracle's metaData response shape used by the form designer Run button)
 router.post('/:app/execute-sql', async (req, res, next) => {
   try {
-    const { sql: sqlRaw, paramTypes = {} } = req.body;   // paramTypes: { paramName: 'date'|'numeric'|'character'|... }
+    const { sql: sqlRaw0, paramTypes = {} } = req.body;   // paramTypes: { paramName: 'date'|'numeric'|'character'|... }
+    // {username} / {appname} → the logged-in user / this app (e.g. {username}_voucher_list)
+    const sqlRaw = sqlTokens(sqlRaw0, req);
     // Strip optional-param marker (* suffix) from bind params before execution
     // :reqno* means optional (null allowed) — the * is a CSS Platform convention, not valid SQL
     const sql = sqlRaw ? sqlRaw.replace(/:([a-zA-Z_][a-zA-Z0-9_]*)\*/g, ':$1') : sqlRaw;
     if (!sql || !sql.trim())
       return res.status(400).json({ status: false, error: { errCode: 400, errMessage: 'SQL is required.' } });
 
-    // Only allow SELECT statements — block any DDL/DML
+    // Only allow SELECT statements (including CTEs that start with WITH) — block any DDL/DML
     const normalized = sql.trim().toLowerCase();
-    if (!normalized.startsWith('select'))
+    if (!normalized.startsWith('select') && !normalized.startsWith('with'))
       return res.status(400).json({
         status: false,
         error: { errCode: 403, errMessage: 'Only SELECT statements are allowed.' },
@@ -1868,7 +2555,8 @@ router.post('/:app/activepage', authenticate, async (req, res) => {
 
 router.post('/:app/execute', async (req, res, next) => {
   try {
-    const { sql, params = {} } = req.body
+    const { sql: _sqlIn, params = {} } = req.body
+    const sql = sqlTokens(_sqlIn, req)   // {username} / {appname} from the token
     if (!sql || !sql.trim())
       return res.status(400).json({ status: false, message: 'SQL is required.' })
 
@@ -1938,14 +2626,16 @@ router.post('/:app/execute', async (req, res, next) => {
 
 router.post('/:app/query', async (req, res, next) => {
   try {
-    const { sql: _sqlRaw, params = {}, paramTypes = {}, search, searchCols, limit } = req.body;
+    const { sql: _sqlRaw0, params = {}, paramTypes = {}, search, searchCols, limit } = req.body;
+    // {username} / {appname} → the logged-in user / this app (e.g. {username}_voucher_list)
+    const _sqlRaw = sqlTokens(_sqlRaw0, req);
     // Strip optional-param marker (* suffix) — :reqno* is CSS Platform convention, not valid SQL
     const sql = _sqlRaw ? _sqlRaw.replace(/:([a-zA-Z_][a-zA-Z0-9_]*)\*/g, ':$1') : _sqlRaw;
     if (!sql || !sql.trim())
       return res.status(400).json({ status: false, message: 'SQL is required.' });
 
     const normalized = sql.trim().toLowerCase();
-    if (!normalized.startsWith('select'))
+    if (!normalized.startsWith('select') && !normalized.startsWith('with'))
       return res.status(400).json({ status: false, message: 'Only SELECT statements are allowed.' });
 
     // Server-side live search: wrap the user SELECT in a subquery and filter the
@@ -2190,8 +2880,33 @@ router.post('/:app/reports', async (req, res, next) => {
       exportExcel:    toBool(b.exportExcel),
       showColumn:     toBool(b.showColumn),
       autoFitColumn:  b.autoFitColumn  === false ? false : true,
+      altRowColor:    toBool(b.altRowColor),
+      exportMenu:     toBool(b.exportMenu),
+      viewToggleHidden: b.viewToggleHidden === false || b.viewToggleHidden === 'false' ? false : true,
+      tableCardView:  b.tableCardView === 'card' ? 'card' : 'table',
+      cardsPerRow:    Math.max(1, Math.min(6, Number(b.cardsPerRow) || 1)),
+      cardHideEmpty:  b.cardHideEmpty === false || b.cardHideEmpty === 'false' ? false : true,
+      cardRowNo:      toBool(b.cardRowNo),
+      cardCollapse:   ['expanded','collapsed'].includes(b.cardCollapse) ? b.cardCollapse : 'none',
+      cardCollapseRow: toBool(b.cardCollapseRow),
       paramColumn:    Number(b.paramColumn) || 0,
-      pagination:     toBool(b.pagination),
+      paraminheader:     toBool(b.paraminheader),
+      paramheaderlayout: b.paramheaderlayout === 'top' ? 'top' : 'left',
+      paramApplyHidden:  toBool(b.paramApplyHidden),
+      columnSearch:      b.columnSearch === false ? false : true,
+      showPivotChart:    b.showPivotChart === false ? false : true,
+      showPivot:         b.showPivot === undefined ? undefined : b.showPivot !== false,
+      showChart:         b.showChart === undefined ? undefined : b.showChart !== false,
+      pivotUserConfig:   b.pivotUserConfig === false ? false : true,
+      chartUserConfig:   b.chartUserConfig === false ? false : true,
+      defaultView:       ['table','pivot','chart'].includes(b.defaultView) ? b.defaultView : 'table',
+      chartConfig:       b.chartConfig ?? {},
+      pivotViews:        Array.isArray(b.pivotViews) && b.pivotViews.length ? b.pivotViews : undefined,   // named Pivot configs
+      chartViews:        Array.isArray(b.chartViews) && b.chartViews.length ? b.chartViews : undefined,   // named Chart configs
+      pivotViewsMode:    b.pivotViewsMode === 'tabs' ? 'tabs' : 'dropdown',
+      chartViewsMode:    b.chartViewsMode === 'tabs' ? 'tabs' : 'dropdown',
+      viewSwitch:        ['onebyone','tabs'].includes(b.viewSwitch) ? b.viewSwitch : 'default',
+      pagination:        toBool(b.pagination),
       perPageCount:   [10,20,50,100].includes(Number(b.perPageCount)) ? Number(b.perPageCount) : 20,
       eachPageCall:   toBool(b.eachPageCall),
       grouping:       toBool(b.grouping),
@@ -2269,6 +2984,7 @@ router.put('/:app/reports/:iviewId', async (req, res, next) => {
   try {
     const app = req.params.app;
     const iviewId = req.params.iviewId;
+    if (require('../services/editLocks').blockIfLocked(req, res, app, 'report', String(iviewId))) return;
     const b = req.body || {};
     const rname    = String(b.rname    ?? '').trim();
     const rcaption = String(b.rcaption ?? '').trim();
@@ -2308,8 +3024,33 @@ router.put('/:app/reports/:iviewId', async (req, res, next) => {
       exportExcel:     toBool(b.exportExcel),
       showColumn:      toBool(b.showColumn),
       autoFitColumn:   b.autoFitColumn  === false ? false : true,
+      altRowColor:     toBool(b.altRowColor),
+      exportMenu:      toBool(b.exportMenu),
+      viewToggleHidden: b.viewToggleHidden === false || b.viewToggleHidden === 'false' ? false : true,
+      tableCardView:   b.tableCardView === 'card' ? 'card' : 'table',
+      cardsPerRow:     Math.max(1, Math.min(6, Number(b.cardsPerRow) || 1)),
+      cardHideEmpty:   b.cardHideEmpty === false || b.cardHideEmpty === 'false' ? false : true,
+      cardRowNo:       toBool(b.cardRowNo),
+      cardCollapse:    ['expanded','collapsed'].includes(b.cardCollapse) ? b.cardCollapse : 'none',
+      cardCollapseRow: toBool(b.cardCollapseRow),
       paramColumn:     Number(b.paramColumn) || 0,
-      pagination:      toBool(b.pagination),
+      paraminheader:      toBool(b.paraminheader),
+      paramheaderlayout:  b.paramheaderlayout === 'top' ? 'top' : 'left',
+      paramApplyHidden:   toBool(b.paramApplyHidden),
+      columnSearch:       b.columnSearch === false ? false : true,
+      showPivotChart:     b.showPivotChart === false ? false : true,
+      showPivot:         b.showPivot === undefined ? undefined : b.showPivot !== false,
+      showChart:         b.showChart === undefined ? undefined : b.showChart !== false,
+      pivotUserConfig:   b.pivotUserConfig === false ? false : true,
+      chartUserConfig:   b.chartUserConfig === false ? false : true,
+      defaultView:        ['table','pivot','chart'].includes(b.defaultView) ? b.defaultView : 'table',
+      chartConfig:        b.chartConfig ?? {},
+      pivotViews:        Array.isArray(b.pivotViews) && b.pivotViews.length ? b.pivotViews : undefined,   // named Pivot configs
+      chartViews:        Array.isArray(b.chartViews) && b.chartViews.length ? b.chartViews : undefined,   // named Chart configs
+      pivotViewsMode:    b.pivotViewsMode === 'tabs' ? 'tabs' : 'dropdown',
+      chartViewsMode:    b.chartViewsMode === 'tabs' ? 'tabs' : 'dropdown',
+      viewSwitch:        ['onebyone','tabs'].includes(b.viewSwitch) ? b.viewSwitch : 'default',
+      pagination:         toBool(b.pagination),
       perPageCount:    [10,20,50,100].includes(Number(b.perPageCount)) ? Number(b.perPageCount) : 20,
       eachPageCall:    toBool(b.eachPageCall),
       grouping:        toBool(b.grouping),
@@ -2459,10 +3200,11 @@ router.delete('/:app/reports/:iviewId', async (req, res, next) => {
 router.post('/:app/selectparam', async (req, res, next) => {
   try {
     const app = req.params.app;
-    const { sql, params = {}, paramTypes = {} } = req.body;
+    const { sql: _sqlIn, params = {}, paramTypes = {} } = req.body;
+    const sql = sqlTokens(_sqlIn, req);   // {username}_company_list → ravi_company_list
     if (!sql || !sql.trim())
       return res.status(400).json({ status: false, message: 'SQL is required.' });
-    if (!sql.trim().toLowerCase().startsWith('select'))
+    if (!sql.trim().toLowerCase().startsWith('select') && !sql.trim().toLowerCase().startsWith('with'))
       return res.status(400).json({ status: false, message: 'Only SELECT statements are allowed.' });
 
     const dt = resolveDbType(app);
@@ -2639,7 +3381,7 @@ async function applyDbTriggers(app, documents) {
         const event   = (t.triggerEvent || 'BEFORE').toUpperCase();
         const ops     = (t.triggerOps   || 'UPDATE').toUpperCase();
         const rowStmt = t.timing === 'STATEMENT' ? 'FOR EACH STATEMENT' : 'FOR EACH ROW';
-        const body    = (t.body || '  RETURN NEW;').trimEnd();
+        const body    = safeTriggerBody((t.body || '  RETURN NEW;').trimEnd(), ops);   // DELETE: RETURN NEW → COALESCE(NEW, OLD)
 
         // Build function DDL
         const fnDDL = [
@@ -2671,6 +3413,14 @@ async function applyDbTriggers(app, documents) {
   }
 }
 
+/** Trigger bodies: in a DELETE trigger NEW is NULL, so "RETURN NEW" from a BEFORE row trigger
+ *  silently cancels the delete. RETURN COALESCE(NEW, OLD) is the same for INSERT / UPDATE and
+ *  correct for DELETE. */
+function safeTriggerBody(body, ops) {
+  if (!/DELETE/i.test(String(ops || ''))) return body;
+  return String(body).replace(/RETURN\s+NEW\s*;/gi, 'RETURN COALESCE(NEW, OLD);');
+}
+
 router.post('/:app/form', async (req, res, next) => {
   // Declare name and app before try so the catch cleanup block can reference them
   let name = '';
@@ -2685,6 +3435,8 @@ router.post('/:app/form', async (req, res, next) => {
       documents = [], tables = [],
       mparent = null, isSaveAs = false,
     } = frmData;
+    // debug: log cindex values in incoming payload
+    console.log('[form-save] cindex fields:', (tables || []).flatMap(t => (t.fields || []).filter(f => f.cindex).map(f => `${t.tableName||rawName}.${f.name}=>${f.cindex}`)));
 
     // Trim trailing spaces — cssforms stores name as CHARACTER(6) which pads with spaces.
     name = (rawName || '').trim();
@@ -2910,8 +3662,8 @@ router.post('/:app/form', async (req, res, next) => {
               `INSERT INTO cssdcfields
                  (name, caption, tscreen, dcname, modeofentry, fieldtype,
                   fieldwidth, fielddecimal, allowduplicate, allowempty,
-                  savecontrol, formid, documenttsdocid, tablename)
-               VALUES (:b1,:b2,:b3,:b4,:b5,:b6,:b7,:b8,:b9,:b10,:b11,:b12,:b13,:b14)`,
+                  savecontrol, formid, documenttsdocid, tablename, cindex)
+               VALUES (:b1,:b2,:b3,:b4,:b5,:b6,:b7,:b8,:b9,:b10,:b11,:b12,:b13,:b14,:b15)`,
               [
                 f.name, f.caption, name, doc.name,
                 f.modeOfEntry, f.fieldType,
@@ -2923,6 +3675,7 @@ router.post('/:app/form', async (req, res, next) => {
                 String(tscId),
                 tsdocId,
                 f.tableName || doc.tableName || name,
+                _bPost(!!f.cindex),
               ]
             );
           } else {
@@ -2930,8 +3683,8 @@ router.post('/:app/form', async (req, res, next) => {
               `INSERT INTO cssdcfields
                  (name, caption, tscreen, dcname, modeofentry, fieldtype,
                   fieldwidth, fielddecimal, allowduplicate, allowempty,
-                  savecontrol, formid, documenttsdocid, tablename)
-               VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14)`,
+                  savecontrol, formid, documenttsdocid, tablename, cindex)
+               VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15)`,
               [
                 f.name, f.caption, name, doc.name,
                 f.modeOfEntry, f.fieldType,
@@ -2943,6 +3696,7 @@ router.post('/:app/form', async (req, res, next) => {
                 String(tscId),
                 tsdocId,
                 f.tableName || doc.tableName || name,
+                !!f.cindex,
               ]
             );
           }
@@ -2990,6 +3744,26 @@ router.post('/:app/form', async (req, res, next) => {
         }
       }
       const mergedTables = Array.from(mergedTablesMap.values());
+
+      // ── Table partition (Form Properties → Table Partition) — PostgreSQL only, new tables only ──
+      // dc1 (master) is partitioned by the chosen field; every grid table gets "<field><dcName>"
+      // (copied from the header on save), is partitioned the same way and linked to the header by
+      // a composite FK (id, field) ON UPDATE CASCADE.
+      const _part = (() => {
+        const p = frmData.partition || {};
+        if (!p.enabled || !p.field || !['postgres', 'postgresql'].includes(String(_fsDbt || 'postgres'))) return null;
+        const mf = ((masterDoc?.fields) || []).find(f => f.name === p.field);
+        if (!mf) return null;
+        const method = p.method === 'range' ? 'range' : 'list';
+        if (method === 'range' && !['date', 'datetime'].includes(String(mf.fieldType))) return null;
+        return { field: p.field, method, interval: p.interval === 'year' ? 'year' : 'month', type: pgType(mf) };
+      })();
+      const _docNameOfTable = new Map((documents || []).map(d => [d.tableName, d.name]));
+      const _partColOf = (tblName, isGrid) => !_part ? null
+        : tblName === masterTable ? _part.field
+        : isGrid ? `${_part.field}${_docNameOfTable.get(tblName) || ''}` : null;
+      if (frmData.partition?.enabled && !_part)
+        console.warn(`\x1b[33m  ⚠ Table partition ignored for "${name}" (PostgreSQL only; field must exist in the master DC; Range needs a date field)\x1b[0m`);
 
       for (const tbl of mergedTables) {
         const tblName  = tbl.tableName || name;
@@ -3088,6 +3862,21 @@ router.post('/:app/form', async (req, res, next) => {
                   ELSE RAISE;
                   END IF;
               END;`);
+          } else if (_partColOf(tblName, isGrid)) {
+            // ── PostgreSQL partitioned table (Form Properties → Table Partition) ──
+            const pcol = _partColOf(tblName, isGrid);
+            const isMaster = tblName === masterTable;
+            const cols = [
+              `${tblName}id BIGINT DEFAULT nextval('css_recid_seq')`,
+              ...dbFields.map(f => f.name === pcol ? `"${f.name}" ${pgType(f)} NOT NULL` : colDef(f)),
+              ...(isMaster ? [] : [`"${pcol}" ${_part.type} NOT NULL`]),
+              ...gridCols,
+              ...auditCols,
+              `PRIMARY KEY (${tblName}id, "${pcol}")`,
+            ].join(', ');
+            await appQuery(app, `CREATE TABLE IF NOT EXISTS "${tblName}" (${cols}) PARTITION BY ${_part.method === 'range' ? 'RANGE' : 'LIST'} ("${pcol}")`);
+            await appQuery(app, `CREATE TABLE IF NOT EXISTS "${(tblName + '_pdefault').substring(0, 63)}" PARTITION OF "${tblName}" DEFAULT`);
+            console.log(`\x1b[32m  ➕ PARTITION BY ${_part.method.toUpperCase()} ("${pcol}") on "${tblName}" + DEFAULT partition\x1b[0m`);
           } else {
             // ── PostgreSQL / MSSQL / MySQL CREATE TABLE ─────────────────────
             const cols = [
@@ -3108,8 +3897,14 @@ router.post('/:app/form', async (req, res, next) => {
             const _fkRef = _fsDbt === 'oracle' ? masterTable.toUpperCase() : `"${masterTable}"`;
             const _fkCol = _fsDbt === 'oracle' ? `${masterTable.toUpperCase()}ID` : `"${masterTable}id"`;
             const _fkCon = _fsDbt === 'oracle' ? gridFkName.toUpperCase().substring(0,30) : `"${gridFkName}"`;
-            await appQuery(app,
-              `ALTER TABLE ${_fkTbl}
+            const _pc = _partColOf(tblName, isGrid);
+            await appQuery(app, _pc
+              // partitioned: the header key is (id, field) — link both; a changed field moves the rows
+              ? `ALTER TABLE ${_fkTbl}
+                   ADD CONSTRAINT ${_fkCon}
+                   FOREIGN KEY (${_fkCol}, "${_pc}")
+                   REFERENCES ${_fkRef} (${_fkCol}, "${_part.field}") ON UPDATE CASCADE`
+              : `ALTER TABLE ${_fkTbl}
                  ADD CONSTRAINT ${_fkCon}
                  FOREIGN KEY (${_fkCol})
                  REFERENCES ${_fkRef} (${_fkCol})`
@@ -3117,19 +3912,40 @@ router.post('/:app/form', async (req, res, next) => {
             console.log(`\x1b[32m    + grid FK "${tblName}"."${masterTable}id" → "${masterTable}"\x1b[0m`);
           }
 
-          // Add UNIQUE + FK constraints for user-defined fields
+          // Add UNIQUE + FK constraints + indexes for user-defined fields
           for (const f of dbFields) {
             if (f.allowDuplicate === false && !isGrid) {
               const uqName = `CSS_U_${f.tScreen || name}_${f.name.substring(0, 15)}`;
               const _uqTbl = _fsDbt === 'oracle' ? tblName.toUpperCase() : `"${tblName}"`;
               const _uqCol = _fsDbt === 'oracle' ? f.name.toUpperCase() : `"${f.name}"`;
               const _uqCon = _fsDbt === 'oracle' ? uqName.toUpperCase().substring(0,30) : `"${uqName}"`;
-              await appQuery(app,
-                `ALTER TABLE ${_uqTbl} ADD CONSTRAINT ${_uqCon} UNIQUE (${_uqCol})`
+              const _upc = _partColOf(tblName, isGrid);
+              await appQuery(app, _upc && _upc !== f.name
+                ? `ALTER TABLE ${_uqTbl} ADD CONSTRAINT ${_uqCon} UNIQUE (${_uqCol}, "${_upc}")`
+                : `ALTER TABLE ${_uqTbl} ADD CONSTRAINT ${_uqCon} UNIQUE (${_uqCol})`
               ).catch(() => {});
               console.log(`\x1b[32m    + UNIQUE "${uqName}" on "${tblName}"."${f.name}"\x1b[0m`);
             }
             await addFK(tblName, f, app);
+            // cindex: create a non-unique index on this column (PostgreSQL only)
+            if (f.cindex && _fsDbt !== 'oracle') {
+              const idxName = `CSS_I_${(f.tScreen || name).substring(0, 15)}_${f.name.substring(0, 15)}`;
+              const _upc = _partColOf(tblName, isGrid);
+              // For partitioned tables include the partition column in the index
+              const idxCols = _upc && _upc !== f.name ? `"${f.name}", "${_upc}"` : `"${f.name}"`;
+              await appQuery(app,
+                `CREATE INDEX IF NOT EXISTS "${idxName}" ON "${tblName}" (${idxCols})`
+              ).catch(e => console.warn(`  ⚠ index skipped: ${e.message}`));
+              console.log(`\x1b[32m    + INDEX "${idxName}" on "${tblName}"."${f.name}"\x1b[0m`);
+            }
+          }
+          // finyeardc2 index — always create on grid tables (partition key, heavily filtered)
+          if (isGrid && _fsDbt !== 'oracle') {
+            const fyIdxName = `CSS_I_${tblName.substring(0, 20)}_finyeardc2`;
+            await appQuery(app,
+              `CREATE INDEX IF NOT EXISTS "${fyIdxName}" ON "${tblName}" ("finyeardc2")`
+            ).catch(() => {});
+            console.log(`\x1b[32m    + INDEX "${fyIdxName}" on "${tblName}"."finyeardc2"\x1b[0m`);
           }
         } else {
           // Table exists — ADD new user-defined columns only
@@ -3149,6 +3965,17 @@ router.post('/:app/form', async (req, res, next) => {
               // addFK is idempotent (constraintExistsPost check inside), so safe every save.
               if (f.isReference && f.sql?.sourceField) {
                 await addFK(tblName, f, app);
+              }
+              // cindex — CREATE INDEX IF NOT EXISTS is idempotent; safe on every save
+              console.log(`  [cindex] field="${f.name}" cindex=${f.cindex} db=${_fsDbt}`);
+              if (f.cindex && _fsDbt !== 'oracle') {
+                const idxName = `CSS_I_${(f.tScreen || name).substring(0, 15)}_${f.name.substring(0, 15)}`;
+                const _upc = _partColOf(tblName, isGrid);
+                const idxCols = _upc && _upc !== f.name ? `"${f.name}", "${_upc}"` : `"${f.name}"`;
+                console.log(`  [cindex] CREATE INDEX "${idxName}" ON "${tblName}" (${idxCols})`);
+                await appQuery(app,
+                  `CREATE INDEX IF NOT EXISTS "${idxName}" ON "${tblName}" (${idxCols})`
+                ).catch(e => console.warn(`  ⚠ index skipped: ${e.message}`));
               }
               continue;
             }
@@ -3178,6 +4005,15 @@ router.post('/:app/form', async (req, res, next) => {
               }
             }
             await addFK(tblName, f, app);
+            // cindex on new column in existing table (PostgreSQL only)
+            if (f.cindex && _fsDbt !== 'oracle') {
+              const idxName = `CSS_I_${(f.tScreen || name).substring(0, 15)}_${f.name.substring(0, 15)}`;
+              const _upc = _partColOf(tblName, isGrid);
+              const idxCols = _upc && _upc !== f.name ? `"${f.name}", "${_upc}"` : `"${f.name}"`;
+              await appQuery(app,
+                `CREATE INDEX IF NOT EXISTS "${idxName}" ON "${tblName}" (${idxCols})`
+              ).catch(e => console.warn(`  ⚠ index skipped: ${e.message}`));
+            }
           }
         }
       }
@@ -3262,6 +4098,8 @@ router.put('/:app/form', async (req, res, next) => {
     const frmData = req.body;
     if (!frmData || Object.keys(frmData).length === 0)
       return res.status(400).json({ status: false, error: { message: 'Form data is empty.' } });
+    // another developer has this form open in css-dev → do not overwrite their work
+    if (require('../services/editLocks').blockIfLocked(req, res, req.params.app, 'form', String(frmData.name || '').trim())) return;
 
     const { name: rawName, caption: rawCaption2, layout = 'default', documents = [], tables = [], mparent = null } = frmData;
 
@@ -3377,8 +4215,10 @@ router.put('/:app/form', async (req, res, next) => {
           await appQuery(app,
             `ALTER TABLE ${U(tblName)} ADD CONSTRAINT ${oraCon} UNIQUE (${U(f.name)})`);
         } else {
+          // partitioned table: unique within each partition value (e.g. docid per finyear)
+          const pk = [...await partitionKeyCols(app, tblName)].filter(c => c !== String(f.name).toLowerCase());
           await appQuery(app,
-            `ALTER TABLE "${tblName}" ADD CONSTRAINT "${cName}" UNIQUE ("${f.name}")`);
+            `ALTER TABLE "${tblName}" ADD CONSTRAINT "${cName}" UNIQUE ("${f.name}"${pk.map(c => `, "${c}"`).join('')})`);
         }
         console.log(`\x1b[36m    + UNIQUE "${cName}" on "${tblName}"\x1b[0m`);
       }
@@ -3476,6 +4316,19 @@ router.put('/:app/form', async (req, res, next) => {
     const masterDoc   = documents.find(d => !d.asGrid) || documents[0];
     const masterTable = masterDoc?.tableName || name;
 
+    // Table Partition — used only when a table has to be created now (e.g. a grid DC added later)
+    // and only if the master table really is partitioned
+    const _putPart = await (async () => {
+      const p = frmData.partition || {};
+      if (!p.enabled || !p.field || _appDbtype === 'oracle' || _appDbtype === 'mssql' || _appDbtype === 'mysql') return null;
+      const mf = ((masterDoc?.fields) || []).find(f => f.name === p.field);
+      if (!mf) return null;
+      const mk = await partitionKeyCols(app, masterTable);
+      if (!mk.has(String(p.field).toLowerCase())) return null;
+      return { field: p.field, method: p.method === 'range' ? 'RANGE' : 'LIST', type: pgType(mf) };
+    })();
+    const _putDocName = new Map((documents || []).map(d => [d.tableName, d.name]));
+
     // Merge multiple table entries that share the same tableName (e.g. two non-grid
     // documents mapped to the same physical table). Processing them separately causes
     // the second pass to see the first pass's columns as "deleted" → DROP+ADD loop.
@@ -3570,6 +4423,19 @@ router.put('/:app/form', async (req, res, next) => {
               EXECUTE IMMEDIATE q'[CREATE TABLE ${U(tblName)} (${oraCols2})]';
             EXCEPTION WHEN OTHERS THEN IF SQLCODE=-955 THEN NULL; ELSE RAISE; END IF;
             END;`);
+        } else if (_putPart && isGrid && tblName !== masterTable) {
+          // grid DC added to a partitioned form: partition it like the others
+          const pcol = `${_putPart.field}${_putDocName.get(tblName) || ''}`;
+          const cols = [
+            `${tblName}id BIGINT DEFAULT nextval('css_recid_seq')`,
+            ...dbFields.map(f => colDef(f)),
+            `"${pcol}" ${_putPart.type} NOT NULL`,
+            ...gridCols, ...auditCols,
+            `PRIMARY KEY (${tblName}id, "${pcol}")`,
+          ].join(', ');
+          await appQuery(app, `CREATE TABLE IF NOT EXISTS "${tblName}" (${cols}) PARTITION BY ${_putPart.method} ("${pcol}")`);
+          await appQuery(app, `CREATE TABLE IF NOT EXISTS "${(tblName + '_pdefault').substring(0, 63)}" PARTITION OF "${tblName}" DEFAULT`);
+          console.log(`\x1b[36m  ➕ PARTITION BY ${_putPart.method} ("${pcol}") on "${tblName}" + DEFAULT partition\x1b[0m`);
         } else {
           const cols = [
             `${tblName}id BIGINT DEFAULT nextval('css_recid_seq') PRIMARY KEY`,
@@ -3587,6 +4453,11 @@ router.put('/:app/form', async (req, res, next) => {
             const U = (s) => String(s).toUpperCase();
             await appQuery(app,
               `ALTER TABLE ${U(tblName)} ADD CONSTRAINT ${gridFkName.toUpperCase().substring(0,30)} FOREIGN KEY (${U(masterTable)}ID) REFERENCES ${U(masterTable)} (${U(masterTable)}ID)`
+            ).catch(err => console.warn(`  ⚠ grid FK skipped: ${err.message}`));
+          } else if (_putPart) {
+            const pcol = `${_putPart.field}${_putDocName.get(tblName) || ''}`;
+            await appQuery(app,
+              `ALTER TABLE "${tblName}" ADD CONSTRAINT "${gridFkName}" FOREIGN KEY ("${masterTable}id", "${pcol}") REFERENCES "${masterTable}" ("${masterTable}id", "${_putPart.field}") ON UPDATE CASCADE`
             ).catch(err => console.warn(`  ⚠ grid FK skipped: ${err.message}`));
           } else {
             await appQuery(app,
@@ -3683,6 +4554,10 @@ router.put('/:app/form', async (req, res, next) => {
         ...(!isGrid ? ['tsid', 'cancel', 'sourceid', 'mapname', 'postname', 'username',
           'createdby', 'createdon', 'updateby', 'updateon'] : []),
       ]);
+      // partition key columns (e.g. finyear, finyeardc2) are managed by the platform, not the designer:
+      // never dropped, never re-typed (PostgreSQL refuses both)
+      const partKeys = await partitionKeyCols(app, tblName);
+      for (const c of partKeys) systemCols.add(c);
       const origFields = Object.keys(physMap)
         .filter(col => !systemCols.has(col))
         .map(col => ({ name: col, ...(metaMap[col] || {}) }));
@@ -3714,6 +4589,7 @@ router.put('/:app/form', async (req, res, next) => {
 
       // ── Walk current fields — ADD / ALTER / UNIQUE changes ────────────────
       for (const f of dbFields) {
+        if (partKeys.has(String(f.name).toLowerCase())) continue;   // partition key — left as created
         const orig = origFields.find(o => o.name === f.name);
 
         if (!orig) {
@@ -3743,6 +4619,16 @@ router.put('/:app/form', async (req, res, next) => {
             console.log(`\x1b[36m  ✏️  ADD COLUMN "${tblName}"."${f.name}" ${_appDbtype === 'oracle' ? oraType(f) : pgType(f)}\x1b[0m`);
             await addFK(tblName, f);
             if (f.allowDuplicate === false && !isGrid) await addUnique(tblName, f);
+            // cindex: CREATE INDEX for newly added field
+            if (f.cindex && _appDbtype !== 'oracle') {
+              const idxName = `CSS_I_${(f.tScreen || name).substring(0, 15)}_${f.name.substring(0, 15)}`;
+              const _upc = partKeys.size > 0 ? [...partKeys].find(k => k !== f.name) || null : null;
+              const idxCols = _upc ? `"${f.name}", "${_upc}"` : `"${f.name}"`;
+              console.log(`  [cindex] CREATE INDEX "${idxName}" ON "${tblName}" (${idxCols})`);
+              await appQuery(app,
+                `CREATE INDEX IF NOT EXISTS "${idxName}" ON "${tblName}" (${idxCols})`
+              ).catch(e => console.warn(`  ⚠ index skipped: ${e.message}`));
+            }
           }
 
         } else {
@@ -3911,6 +4797,17 @@ router.put('/:app/form', async (req, res, next) => {
             } else if (!isGrid) {
               await addUnique(tblName, f);           // was dup → now unique
             }
+          }
+
+          // ── cindex: CREATE INDEX for existing field ──────────────────────
+          if (f.cindex && _appDbtype !== 'oracle') {
+            const idxName = `CSS_I_${(f.tScreen || name).substring(0, 15)}_${f.name.substring(0, 15)}`;
+            const _upc = partKeys.size > 0 ? [...partKeys].find(k => k !== f.name) || null : null;
+            const idxCols = _upc ? `"${f.name}", "${_upc}"` : `"${f.name}"`;
+            console.log(`  [cindex] CREATE INDEX "${idxName}" ON "${tblName}" (${idxCols})`);
+            await appQuery(app,
+              `CREATE INDEX IF NOT EXISTS "${idxName}" ON "${tblName}" (${idxCols})`
+            ).catch(e => console.warn(`  ⚠ index skipped: ${e.message}`));
           }
         }
       }
@@ -4135,8 +5032,8 @@ router.put('/:app/form', async (req, res, next) => {
             await appQuery(app,
               `UPDATE cssdcfields SET caption=:b1,modeofentry=:b2,fieldtype=:b3,fieldwidth=:b4,
                fielddecimal=:b5,allowduplicate=:b6,allowempty=:b7,savecontrol=:b8,
-               formid=:b9,documenttsdocid=:b10,tablename=:b11
-               WHERE tscid=:b12`,
+               formid=:b9,documenttsdocid=:b10,tablename=:b11,cindex=:b12
+               WHERE tscid=:b13`,
               [
                 f.caption, f.modeOfEntry, f.fieldType,
                 f.fieldWidth || 0, f.fieldDecimal || 0,
@@ -4145,6 +5042,7 @@ router.put('/:app/form', async (req, res, next) => {
                 _b6(f.saveControl    !== false, true),
                 String(tscId), tsdocId,
                 f.tableName || doc.tableName || name,
+                _b6(!!f.cindex, true),
                 existingTscid,
               ]
             );
@@ -4152,8 +5050,8 @@ router.put('/:app/form', async (req, res, next) => {
             await appQuery(app,
               `UPDATE cssdcfields SET caption=$1,modeofentry=$2,fieldtype=$3,fieldwidth=$4,
                fielddecimal=$5,allowduplicate=$6,allowempty=$7,savecontrol=$8,
-               formid=$9,documenttsdocid=$10,tablename=$11
-               WHERE tscid=$12`,
+               formid=$9,documenttsdocid=$10,tablename=$11,cindex=$12
+               WHERE tscid=$13`,
               [
                 f.caption, f.modeOfEntry, f.fieldType,
                 f.fieldWidth || 0, f.fieldDecimal || 0,
@@ -4162,6 +5060,7 @@ router.put('/:app/form', async (req, res, next) => {
                 _b6(f.saveControl    !== false, false),
                 String(tscId), tsdocId,
                 f.tableName || doc.tableName || name,
+                _b6(!!f.cindex, false),
                 existingTscid,
               ]
             );
@@ -4172,8 +5071,8 @@ router.put('/:app/form', async (req, res, next) => {
             await appQuery(app,
               `INSERT INTO cssdcfields
                  (name,caption,tscreen,dcname,modeofentry,fieldtype,fieldwidth,fielddecimal,
-                  allowduplicate,allowempty,savecontrol,formid,documenttsdocid,tablename)
-               VALUES (:b1,:b2,:b3,:b4,:b5,:b6,:b7,:b8,:b9,:b10,:b11,:b12,:b13,:b14)`,
+                  allowduplicate,allowempty,savecontrol,formid,documenttsdocid,tablename,cindex)
+               VALUES (:b1,:b2,:b3,:b4,:b5,:b6,:b7,:b8,:b9,:b10,:b11,:b12,:b13,:b14,:b15)`,
               [
                 f.name, f.caption, name, doc.name,
                 f.modeOfEntry, f.fieldType,
@@ -4183,14 +5082,15 @@ router.put('/:app/form', async (req, res, next) => {
                 _b6(f.saveControl    !== false, true),
                 String(tscId), tsdocId,
                 f.tableName || doc.tableName || name,
+                _b6(!!f.cindex, true),
               ]
             );
           } else {
             await appQuery(app,
               `INSERT INTO cssdcfields
                  (name,caption,tscreen,dcname,modeofentry,fieldtype,fieldwidth,fielddecimal,
-                  allowduplicate,allowempty,savecontrol,formid,documenttsdocid,tablename)
-               VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14)`,
+                  allowduplicate,allowempty,savecontrol,formid,documenttsdocid,tablename,cindex)
+               VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15)`,
               [
                 f.name, f.caption, name, doc.name,
                 f.modeOfEntry, f.fieldType,
@@ -4200,6 +5100,7 @@ router.put('/:app/form', async (req, res, next) => {
                 _b6(f.saveControl    !== false, false),
                 String(tscId), tsdocId,
                 f.tableName || doc.tableName || name,
+                _b6(!!f.cindex, false),
               ]
             );
           }
@@ -4436,7 +5337,114 @@ function coerceForColumn(value, dataType, dbtype) {
 // ── Helper: insert/update grid rows for a given sub-table ─────────────────────
 // client is passed in from the POST/PUT transaction so all grid INSERTs/UPDATEs
 // run on the same connection and are rolled back together on any error.
-async function saveGridRows(app, gridTableName, masterPkCol, masterId, rows, client, screenName) {
+/** Columns of a table's partition key (PostgreSQL) — never dropped / re-typed by the designer sync. */
+async function partitionKeyCols(app, table) {
+  const r = await appQuery(app,
+    `SELECT a.attname FROM pg_partitioned_table p
+       JOIN pg_class c ON c.oid = p.partrelid JOIN pg_namespace n ON n.oid = c.relnamespace
+       JOIN pg_attribute a ON a.attrelid = c.oid AND a.attnum = ANY (p.partattrs::int2[])
+      WHERE n.nspname = current_schema() AND c.relname = $1`, [table]).catch(() => ({ rows: [] }))
+  return new Set((r.rows || []).map(x => String(x.attname).toLowerCase()))
+}
+
+// ── Table partition (Form Properties → Table Partition) ─────────────────────────
+// Partition info for a form: only when the form enables it AND its master table really is a
+// partitioned table (tables created before the option was switched on are left alone).
+const _formPartCache = new Map()   // "app|form" → { at, info }
+const _relkindCache = new Map()    // "app|table" → relkind
+async function _relkind(app, table) {
+  const k = `${app}|${table}`
+  if (_relkindCache.has(k)) return _relkindCache.get(k)
+  const r = await appQuery(app, `SELECT c.relkind FROM pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace
+                                  WHERE n.nspname = current_schema() AND c.relname = $1`, [table]).catch(() => ({ rows: [] }))
+  const v = r.rows?.[0]?.relkind ?? null
+  if (v) _relkindCache.set(k, v)
+  return v
+}
+async function getFormPartition(app, formName) {
+  const key = `${app}|${String(formName || '').trim()}`
+  const hit = _formPartCache.get(key)
+  if (hit && Date.now() - hit.at < 60000) return hit.info
+  let info = null
+  try {
+    const dbt = String(resolveDbType(app) || 'postgres')
+    if (['postgres', 'postgresql'].includes(dbt)) {
+      const r = await appQuery(app, 'SELECT datafile FROM cssforms WHERE TRIM(name) = $1', [String(formName).trim()])
+      const df = JSON.parse(r.rows?.[0]?.datafile || '{}')
+      const p = df.partition || {}
+      const docs = df.documents || []
+      const master = docs.find(d => !d.asGrid) || docs[0]
+      if (p.enabled && p.field && master?.tableName && await _relkind(app, master.tableName) === 'p') {
+        const cols = new Map([[master.tableName, p.field]])
+        for (const d of docs) if (d !== master && d.asGrid && d.tableName && await _relkind(app, d.tableName) === 'p') cols.set(d.tableName, `${p.field}${d.name}`)
+        info = { field: p.field, method: p.method === 'range' ? 'range' : 'list', interval: p.interval === 'year' ? 'year' : 'month', masterTable: master.tableName, cols }
+      }
+    }
+  } catch (e) { console.warn('[partition] form info:', e.message) }
+  _formPartCache.set(key, { at: Date.now(), info })
+  return info
+}
+/** Name + bound of the partition that holds `value` (same naming everywhere). null = no value. */
+function partitionSpec(table, info, value) {
+  if (value === null || value === undefined || value === '') return null
+  let pname, bound
+  if (info.method === 'range') {
+    const s = String(value); const d = new Date(/^\d{4}-\d{2}-\d{2}$/.test(s) ? s + 'T00:00:00Z' : s)
+    if (isNaN(d.getTime())) return
+    const y = d.getUTCFullYear(), m = d.getUTCMonth() + 1, mm = String(m).padStart(2, '0')
+    if (info.interval === 'year') { pname = `${table}_p_${y}`; bound = `FROM ('${y}-01-01') TO ('${y + 1}-01-01')` }
+    else {
+      const ny = m === 12 ? y + 1 : y, nm = String(m === 12 ? 1 : m + 1).padStart(2, '0')
+      pname = `${table}_p_${y}_${mm}`; bound = `FROM ('${y}-${mm}-01') TO ('${ny}-${nm}-01')`
+    }
+  } else {
+    const v = String(value)
+    const slug = v.toLowerCase().replace(/[^a-z0-9]+/g, '_').replace(/^_+|_+$/g, '') || 'v'
+    pname = `${table}_p_${slug}`
+    bound = `IN ('${v.replace(/'/g, "''")}')`
+  }
+  if (pname.length > 63) {   // PostgreSQL identifier limit — keep it unique with a short hash
+    const h = require('crypto').createHash('md5').update(pname).digest('hex').slice(0, 8)
+    pname = pname.slice(0, 54) + '_' + h
+  }
+  return { pname, bound }
+}
+
+/** Create the partition that will hold `value` (if missing). Run OUTSIDE a save transaction. */
+const _partDone = new Set()
+async function ensurePartition(app, table, info, value) {
+  const spec = partitionSpec(table, info, value)
+  if (!spec) return
+  const { pname, bound } = spec
+  const key = `${app}|${pname}`
+  if (_partDone.has(key)) return
+  if (await _relkind(app, pname)) { _partDone.add(key); return }
+  try {
+    await appQuery(app, `CREATE TABLE IF NOT EXISTS "${pname}" PARTITION OF "${table}" FOR VALUES ${bound}`)
+    _partDone.add(key)
+    console.log(`\x1b[32m  ➕ partition "${pname}" of "${table}" FOR VALUES ${bound}\x1b[0m`)
+  } catch (e) {
+    // e.g. the DEFAULT partition already holds rows for this value — they stay there (still correct)
+    console.warn(`\x1b[33m  ⚠ partition "${pname}" not created: ${e.message}\x1b[0m`)
+    _partDone.add(key)
+  }
+}
+/** Before a save transaction: create the partitions the header value needs (master + grids). */
+async function preparePartitions(app, formName, data, recid) {
+  const info = await getFormPartition(app, formName)
+  if (!info) return
+  const unwrap = v => (v && typeof v === 'object' && 'value' in v) ? v.value : v
+  let value = unwrap(data?.[info.field])
+  recid = recid ?? data?.recid ?? data?.[`${info.masterTable}id`]
+  if ((value === undefined || value === null || value === '') && recid) {   // update without the field → current value
+    const r = await appQuery(app, `SELECT "${info.field}" AS v FROM "${info.masterTable}" WHERE "${info.masterTable}id" = $1`, [recid]).catch(() => ({ rows: [] }))
+    value = r.rows?.[0]?.v
+  }
+  if (value instanceof Date) value = value.toISOString().slice(0, 10)
+  for (const table of info.cols.keys()) await ensurePartition(app, table, info, value)
+}
+
+async function saveGridRows(app, gridTableName, masterPkCol, masterId, rows, client, screenName, partitionForm) {
   const physCols = await getPhysicalColumns(app, gridTableName);
   // physCols is already a lowercase Set with a .types Map — use it directly
   // Always resolve dbtype from app config — never rely on cached value alone
@@ -4455,6 +5463,16 @@ async function saveGridRows(app, gridTableName, masterPkCol, masterId, rows, cli
   const run = (sql, params) => client
     ? client.query(sql, params)
     : appQuery(app, sql, params);
+
+  // Partitioned form: "<field><dcName>" in every grid row = the header's value, read from the
+  // header row in this same transaction (never trusted from the browser)
+  const _pinfo = (screenName || partitionForm) ? await getFormPartition(app, screenName || partitionForm) : null
+  const _pcol = _pinfo?.cols?.get(gridTableName)
+  if (_pcol && Array.isArray(rows) && rows.length) {
+    const hv = await run(`SELECT "${_pinfo.field}" AS v FROM "${_pinfo.masterTable}" WHERE "${masterPkCol}" = $1`, [masterId])
+    const val = hv?.rows?.[0]?.v
+    if (val !== undefined) for (const r of rows) if (r && typeof r === 'object') r[_pcol] = val
+  }
 
   // ── DELETE rows removed by the user ──────────────────────────────────────
   // Collect the PKs that are present in the current payload (rowId > 0)
@@ -4563,12 +5581,25 @@ async function saveGridRows(app, gridTableName, masterPkCol, masterId, rows, cli
 // wrapped in their own BEGIN/COMMIT; if they fail the source tx is also rolled
 // back (the source ROLLBACK is best-effort since cross-app atomicity cannot be
 // guaranteed across two Postgres instances).
-async function executeSDMapInTx(sourceApp, maps, rows, oldRows, operation) {
-  if (!Array.isArray(maps) || !maps.length || !rows.length) return;
+/**
+ * sdMap: add / subtract a record's values into other tables' fields.
+ * rows / oldRows — either PER MAP (rows[i] = the rows of map i's source DC: all its grid rows,
+ * or [header]) or the legacy flat list (every map sees every row; older css-app).
+ * Per map is the correct form: a header map never sees grid rows and two maps on the same
+ * grid DC each see its rows once.
+ */
+async function executeSDMapInTx(sourceApp, maps, rows, oldRows, operation, extClient = null) {
+  if (!Array.isArray(maps) || !maps.length) return;
 
   const unwrap = v => (v && typeof v === 'object' && 'value' in v) ? v.value : v;
+  const perMap = a => Array.isArray(a) && a.length === maps.length && a.every(x => x == null || Array.isArray(x));
+  const rowsPM = perMap(rows), oldPM = perMap(oldRows);
 
-  for (const map of maps) {
+  for (let mapIndex = 0; mapIndex < maps.length; mapIndex++) {
+    const map = maps[mapIndex];
+    const mapRows    = ((rowsPM ? rows[mapIndex]    : rows)    || []).filter(r => r && typeof r === 'object');
+    const mapOldRows = ((oldPM  ? oldRows[mapIndex] : oldRows) || []).filter(r => r && typeof r === 'object');
+    if (!mapRows.length && !mapOldRows.length) continue;
     const { targetTableName, targetMapField, sourceMapField, mapControl, fields = [] } = map;
     const targetApp = (map.appName || '').trim() || sourceApp;
 
@@ -4577,7 +5608,7 @@ async function executeSDMapInTx(sourceApp, maps, rows, oldRows, operation) {
 
     // Build deltas: { fkValue: { targetField: { type, newSum, oldSum } } }
     const deltas = {};
-    for (const row of rows) {
+    for (const row of mapRows) {
       const fkVal = unwrap(row[sourceMapField]);
       if (fkVal == null || fkVal === '') continue;
       const key = String(fkVal);
@@ -4589,8 +5620,8 @@ async function executeSDMapInTx(sourceApp, maps, rows, oldRows, operation) {
         deltas[key][fm.targetField].newSum += newVal;
       }
     }
-    if ((operation === 'update' || operation === 'delete') && Array.isArray(oldRows)) {
-      for (const row of oldRows) {
+    if (operation === 'update' || operation === 'delete') {
+      for (const row of mapOldRows) {
         const fkVal = unwrap(row[sourceMapField]);
         if (fkVal == null || fkVal === '') continue;
         const key = String(fkVal);
@@ -4605,13 +5636,17 @@ async function executeSDMapInTx(sourceApp, maps, rows, oldRows, operation) {
     }
     if (!Object.keys(deltas).length) continue;
 
-    // Connect to target (may differ from source for cross-app maps)
+    // Connect to target (may differ from source for cross-app maps).
+    // extClient (same app only): run inside the caller's transaction (cancel / delete) —
+    // no own BEGIN / COMMIT, so a failure rolls the whole cancel / delete back.
+    const useExt = !!extClient && targetApp === sourceApp;
     const cfg    = resolveApp(targetApp);
-    const pool   = getPool(targetApp);
-    const txClient = await pool.connect();
+    const txClient = useExt ? extClient : await getPool(targetApp).connect();
     try {
-      await txClient.query('SET search_path TO "' + cfg.schemaName + '", public');
-      await txClient.query('BEGIN');
+      if (!useExt) {
+        await txClient.query('SET search_path TO "' + cfg.schemaName + '", public');
+        await txClient.query('BEGIN');
+      }
 
       for (const [fkVal, fieldDeltas] of Object.entries(deltas)) {
         const setClauses = [];
@@ -4651,23 +5686,74 @@ async function executeSDMapInTx(sourceApp, maps, rows, oldRows, operation) {
         // Note: rowCount 0 is not an error here — the FK row may not exist yet
       }
 
-      await txClient.query('COMMIT');
-      console.log('[sdMap] map "' + map.name + '" committed (' + operation + ')');
+      if (!useExt) await txClient.query('COMMIT');
+      console.log('[sdMap] map "' + map.name + '" ' + (useExt ? 'applied' : 'committed') + ' (' + operation + ')');
 
     } catch (err) {
-      await txClient.query('ROLLBACK').catch(() => {});
+      if (!useExt) await txClient.query('ROLLBACK').catch(() => {});
       // Re-throw so the calling form save transaction also rolls back
       throw new Error('[sdMap:' + map.name + '] ' + err.message);
     } finally {
-      txClient.release();
+      if (!useExt) txClient.release();
     }
   }
+}
+
+/**
+ * Cancel / Delete: take back what this record's maps (sdMap) added — reads the record's SAVED
+ * header + grid rows and runs every map as 'delete' (add → minus, less → plus, replace → 0),
+ * the same arithmetic a map uses on update. Same-app maps run inside `client`'s transaction.
+ */
+async function reverseMapsForRecord(app, formName, id, client) {
+  const df = JSON.parse((await client.query('SELECT datafile FROM cssforms WHERE TRIM(name) = $1', [String(formName).trim()])).rows[0]?.datafile || '{}');
+  const maps = Array.isArray(df.sdMap) ? df.sdMap : [];
+  if (!maps.length) return 0;
+  const docs = df.documents || [];
+  const { tableName, pkCol } = await getMasterTablePK(app, formName);
+  // per map: ALL rows of its source DC (grid) or [header] — same grouping as a save
+  const gridCache = new Map();
+  let header;                                   // undefined = not read yet
+  const oldRows = [];
+  for (const map of maps) {
+    const doc = docs.find(d => d.name === map.sourceDcName);
+    if (!doc) { oldRows.push([]); continue; }
+    if (doc.asGrid) {
+      if (!gridCache.has(doc.tableName))
+        gridCache.set(doc.tableName, (await client.query(`SELECT * FROM "${doc.tableName}" WHERE "${tableName}id" = $1`, [id])).rows);
+      oldRows.push(gridCache.get(doc.tableName));
+    } else {
+      if (header === undefined) header = (await client.query(`SELECT * FROM "${tableName}" WHERE "${pkCol}" = $1`, [id])).rows[0] || null;
+      oldRows.push(header ? [header] : []);
+    }
+  }
+  if (!oldRows.some(r => r.length)) return 0;
+  await executeSDMapInTx(app, maps, maps.map(() => []), oldRows, 'delete', client);
+  return maps.length;
+}
+
+/** Record who created / last changed a record (master table's createdby/createdon,
+ *  updateby/updateon), inside the save transaction. A table without these columns is skipped. */
+async function stampRecord(client, app, tableName, pkCol, id, username, isNew) {
+  if (!username || id === undefined || id === null) return
+  const ora = resolveDbType(app) === 'oracle'
+  const sql = ora
+    ? (isNew ? `UPDATE "${tableName}" SET createdby = :b1, createdon = SYSDATE, updateby = :b2, updateon = SYSDATE WHERE "${pkCol}" = :b3`
+             : `UPDATE "${tableName}" SET updateby = :b1, updateon = SYSDATE WHERE "${pkCol}" = :b2`)
+    : (isNew ? `UPDATE "${tableName}" SET createdby = $1, createdon = NOW(), updateby = $1, updateon = NOW() WHERE "${pkCol}" = $2`
+             : `UPDATE "${tableName}" SET updateby = $1, updateon = NOW() WHERE "${pkCol}" = $2`)
+  const u = String(username).slice(0, 60)
+  if (ora) { await client.query(sql, isNew ? [u, u, id] : [u, id]).catch(() => {}); return }
+  await client.query('SAVEPOINT css_stamp')
+  try { await client.query(sql, [u, id]); await client.query('RELEASE SAVEPOINT css_stamp') }
+  catch { await client.query('ROLLBACK TO SAVEPOINT css_stamp') }
 }
 
 // ── POST /api/app-users/:app/form/:name — create master + grid rows ───────────
 router.post('/:app/form/:name', async (req, res, next) => {
   const { app, name } = req.params;
   const { data = {} } = req.body;
+  // partitioned form: create the partition for a new value BEFORE the transaction (DDL locks the parent)
+  await preparePartitions(app, name, data).catch(e => console.warn('[partition]', e.message));
   const client = await getClient(app);
   // Declare physCols outside try so the catch block can access it for error enrichment
   let physCols;
@@ -4697,7 +5783,7 @@ router.post('/:app/form/:name', async (req, res, next) => {
 
     if (!scalarCols.length && imageFieldNames.size === 0) {
       await client.query('ROLLBACK');
-      client.release();
+      // released in finally (a second release crashes the pool)
       return res.status(400).json({ status: false, error: { errMessage: 'No saveable fields found in payload.' } });
     }
 
@@ -4821,6 +5907,7 @@ router.post('/:app/form/:name', async (req, res, next) => {
       );
     }
 
+    await stampRecord(client, app, tableName, pkCol, id, req.user?.username, true);
     await client.query('COMMIT');
     res.status(201).json({ status: true, data: { id, recid: id }, error: null });
   } catch (err) {
@@ -4890,7 +5977,7 @@ router.post('/:app/form/:name/bulk', async (req, res, next) => {
     );
     if (!scalarCols.length) {
       await client.query('ROLLBACK');
-      client.release();
+      // released in finally (a second release crashes the pool)
       return res.status(400).json({ status: false, error: { errMessage: 'No saveable fields found in payload.' } });
     }
 
@@ -4940,6 +6027,8 @@ router.post('/:app/form/:name/bulk', async (req, res, next) => {
 router.put('/:app/form/:name', async (req, res, next) => {
   const { app, name } = req.params;
   const { data = {} } = req.body;
+  // partitioned form: create the partition for a (possibly changed) value BEFORE the transaction
+  await preparePartitions(app, name, data).catch(e => console.warn('[partition]', e.message));
   const client = await getClient(app);
   let physCols;
   try {
@@ -4952,7 +6041,7 @@ router.put('/:app/form/:name', async (req, res, next) => {
     const recid = data.recid ?? data[pkCol];
     if (!recid) {
       await client.query('ROLLBACK');
-      client.release();
+      // released in finally (a second release crashes the pool)
       return res.status(400).json({ status: false, error: { errMessage: 'recid is required for update.' } });
     }
 
@@ -4984,7 +6073,7 @@ router.put('/:app/form/:name', async (req, res, next) => {
 
     if (!scalarCols.length) {
       await client.query('ROLLBACK');
-      client.release();
+      // released in finally (a second release crashes the pool)
       return res.status(400).json({ status: false, error: { errMessage: 'No saveable fields found in payload.' } });
     }
 
@@ -5005,7 +6094,7 @@ router.put('/:app/form/:name', async (req, res, next) => {
 
     if (!rowCount) {
       await client.query('ROLLBACK');
-      client.release();
+      // released in finally (a second release crashes the pool)
       return res.status(404).json({ status: false, error: { errMessage: 'Record not found.' } });
     }
 
@@ -5057,6 +6146,7 @@ router.put('/:app/form/:name', async (req, res, next) => {
       );
     }
 
+    await stampRecord(client, app, tableName, pkCol, recid, req.user?.username, false);
     await client.query('COMMIT');
     res.json({ status: true, data: { id: recid, recid }, error: null });
   } catch (err) {
@@ -5110,6 +6200,211 @@ router.put('/:app/form/:name', async (req, res, next) => {
 });
 
 // ── GET /api/app-users/:app/form/:name/:id — fetch one record ─────────────────
+// ── Convert an existing form's tables to partitioned tables (css-dev → Table Partition) ──
+// GET  /:app/form/:name/partition-status   — what a conversion would do / what blocks it
+// POST /:app/form/:name/partition-convert  { mode: 'drop' | 'rename' }
+//   drop   : only when every form table is empty — old tables dropped, new partitioned tables created
+//   rename : old tables kept as <table>_bak_<stamp>, new partitioned tables created, rows copied
+// Everything runs in ONE transaction (PostgreSQL DDL is transactional): all or nothing.
+// Defined before GET /:app/form/:name/:id so "partition-status" is not taken as an :id.
+async function _partitionPlan(app, name) {
+  const r = await appQuery(app, 'SELECT datafile FROM cssforms WHERE TRIM(name) = $1', [name])
+  if (!r.rows?.length) return { error: `Form "${name}" not found.` }
+  const df = JSON.parse(r.rows[0].datafile || '{}')
+  const p = df.partition || {}
+  const docs = df.documents || []
+  const master = docs.find(d => !d.asGrid) || docs[0]
+  if (!p.enabled || !p.field) return { error: 'Switch on Table Partition, choose the partition field and SAVE the form first.' }
+  const mf = (master?.fields || []).find(f => f.name === p.field)
+  if (!mf) return { error: `Partition field "${p.field}" is not a field of ${master?.name || 'dc1'}.` }
+  const method = p.method === 'range' ? 'range' : 'list'
+  if (method === 'range' && !['date', 'datetime'].includes(String(mf.fieldType))) return { error: 'Range partition needs a date field.' }
+  const tables = [], seen = new Set()
+  for (const d of [master, ...docs.filter(x => x !== master)]) {
+    if (!d?.tableName || seen.has(d.tableName)) continue
+    if (d !== master && !d.asGrid) continue
+    seen.add(d.tableName)
+    tables.push({ table: d.tableName, dc: d.name, isMaster: d === master, pcol: d === master ? p.field : `${p.field}${d.name}` })
+  }
+  return { info: { field: p.field, method, interval: p.interval === 'year' ? 'year' : 'month' }, masterTable: master.tableName, tables }
+}
+async function _partitionStatus(app, name) {
+  if (!['postgres', 'postgresql'].includes(String(resolveDbType(app) || 'postgres'))) return { error: 'Table partition is available for PostgreSQL applications only.' }
+  const plan = await _partitionPlan(app, name)
+  if (plan.error) return plan
+  const { info, masterTable, tables } = plan
+  const formTables = new Set(tables.map(t => t.table))
+  const out = []
+  for (const t of tables) {
+    const kind = await appQuery(app, `SELECT c.relkind FROM pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace WHERE n.nspname = current_schema() AND c.relname = $1`, [t.table]).then(r => r.rows?.[0]?.relkind ?? null)
+    const row = { ...t, exists: !!kind, partitioned: kind === 'p', rows: 0, views: [], externalFks: [] }
+    if (kind) {
+      row.rows = Number((await appQuery(app, `SELECT count(*) AS n FROM "${t.table}"`)).rows[0].n)
+      row.views = (await appQuery(app,
+        `SELECT DISTINCT v.relname FROM pg_depend d JOIN pg_rewrite rw ON rw.oid = d.objid JOIN pg_class v ON v.oid = rw.ev_class
+           JOIN pg_class tb ON tb.oid = d.refobjid JOIN pg_namespace n ON n.oid = tb.relnamespace
+          WHERE n.nspname = current_schema() AND tb.relname = $1 AND v.relname <> tb.relname ORDER BY 1`, [t.table])).rows.map(r => r.relname)
+      row.externalFks = (await appQuery(app,
+        `SELECT c.conrelid::regclass::text AS from_table, c.conname FROM pg_constraint c
+           JOIN pg_class tb ON tb.oid = c.confrelid JOIN pg_namespace n ON n.oid = tb.relnamespace
+          WHERE c.contype = 'f' AND c.conparentid = 0 AND n.nspname = current_schema() AND tb.relname = $1`, [t.table])).rows
+        .filter(r => !formTables.has(String(r.from_table).replace(/"/g, '')))
+      if (t.isMaster) row.emptyPartitionValues = Number((await appQuery(app, `SELECT count(*) AS n FROM "${t.table}" WHERE "${info.field}" IS NULL`)).rows[0].n)
+      else if (tables[0].exists !== false) {
+        row.orphanRows = Number((await appQuery(app,
+          `SELECT count(*) AS n FROM "${t.table}" g WHERE NOT EXISTS (SELECT 1 FROM "${masterTable}" m WHERE m."${masterTable}id" = g."${masterTable}id")`)
+          .catch(() => ({ rows: [{ n: 0 }] }))).rows[0].n)
+      }
+    }
+    out.push(row)
+  }
+  const master = out[0]
+  const totalRows = out.reduce((a, t) => a + t.rows, 0)
+  const blockers = []
+  if (!master?.exists) blockers.push('The form tables do not exist yet — just save the form (new tables are created partitioned).')
+  if (master?.partitioned) blockers.push('The tables are already partitioned.')
+  for (const t of out) if (t.exists && !t.partitioned && t.views.length) blockers.push(`${t.table} is used by view(s) ${t.views.join(', ')} — drop them first and re-create them after the conversion.`)
+  if (master?.emptyPartitionValues) blockers.push(`${master.emptyPartitionValues} record(s) of ${master.table} have an empty "${info.field}" — fill it first.`)
+  return { info, masterTable, tables: out, totalRows, blockers, canDrop: !blockers.length && totalRows === 0, canRename: !blockers.length }
+}
+
+router.get('/:app/form/:name/partition-status', async (req, res, next) => {
+  try {
+    const st = await _partitionStatus(req.params.app, req.params.name.trim())
+    if (st.error) return res.status(400).json({ status: false, message: st.error })
+    res.json({ status: true, ...st })
+  } catch (err) { next(err) }
+})
+
+router.post('/:app/form/:name/partition-convert', async (req, res, next) => {
+  const { app } = req.params; const name = req.params.name.trim()
+  const mode = req.body?.mode === 'drop' ? 'drop' : req.body?.mode === 'rename' ? 'rename' : null
+  if (!mode) return res.status(400).json({ status: false, message: 'mode must be "drop" or "rename".' })
+  // Build users only (checked on the server)
+  const u = await appQuery(app, CSS_SQL.selectUser(resolveDbType(app)), [req.user?.username]).catch(() => null)
+  if (String(u?.rows?.[0]?.build ?? u?.rows?.[0]?.BUILD ?? 'F').toUpperCase() !== 'T')
+    return res.status(403).json({ status: false, message: 'Converting tables needs Build access.' })
+  let client
+  try {
+    const st = await _partitionStatus(app, name)
+    if (st.error) return res.status(400).json({ status: false, message: st.error })
+    if (st.blockers.length) return res.status(400).json({ status: false, message: st.blockers.join(' '), blockers: st.blockers })
+    if (mode === 'drop' && st.totalRows > 0)
+      return res.status(400).json({ status: false, message: `Drop & recreate needs empty tables — the form tables hold ${st.totalRows} row(s). Use Rename & copy.` })
+
+    const { info, masterTable, tables } = st
+    const stamp = new Date().toISOString().replace(/[-:T]/g, '').slice(0, 12)   // yyyymmddhhmm
+    const cut = (s, n = 63) => s.length <= n ? s : s.slice(0, n - 9) + '_' + require('crypto').createHash('md5').update(s).digest('hex').slice(0, 8)
+    client = await getClient(app)
+    const q = (sql, params) => client.query(sql, params)
+    await q('BEGIN')
+
+    // 0. FKs from OTHER tables into these tables: they cannot point at a partitioned table by id
+    //    alone — removed (listed in the result)
+    const removedFks = []
+    for (const t of tables) for (const fk of t.externalFks) {
+      await q(`ALTER TABLE ${fk.from_table} DROP CONSTRAINT "${fk.conname}"`); removedFks.push(`${fk.from_table}.${fk.conname}`)
+    }
+
+    // 1. old → backup name; its constraints / indexes renamed too (index names are schema-wide)
+    const bak = new Map()
+    const oldDefs = new Map()   // table → { uniques, fks, indexes } of the original
+    for (const t of tables) {
+      const b = cut(`${t.table}_bak_${stamp}`)
+      const cons = (await q(`SELECT conname, contype, pg_get_constraintdef(oid) AS def, confrelid::regclass::text AS ref
+                               FROM pg_constraint WHERE conrelid = $1::regclass`, [`"${t.table}"`])).rows
+      const idx = (await q(`SELECT i.relname AS name, pg_get_indexdef(i.oid) AS def, x.indisunique AS uniq
+                              FROM pg_index x JOIN pg_class i ON i.oid = x.indexrelid
+                             WHERE x.indrelid = $1::regclass AND NOT EXISTS (SELECT 1 FROM pg_constraint c WHERE c.conindid = x.indexrelid)`, [`"${t.table}"`])).rows
+      oldDefs.set(t.table, { cons, idx })
+      await q(`ALTER TABLE "${t.table}" RENAME TO "${b}"`)
+      for (const c of cons) await q(`ALTER TABLE "${b}" RENAME CONSTRAINT "${c.conname}" TO "${cut(c.conname + '_bak_' + stamp)}"`)
+      for (const i of idx) await q(`ALTER INDEX "${i.name}" RENAME TO "${cut(i.name + '_bak_' + stamp)}"`)
+      bak.set(t.table, b)
+    }
+
+    // 2. new partitioned tables — same columns / defaults as the original (+ <field><dc> on grids)
+    const ptype = (await q(`SELECT format_type(a.atttypid, a.atttypmod) AS t FROM pg_attribute a
+                              WHERE a.attrelid = $1::regclass AND a.attname = $2`, [`"${bak.get(masterTable)}"`, info.field])).rows[0]?.t || 'varchar(30)'
+    const by = info.method === 'range' ? 'RANGE' : 'LIST'
+    for (const t of tables) {
+      const extra = t.isMaster ? '' : `, "${t.pcol}" ${ptype} NOT NULL`
+      await q(`CREATE TABLE "${t.table}" (LIKE "${bak.get(t.table)}" INCLUDING DEFAULTS${extra}, PRIMARY KEY ("${t.table}id", "${t.pcol}")) PARTITION BY ${by} ("${t.pcol}")`)
+      await q(`CREATE TABLE "${cut(t.table + '_pdefault')}" PARTITION OF "${t.table}" DEFAULT`)
+    }
+
+    // 3. partitions for the values already in the data (rename) — before copying, so rows land there
+    const values = mode === 'rename'
+      ? (await q(`SELECT DISTINCT "${info.field}" AS v FROM "${bak.get(masterTable)}" WHERE "${info.field}" IS NOT NULL`)).rows.map(r => r.v instanceof Date ? r.v.toISOString().slice(0, 10) : r.v)
+      : []
+    const made = new Set()
+    for (const t of tables) for (const v of values) {
+      const spec = partitionSpec(t.table, info, v)
+      if (!spec || made.has(spec.pname)) continue
+      made.add(spec.pname)
+      await q(`CREATE TABLE "${spec.pname}" PARTITION OF "${t.table}" FOR VALUES ${spec.bound}`)
+    }
+
+    // 4. copy the rows (rename) — grid rows take the partition value from their header
+    const copied = {}
+    if (mode === 'rename') {
+      for (const t of tables) {
+        const cols = (await q(`SELECT a.attname FROM pg_attribute a WHERE a.attrelid = $1::regclass AND a.attnum > 0 AND NOT a.attisdropped ORDER BY a.attnum`, [`"${bak.get(t.table)}"`])).rows.map(r => r.attname)
+        const list = cols.map(c => `"${c}"`).join(', ')
+        const r = t.isMaster
+          ? await q(`INSERT INTO "${t.table}" (${list}) SELECT ${list} FROM "${bak.get(t.table)}"`)
+          : await q(`INSERT INTO "${t.table}" (${list}, "${t.pcol}")
+                     SELECT ${cols.map(c => `g."${c}"`).join(', ')}, m."${info.field}"
+                       FROM "${bak.get(t.table)}" g JOIN "${bak.get(masterTable)}" m ON m."${masterTable}id" = g."${masterTable}id"`)
+        copied[t.table] = { copied: r.rowCount, original: t.rows, skippedOrphans: t.isMaster ? 0 : (t.orphanRows || 0) }
+      }
+    }
+
+    // 5. constraints / indexes of the original, adapted to the partition key
+    const notes = []
+    for (const t of tables) {
+      const { cons, idx } = oldDefs.get(t.table)
+      for (const c of cons.filter(c => c.contype === 'u')) {
+        const cols = (c.def.match(/UNIQUE \((.*)\)/) || [])[1] || ''
+        const withKey = cols.split(',').map(x => x.trim().replace(/"/g, '')).includes(t.pcol) ? cols : `${cols}, "${t.pcol}"`
+        await q(`ALTER TABLE "${t.table}" ADD CONSTRAINT "${c.conname}" UNIQUE (${withKey})`)
+      }
+      for (const c of cons.filter(c => c.contype === 'f')) {
+        const refTbl = String(c.ref).replace(/"/g, '')
+        if ([...bak.values()].includes(refTbl) || bak.has(refTbl)) continue          // old grid → master link: re-made below
+        await q(`ALTER TABLE "${t.table}" ADD CONSTRAINT "${c.conname}" ${c.def}`)
+      }
+      for (const i of idx) {
+        if (i.uniq) { notes.push(`unique index ${i.name} on ${t.table} not re-created (must include "${t.pcol}")`); continue }
+        const def = i.def.replace(/^CREATE INDEX \S+ ON (\S+\.)?"?[^"\s]+"? /, `CREATE INDEX "${i.name}" ON "${t.table}" `)
+        await q(def).catch(e => notes.push(`index ${i.name}: ${e.message}`))
+      }
+      if (!t.isMaster) {
+        const fkName = `CSS_FK_${t.table}_${masterTable}`.substring(0, 63)
+        await q(`ALTER TABLE "${t.table}" ADD CONSTRAINT "${fkName}" FOREIGN KEY ("${masterTable}id", "${t.pcol}")
+                   REFERENCES "${masterTable}" ("${masterTable}id", "${info.field}") ON UPDATE CASCADE`)
+      }
+    }
+
+    // 6. drop mode: the (empty) originals go
+    if (mode === 'drop') for (const t of [...tables].reverse()) await q(`DROP TABLE "${bak.get(t.table)}"`)
+
+    await q('COMMIT')
+    schemaCache.invalidateForm(app, name)
+    for (const k of [..._relkindCache.keys()]) if (k.startsWith(`${app}|`)) _relkindCache.delete(k)
+    for (const k of [..._formPartCache.keys()]) if (k.startsWith(`${app}|`)) _formPartCache.delete(k)
+    for (const k of [..._partDone]) if (k.startsWith(`${app}|`)) _partDone.delete(k)
+    logger.security('PARTITION_CONVERT', { username: req.user?.username, app, form: name, mode, tables: tables.map(t => t.table), copied, removedFks })
+    res.json({ status: true, mode, tables: tables.map(t => t.table), backups: mode === 'rename' ? Object.fromEntries(bak) : {},
+      partitions: [...made], copied, removedFks, notes })
+  } catch (err) {
+    if (client) await client.query('ROLLBACK').catch(() => {})
+    res.status(500).json({ status: false, message: `Conversion failed — nothing was changed: ${err.message}` })
+  } finally {
+    if (client) client.release()
+  }
+})
+
 router.get('/:app/form/:name/:id', async (req, res, next) => {
   try {
     const { app, name, id } = req.params;
@@ -5150,13 +6445,13 @@ router.get('/:app/form/:name/:id', async (req, res, next) => {
         const rawSchema = schemaRows[0].datafile || schemaRows[0].DATAFILE
         const schema = typeof rawSchema === 'string' ? JSON.parse(rawSchema) : rawSchema
         const allFields = (schema.documents || []).flatMap(d => d.fields || [])
-        // Get only Select+isReference fields with SQL
+        // Resolve all Select fields with SQL + sourceField (covers isReference=true/false)
         const selectFields = allFields.filter(f =>
-          f.modeOfEntry === 'Select' && f.isReference && f.sql?.sql?.trim() && f.sql?.sourceField
+          f.modeOfEntry === 'Select' && f.sql?.sql?.trim() && f.sql?.sourceField
         )
         console.log('[FK selectFields]', selectFields.map(f => f.name + '/' + (f.sql?.sourceField||'?')))
         // Helper to resolve a single FK value
-        const resolveFK = async (sql, sourceField, raw) => {
+        const resolveFK = async (sql, sourceField, raw, fd) => {
           const ph = isOracle ? ':b1' : '$1'
           const lim = isOracle ? 'AND ROWNUM<=1' : 'LIMIT 1'
           const hasJoin = /\bJOIN\b/i.test(sql) || /\bFROM\b.+,/i.test(sql) || /\bFROM\s*\(/i.test(sql)
@@ -5229,7 +6524,10 @@ router.get('/:app/form/:name/:id', async (req, res, next) => {
               const inlineVal = typeof raw === 'number' || (typeof raw === 'string' && /^\d+$/.test(raw))
                 ? Number(raw) : `'${String(raw).replace(/'/g, "''")}'`
               const lim2 = isOracle ? 'AND ROWNUM<=1' : 'LIMIT 1'
-              lookupSql = `SELECT ${sourceField},${labelCol} FROM ${srcTbl} WHERE ${sourceField}=${inlineVal} ${lim2}`
+              // Prefer sourceTable from field schema — avoids wrong table from UNION ALL / subquery parsing
+              const srcTblFinal = (fd.sql?.sourceTable?.trim()) || srcTbl
+              if (!srcTblFinal) return null
+              lookupSql = `SELECT ${sourceField},${labelCol} FROM ${srcTblFinal} WHERE ${sourceField}=${inlineVal} ${lim2}`
             } else {
               // No params — wrap as subquery with inline value filter
               const sfWhere = isOracle ? sourceField : sourceField.toLowerCase()
@@ -5252,23 +6550,30 @@ router.get('/:app/form/:name/:id', async (req, res, next) => {
           return { value: r[valKey], label: String(r[lblKey] ?? r[valKey] ?? ''), ...extra }
         }
 
-        const isRawFK = v => v !== null && v !== undefined && v !== '' &&
-          typeof v !== 'object' &&
-          (typeof v === 'number' || (typeof v === 'string' && /^\d{8,}$/.test(String(v))))
+        // isRawFK: numeric value (any size) for isReference fields
+        const isRawFK = (v, fd) => {
+          if (v === null || v === undefined || v === '' || typeof v === 'object') return false
+          if (typeof v === 'number') return true
+          if (typeof v === 'string') {
+            // 8+ digit = always FK (BigInt ID)
+            if (/^\d{8,}$/.test(v.trim())) return true
+            // Short numeric = only for isReference fields
+            if (/^\d+$/.test(v.trim()) && fd?.isReference) return true
+          }
+          return false
+        }
 
         // Resolve header fields
         for (const fd of selectFields) {
           const fieldName = String(fd.name || '').trim().toLowerCase()
-          const sql = String(fd.sql.sql || '').trim()
+          const sql = sqlTokens(String(fd.sql.sql || '').trim(), req)   // {username}_voucher_list → ravi_voucher_list
           const sourceField = String(fd.sql.sourceField || '').trim().toUpperCase()
           if (!fieldName || !sql || !sourceField) continue
           const raw = record[fieldName]
-          const _isRaw = isRawFK(raw)
-          if (fieldName === 'pono') console.log('[pono debug]', JSON.stringify(raw), 'isRawFK=', _isRaw, 'len=', String(raw??'').length)
-          console.log('[FK check]', fieldName, 'raw=', raw, 'type=', typeof raw)
+          const _isRaw = isRawFK(raw, fd)
           if (!_isRaw) continue
           try {
-            const opt = await resolveFK(sql, sourceField, raw)
+            const opt = await resolveFK(sql, sourceField, raw, fd)
             if (opt) record[fieldName] = opt
           } catch (e2) { console.warn('[FK resolve header]', fieldName, e2.message) }
         }
@@ -5277,7 +6582,7 @@ router.get('/:app/form/:name/:id', async (req, res, next) => {
         const gridDocs2 = (schema.documents || []).filter(d => d.asGrid)
         for (const gd of gridDocs2) {
           const gridFields = (gd.fields || []).filter(f =>
-            f.modeOfEntry === 'Select' && f.isReference && f.sql?.sql?.trim() && f.sql?.sourceField
+            f.modeOfEntry === 'Select' && f.sql?.sql?.trim() && f.sql?.sourceField
           )
           const gridTable = (gd.tableName || gd.name || '').trim().toLowerCase()
           const gridRows = record[gridTable]
@@ -5287,13 +6592,13 @@ router.get('/:app/form/:name/:id', async (req, res, next) => {
             const row = { ...gridRows[ri] }
             for (const fd of gridFields) {
               const fieldName = String(fd.name || '').trim().toLowerCase()
-              const sql = String(fd.sql.sql || '').trim()
+              const sql = sqlTokens(String(fd.sql.sql || '').trim(), req)
               const sourceField = String(fd.sql.sourceField || '').trim().toUpperCase()
               if (!fieldName || !sql || !sourceField) continue
               const raw = row[fieldName]
-              if (!isRawFK(raw)) continue
+              if (!isRawFK(raw, fd)) continue
               try {
-                const opt = await resolveFK(sql, sourceField, raw)
+                const opt = await resolveFK(sql, sourceField, raw, fd)
                 if (opt) row[fieldName] = opt
               } catch (e2) { /* skip */ }
             }
@@ -5335,6 +6640,17 @@ router.post('/:app/form/:name/find', async (req, res, next) => {
       values.push(val);
     }
 
+    // Table Partition filter (Form Properties → ListView / Search filter, e.g. login_finyear):
+    // only when the field really is this form's partition field → PostgreSQL reads one partition
+    const _pf = req.body?.partition;
+    if (_pf && _pf.field && _pf.value !== undefined && _pf.value !== null && _pf.value !== '') {
+      const _pi = await getFormPartition(app, name);
+      if (_pi && _pi.field === _pf.field) {
+        conditions.push(`"${_pi.field}" = $${idx++}`);
+        values.push(_pf.value);
+      }
+    }
+
     const where = conditions.length ? `WHERE ${conditions.join(' AND ')}` : '';
     const { rows } = await appQuery(app,
       `SELECT * FROM "${tableName}" ${where} ORDER BY 1 DESC LIMIT 200`,
@@ -5350,6 +6666,97 @@ router.post('/:app/form/:name/find', async (req, res, next) => {
 
 // ── DELETE /api/app-users/:app/form/:name/:id — delete record ─────────────────
 // Deletes child grid rows first (FK constraint), then master — all in one transaction.
+// ── POST /:app/form/:name/:id/cancel — Form Properties → Cancel ─────────────────
+// Marks the record cancelled (cancel = 'T') instead of deleting it: header + grid rows, and every
+// record it POSTED (found exactly like DELETE finds them, cascading through the targets' own posts).
+// Same-app targets are cancelled in the same transaction; other apps right after it.
+async function _postTargetIds(app, srcPage, id, tableName, post) {
+  const targetApp = (post.appName || '').trim() || app, targetPage = post.targetPage
+  if (!targetPage) return null
+  const { tableName: tTbl, pkCol: tPk } = await getMasterTablePK(targetApp, targetPage)
+  const tPhysCols = await getPhysicalColumns(targetApp, tTbl)
+  const page = (post.sourcePage || srcPage).trim()
+  let sourceIds = []
+  if (post.basedOn && post.basedOn !== 'dc1') {
+    const { rows } = await appQuery(app, 'SELECT datafile FROM cssforms WHERE TRIM(name) = $1', [page])
+    const basedOnDoc = (JSON.parse(rows[0]?.datafile || '{}').documents || []).find(d => d.name === post.basedOn)
+    if (basedOnDoc) {
+      const gridPk = basedOnDoc.tableName + 'id'
+      const { rows: g } = await appQuery(app, `SELECT "${gridPk}" FROM "${basedOnDoc.tableName}" WHERE "${tableName}id" = $1`, [id])
+      sourceIds = g.map(r => String(r[gridPk]))
+    }
+  } else sourceIds = [String(id)]
+  const ids = []
+  for (const sid of sourceIds) {
+    let sql = `SELECT "${tPk}" FROM "${tTbl}" WHERE sourceid = $1`, vals = [sid]
+    if (tPhysCols.has('sourcepage')) { sql += ' AND TRIM(sourcepage) = $2'; vals.push(page) }
+    const { rows } = await appQuery(targetApp, sql, vals)
+    for (const r of rows) ids.push(r[tPk])
+  }
+  return { targetApp, targetPage, ids }
+}
+async function cancelRecordTree(app, formName, id, client, user, out, later, depth = 0) {
+  if (depth > 6) return
+  const { tableName, pkCol } = await getMasterTablePK(app, formName)
+  const r = await client.query(`UPDATE "${tableName}" SET cancel = 'T', updateby = $2, updateon = NOW()
+                                 WHERE "${pkCol}" = $1 AND COALESCE(cancel, 'F') <> 'T'`, [id, user])
+  if (!r.rowCount) return
+  const { rows: gridDocs } = await client.query(`SELECT tablename FROM cssdocuments WHERE TRIM(tscreen) = $1 AND asgrid = true`, [formName.trim()])
+  // grid tables normally have no cancel column — mark their rows only where it exists
+  for (const gd of gridDocs) {
+    const gt = gd.tablename.trim()
+    if ((await getPhysicalColumns(app, gt)).has('cancel')) await client.query(`UPDATE "${gt}" SET cancel = 'T' WHERE "${tableName}id" = $1`, [id])
+  }
+  out.push({ app, form: formName, id: String(id) })
+  const df = JSON.parse((await appQuery(app, 'SELECT datafile FROM cssforms WHERE TRIM(name) = $1', [formName.trim()]).then(x => x.rows[0]?.datafile)) || '{}')
+  for (const post of df.sdPost ?? []) {
+    try {
+      const t = await _postTargetIds(app, formName, id, tableName, post)
+      if (!t) continue
+      for (const tId of t.ids) {
+        if (t.targetApp === app) await cancelRecordTree(app, t.targetPage, tId, client, user, out, later, depth + 1)
+        else later.push(t.targetApp, t.targetPage, tId)
+      }
+    } catch (e) { console.error(`[cancel post ${post.postName}]`, e.message) }
+  }
+}
+
+router.post('/:app/form/:name/:id/cancel', async (req, res, next) => {
+  const { app, name, id } = req.params
+  const user = req.user?.username || req.user?.email || 'user'
+  let client
+  try {
+    const df = JSON.parse((await appQuery(app, 'SELECT datafile FROM cssforms WHERE TRIM(name) = $1', [name.trim()]).then(x => x.rows[0]?.datafile)) || '{}')
+    if (!df.allowCancel) return res.status(403).json({ status: false, error: { errMessage: 'Cancel is not enabled for this form.' } })
+    const { tableName, pkCol } = await getMasterTablePK(app, name)
+    const cur = await appQuery(app, `SELECT cancel FROM "${tableName}" WHERE "${pkCol}" = $1`, [id])
+    if (!cur.rows.length) return res.status(404).json({ status: false, error: { errMessage: 'Record not found.' } })
+    if (String(cur.rows[0].cancel ?? 'F').toUpperCase() === 'T') return res.status(409).json({ status: false, error: { errMessage: 'This record is already cancelled.' } })
+    client = await getClient(app)
+    await client.query('BEGIN')
+    const out = [], later = []
+    await cancelRecordTree(app, name.trim(), id, client, user, out, later)
+    // what this record's maps added to other tables is taken back, in the same transaction
+    await reverseMapsForRecord(app, name.trim(), id, client)
+    await client.query('COMMIT')
+    // posts into OTHER apps: their own transaction each (like DELETE) — logged, never undo the cancel
+    for (let i = 0; i < later.length; i += 3) {
+      const [tApp, tPage, tId] = later.slice(i, i + 3)
+      const tc = await getClient(tApp)
+      try { await tc.query('BEGIN'); const o2 = []; await cancelRecordTree(tApp, tPage, tId, tc, user, o2, []); await tc.query('COMMIT'); out.push(...o2) }
+      catch (e) { await tc.query('ROLLBACK').catch(() => {}); console.error('[cancel cross-app]', e.message) }
+      finally { tc.release() }
+    }
+    logger.security('RECORD_CANCEL', { username: user, app, form: name, id, cancelled: out })
+    res.json({ status: true, cancelled: out })
+  } catch (err) {
+    if (client) await client.query('ROLLBACK').catch(() => {})
+    res.status(500).json({ status: false, error: { errMessage: err.message } })
+  } finally {
+    if (client) client.release()
+  }
+})
+
 router.delete('/:app/form/:name/:id', async (req, res, next) => {
   const { app, name, id } = req.params;
   const client = await getClient(app);
@@ -5358,27 +6765,123 @@ router.delete('/:app/form/:name/:id', async (req, res, next) => {
 
     const { tableName, pkCol } = await getMasterTablePK(app, name);
 
-    // Fetch all grid (child) tables for this form
-    const { rows: gridDocs } = await client.query(
-      `SELECT tablename FROM cssdocuments WHERE TRIM(tscreen) = $1 AND asgrid = true`,
-      [name.trim()]
-    );
+    // A cancelled record is the audit trail of a cancelled transaction — it cannot be deleted
+    // (its maps were already taken back when it was cancelled)
+    const _cur = await client.query(`SELECT cancel FROM "${tableName}" WHERE "${pkCol}" = $1`, [id]).catch(() => ({ rows: [] }));
+    if (_cur.rows?.[0] && String(_cur.rows[0].cancel ?? '').toUpperCase() === 'T') {
+      await client.query('ROLLBACK');
+      return res.status(409).json({ status: false, error: { errMessage: 'This record is cancelled — cancelled records cannot be deleted.' } });
+    }
+    // what this record's maps added to other tables is taken back before the rows go
+    if (_cur.rows?.[0]) await reverseMapsForRecord(app, name.trim(), id, client);
 
-    // Delete child rows first to satisfy FK constraints
-    for (const gd of gridDocs) {
-      const gridTable = gd.tablename.trim();
-      const fkCol     = `${tableName}id`;
-      await client.query(`DELETE FROM "${gridTable}" WHERE "${fkCol}" = $1`, [id]);
+    // Child tables of THIS form, in a fixed order: popup (sub) grids first, then grids — last
+    // DC first within each — and the master (asgrid = false) last. Taken from the form's current
+    // scheme (cssforms.datafile) AND cssdocuments, so a stale cssdocuments (e.g. a popup DC
+    // added later) cannot leave child rows behind. Tables of OTHER forms are never touched.
+    const _children = [];                       // { table, popup, dcno }
+    try {
+      const _df = JSON.parse((await client.query('SELECT datafile FROM cssforms WHERE TRIM(name) = $1', [name.trim()])).rows[0]?.datafile || '{}');
+      (_df.documents || []).forEach((d, i) => {
+        if (d?.tableName && (d.asGrid || d.asPopGrid)) _children.push({ table: String(d.tableName).trim(), popup: !!d.asPopGrid, dcno: i, src: 'scheme', dc: d.name });
+      });
+    } catch (e) { console.warn('[delete] scheme read:', e.message); }
+    await client.query('SAVEPOINT css_delorder');
+    try {
+      const { rows } = await client.query(
+        `SELECT tablename, COALESCE(popup, false) AS popup, dcno FROM cssdocuments
+          WHERE TRIM(tscreen) = $1 AND asgrid = true`, [name.trim()]);
+      await client.query('RELEASE SAVEPOINT css_delorder');
+      for (const r of rows) _children.push({ table: String(r.tablename).trim(), popup: !!r.popup, dcno: Number(r.dcno) || 0, src: 'cssdocuments' });
+    } catch {
+      await client.query('ROLLBACK TO SAVEPOINT css_delorder');
+      const { rows } = await client.query(`SELECT tablename FROM cssdocuments WHERE TRIM(tscreen) = $1 AND asgrid = true`, [name.trim()]);
+      for (const r of rows) _children.push({ table: String(r.tablename).trim(), popup: false, dcno: 0, src: 'cssdocuments' });
+    }
+    // one entry per table (popup wins if either source says popup), then order
+    const _byTable = new Map();
+    for (const c of _children) {
+      if (!c.table || c.table === tableName) continue;
+      const prev = _byTable.get(c.table);
+      _byTable.set(c.table, prev ? { ...prev, popup: prev.popup || c.popup, dcno: Math.max(prev.dcno, c.dcno), srcs: [...new Set([...(prev.srcs || [prev.src]), c.src])] } : { ...c, srcs: [c.src] });
+    }
+    const _ordered = [..._byTable.values()].sort((a, b) => (Number(b.popup) - Number(a.popup)) || (b.dcno - a.dcno));
+    const _tag = `\x1b[36m[delete ${name.trim()} #${id}]\x1b[0m`;
+    console.log(`${_tag} order: ${[..._ordered.map(c => `${c.table}${c.popup ? ' (popup)' : ''}`), `${tableName} (master)`].join(' → ')}`);
+    for (const c of _ordered) console.log(`${_tag}   ${c.table.padEnd(18)} ${c.popup ? 'popup grid' : 'grid      '}  dc#${c.dcno}${c.dc ? ' ' + c.dc : ''}  from: ${(c.srcs || [c.src]).join(' + ')}`);
+    for (const c of _ordered) {
+      await client.query('SAVEPOINT css_delchild');
+      try {
+        const { rowCount: n } = await client.query(`DELETE FROM "${c.table}" WHERE "${tableName}id" = $1`, [id]);
+        await client.query('RELEASE SAVEPOINT css_delchild');
+        console.log(`${_tag}   DELETE FROM ${c.table} WHERE ${tableName}id = ${id} → ${n} row(s)`);
+      } catch (e) {
+        await client.query('ROLLBACK TO SAVEPOINT css_delchild');
+        if (e.code === '42P01' || e.code === '42703') {   // table / link column not there (DC never saved) — nothing to delete
+          console.warn(`\x1b[33m${_tag}   SKIP ${c.table}: ${e.message}\x1b[0m`);
+          continue;
+        }
+        console.error(`\x1b[31m${_tag}   FAILED ${c.table}: ${e.message}\x1b[0m`);
+        throw e;
+      }
+    }
+    // Clean-up passes: rows of THIS form's child tables that appeared DURING the delete (a
+    // database trigger on another child table inserting / re-pointing rows to this record)
+    // would block the master — remove them too (same transaction, at most 3 passes).
+    for (let pass = 2; pass <= 4; pass++) {
+      let found = 0;
+      for (const c of _ordered) {
+        await client.query('SAVEPOINT css_delchild');
+        try {
+          const { rowCount: n } = await client.query(`DELETE FROM "${c.table}" WHERE "${tableName}id" = $1`, [id]);
+          await client.query('RELEASE SAVEPOINT css_delchild');
+          if (n) { found += n; console.log(`\x1b[33m${_tag}   pass ${pass}: DELETE FROM ${c.table} → ${n} row(s) created during the delete (trigger?)\x1b[0m`); }
+        } catch (e) {
+          await client.query('ROLLBACK TO SAVEPOINT css_delchild');
+          if (e.code === '42P01' || e.code === '42703') continue;
+          throw e;
+        }
+      }
+      if (!found) break;
     }
 
     // Now delete the master record
-    const { rowCount } = await client.query(
-      `DELETE FROM "${tableName}" WHERE "${pkCol}" = $1`,
-      [id]
-    );
+    let rowCount;
+    try {
+      ({ rowCount } = await client.query(`DELETE FROM "${tableName}" WHERE "${pkCol}" = $1`, [id]));
+      console.log(`${_tag}   DELETE FROM ${tableName} (master) WHERE ${pkCol} = ${id} → ${rowCount} row(s)`);
+    } catch (e) {
+      if (e.code === '23503') {   // still referenced by another form's record (its FK) — not deleted
+        // diagnosis: which constraint / column still links to this record
+        const _fk = await appQuery(app, `SELECT conrelid::regclass::text AS tbl, pg_get_constraintdef(oid) AS def FROM pg_constraint WHERE conname = $1`, [e.constraint]).catch(() => ({ rows: [] }));   // own connection: this transaction is aborted
+        console.error(`\x1b[31m${_tag}   master BLOCKED by ${e.constraint}: ${_fk.rows.map(r => `${r.tbl} ${r.def}`).join(' | ') || e.detail || e.message}\x1b[0m`);
+        // more diagnosis (own connection — sees the data as it was before this delete)
+        try {
+          const _ref = _fk.rows[0];
+          const _col = String(_ref?.def || '').match(/FOREIGN KEY \(([^)]+)\)/)?.[1]?.split(',')[0]?.replace(/"/g, '').trim();
+          if (_ref && _col) {
+            const _cnt = await appQuery(app, `SELECT count(*)::int AS n FROM ${_ref.tbl} WHERE "${_col}" = $1`, [id]);
+            console.error(`\x1b[31m${_tag}   ${_ref.tbl} rows with ${_col} = ${id} BEFORE the delete: ${_cnt.rows[0]?.n} (0 here + blocked = rows were created DURING the delete, e.g. by a trigger)\x1b[0m`);
+          }
+          const _tbls = [..._ordered.map(c => c.table), tableName];
+          const _trg = await appQuery(app,
+            `SELECT c.relname AS tbl, t.tgname, pg_get_triggerdef(t.oid) AS def
+               FROM pg_trigger t JOIN pg_class c ON c.oid = t.tgrelid JOIN pg_namespace n ON n.oid = c.relnamespace
+              WHERE NOT t.tgisinternal AND n.nspname = current_schema() AND c.relname = ANY($1::text[])
+              ORDER BY c.relname, t.tgname`, [_tbls]);
+          if (_trg.rows.length) for (const t of _trg.rows) console.error(`\x1b[31m${_tag}   TRIGGER on ${t.tbl}: ${t.def}\x1b[0m`);
+          else console.error(`${_tag}   no user triggers on this form's tables`);
+        } catch (de) { console.error(`${_tag}   (diagnosis failed: ${de.message})`); }
+        await client.query('ROLLBACK');
+        const _tbls = [...String(e.message).matchAll(/on table "([^"]+)"/g)].map(m => m[1]);
+        const usedIn = _tbls[_tbls.length - 1] || 'another table';   // the referencing table (last one named)
+        return res.status(409).json({ status: false, error: { errMessage: `This record is used in "${usedIn}" — delete or change those records first.` } });
+      }
+      throw e;
+    }
     if (!rowCount) {
       await client.query('ROLLBACK');
-      client.release();
+      // released in finally (a second release crashes the pool)
       return res.status(404).json({ status: false, error: { errMessage: 'Record not found.' } });
     }
 
@@ -5580,12 +7083,13 @@ async function executeSDPostsUpdateInTx(sourceApp, sourceClient, sdPosts, savedD
               );
               const updVals   = updCols.map(c => coerceForColumn(targetData[c] ?? null, tPhysCols.types?.get(c.toLowerCase()), tPhysCols.dbtype));
               const setClauses = updCols.map((c, i) => '"' + c + '" = $' + (i + 1)).join(', ');
+              await ensureTargetPartitions(tc, targetApp, post.targetPage, targetData);   // value may be a new year
               await tc.query(
                 'UPDATE "' + tTbl + '" SET ' + setClauses + ', updateby = $' + (updCols.length + 1) + ', updateon = NOW() WHERE "' + tPk + '" = $' + (updCols.length + 2),
                 [...updVals, user, existId]
               );
               for (const gt of Object.keys(targetData).filter(k => Array.isArray(targetData[k]))) {
-                await saveGridRows(targetApp, gt, tPk, existId, targetData[gt], tc, null);
+                await saveGridRows(targetApp, gt, tPk, existId, targetData[gt], tc, null, post.targetPage);
               }
               // Cascade: propagate update to target's own sdPost chain (e.g. acctr → apptr)
               await cascadeSDPost(targetApp, post.targetPage, targetData, existId, tPk, tc, user, 'update');
@@ -6193,10 +7697,11 @@ async function cascadeSDPost(targetApp, targetPage, targetData, id, pkCol, clien
               if (updCols.length) {
                 const setClauses = updCols.map((c, i) => '"' + c + '" = $' + (i + 1)).join(', ');
                 const updVals = updCols.map(c => coerceForColumn(td[c] ?? null, tPhysCols.types?.get(c.toLowerCase()), tPhysCols.dbtype));
+                await ensureTargetPartitions(client, targetApp, post.targetPage, td);   // value may be a new year
                 await client.query('UPDATE "' + tTbl + '" SET ' + setClauses + ', updateby = $' + (updCols.length + 1) + ', updateon = NOW() WHERE "' + tPk + '" = $' + (updCols.length + 2), [...updVals, user, existId]);
               }
               for (const gt of Object.keys(td).filter(k => Array.isArray(td[k]))) {
-                await saveGridRows(targetApp, gt, tPk, existId, td[gt], client, null);
+                await saveGridRows(targetApp, gt, tPk, existId, td[gt], client, null, post.targetPage);
               }
             } else {
               await saveFormData(ta || targetApp, tp, td, client, user);
@@ -6212,6 +7717,31 @@ async function cascadeSDPost(targetApp, targetPage, targetData, id, pkCol, clien
   } catch (cascadeErr) {
     console.error('[cascadeSDPost ' + operation + ':' + targetPage + ']', cascadeErr.message);
     throw cascadeErr;
+  }
+}
+
+/**
+ * Posting into a partitioned target form: create the partitions its value needs — on the posting
+ * transaction's own connection (another connection would wait for this transaction's locks),
+ * inside a savepoint so a failure cannot abort the posting transaction.
+ */
+async function ensureTargetPartitions(client, targetApp, targetPage, targetData) {
+  const _tp = await getFormPartition(targetApp, String(targetPage || '').trim()).catch(() => null);
+  if (!_tp) return;
+  let pv = targetData?.[_tp.field];
+  if (pv && typeof pv === 'object' && 'value' in pv) pv = pv.value;
+  if (pv instanceof Date) pv = pv.toISOString().slice(0, 10);
+  for (const table of _tp.cols.keys()) {
+    const spec = partitionSpec(table, _tp, pv);
+    if (!spec || await _relkind(targetApp, spec.pname)) continue;
+    await client.query('SAVEPOINT css_part');
+    try {
+      await client.query(`CREATE TABLE IF NOT EXISTS "${spec.pname}" PARTITION OF "${table}" FOR VALUES ${spec.bound}`);
+      await client.query('RELEASE SAVEPOINT css_part');
+    } catch (e) {
+      await client.query('ROLLBACK TO SAVEPOINT css_part');
+      console.warn(`  ⚠ [post] partition "${spec.pname}" not created: ${e.message}`);
+    }
   }
 }
 
@@ -6240,25 +7770,32 @@ async function saveFormData(targetApp, targetPage, targetData, client, user) {
   const colNames  = scalarCols.map(c => '"' + c + '"').join(', ');
   const colParams = scalarCols.map((_, i) => '$' + (i + 1)).join(', ');
 
+  // Partitioned target form: create the partitions for its value first
+  await ensureTargetPartitions(client, targetApp, targetPage, targetData);
+
   // Use INSERT ... ON CONFLICT DO UPDATE to handle re-imports without duplicate key errors.
-  // Detect the unique column from the target table's unique constraints.
+  // Uses ALL columns of the target's first unique constraint — on a partitioned table that is
+  // e.g. (docid, finyear); ON CONFLICT ("docid") alone matches no constraint there.
   let upsertClause = '';
   try {
     const { rows: uqRows } = await client.query(
-      `SELECT a.attname
-       FROM pg_constraint c
-       JOIN pg_attribute a ON a.attrelid = c.conrelid AND a.attnum = ANY(c.conkey)
-       WHERE c.contype = 'u'
-         AND c.conrelid = '"${tableName}"'::regclass
-       LIMIT 1`
+      `SELECT array_agg(a.attname::text ORDER BY k.ord) AS cols
+         FROM (SELECT c.oid, c.conrelid, c.conkey FROM pg_constraint c
+                WHERE c.contype = 'u' AND c.conrelid = '"${tableName}"'::regclass
+                ORDER BY c.conname LIMIT 1) c
+         CROSS JOIN LATERAL unnest(c.conkey) WITH ORDINALITY AS k(attnum, ord)
+         JOIN pg_attribute a ON a.attrelid = c.conrelid AND a.attnum = k.attnum
+        GROUP BY c.oid`
     );
-    if (uqRows.length) {
-      const uqCol = uqRows[0].attname;
+    const uqCols = uqRows[0]?.cols || [];
+    const have = new Set(scalarCols.map(c => c.toLowerCase()));
+    // only when every column of the constraint is being inserted (else it can never conflict)
+    if (uqCols.length && uqCols.every(c => have.has(String(c).toLowerCase()))) {
       // Build SET clause for all non-pk, non-readonly cols
       const updateCols = scalarCols.filter(c => c.toLowerCase() !== pkCol.toLowerCase());
       if (updateCols.length) {
         const setClause = updateCols.map((c, i) => '"' + c + '" = EXCLUDED."' + c + '"').join(', ');
-        upsertClause = ' ON CONFLICT ("' + uqCol + '") DO UPDATE SET ' + setClause + ', "updateby" = EXCLUDED."username", "updateon" = NOW()';
+        upsertClause = ' ON CONFLICT (' + uqCols.map(c => '"' + c + '"').join(', ') + ') DO UPDATE SET ' + setClause + ', "updateby" = EXCLUDED."username", "updateon" = NOW()';
       }
     }
   } catch (_) { /* if constraint lookup fails, fall back to plain INSERT */ }
@@ -6275,7 +7812,8 @@ async function saveFormData(targetApp, targetPage, targetData, client, user) {
   // Save grid sub-tables
   const gridKeys = Object.keys(targetData).filter(k => Array.isArray(targetData[k]));
   for (const gridTable of gridKeys) {
-    await saveGridRows(targetApp, gridTable, pkCol, id, targetData[gridTable], client, null);
+    // targetPage: lets a partitioned target fill "<field><dc>" in its grid rows from the header
+    await saveGridRows(targetApp, gridTable, pkCol, id, targetData[gridTable], client, null, targetPage);
   }
 
   // Cascade: run target form's own sdPost chain (e.g. acctr → apptr)
@@ -6466,7 +8004,7 @@ router.get('/:app/menu', authenticate, async (req, res, next) => {
     await ensurePagedataColumn(req.params.app);
     const { rows } = await appQuery(req.params.app,
       `SELECT name, caption, visible, type, parent, pageord, levelno,
-              pagetype, pagecat, url, pagedata
+              pagetype, pagecat, url, pagedata, orientation
        FROM csspages
        ORDER BY levelno ASC, pageord ASC`
     );
@@ -6648,18 +8186,19 @@ router.post('/:app/menu', async (req, res, next) => {
 router.patch('/:app/menu/:name', async (req, res, next) => {
   try {
     const { app, name } = req.params;
-
+    await ensurePagedataColumn(app);
     const user = req.user?.username || req.user?.email || 'admin';
     const fields = [], values = [];
     let idx = 1;
-    const { caption, visible, pagecat, pagetype, pagedata, url, type } = req.body;
-    if (caption  !== undefined) { fields.push(`caption  = $${idx++}`); values.push(caption); }
-    if (visible  !== undefined) { fields.push(`visible  = $${idx++}`); values.push(visible); }
-    if (pagecat  !== undefined) { fields.push(`pagecat  = $${idx++}`); values.push(pagecat); }
-    if (pagetype !== undefined) { fields.push(`pagetype = $${idx++}`); values.push(pagetype); }
-    if (pagedata !== undefined) { fields.push(`pagedata = $${idx++}`); values.push(pagedata); }
-    if (url      !== undefined) { fields.push(`url      = $${idx++}`); values.push(url); }
-    if (type     !== undefined) { fields.push(`type     = $${idx++}`); values.push(type); }
+    const { caption, visible, pagecat, pagetype, pagedata, url, type, orientation } = req.body;
+    if (caption     !== undefined) { fields.push(`caption     = $${idx++}`); values.push(caption); }
+    if (visible     !== undefined) { fields.push(`visible     = $${idx++}`); values.push(visible); }
+    if (pagecat     !== undefined) { fields.push(`pagecat     = $${idx++}`); values.push(pagecat); }
+    if (pagetype    !== undefined) { fields.push(`pagetype    = $${idx++}`); values.push(pagetype); }
+    if (pagedata    !== undefined) { fields.push(`pagedata    = $${idx++}`); values.push(pagedata); }
+    if (url         !== undefined) { fields.push(`url         = $${idx++}`); values.push(url); }
+    if (type        !== undefined) { fields.push(`type        = $${idx++}`); values.push(type); }
+    if (orientation !== undefined) { fields.push(`orientation = $${idx++}`); values.push(orientation); }
     if (!fields.length) return res.status(400).json({ message: 'Nothing to update.' });
     fields.push(`updateby = $${idx++}`); values.push(user);
     fields.push(`updateon = NOW()`);
@@ -6707,19 +8246,51 @@ router.delete('/:app/menu/:name', async (req, res, next) => {
 // This route decodes base64 → Buffer and streams PDF back to client.
 router.post('/:app/report/print', async (req, res, next) => {
   try {
-    const reportServer = process.env.REPORT_SERVER || 'http://127.0.0.1:5000';
     const { appname, screen, report, param, recordid } = req.body;
+
+    // Default: render inside this project with the bundled FastReport renderer
+    // (Server/tools/frx-render). REPORT_ENGINE=server keeps the old external ReportServer.
+    if (String(process.env.REPORT_ENGINE || 'local').toLowerCase() !== 'server') {
+      try {
+        let appCfg = null;
+        try { appCfg = resolveApp(req.params.app); } catch (_) { /* no DB override */ }
+        const out = await frxRender.renderFrx({ app: req.params.app, report, recordid, screen, param, appCfg });
+        res.setHeader('Content-Type', out.contentType);
+        res.setHeader('Content-Length', out.buffer.length);
+        return res.send(out.buffer);
+      } catch (e) {
+        if (e.detail) console.error('[report/print] FrxRender:', e.detail);
+        return res.status(e.status || 500).json({ message: e.message, code: e.code });
+      }
+    }
+
+    const reportServer = process.env.REPORT_SERVER || 'http://127.0.0.1:5000';
 
     // param must be a JSON string for ReportServer
     const paramStr = typeof param === 'string' ? param : JSON.stringify(param ?? {});
 
-    const response = await fetch(`${reportServer}/api/report`, {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ report: report.replace(/\.frx$/i, ''), appname, screen, recordid: String(recordid ?? ''), param: paramStr }),
-    });
+    let response;
+    try {
+      response = await fetch(`${reportServer}/api/report`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ report: report.replace(/\.frx$/i, ''), appname, screen, recordid: String(recordid ?? ''), param: paramStr }),
+      });
+    } catch (e) {
+      // Network-level failure (ReportServer not running / wrong REPORT_SERVER) — say so plainly
+      const code = e?.cause?.code || e?.code || e?.message;
+      console.error(`[report/print] ReportServer ${reportServer} unreachable:`, code);
+      return res.status(502).json({
+        message: `Report server not reachable at ${reportServer} (${code}). Start the ReportServer or set REPORT_SERVER in the server .env.`,
+        code: 'REPORT_SERVER_DOWN',
+      });
+    }
 
-    const json = await response.json();
+    let json;
+    try { json = await response.json(); }
+    catch (_) {
+      return res.status(502).json({ message: `Report server returned HTTP ${response.status} (not JSON).`, code: 'REPORT_SERVER_BAD_RESPONSE' });
+    }
 
     if (!json.success) {
       return res.status(500).json({ message: json.message || 'Report generation failed.' });
@@ -7379,12 +8950,84 @@ router.get('/:app/form/:name/:id/lock', appUserAuth, (req, res) => {
 // ADMIN-ONLY ROUTES — app-user tokens are blocked below this line
 // ══════════════════════════════════════════════════════════════════════════════
 
+// css-admin role: the admin token's role is 'superadmin' or 'admin' (authController normalises it)
+const isSuperAdminReq = (req) => String(req.user?.role || '').toLowerCase() === 'superadmin';
+async function userHasBuild(app, username) {
+  try {
+    const r = await appQuery(app, CSS_SQL.selectUser(resolveDbType(app)), [username]);
+    return String(r.rows?.[0]?.build ?? r.rows?.[0]?.BUILD ?? 'F').toUpperCase() === 'T';
+  } catch { return false; }
+}
+
+// ── POST /api/app-users/:app/html-pdf — print HTML → real PDF (headless Chrome / Edge) ──────────
+// body: { html, filename? } → application/pdf. 503 { code:'NO_BROWSER' } when the server has no
+// Chrome / Edge (the client then falls back to its image-based PDF).
+// GET  /api/app-users/:app/html-pdf/status → { available }
+router.get('/:app/html-pdf/status', appUserAuth, (req, res) => {
+  const { pdfAvailable } = require('../services/htmlPdf');
+  res.json({ status: true, available: pdfAvailable() });
+});
+router.post('/:app/html-pdf', appUserAuth, async (req, res) => {
+  const html = req.body && req.body.html;
+  if (typeof html !== 'string' || !html.trim()) return res.status(400).json({ status: false, message: 'html required' });
+  try {
+    const { htmlToPdfBuffer } = require('../services/htmlPdf');
+    const baseUrl = `${req.protocol}://${req.get('host')}/`;
+    const pdf = await htmlToPdfBuffer(html, { baseUrl });
+    const fname = String((req.body && req.body.filename) || 'print.pdf').replace(/[^\w.\- ]+/g, '_');
+    res.setHeader('Content-Type', 'application/pdf');
+    res.setHeader('Content-Disposition', `inline; filename="${fname}"`);
+    res.setHeader('Content-Length', pdf.length);
+    res.end(pdf);
+  } catch (e) {
+    // no Chrome / Edge, or puppeteer-core not installed next to the server → 503: the client uses its image PDF
+    const noBrowser = e && (e.code === 'NO_BROWSER' || e.code === 'NO_PUPPETEER');
+    console.error('[html-pdf]', e && e.message);
+    res.status(noBrowser ? 503 : 500).json({ status: false, code: noBrowser ? e.code : 'PDF_FAILED', message: e && e.message });
+  }
+});
+
+
 // Admin guard — app-user tokens carry 'username'+'app', admin tokens carry 'id'+'email'
 router.use((req, res, next) => {
   if (!req.user?.id && !req.user?.email) {
     return res.status(403).json({ message: 'Admin token required.' });
   }
   next();
+});
+
+// ══ css-admin: two-factor (TOTP) management per app ══════════════════════════
+// Admin tokens only (guard above). Never returns secrets or backup codes,
+// except the freshly generated set from /backup-codes (shown once).
+router.get('/:app/mfa/users', (req, res, next) => {
+  try {
+    res.json({ required: mfa.isRequiredForDev(), users: mfa.listUsers(req.params.app) });
+  } catch (err) { next(err); }
+});
+router.post('/:app/mfa/users/:username/reset', (req, res, next) => {
+  try {
+    const { app, username } = req.params;
+    mfa.resetUser(app, username);
+    logger.security('MFA_RESET', { username, app, by: req.user?.email || req.user?.id, ip: req.clientIp || req.ip });
+    res.json({ status: true });
+  } catch (err) { next(err); }
+});
+router.post('/:app/mfa/users/:username/unlock', (req, res, next) => {
+  try {
+    const { app, username } = req.params;
+    const ok = mfa.unlockUser(app, username);
+    logger.security('MFA_UNLOCK', { username, app, by: req.user?.email || req.user?.id, ip: req.clientIp || req.ip });
+    res.json({ status: ok });
+  } catch (err) { next(err); }
+});
+router.post('/:app/mfa/users/:username/backup-codes', (req, res, next) => {
+  try {
+    const { app, username } = req.params;
+    const r = mfa.adminRegenerateBackupCodes(app, username);
+    if (!r.ok) return res.status(409).json({ message: 'Two-factor authentication is not set up for this user.', code: 'MFA_NOT_ENROLLED' });
+    logger.security('MFA_BACKUP_REGENERATED', { username, app, by: req.user?.email || req.user?.id, admin: true, ip: req.clientIp || req.ip });
+    res.json({ backupCodes: r.backupCodes });
+  } catch (err) { next(err); }
 });
 
 // ── GET /api/app-users/:app  — list users ────────────────────────────────────
@@ -7402,20 +9045,25 @@ router.get('/:app', async (req, res, next) => {
     await appQuery(req.params.app, `ALTER TABLE cssusers ADD COLUMN IF NOT EXISTS pwdchgdt DATE DEFAULT CURRENT_DATE`);
     await appQuery(req.params.app, `ALTER TABLE cssusers ADD COLUMN IF NOT EXISTS chat VARCHAR(1) DEFAULT 'F'`);
     await appQuery(req.params.app, `ALTER TABLE cssusers ADD COLUMN IF NOT EXISTS chatbot VARCHAR(1) DEFAULT 'F'`);
+    await ensureAppMfaColumn(req.params.app);
     const { rows } = await appQuery(req.params.app,
-      `SELECT username, userrole, rollno, build, email, reportingto, usergroup, sms, captcha, application, loginsession, skiplogincontrol, isactive, chat, COALESCE(chatbot,'F') as chatbot, COALESCE(debug,'F') as debug, COALESCE(defaultpage,'') as defaultpage FROM cssusers ORDER BY username`
+      `SELECT username, userrole, rollno, build, email, reportingto, usergroup, sms, captcha, application, loginsession, skiplogincontrol, isactive, chat, COALESCE(chatbot,'F') as chatbot, COALESCE(debug,'F') as debug, COALESCE(appmfa,'F') as appmfa, COALESCE(defaultpage,'') as defaultpage FROM cssusers ORDER BY username`
     );
-    res.json({ users: rows, app: req.params.app });
+    // Admin (not Super Admin) sees only users without Build access
+    const list = isSuperAdminReq(req) ? rows : rows.filter(r => String(r.build ?? 'F').toUpperCase() !== 'T');
+    res.json({ users: list, app: req.params.app });
   } catch (err) { next(err); }
 });
 
 // ── POST /api/app-users/:app  — create user ──────────────────────────────────
 router.post('/:app', async (req, res, next) => {
   try {
-    const { username, password, userrole = 'default', rollno = 1,
+    let { username, password, userrole = 'default', rollno = 1,
             build = 'F', email = '', reportingto = '', usergroup = 'default',
             sms = 'F', captcha = 'F', application = 'F', loginsession = 'F', skiplogincontrol = 'F',
-            isactive = 'T', chat = 'F', chatbot = 'F', debug = 'F' } = req.body;
+            isactive = 'T', chat = 'F', chatbot = 'F', debug = 'F', appmfa = 'F' } = req.body;
+    // Only Super Admin may give Build / Debug access
+    if (!isSuperAdminReq(req)) { build = 'F'; debug = 'F'; }
     if (!username || !password)
       return res.status(400).json({ message: 'username and password are required.' });
     // Only run DDL migrations on PG (Oracle/MSSQL columns already created by createDBDefTable)
@@ -7434,9 +9082,8 @@ router.post('/:app', async (req, res, next) => {
     // Insert new user (DB-native SQL — no RETURNING, no ON CONFLICT)
     if (_dbt === 'oracle') {
       await appQuery(req.params.app,
-        await appQuery(req.params.app, `ALTER TABLE cssusers ADD COLUMN IF NOT EXISTS debug VARCHAR(1) DEFAULT 'F'`).catch(()=>{})
         `INSERT INTO cssusers (username, password, userrole, rollno, build, email, reportingto, usergroup, sms, captcha, application, loginsession, skiplogincontrol, isactive, chat, chatbot, debug)
-         VALUES (:b1,:b2,:b3,:b4,:b5,:b6,:b7,:b8,:b9,:b10,:b11,:b12,:b13,:b14,:b15,:b16)`,
+         VALUES (:b1,:b2,:b3,:b4,:b5,:b6,:b7,:b8,:b9,:b10,:b11,:b12,:b13,:b14,:b15,:b16,:b17)`,
         [username, hashed, userrole, rollno, build, email, reportingto, usergroup, sms, captcha, application, loginsession, skiplogincontrol, isactive, chat, chatbot, debug ?? 'F']
       );
     } else {
@@ -7446,6 +9093,10 @@ router.post('/:app', async (req, res, next) => {
         [username, hashed, userrole, rollno, build, email, reportingto, usergroup, sms, captcha, application, loginsession, skiplogincontrol, isactive, chat, chatbot, debug ?? 'F']
       );
     }
+    // "2FA for css-app" (css-admin → Users)
+    await ensureAppMfaColumn(req.params.app);
+    if (String(appmfa).toUpperCase() === 'T')
+      await appQuery(req.params.app, _dbt === 'oracle' ? `UPDATE cssusers SET appmfa = 'T' WHERE username = :b1` : `UPDATE cssusers SET appmfa = 'T' WHERE username = $1`, [username]);
     const _newUser = await appQuery(req.params.app, CSS_SQL.selectUser(_dbt), [username]);
     res.status(201).json({ user: _newUser.rows[0] || { username }, app: req.params.app });
   } catch (err) { next(err); }
@@ -7461,7 +9112,12 @@ router.put('/:app/:username', async (req, res, next) => {
       await appQuery(app, `ALTER TABLE cssusers ADD COLUMN IF NOT EXISTS chat VARCHAR(1) DEFAULT 'F'`).catch(()=>{});
       await appQuery(app, `ALTER TABLE cssusers ADD COLUMN IF NOT EXISTS chatbot VARCHAR(1) DEFAULT 'F'`).catch(()=>{});
     }
-    const { password, userrole, rollno, build, email, reportingto, usergroup, sms, captcha, application, loginsession, skiplogincontrol, isactive, chat, chatbot, debug, defaultpage } = req.body;
+    let { password, userrole, rollno, build, email, reportingto, usergroup, sms, captcha, application, loginsession, skiplogincontrol, isactive, chat, chatbot, debug, defaultpage, appmfa } = req.body;
+    // Admin (not Super Admin): cannot change Build / Debug, and cannot edit a user who has Build access
+    if (!isSuperAdminReq(req)) {
+      build = undefined; debug = undefined;
+      if (await userHasBuild(app, username)) return res.status(403).json({ message: 'Only Super Admin can edit a user with Build access.' });
+    }
     const fields = [], values = [];
     let idx = 1;
     if (userrole    !== undefined) { fields.push(`userrole    = $${idx++}`); values.push(userrole); }
@@ -7481,6 +9137,8 @@ router.put('/:app/:username', async (req, res, next) => {
     // Ensure debug column exists (migration guard — runs once, safe to repeat)
     await appQuery(req.params.app, `ALTER TABLE cssusers ADD COLUMN IF NOT EXISTS debug VARCHAR(1) DEFAULT 'F'`).catch(()=>{})
     if (debug       !== undefined) { fields.push(`debug       = $${idx++}`); values.push(debug); }
+    // "2FA for css-app" (css-admin → Users) — Admin and Super Admin may both set it
+    if (appmfa !== undefined) { await ensureAppMfaColumn(app); fields.push(`appmfa      = $${idx++}`); values.push(String(appmfa).toUpperCase() === 'T' ? 'T' : 'F'); }
     // defaultpage — open specific form/report/cview/dashboard after login
     await appQuery(req.params.app, `ALTER TABLE cssusers ADD COLUMN IF NOT EXISTS defaultpage VARCHAR(255) DEFAULT ''`).catch(()=>{})
     if (defaultpage !== undefined) { fields.push(`defaultpage = $${idx++}`); values.push(defaultpage); }
@@ -7514,6 +9172,8 @@ router.delete('/:app/:username', async (req, res, next) => {
   try {
     const { app, username } = req.params;
     if (username === 'admin') return res.status(403).json({ message: 'Cannot delete admin.' });
+    if (!isSuperAdminReq(req) && await userHasBuild(app, username))
+      return res.status(403).json({ message: 'Only Super Admin can delete a user with Build access.' });
     const { rowCount } = await appQuery(app, 'DELETE FROM cssusers WHERE username = $1', [username]);
     if (!rowCount) return res.status(404).json({ message: 'User not found.' });
     res.status(204).send();

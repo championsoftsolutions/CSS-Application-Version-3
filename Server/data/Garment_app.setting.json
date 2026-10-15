@@ -1,12 +1,13 @@
 {
     "companytitle": "CHAMPION SOFT SOLUTIONS",
     "companydescription": "<p style=\"text-transform:capitalize;font-size:12pt;font-family:RobotoCondensed;text-align:center;\"><span style=\"font-size:14pt;font-weight:bold;\"> Empowering Businesses with Enterprise Applications</span></p> <p style=\"text-transform:capitalize;color:#004355;font-size:12pt;font-family:RobotoCondensed;text-align:center;\"><span style=\"color:#E5097F;font-family:JockeyOne;letter-spacing:0.1rem; font-size:15pt;font-weight:bold;font-style:normal\">Garment</span>  </p>",
-    "logoPath": "/app/csslogo.png",
+    "logoPath": "/app/clogo2.png",
     "allowMobile": true,
     "allowDesktop": true,
     "allowTablet": true,
     "messages": [
-        "Welcome To CSS Garment Application"
+        "Welcome To CSS Garment Application",
+        "Hi Mohan Happy Birth Day"
     ],
     "theme": {
         "light": {
@@ -22,13 +23,14 @@
             "fontWeight": "Bolder"
         },
         "report": {
-            "font": "Calibri",
-            "fontSize": "14px",
-            "background": "#02a0d4",
-            "color": "white"
+            "font": "Verdana",
+            "fontSize": "16px",
+            "background": "#ffffff",
+            "color": "#000000"
         }
     },
     "notifications": false,
     "notificationsConfig": {},
-    "backgroundPath": "/app/background1.png"
+    "backgroundPath": "",
+    "loginBackgroundPath": "/app/bg-garment.jpg"
 }

@@ -13,6 +13,11 @@ import toast from 'react-hot-toast'
 //   - character → use label (display text: 'JUKI DDL-8700', 'CSS/IND/...')
 //   - numeric   → use value (FK id: 10000000000060)
 //   - primitive → use as-is
+/** :param* in a SQL = optional param (empty allowed) — the lower-case names */
+function optionalSqlParams(sql?: string): Set<string> {
+  return new Set([...String(sql ?? '').matchAll(/:([a-zA-Z_][a-zA-Z0-9_]*)\*/g)].map(m => m[1].toLowerCase()))
+}
+
 function resolveBindParam(paramName: string, raw: any, docFields: any[] = []): any {
   if (raw === null || raw === undefined) return raw
   if (raw && typeof raw === 'object' && 'value' in raw) {
@@ -29,8 +34,10 @@ function resolveBindParam(paramName: string, raw: any, docFields: any[] = []): a
 import React, { useCallback, useState, useContext, useEffect, useRef, useMemo } from 'react'
 import { createPortal } from 'react-dom'
 import { useFormState, FormServiceContext } from '../service/FormContext'
-import { IDocument, IField } from '../service/FormService'
-import { SmartField } from '../fields/FieldComponents'
+import { IDocument, IField, EXPR_BUILTINS as FS_EXPR_BUILTINS, evalExpr as fsEvalExpr, optLabelCol } from '../service/FormService'
+import { SmartField, FieldHint } from '../fields/FieldComponents'
+import { exportGridToExcel, readGridFile, ImportIssue } from './gridExcel'
+import { isPasteDownKey, gridCellOf, pasteTargets, copyCellValue, applyFillFields } from './gridPaste'
 import { queryData } from '../../api'
 
 function getPrimary() {
@@ -67,7 +74,6 @@ function useGridSelectOptions(doc: IDocument, appName: string) {
   useEffect(() => {
     if (!ctx || !noParamFields.length) return
     const toLoad = noParamFields.filter(f => (ctx.fieldOptions[f.name] ?? []).length === 0)
-    console.debug('[fieldOptions:init] noParam fields:', noParamFields.map(f=>f.name), 'toLoad:', toLoad.map(f=>f.name), 'cached:', Object.keys(ctx.fieldOptions))
     if (!toLoad.length) return
 
     toLoad.forEach(async f => {
@@ -78,7 +84,7 @@ function useGridSelectOptions(doc: IDocument, appName: string) {
         const cols = Object.keys(rows[0])
         const srcField = (f.sql!.sourceField ?? '').toLowerCase()
         const valueCol = cols.find(c => c.toLowerCase() === srcField) ?? cols[0]
-        const labelCol = cols.length > 1 ? cols[1] : cols[0]
+        const labelCol = optLabelCol(f, cols, valueCol)
         const opts = rows.map((row: any) => {
           const opt: any = { value: row[valueCol], label: String(row[labelCol] ?? row[valueCol] ?? '') }
           for (const c of cols) opt[c] = row[c]
@@ -131,6 +137,21 @@ function useGridSelectOptions(doc: IDocument, appName: string) {
     }
 
     const handleHeaderParamChange = async (changedFieldName: string, newValue: any) => {
+      // Re-evaluate grid expressions that reference header fields
+      const exprFields = doc.fields.filter((f: any) => f.exprMode === 'expr' && f.expression)
+      const exprRefsHeader = exprFields.some((f: any) =>
+        f.expression?.includes(changedFieldName) || f.expression?.toLowerCase().includes(changedFieldName.toLowerCase())
+      )
+      if (exprRefsHeader) {
+        const currentRows: any[] = ctx.values[doc.tableName] ?? []
+        if (currentRows.length > 0) {
+          const reEvaled = currentRows.map((row: any, ri: number) =>
+            applyRowExpressions(row, doc.fields, { ...ctx.values, ...newValue !== undefined ? { [changedFieldName]: newValue } : {}, ...(ctx as any).rowPositionVars?.(doc.name, row, ri) }, false, _getDCProxies(ctx, row), new Set([changedFieldName]), ri, currentRows)
+          )
+          ctx.setGridRows(doc.tableName, reEvaled)
+        }
+      }
+
       if (!watchedParamNames.has(changedFieldName.toLowerCase())) return
 
       // ── Guard: skip reload if the effective param value hasn't changed ────
@@ -194,7 +215,7 @@ function useGridSelectOptions(doc: IDocument, appName: string) {
           const cols = rows.length > 0 ? Object.keys(rows[0]) : []
           const srcField = (f.sql!.sourceField ?? '').toLowerCase()
           const valueCol = cols.find(c => c.toLowerCase() === srcField) ?? cols[0] ?? ''
-          const labelCol = cols.length > 1 ? cols[1] : cols[0] ?? ''
+          const labelCol = optLabelCol(f, cols, valueCol)
           const opts = rows.map((row: any) => {
             const opt: any = { value: row[valueCol], label: String(row[labelCol] ?? row[valueCol] ?? '') }
             for (const c of cols) opt[c] = row[c]
@@ -278,7 +299,7 @@ function useGridSelectOptions(doc: IDocument, appName: string) {
         const cols = rows.length > 0 ? Object.keys(rows[0]) : []
         const srcField = (f.sql!.sourceField ?? '').toLowerCase()
         const valueCol = cols.find(c => c.toLowerCase() === srcField) ?? cols[0] ?? ''
-        const labelCol = cols.length > 1 ? cols[1] : cols[0] ?? ''
+        const labelCol = optLabelCol(f, cols, valueCol)
         const opts = rows.map((row: any) => {
           const opt: any = { value: row[valueCol], label: String(row[labelCol] ?? row[valueCol] ?? '') }
           for (const c of cols) opt[c] = row[c]
@@ -298,6 +319,8 @@ function useGridSelectOptions(doc: IDocument, appName: string) {
 // Supports: field names as variables, +  -  *  /  ()  numeric literals
 // Shared builtins available in grid row expressions (mirrors FormService EXPR_BUILTINS)
 const ROW_EXPR_BUILTINS: Record<string, any> = {
+  // All FormService builtins (toNum, …) — local definitions below keep precedence.
+  ...FS_EXPR_BUILTINS,
   randomNo(length: number = 15): string {
     const chars = 'ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789'
     return Array.from({ length }, () => chars[Math.floor(Math.random() * chars.length)]).join('')
@@ -307,6 +330,20 @@ const ROW_EXPR_BUILTINS: Record<string, any> = {
   year():  number { return new Date().getFullYear() },
   upper(s: string): string { return String(s ?? '').toUpperCase() },
   lower(s: string): string { return String(s ?? '').toLowerCase() },
+  concat(...args: any[]): string {
+    return args.map((a: any) => {
+      if (a === null || a === undefined) return ''
+      if (typeof a === 'object' && !Array.isArray(a) && 'label' in a) return String((a as any).label ?? (a as any).value ?? '')
+      return String(a)
+    }).join('')
+  },
+  roundTo(value: any, decimals = 2): number {
+    const n = Number(value)
+    if (isNaN(n)) return 0
+    const factor = Math.pow(10, decimals)
+    return Math.round((n + Number.EPSILON) * factor) / factor
+  },
+  padStart(val: any, len: number, pad = '0'): string { return String(val ?? '').padStart(len, pad) },
 }
 
 function evalRowExpr(expression: string, row: Record<string, any>, allRows?: any[]): any {
@@ -316,7 +353,18 @@ function evalRowExpr(expression: string, row: Record<string, any>, allRows?: any
     const rowValues: Record<string, any> = {}
     for (const k of Object.keys(row)) {
       const v = row[k]
-      rowValues[k] = (v === null || v === undefined || v === '') ? 0 : (isNaN(Number(v)) ? v : Number(v))
+      if (v === null || v === undefined || v === '') {
+        rowValues[k] = 0
+      } else if (typeof v === 'object' && !Array.isArray(v) && ('label' in v || 'value' in v)) {
+        // Select field stored as {value, label} — unwrap to label for text expressions
+        // Also inject _fieldname = raw numeric value (for FK id access)
+        const label = (v as any).label ?? (v as any).value ?? ''
+        const numVal = Number((v as any).value)
+        rowValues[k] = isNaN(numVal) ? label : label   // label for fieldname
+        rowValues['_' + k] = isNaN(numVal) ? (v as any).value : numVal  // value for _fieldname
+      } else {
+        rowValues[k] = isNaN(Number(v)) ? v : Number(v)
+      }
     }
     // getRowValue(fieldName, rowIndex) — reads another row's field value
     // e.g. getRowValue('kdia', $rowIndex - 1)
@@ -334,11 +382,21 @@ function evalRowExpr(expression: string, row: Record<string, any>, allRows?: any
       return isNaN(num) ? v : num
     }
     const merged: Record<string, any> = { ...ROW_EXPR_BUILTINS, getRowValue, ...rowValues }
-    const keys = Object.keys(merged)
-    const vals = keys.map(k => merged[k])
-    // eslint-disable-next-line no-new-func
-    const result = new Function(...keys, `"use strict"; return (${expression})`)(...vals)
-    return result
+    // Header fields with empty default (e.g. ogtaxcode2 when not selected) are absent
+    // from formValues on a NEW form → "X is not defined". Retry with X = null (max 20).
+    for (let attempt = 0; attempt < 20; attempt++) {
+      const keys = Object.keys(merged).filter(k => /^[A-Za-z_$][A-Za-z0-9_$]*$/.test(k))
+      const vals = keys.map(k => merged[k])
+      try {
+        // eslint-disable-next-line no-new-func
+        return new Function(...keys, `"use strict"; return (${expression})`)(...vals)
+      } catch (err: any) {
+        const mm = err instanceof ReferenceError ? /^(\S+) is not defined/.exec(err.message) : null
+        if (!mm || mm[1] in merged) throw err
+        merged[mm[1]] = null
+      }
+    }
+    return null
   } catch(e: any) {
     if (expression?.includes('sumWhere')) {
       console.warn('[evalRowExpr] sumWhere expr failed:', expression, e?.message)
@@ -353,13 +411,90 @@ function evalRowExpr(expression: string, row: Record<string, any>, allRows?: any
 const ONCE_EXPR_PATTERN = /\b(randomNo|uuid|now|today)\s*\(/
 
 // Helper: build DC proxy map for cross-DC expressions (dc2.sumWhere etc.)
-function _getDCProxies(svc: any): Record<string, any> {
+function _getDCProxies(svc: any, currentRow?: Record<string, any>): Record<string, any> {
   const proxies: Record<string, any> = {}
   try {
     const buildProxy = svc.buildDCProxy?.bind(svc)
     if (typeof buildProxy === 'function') {
       for (const d of (svc.schema?.documents ?? [])) {
-        proxies[d.name] = buildProxy(d.name)
+        // Check if this DC is a popgrid (has a parent DC with allowSubButton field pointing to it)
+        const isPopGrid = (svc.schema?.documents ?? []).some((pd: any) =>
+          pd.fields?.some((f: any) => f.popDCName === d.name)
+        )
+        if (isPopGrid && currentRow) {
+          // Find the subNoField linking popgrid rows to this parent row
+          const subNoField = `subno${d.name}`
+          const subKeyField = `subkey${(svc.schema?.documents ?? []).find((pd: any) =>
+            pd.fields?.some((f: any) => f.popDCName === d.name)
+          )?.name ?? ''}`
+          const subKeyValue = currentRow[subKeyField]
+          const allPopRows: any[] = svc.values[d.tableName] ?? []
+          // Filter to only this parent's rows
+          const filteredRows = subKeyValue != null && subKeyValue !== ''
+            ? allPopRows.filter((r: any) => r[subNoField] === subKeyValue)
+            : allPopRows
+
+          // Build a filtered proxy that uses filteredRows instead of svc.values[tbl]
+          const baseProxy = buildProxy(d.name)
+          const unwrapRow = (r: any) => {
+            const out: any = {}
+            for (const k of Object.keys(r)) {
+              const v = r[k]
+              out[k] = (v && typeof v === 'object' && !Array.isArray(v) && 'value' in v)
+                ? (v.label ?? v.value ?? v) : v
+            }
+            return out
+          }
+          proxies[d.name] = new Proxy(baseProxy, {
+            get(target, prop) {
+              if (prop === 'sumWhere') {
+                return (matchKey: string, matchValue: any, valueKey: string) => {
+                  let sum = 0
+                  for (const r of filteredRows) {
+                    const flat = unwrapRow(r)
+                    const cellVal = flat[matchKey]
+                    const mvStr = String(matchValue ?? '').toLowerCase()
+                    const matched = String(cellVal ?? '').toLowerCase() === mvStr
+                    if (matched) {
+                      const v = r[valueKey]
+                      const raw = (v && typeof v === 'object' && 'value' in v) ? v.value : v
+                      const num = Number(raw)
+                      if (!isNaN(num)) sum += num
+                    }
+                  }
+                  return sum
+                }
+              }
+              if (prop === 'sumWhereTill') {
+                return (
+                  valueKey: string,
+                  where: (row: any, i: number) => boolean,
+                  till: (row: any, i: number) => boolean,
+                  maxCount = Infinity, maxSum = Infinity, reverse = false,
+                ) => {
+                  const rows2 = reverse ? [...filteredRows].reverse() : filteredRows
+                  let sum = 0, count = 0
+                  for (let i = 0; i < rows2.length; i++) {
+                    const flat = unwrapRow(rows2[i])
+                    if (till(flat, i) || sum >= maxSum || count >= maxCount) break
+                    if (where(flat, i)) {
+                      const v = rows2[i][valueKey]
+                      const raw = (v && typeof v === 'object' && 'value' in v) ? v.value : v
+                      const num = Number(raw)
+                      if (!isNaN(num)) { sum += num; count++ }
+                    }
+                  }
+                  return sum
+                }
+              }
+              if (prop === 'count') return filteredRows.length
+              if (prop === 'getRow') return (i: number) => unwrapRow(filteredRows[i] ?? {})
+              return (target as any)[prop]
+            }
+          })
+        } else {
+          proxies[d.name] = buildProxy(d.name)
+        }
       }
     }
   } catch {}
@@ -392,7 +527,9 @@ function applyRowExpressions(
 
       // isCalculated=false: user-overridable default.
       // Skip if the user explicitly modified this cell.
-      if (f.isCalculated === false) {
+      // Exception: sumWhere/sumWhereTill aggregates must always recalc (stale saved values)
+      const isSumExpr = /sumWhere/i.test(f.expression!)
+      if (f.isCalculated === false && !isSumExpr) {
         if (userModifiedKeys.has(f.name)) continue
         // On new row: always apply as default.
         // On setCell: only apply if value is empty/zero (not yet set).
@@ -401,15 +538,33 @@ function applyRowExpressions(
           const hasVal = cur !== null && cur !== undefined && cur !== '' && cur !== 0
           if (hasVal) continue
         }
-      } else {
+      } else if (f.isCalculated !== false) {
         // isCalculated=true (default): always recalculate UNLESS it's a once-expr.
         // (falls through to eval below)
       }
 
-      // Merge formValues (header fields) into scope so cross-dc exprs resolve
-      // $rowIndex and dc proxies are injected so expressions like
-      // dc2.sumWhereTill(..., (row,i) => i >= $rowIndex) work correctly
-      const result = evalRowExpr(f.expression!, { ...formValues, ...updated, ...dcProxies, $rowIndex: rowIdx }, allRows)
+      // Unwrap header Select field values {value,label} → label string for expressions
+      // Also inject _fieldname = raw value for FK id access (e.g. _buyer = buymasid)
+      const _unwrappedFV: Record<string, any> = {}
+      for (const [k, v] of Object.entries(formValues)) {
+        if (v && typeof v === 'object' && !Array.isArray(v) && ('label' in v || 'value' in v)) {
+          _unwrappedFV[k]       = (v as any).label ?? (v as any).value ?? v
+          _unwrappedFV[`_${k}`] = (v as any).value ?? v
+        } else {
+          _unwrappedFV[k] = v
+        }
+      }
+      // Also unwrap updated row values
+      const _unwrappedUpd: Record<string, any> = {}
+      for (const [k, v] of Object.entries(updated)) {
+        if (v && typeof v === 'object' && !Array.isArray(v) && ('label' in v || 'value' in v)) {
+          _unwrappedUpd[k]       = (v as any).label ?? (v as any).value ?? v
+          _unwrappedUpd[`_${k}`] = (v as any).value ?? v
+        } else {
+          _unwrappedUpd[k] = v
+        }
+      }
+      const result = evalRowExpr(f.expression!, { ..._unwrappedFV, ..._unwrappedUpd, ...dcProxies, $rowIndex: rowIdx }, allRows)
       if (result !== null && result !== undefined) {
         const rounded = (f.fieldType === 'numeric' && typeof result === 'number')
           ? parseFloat(result.toFixed(f.fieldDecimal ?? 2))
@@ -428,6 +583,31 @@ function applyRowExpressions(
 // colWith in the form JSON is a character-width unit (like Oracle Forms).
 // colWith=1→57px, colWith=4→78px, colWith=10→120px, colWith=25→225px
 // Formula: clamp(colWith * 7 + 50, 50, 400)
+/**
+ * Group totals (grid DC props groupKeyField / groupTotalFields / groupLabelField / groupTotalLabel):
+ * consecutive rows with the same key value form a group; a Total row (display only) follows each.
+ * `ends` maps the index of a group's last row → the index of its first row.
+ */
+function buildGroupTotals(doc: any, visibleFields: any[], rows: any[]):
+  { ends: Map<number, number>; fields: string[]; labelField: string; label: string } | null {
+  const key = String(doc?.groupKeyField ?? '').trim()
+  if (!key || !rows?.length) return null
+  const picked = String(doc.groupTotalFields ?? '').split(',').map((x: string) => x.trim()).filter(Boolean)
+  const fields = picked.length ? picked : visibleFields.filter((f: any) => f.displayTotal || f.grandTotal).map((f: any) => f.name)
+  const ki = visibleFields.findIndex((f: any) => f.name === key)
+  const labelField = String(doc.groupLabelField || '') || visibleFields[ki + 1]?.name || visibleFields[0]?.name || ''
+  const keyOf = (r: any) => { const v = r?.[key]; return v && typeof v === 'object' && 'value' in v ? String(v.value ?? '') : String(v ?? '') }
+  const ends = new Map<number, number>()
+  let start = 0
+  rows.forEach((r, i) => {
+    if (i === rows.length - 1 || keyOf(rows[i + 1]) !== keyOf(r)) { ends.set(i, start); start = i + 1 }
+  })
+  return { ends, fields, labelField, label: String(doc.groupTotalLabel || 'Total') }
+}
+
+/** One canvas reused to measure text for the Fill Grid picker's auto column widths */
+let _fillMeasureCanvas: HTMLCanvasElement | null = null
+
 const colWidthPx = (colWith?: number) => {
   if (!colWith) return 150
   // colWith <= 150: size units (10=150px, 50=550px)
@@ -567,8 +747,28 @@ export default function GridDocumentView({ doc, style }: Props) {
   const [fillDialog, setFillDialog] = useState<{ fill: any } | null>(null)
   const [fillRows, setFillRows]     = useState<any[]>([])
   const [fillLoading, setFillLoading] = useState(false)
+  // FillGrid running (query + filling the rows) → a "Loading…" overlay over the screen
+  const [fillBusy, setFillBusy] = useState<string | null>(null)
   const [fillSelected, setFillSelected] = useState<Set<number>>(new Set())
   const [fillSearch,   setFillSearch]   = useState('')
+  const [fillSignal, setFillSignal] = useState(0)  // increments after fill → triggers scroll reset
+
+  // After fill completes → reset scroll to top-left (after React paint)
+  useEffect(() => {
+    if (fillSignal === 0) return
+    const raf = requestAnimationFrame(() => {
+      requestAnimationFrame(() => {
+        if (scrollRef.current) {
+          scrollRef.current.scrollLeft = 0
+          scrollRef.current.scrollTop = 0
+        }
+        setActiveRow(0)
+        svc.setActiveRowIndex(doc.name, 0)
+      })
+    })
+    return () => cancelAnimationFrame(raf)
+  // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [fillSignal])
   const [fillConfirm,  setFillConfirm]  = useState<{ fill: any } | null>(null)
   const [fillSort,     setFillSort]     = useState<{ col: string; dir: 'asc'|'desc' } | null>(null)
   const [fillColW,     setFillColW]     = useState<Record<string,number>>({})
@@ -619,6 +819,8 @@ export default function GridDocumentView({ doc, style }: Props) {
     }
     return doc.fields.filter(f => !isHidden(f) && !systemFieldNames.has(f.name))
   })()
+  // group Total rows (grid DC: Group Key Column …) — display only
+  const _grp = buildGroupTotals(doc, visibleFields, rows)
 
   // Compute sticky left offsets for frozen columns — depends on visibleFields
   const hasFrozenCols = visibleFields.some((f: any) => f.freeze)
@@ -677,7 +879,10 @@ export default function GridDocumentView({ doc, style }: Props) {
           const hdrVal   = isGridParam ? undefined
                          : (headerValues[p] ?? headerValues[p.toLowerCase()])
           const raw = chainVal ?? rowVal ?? hdrVal
-          if (raw === null || raw === undefined || raw === '') { hasMissing = true; break }
+          if (raw === null || raw === undefined || raw === '') {
+            if (optionalSqlParams(sf.sql.sql).has(p)) { bindParams[p] = null; continue }   // :param* — empty allowed
+            hasMissing = true; break
+          }
           // For header Select fields: use .label (display text like docid) when the sql
           // field schema is 'character' — e.g. reqno stores {value: purindmasid, label: 'CSS/IND/26-27/00001'}
           // but appqty SQL needs a.docid=:reqno (the text label, not the FK id)
@@ -813,7 +1018,7 @@ export default function GridDocumentView({ doc, style }: Props) {
           .filter((k: string) => k.startsWith(rowPrefix))
           .map((k: string) => k.slice(rowPrefix.length))
       )
-      return applyRowExpressions(updated, doc.fields, svc.values, false, _getDCProxies(svc), modifiedInRow, rowIdx, rows)
+      return applyRowExpressions(updated, doc.fields, { ...svc.values, ...svc.rowPositionVars(doc.name, r, i) }, false, _getDCProxies(svc, updated), modifiedInRow, rowIdx, rows)
     })
     svc.setGridRows(doc.tableName, next, fieldName, rowIdx)
 
@@ -851,7 +1056,10 @@ export default function GridDocumentView({ doc, style }: Props) {
               const v = changedRow[p] ?? changedRow[p.toUpperCase()] ?? (svc.values as any)[p] ?? (svc.values as any)[p.toLowerCase()]
               bindParams[p] = resolveBindParam(p, v, doc.fields)
             }
-            const hasMissing = Object.values(bindParams).some(v => v === null || v === undefined || v === '')
+            // :param* = optional — an empty value is allowed (sent as null), it does not block the SQL
+            const optP = optionalSqlParams(sf.sql!.sql)
+            for (const k of Object.keys(bindParams)) if (optP.has(k) && (bindParams[k] === undefined || bindParams[k] === '')) bindParams[k] = null
+            const hasMissing = Object.entries(bindParams).some(([k, v]) => !optP.has(k) && (v === null || v === undefined || v === ''))
             if (hasMissing) { rowUpdates[sf.name] = null; continue }
             const res = await queryData(svc.appName, sf.sql!.sql, bindParams)
             const rows2: any[] = res.data?.rows ?? []
@@ -891,6 +1099,42 @@ export default function GridDocumentView({ doc, style }: Props) {
     // Scheme action: OnRowChange — target is dc name
     svc.runSchemeActions(17, doc.name)
     ;(svc as any).fireDCEvent?.(doc.name, 'onRowChange')
+
+    // ── Cross-DC SVR: notify header/other-DC Select fields that depend on this grid field ──
+    // e.g. dc3.ypono has SVR relation: mapField='ponos' mapForm='dc6' — when dc6.ponos changes,
+    // collect all ponos values from dc6 rows → comma-join → trigger ypono datasource reload
+    const changedFieldLower2 = fieldName.toLowerCase()
+    const allSchemaFields2 = svc.schema?.documents?.flatMap((d: any) => d.fields ?? []) ?? []
+    const crossDCSvrFields = allSchemaFields2.filter((f: any) => {
+      if (f.modeOfEntry !== 'Select' || !f.sql?.sql?.trim()) return false
+      // not the field that just changed (its own options do not depend on its value) and only fields whose
+      // SQL really uses the changed value (:iono / :_iono) — otherwise the reload returns the same options
+      if (String(f.name ?? '').toLowerCase() === changedFieldLower2) return false
+      const usesIt = new RegExp(`:_?${changedFieldLower2}\\b`, 'i').test(String(f.sql.sql))
+      if (!usesIt) return false
+      // Has SVR relation where mapField = changed field
+      return (f.relations ?? []).some((r: any) => r.type === 'svr' && r.mapField?.toLowerCase() === changedFieldLower2)
+        || (f.relatedFields ?? []).some((r: any) => r.type === 'svr' && r.mapField?.toLowerCase() === changedFieldLower2)
+    })
+    if (crossDCSvrFields.length > 0) {
+      // Collect all grid rows' values for the changed field (comma-joined for IN params)
+      const allRows2 = (svc.values[doc.tableName] as any[]) ?? []
+      const colVals = allRows2.map((r: any) => {
+        const rv = r[fieldName]
+        return (rv && typeof rv === 'object' && 'label' in rv) ? rv.label : (rv ?? null)
+      }).filter((v: any) => v !== null && v !== undefined && v !== '').map(String)
+      // Also include the current just-set value
+      if (val && typeof val === 'object' && 'label' in val) colVals.push(String(val.label))
+      else if (val !== null && val !== undefined && val !== '') colVals.push(String(val))
+      const commaJoined = [...new Set(colVals)].join(',')
+
+      if (commaJoined) {
+        // Trigger datasource reload for each dependent field
+        setTimeout(() => {
+          ;(svc as any)._onGridCrossDCSvr?.(changedFieldLower2, commaJoined, crossDCSvrFields)
+        }, 50)
+      }
+    }
   }, [rows, svc, doc.tableName, doc.fields, doc.name])
 
   // setProgrammaticCell — same as setCell but skips OnRowChange.
@@ -902,7 +1146,10 @@ export default function GridDocumentView({ doc, style }: Props) {
       f.exprMode === 'expr' && f.expression && /sumWhere/i.test(f.expression)
     )
 
-    const next = rows.map((r, i) => {
+    // Always start from the CURRENT rows — this callback may be invoked from an effect
+    // that was set up in an earlier render (see SmartField), when `rows` held other data.
+    const rowsNow: any[] = (svc.values[doc.tableName] as any[]) ?? rows
+    const next = rowsNow.map((r, i) => {
       if (i !== rowIdx && !hasSumWhere) return r
       const updated = { ...r, [fieldName]: val }
       // Build per-row modified keys from svc.userModifiedFields (e.g. 'fabgrndet.0.grnqty' → 'grnqty')
@@ -912,7 +1159,7 @@ export default function GridDocumentView({ doc, style }: Props) {
           .filter((k: string) => k.startsWith(rowPrefix))
           .map((k: string) => k.slice(rowPrefix.length))
       )
-      return applyRowExpressions(updated, doc.fields, svc.values, false, _getDCProxies(svc), modifiedInRow, rowIdx, rows)
+      return applyRowExpressions(updated, doc.fields, { ...svc.values, ...svc.rowPositionVars(doc.name, r, i) }, false, _getDCProxies(svc, updated), modifiedInRow, rowIdx, rowsNow)
     })
     svc.setGridRows(doc.tableName, next, fieldName, rowIdx)
     // intentionally NO runSchemeActions(17) here
@@ -937,7 +1184,10 @@ export default function GridDocumentView({ doc, style }: Props) {
               const v = changedRow[p] ?? changedRow[p.toUpperCase()] ?? (svc.values as any)[p]
               bindParams[p] = resolveBindParam(p, v, doc.fields)
             }
-            const hasMissing = Object.values(bindParams).some(v => v === null || v === undefined || v === '')
+            // :param* = optional — an empty value is allowed (sent as null), it does not block the SQL
+            const optP = optionalSqlParams(sf.sql!.sql)
+            for (const k of Object.keys(bindParams)) if (optP.has(k) && (bindParams[k] === undefined || bindParams[k] === '')) bindParams[k] = null
+            const hasMissing = Object.entries(bindParams).some(([k, v]) => !optP.has(k) && (v === null || v === undefined || v === ''))
             if (hasMissing) { rowUpdates[sf.name] = null; continue }
             const res = await queryData(svc.appName, sf.sql!.sql, bindParams)
             const rows2: any[] = res.data?.rows ?? []
@@ -970,6 +1220,139 @@ export default function GridDocumentView({ doc, style }: Props) {
     }
   }, [rows, svc, doc.tableName, doc.fields])
 
+  // ── Alt+P: paste the focused cell's value into the same column of the other rows ──────────
+  // (only the rows of the same Group Key value when the DC has groupKeyField; read-only rows skipped)
+  const pasteColumn = useCallback((srcIdx: number, fieldName: string) => {
+    const rowsNow: any[] = (svc.values[doc.tableName] as any[]) ?? rows
+    const src = rowsNow[srcIdx]
+    if (!src) return
+    const groupKey = String((doc as any).groupKeyField ?? '').trim()
+    const targets = pasteTargets(rowsNow, srcIdx, groupKey, i => isDisabled || !!svc.rowOverrides?.[doc.name]?.[i]?.readonly)
+    if (!targets.length) { toast(groupKey ? 'No other rows in this group' : 'No other rows', { icon: 'ℹ️' }); return }
+    const val = src[fieldName]
+    const tset = new Set(targets)
+    if (!(svc as any)._isOpenForm) targets.forEach(i => (svc as any).userModifiedFields?.add(`${doc.tableName}.${i}.${fieldName}`))
+    // 1. the value (and its Fill fields) into every target row
+    const partial = rowsNow.map((r, i) => tset.has(i) ? applyFillFields({ ...r, [fieldName]: copyCellValue(val) }, doc.fields as any[], fieldName, val) : r)
+    // 2. row expressions of the target rows (same as typing the value there)
+    const next = partial.map((r, i) => {
+      if (!tset.has(i)) return r
+      const pre = `${doc.tableName}.${i}.`
+      const mod = new Set<string>([...((svc as any).userModifiedFields ?? new Set<string>())].filter((k: string) => k.startsWith(pre)).map((k: string) => k.slice(pre.length)))
+      return applyRowExpressions(r, doc.fields, { ...svc.values, ...svc.rowPositionVars(doc.name, r, i) }, false, _getDCProxies(svc, r), mod, i, partial)
+    })
+    svc.setGridRows(doc.tableName, next, fieldName, srcIdx)
+    // 3. SQL-calculated fields that take this field as a :param — per target row
+    if ((doc.fields as any[]).some(f => f.exprMode === 'sql' && f.sql?.sql?.trim() && new RegExp(`:${fieldName}\\b`, 'i').test(f.sql.sql)))
+      targets.forEach(i => setProgrammaticCell(i, fieldName, copyCellValue(val)))
+    svc.runSchemeActions(17, doc.name)                       // OnRowChange
+    ;(svc as any).fireDCEvent?.(doc.name, 'onRowChange')
+    const fl = (doc.fields as any[]).find(f => f.name === fieldName)
+    toast.success(`${fl?.caption || fieldName}: pasted to ${targets.length} row${targets.length === 1 ? '' : 's'}${groupKey ? ' of this group' : ''}`)
+  }, [rows, svc, doc, isDisabled, setProgrammaticCell])
+  const onGridKeyDown = (e: React.KeyboardEvent) => {
+    if (!isPasteDownKey(e)) return
+    const cell = gridCellOf(e.target as Element)
+    // only cells of THIS grid (a sub-grid dialog opened from it bubbles its keys through here too)
+    if (!cell || (e.target as Element).closest?.('.css-grid-scroll') !== scrollRef.current) return
+    // a sub-grid dialog opened from this grid sits inside it in the DOM — its own Alt+P handles it
+    const dlg = (e.target as Element).closest?.('[data-subgrid-dialog]')
+    if (dlg) return
+    e.preventDefault(); e.stopPropagation()
+    ;(document.activeElement as HTMLElement | null)?.blur()     // commit what was typed in the cell
+    setTimeout(() => {
+      pasteColumn(cell.ri, cell.field)
+      requestAnimationFrame(() => {
+        const td = scrollRef.current?.querySelector<HTMLElement>(`tr[data-rowindex="${cell.ri}"] td[data-field="${cell.field}"]`)
+        td?.querySelector<HTMLElement>('input, select, [tabindex="0"]')?.focus()
+      })
+    }, 60)
+  }
+
+  // ── Excel export / import (DC props: allowExport / allowImport / importMode) ──
+  const importInputRef = useRef<HTMLInputElement>(null)
+  const [importing, setImporting] = useState(false)
+  const [importReport, setImportReport] = useState<{ added: number; issues: ImportIssue[]; ignored: string[] } | null>(null)
+  const exportRows = () => {
+    if (!rows.length) { toast('No rows to export', { icon: 'ℹ️' }); return }
+    // same columns, same order as the grid shows (designer group order + runtime hide/show)
+    const n = exportGridToExcel(doc, rows, `${(svc.schema as any)?.name ?? 'form'}_${doc.caption || doc.name}`, visibleFields)
+    toast.success(`Exported ${n} row${n === 1 ? '' : 's'}`)
+  }
+  /** A new row with the DC's defaults (same as + Add Row, before expressions). */
+  const defaultRow = (): any => {
+    const newRow: any = { [`${doc.tableName}id`]: 0 }
+    for (const f of doc.fields) {
+      const dv = f.defaultValue ?? null
+      if (dv && (f as any).modeOfEntry === 'Select' && (f as any).listType === 'list' && typeof dv === 'string') {
+        const listItems = ((f as any).paramList ?? '').split(',').map((x: string) => x.trim()).filter(Boolean)
+        const match = listItems.find((item: string) => { const [val] = item.includes(':') ? item.split(':') : [item, item]; return val === dv || item === dv })
+        if (match) { const [val, lbl] = match.includes(':') ? match.split(':') : [match, match]; newRow[f.name] = { value: val.trim(), label: (lbl ?? val).trim() } }
+        else newRow[f.name] = dv
+      } else newRow[f.name] = dv
+    }
+    return newRow
+  }
+  const importFile = async (file: File) => {
+    const replace = (doc as any).importMode === 'replace'
+    if (replace && rows.length && !window.confirm(`Import will REPLACE the ${rows.length} existing row(s) of "${doc.caption || doc.name}". Continue?`)) return
+    setImporting(true)
+    try {
+      const res = await readGridFile(file, doc, svc)
+      if (!res.matched.length) {
+        toast.error(`No column of the file matches "${doc.caption || doc.name}" — use the column captions (Export gives a ready template).`, { duration: 6000 })
+        return
+      }
+      const base: any[] = replace ? [] : rows
+      const built: any[] = []
+      for (const imp of res.rows) {
+        const vals: any = { ...imp }; delete vals.__line
+        const newRow = { ...defaultRow(), ...vals }
+        const all = [...base, ...built, newRow]
+        // expressions (keys, calculated fields, row numbers) exactly like a new row; imported values win
+        const init = applyRowExpressions(newRow, doc.fields, { ...svc.values, ...svc.rowPositionVars(doc.name, newRow, all.length - 1, all) }, true, _getDCProxies(svc))
+        built.push({ ...init, ...vals })
+      }
+      const finalRows = [...base, ...built]
+      svc.setGridRows(doc.tableName, finalRows)
+      // SQL-calculated fields (exprMode: sql) for the imported rows — same params rule as the grid
+      const sqlFields = doc.fields.filter((f: any) => f.exprMode === 'sql' && f.sql?.sql?.trim() && f.isCalculated !== false)
+      if (sqlFields.length && built.length) {
+        const first = base.length
+        const patched = [...((svc.values[doc.tableName] as any[]) ?? finalRows)]
+        for (let ri = first; ri < patched.length; ri++) {
+          const row: any = { ...patched[ri] }
+          for (const sf of sqlFields as any[]) {
+            try {
+              const names = [...new Set((sf.sql.sql.match(/:([a-zA-Z_][a-zA-Z0-9_]*)/g) ?? []).map((x: string) => x.slice(1)))] as string[]
+              const params: Record<string, any> = {}
+              for (const n of names) {
+                const key = Object.keys(row).find(k => k.toLowerCase() === n.toLowerCase())
+                let v: any = resolveBindParam(n.toLowerCase(), key ? row[key] : undefined, doc.fields)
+                if (v === null || v === undefined || v === '') {
+                  const hv = (svc.values as any)[n] ?? (svc.values as any)[n.toLowerCase()]
+                  v = hv && typeof hv === 'object' && 'value' in hv ? (hv.label ?? hv.value) : hv
+                }
+                params[n] = v === '' ? null : (v ?? null)
+              }
+              const r0 = (await queryData(svc.appName, sf.sql.sql, params))?.data?.rows?.[0]
+              if (r0) row[sf.name] = Object.values(r0)[0]
+            } catch { /* leave empty — same as the grid when a SQL fails */ }
+          }
+          patched[ri] = row
+        }
+        svc.setGridRows(doc.tableName, patched)
+      }
+      if (res.issues.length || res.ignored.length) setImportReport({ added: built.length, issues: res.issues, ignored: res.ignored })
+      else toast.success(`Imported ${built.length} row${built.length === 1 ? '' : 's'}`)
+    } catch (e: any) {
+      toast.error(`Import failed: ${e?.message ?? e}`)
+    } finally {
+      setImporting(false)
+      if (importInputRef.current) importInputRef.current.value = ''
+    }
+  }
+
   const addRow = () => {
     const newRow: any = { [`${doc.tableName}id`]: 0 }
     for (const f of doc.fields) {
@@ -991,7 +1374,7 @@ export default function GridDocumentView({ doc, style }: Props) {
       }
     }
     // Run expressions immediately; pass formValues so cross-dc exprs (e.g. "hqty") resolve
-    const initialised = applyRowExpressions(newRow, doc.fields, svc.values, true, _getDCProxies(svc))
+    const initialised = applyRowExpressions(newRow, doc.fields, { ...svc.values, ...svc.rowPositionVars(doc.name, newRow) }, true, _getDCProxies(svc))
     // Apply autoSelect for grid fields that have exactly 1 option loaded
     for (const f of doc.fields) {
       if (!f.autoSelect) continue
@@ -1061,15 +1444,26 @@ export default function GridDocumentView({ doc, style }: Props) {
         const gField = (gDoc.fields ?? []).find((f: any) => f.name === key)
         if (!gField) continue
         const gridRows: any[] = (svc.values[gDoc.tableName] as any[]) ?? []
-        if (!gridRows.length) { params[key] = null; resolvedFromGrid = true; break }
+        console.log(`[resolveFillParams] key=${key} gDoc=${gDoc.name} tbl=${gDoc.tableName} rows=${gridRows.length}`, gridRows.map((r:any)=>r[key]))
+        if (!gridRows.length) {
+          // Grid exists but has no rows — param stays unresolved, fall through to header/appVars
+          resolvedFromGrid = false
+          break
+        }
         // Extract each row's value for this field (unwrap option objects)
         const vals = gridRows.map((row: any) => {
           const v = row[key]
           if (v == null) return null
+          const sf = gField?.sql?.sourceField?.toLowerCase() ?? ''
+          const needsLabel = sf && sf !== key.toLowerCase()
           if (typeof v === 'object' && 'value' in v) {
-            // Select/reference field — use label (the display/text value like 'CSS/26-27/E/01')
-            // NOT value (the FK numeric id) since SQL typically joins on the text column
-            return v.label ?? v.value
+            return needsLabel ? (v.label ?? v.value) : (v.value ?? v.label)
+          }
+          // Raw numeric FK — resolve label via fieldOptions when needed
+          if (needsLabel && (typeof v === 'number' || (typeof v === 'string' && /^\d{8,}$/.test(String(v))))) {
+            const opts: any[] = (svc as any).fieldOptions?.[key] ?? []
+            const match = opts.find((o: any) => String(o.value) === String(v))
+            if (match) return match.label ?? match.value
           }
           return v
         }).filter(v => v != null && v !== '')
@@ -1089,14 +1483,12 @@ export default function GridDocumentView({ doc, style }: Props) {
       const raw = (svc.values as any)[key]
       if (raw == null) { params[key] = null; continue }
       if (typeof raw === 'object' && !Array.isArray(raw) && 'value' in raw) {
-        // For isReference fields: use label (text name) — SQL joins on name columns
-        // Exception: params ending with 'id' need the FK numeric value
         const srcField = allFields.find((f: any) => f.name === key)
-        if (srcField?.isReference && !key.toLowerCase().endsWith('id')) {
-          params[key] = raw.label ?? raw.value
-        } else {
-          params[key] = raw.value
-        }
+        // If field's sourceField differs from param key → SQL expects label (text), not FK id
+        // e.g. locid field sourceField=LOCMASID, param :locid → label='HO - FABRIC GODOWN'
+        // e.g. locmasid field sourceField=LOCMASID, param :locmasid → value=numeric FK
+        const sfName = srcField?.sql?.sourceField?.toLowerCase() ?? ''
+        params[key] = (sfName && sfName !== key.toLowerCase()) ? (raw.label ?? raw.value) : raw.value
       } else {
         params[key] = raw
       }
@@ -1108,10 +1500,14 @@ export default function GridDocumentView({ doc, style }: Props) {
   // Merges both schema.fillData and schema.dcFillData so dc2.fillData('fill1')
   // works regardless of which array the fill is defined in.
   useEffect(() => {
-    const fills = [
-      ...((svc.schema as any).fillData   ?? []),
-      ...((svc.schema as any).dcFillData ?? []),
+    const _fills = [
+      ...((svc.schema as any).fillData    ?? []),
+      ...((svc.schema as any).dcFillData  ?? []),
+      ...((svc.schema as any).dcfillData  ?? []),
     ] as any[]
+    // Deduplicate by name
+    const _seenH = new Set<string>()
+    const fills = _fills.filter((f: any) => { if (_seenH.has(f.name)) return false; _seenH.add(f.name); return true })
     const dcFills = fills.filter((f: any) => f.tarDCName === doc.name)
     if (!dcFills.length) return
     // Handler signature: (fillName, confirm?, extraParams?)
@@ -1123,8 +1519,9 @@ export default function GridDocumentView({ doc, style }: Props) {
       confirm: boolean = true,
       extraParams?: Record<string, any>
     ) => {
+      console.log('[fillHandler called]', doc.name, fillName, {confirm, hasExtras: !!extraParams})
       const fill = dcFills.find((f: any) => f.name === fillName)
-      if (!fill) { console.warn('[fillData] fill not found:', fillName); return }
+      if (!fill) { console.warn('[fillData] fill not found:', fillName, 'available:', dcFills.map((f:any)=>f.name)); return }
       const existing = (svc.values[doc.tableName] as any[]) ?? []
 
       // mSelect:true — open the selection popup so the user can pick rows.
@@ -1143,9 +1540,13 @@ export default function GridDocumentView({ doc, style }: Props) {
         const ok = window.confirm(`Clear ${existing.length} existing row(s) and refill?`)
         if (!ok) return
       }
+      // Unwrap option objects from extraParams (dc row values may be {value, label} objects)
+      const unwrapExtras = (ep: Record<string,any>) => Object.fromEntries(
+        Object.entries(ep).map(([k,v]) => [k, (v && typeof v === 'object' && 'value' in v) ? (v.label ?? v.value) : v])
+      )
       // If extraParams contains parent row data (from autoFill context), use it as parentRow
-      const params = { ...resolveFillParams(fill, extraParams && Object.keys(extraParams).length ? extraParams : undefined), ...(extraParams ?? {}) }
-      const res = await queryData(svc.appName, fill.sql.sql, params)
+      const params = { ...resolveFillParams(fill, extraParams && Object.keys(extraParams).length ? extraParams : undefined), ...(extraParams ? unwrapExtras(extraParams) : {}) }
+      const res = await fillQuery(fill.sql.sql, params)
       const srcRows = res.data?.rows ?? []
       await applyFillRows(srcRows, fill, existing)
     }
@@ -1203,7 +1604,7 @@ export default function GridDocumentView({ doc, style }: Props) {
               const cols = Object.keys(rows[0])
               const srcField = (fSchema.sql.sourceField ?? '').toLowerCase()
               const valueCol = cols.find((c: string) => c.toLowerCase() === srcField) ?? cols[0]
-              const labelCol = cols.length > 1 ? cols[1] : cols[0]
+              const labelCol = optLabelCol(fSchema, cols, valueCol)
               const opts = rows.map((row: any) => ({
                 value: row[valueCol], label: String(row[labelCol] ?? row[valueCol] ?? ''),
                 ...row
@@ -1269,15 +1670,41 @@ export default function GridDocumentView({ doc, style }: Props) {
     if (!fillDialog || !fillLoading) return
     const fill = fillDialog.fill
     if (!fill?.sql?.sql) { setFillLoading(false); return }
-    const params = { ...resolveFillParams(fill), ...(fill._extraParams ?? {}) }
+    // Unwrap option objects from _extraParams (dc row values may be {value,label} objects)
+    const unwrapExtras = (ep: Record<string,any>) => Object.fromEntries(
+      Object.entries(ep).map(([k,v]) => [k, (v && typeof v === 'object' && 'value' in v) ? (v.label ?? v.value) : v])
+    )
+    const rawExtras = fill._extraParams ?? {}
+    const cleanExtras = Object.keys(rawExtras).length ? unwrapExtras(rawExtras) : {}
+    const params = { ...resolveFillParams(fill), ...cleanExtras }
+    console.log('[FillParams useEffect]', fill.name ?? fill.caption, params)
     queryData(svc.appName, fill.sql.sql, params)
       .then(res => {
         const rows = res.data?.rows ?? []
         // For 'append' mode, exclude rows already in the grid (by uniqueKey)
         if (fill.fillAction === 'append' && fill.uniqueKey) {
           const existing = (svc.values[doc.tableName] as any[]) ?? []
-          const usedKeys = new Set(existing.map((r: any) => String(r[fill.uniqueKey] ?? '')))
-          setFillRows(rows.filter((r: any) => !usedKeys.has(String(r[fill.uniqueKey] ?? ''))))
+          const uk = fill.uniqueKey.trim()
+          // Find tarField via dataMap (uk may map to a different grid field)
+          const ukMapping = (fill.dataMap || []).find((m: any) => m.srcField?.toLowerCase() === uk.toLowerCase())
+          const tarField = ukMapping?.tarField ?? uk
+          // Collect existing grid values from tarField
+          const usedKeys = new Set<string>()
+          for (const r of existing) {
+            const v = r[tarField] ?? r[tarField?.toUpperCase()]
+            if (v === null || v === undefined || v === '') continue
+            if (typeof v === 'object' && v !== null) {
+              if (v.value !== undefined) usedKeys.add(String(v.value).toLowerCase())
+              if (v.label !== undefined) usedKeys.add(String(v.label).toLowerCase())
+            } else {
+              usedKeys.add(String(v).toLowerCase())
+            }
+          }
+          const filtered = rows.filter((r: any) => {
+            const sv = String(r[uk] ?? r[uk.toUpperCase()] ?? '').trim().toLowerCase()
+            return !sv || !usedKeys.has(sv)
+          })
+          setFillRows(filtered)
         } else {
           setFillRows(rows)
         }
@@ -1321,14 +1748,25 @@ export default function GridDocumentView({ doc, style }: Props) {
 
   // ── applyFillRows — shared by mSelect:false direct fill and Apply button ─────
   // Sets the grid rows then fires all scheme/field events that addRow() fires.
-  const applyFillRows = async (srcRows: any[], fill: any, existingRows: any[]) => {
+  const applyFillRowsInner = async (srcRows: any[], fill: any, existingRows: any[]) => {
+    // A Select field's :param inside a fill: the new row → the fill source row (also via the
+    // fill's column map, so a param filled LATER in the map is found too) → the form values
+    const fillParamVal = (pName: string, newRow: any, srcRow: any, fl: any) => {
+      const pLow = pName.toLowerCase()
+      const isSet = (v: any) => !!v      // same as the old a || b || c chain: '' / 0 / null fall through
+      for (const v of [newRow[pLow], newRow[pName]]) if (isSet(v)) return v
+      const m = (fl?.dataMap ?? []).find((x: any) => String(x.tarField ?? '').toLowerCase() === pLow)
+      if (m?.srcField) { const v = srcRow[m.srcField] ?? srcRow[String(m.srcField).toLowerCase()] ?? srcRow[String(m.srcField).toUpperCase()]; if (isSet(v)) return v }
+      for (const v of [srcRow[pLow], srcRow[pName], srcRow[pName.toUpperCase()], (svc.values as any)[pLow], (svc.values as any)[pName]]) if (isSet(v)) return v
+      return undefined
+    }
     const fieldMap = Object.fromEntries(doc.fields.map((f: any) => [f.name, f]))
     const newRows = await Promise.all(srcRows.map(async (srcRow: any) => {
       // Start with default values + evaluated expressions (same as addRow)
       const newRow: any = { [`${doc.tableName}id`]: 0 }
       for (const f of doc.fields) newRow[f.name] = f.defaultValue ?? null
       // Apply row expressions for defaults (e.g. expr fields, computed defaults)
-      const initialised = applyRowExpressions(newRow, doc.fields, svc.values, true, _getDCProxies(svc), new Set(), rows.length)
+      const initialised = applyRowExpressions(newRow, doc.fields, { ...svc.values, ...svc.rowPositionVars(doc.name, newRow) }, true, _getDCProxies(svc), new Set(), rows.length)
       // Apply autoSelect for fields with exactly 1 option
       for (const f of doc.fields) {
         if (!f.autoSelect) continue
@@ -1341,21 +1779,30 @@ export default function GridDocumentView({ doc, style }: Props) {
       for (const m of fill.dataMap) {
         const rawSrc = srcRow[m.srcField] ?? srcRow[m.srcField?.toUpperCase()]
 
-        if (rawSrc === undefined) continue
+        // Use defaultValue from dataMap when source is missing/empty
+        const effectiveRaw = (rawSrc === undefined || rawSrc === null || rawSrc === '')
+          ? (m.defaultValue?.trim() ? m.defaultValue : undefined)
+          : rawSrc
+
+        if (effectiveRaw === undefined) {
+          continue
+        }
         const fSchema = fieldMap[m.tarField]
+        // fieldType from dataMap overrides field schema (allows type coercion)
+        const resolvedFieldType = (m.fieldType && m.fieldType !== '') ? m.fieldType : fSchema?.fieldType
 
         // For plain Input/character fields (not isReference), unwrap any option object
         // that may have been created by resolveChainedSqlFields, storing just the primitive.
         const isPlainField = !fSchema?.isReference && fSchema?.modeOfEntry !== 'Select'
-        const raw = (isPlainField && rawSrc && typeof rawSrc === 'object' && 'value' in rawSrc && !Array.isArray(rawSrc))
-          ? (rawSrc as any).value ?? (rawSrc as any).label ?? rawSrc
-          : rawSrc
+        const raw = (isPlainField && effectiveRaw && typeof effectiveRaw === 'object' && 'value' in effectiveRaw && !Array.isArray(effectiveRaw))
+          ? (effectiveRaw as any).value ?? (effectiveRaw as any).label ?? effectiveRaw
+          : effectiveRaw
 
-        if (fSchema?.fieldType === 'numeric') {
+        if (resolvedFieldType === 'numeric') {
           // Coerce to number, respect fieldDecimal
           const num = Number(raw)
           newRow[m.tarField] = isNaN(num) ? null : num
-        } else if (fSchema?.fieldType === 'date' || fSchema?.fieldType === 'datetime') {
+        } else if (resolvedFieldType === 'date' || resolvedFieldType === 'datetime') {
           // Normalise date to YYYY-MM-DD (HTML date input format)
           // Accept DD/MM/YYYY, DD-MM-YYYY, or ISO
           if (raw) {
@@ -1377,67 +1824,32 @@ export default function GridDocumentView({ doc, style }: Props) {
             ?? srcRow[srcValueField.toUpperCase()]
             ?? srcRow[srcValueField.toLowerCase()]
 
+
           if (fkFromSrc !== undefined && fkFromSrc !== null) {
             // FK id found directly in fill SQL — verify it exists in the field's loaded options
-            // Try exact match first, then case-insensitive key lookup
-            const _fo = ctx?.fieldOptions ?? (svc as any).fieldOptions ?? {}
-            const _foKey = Object.keys(_fo).find(k => k.toLowerCase() === m.tarField.toLowerCase()) ?? m.tarField
-            const tarOpts: any[] = _fo[_foKey] ?? []
-            console.debug('[fillData:FK]', { tarField: m.tarField, foKey: _foKey, tarOptsCount: tarOpts.length, fkFromSrc, allFoKeys: Object.keys(_fo) })
+            const tarOpts: any[] = (svc as any).fieldOptions?.[m.tarField] ?? []
             const optMatch = tarOpts.find((o: any) => String(o.value) === String(fkFromSrc))
             if (optMatch) {
               // FK exists in options — use the matched option (correct label from options)
               newRow[m.tarField] = optMatch
             } else if (tarOpts.length > 0) {
-              // FK not in current options — re-fetch field SQL to get all options including this FK
-              console.debug('[fillData:FK:refetch]', { tarField: m.tarField, fkFromSrc, reason: 'not in cached opts' })
-              try {
-                const reRes = await queryData(svc.appName, fSchema.sql!.sql, svc.values as any)
-                const reRows: any[] = reRes.data?.rows ?? []
-                if (reRows.length) {
-                  const reCols = Object.keys(reRows[0])
-                  const reSrcF = (fSchema.sql!.sourceField ?? '').toLowerCase()
-                  const reVCol = reCols.find((c: string) => c.toLowerCase() === reSrcF) ?? reCols[0]
-                  const reLCol = reCols.length > 1 ? reCols[1] : reCols[0]
-                  const freshOpts = reRows.map((r: any) => ({ value: r[reVCol], label: String(r[reLCol] ?? r[reVCol] ?? ''), ...r }))
-                  if (ctx) ctx.fieldOptions = { ...ctx.fieldOptions, [m.tarField]: freshOpts }
-                  console.debug('[fillData:FK:refetch] fresh opts:', freshOpts.length, freshOpts.map((o:any)=>o.label))
-                  const freshMatch = freshOpts.find((o: any) => String(o.value) === String(fkFromSrc))
-                  if (freshMatch) {
-                    newRow[m.tarField] = freshMatch
-                  } else {
-                    // Still not found — label fallback
-                    const rawStr = String(raw ?? '').toLowerCase().trim()
-                    const lm = freshOpts.find((o: any) => String(o.label ?? '').toLowerCase() === rawStr)
-                    newRow[m.tarField] = lm ?? { value: fkFromSrc, label: String(raw ?? '') }
-                  }
-                } else {
-                  newRow[m.tarField] = { value: fkFromSrc, label: String(raw ?? '') }
-                }
-              } catch (e) {
-                console.warn('[fillData:FK:refetch] failed', e)
-                newRow[m.tarField] = { value: fkFromSrc, label: String(raw ?? '') }
+              // FK not in options — try matching by label text instead
+              const rawStr = String(raw ?? '').toLowerCase().trim()
+              const labelMatch = tarOpts.find((o: any) =>
+                String(o.label ?? '').toLowerCase() === rawStr
+              )
+              if (labelMatch) {
+                newRow[m.tarField] = labelMatch
+              } else {
+                // Neither FK nor label found in options — store __invalid__ sentinel
+                const rawLabel = String(raw ?? '')
+                const tarCaption = fSchema?.caption || m.tarField
+                newRow[m.tarField] = { __invalid__: true, value: null, label: rawLabel, _rawFill: rawLabel }
+                setTimeout(() => toast.error(`Invalid selection for ${tarCaption}: '${rawLabel}' does not exist in ${tarCaption} list`), 100)
               }
             } else {
-              // Options not loaded yet — fetch now and validate
-              try {
-                const optRes = await queryData(svc.appName, fSchema.sql!.sql, svc.values as any)
-                const optRows: any[] = optRes.data?.rows ?? []
-                if (optRows.length) {
-                  const oCols = Object.keys(optRows[0])
-                  const srcF = (fSchema.sql!.sourceField ?? '').toLowerCase()
-                  const vCol = oCols.find((c: string) => c.toLowerCase() === srcF) ?? oCols[0]
-                  const lCol = oCols.length > 1 ? oCols[1] : oCols[0]
-                  const freshOpts = optRows.map((r: any) => ({ value: r[vCol], label: String(r[lCol] ?? r[vCol] ?? ''), ...r }))
-                  if (ctx) ctx.fieldOptions = { ...ctx.fieldOptions, [m.tarField]: freshOpts }
-                  const match = freshOpts.find((o: any) => String(o.value) === String(fkFromSrc))
-                  newRow[m.tarField] = match ?? { value: fkFromSrc, label: String(raw ?? '') }
-                } else {
-                  newRow[m.tarField] = { value: fkFromSrc, label: String(raw ?? '') }
-                }
-              } catch {
-                newRow[m.tarField] = { value: fkFromSrc, label: String(raw ?? '') }
-              }
+              // Options not loaded yet — store with FK id, resolveAndNotify will validate later
+              newRow[m.tarField] = { value: fkFromSrc, label: String(raw ?? '') }
             }
           } else {
             const rawNum = Number(raw)
@@ -1448,32 +1860,70 @@ export default function GridDocumentView({ doc, style }: Props) {
             const rawStr2 = String(raw ?? '').toLowerCase().trim()
             // dataFor='label' (default): match fill value against option labels
             if ((m.dataFor ?? 'label') === 'label' && rawStr2) {
-              console.debug('[fillData:label]', { tarField: m.tarField, rawStr2, optsCount: opts.length, fSchema_sql: fSchema?.sql?.sql?.slice(0,80) })
-              let searchOpts = opts
-              // If options empty, fetch now
-              if (!searchOpts.length && fSchema?.sql?.sql) {
-                try {
-                  const oRes = await queryData(svc.appName, fSchema.sql!.sql, svc.values as any)
-                  const oRows: any[] = oRes.data?.rows ?? []
-                  if (oRows.length) {
-                    const oCols = Object.keys(oRows[0])
-                    const srcF2 = (fSchema.sql!.sourceField ?? '').toLowerCase()
-                    const vCol2 = oCols.find((c: string) => c.toLowerCase() === srcF2) ?? oCols[0]
-                    const lCol2 = oCols.length > 1 ? oCols[1] : oCols[0]
-                    searchOpts = oRows.map((r: any) => ({ value: r[vCol2], label: String(r[lCol2] ?? r[vCol2] ?? ''), ...r }))
-                    if (ctx) ctx.fieldOptions = { ...ctx.fieldOptions, [m.tarField]: searchOpts }
-                  }
-                } catch {}
-              }
-              const labelMatch = searchOpts.find((o: any) =>
+              const labelMatch = opts.find((o: any) =>
                 String(o.label ?? '').toLowerCase().trim() === rawStr2 ||
                 Object.values(o).some((v: any) => String(v ?? '').toLowerCase().trim() === rawStr2)
               )
               if (labelMatch) {
                 newRow[m.tarField] = labelMatch
               } else {
-                // No label match — store as raw string for now
-                newRow[m.tarField] = raw
+                // No label match — try on-demand load if field has sql params.
+                // Whatever happens, never leave a bare label string in a Select: queue it for
+                // the batch FK lookup below (by label, from the field's table). A bare string
+                // showed "— Select —" in the active row and left Fill children (ioid) empty —
+                // and it happened only sometimes, depending on whether params such as
+                // :lotprepno / :lotctrl were already resolved when Fill ran.
+                const needsFK = () => (raw === null || raw === undefined || String(raw).trim() === '')
+                  ? null
+                  : { __needsFK: true, label: String(raw), field: m.tarField, fSchema }
+                const sqlParamsL = (fSchema?.sql?.sql ?? '').match(/:([a-zA-Z_][a-zA-Z0-9_]*)/g) ?? []
+                if (sqlParamsL.length > 0 && fSchema?.sql?.sql) {
+                  const bindPL: Record<string, any> = {}
+                  let canLoadL = true
+                  for (const sp of sqlParamsL) {
+                    const pName = sp.slice(1)
+                    const pLow  = pName.toLowerCase()
+                    // Use || (not ??) so empty string "" falls through to srcRow/svc.values
+                    // newRow fields have defaultValue="" which must not block srcRow lookup
+                    const pVal  = fillParamVal(pName, newRow, srcRow, fill)
+                    const pRaw  = resolveBindParam(pLow, pVal, doc.fields)
+                    // If param not found, use 0 as fallback for numeric-style optional params
+                    // (e.g. :recid in "active=true or recid>0" — 0 means show active-only)
+                    // :param* = optional — an empty value is allowed (bound as null), the options still load
+                    if ((pRaw === null || pRaw === undefined || pRaw === '') && optionalSqlParams(fSchema?.sql?.sql).has(pLow)) { bindPL[pName] = null; continue }
+                    if (pRaw === null || pRaw === undefined || pRaw === '') {
+                      const fldSchema = doc.fields.find((ff: any) => ff.name?.toLowerCase() === pLow)
+                      const isNumericParam = !fldSchema || fldSchema.fieldType === 'numeric'
+                      if (isNumericParam) { bindPL[pName] = 0; }
+                      else { canLoadL = false; break }
+                    } else {
+                      bindPL[pName] = pRaw
+                    }
+                  }
+                  if (canLoadL) {
+                    try {
+                      const optResL = await queryData(svc.appName, fSchema.sql.sql, bindPL)
+                      const optRowsL: any[] = optResL.data?.rows ?? []
+                      const srcFL = fSchema.sql.sourceField
+                      const lblColsL = (fSchema.sql.fields ?? []).filter((c: string) => c !== srcFL)
+                      const loadedOptsL = optRowsL.map((r: any) => {
+                        const getCol = (c: string) => r[c] ?? r[c?.toLowerCase()] ?? r[c?.toUpperCase()]
+                        return {
+                          value: getCol(srcFL),
+                          label: lblColsL.length ? String(getCol(lblColsL[0]) ?? '') : String(getCol(srcFL) ?? ''),
+                          ...Object.fromEntries(optRowsL.length > 0 ? Object.keys(optRowsL[0]).map(k => [k, getCol(k)]) : [])
+                        }
+                      })
+                      const labelMatchL = loadedOptsL.find((o: any) =>
+                        String(o.label ?? '').toLowerCase().trim() === rawStr2 ||
+                        Object.values(o).some((v: any) => String(v ?? '').toLowerCase().trim() === rawStr2)
+                      )
+                      // Cache loaded options so SmartField active-row dropdown finds them
+                      ;(svc as any).fieldOptions = { ...(svc as any).fieldOptions, [m.tarField]: loadedOptsL }
+                      newRow[m.tarField] = labelMatchL ?? needsFK()
+                    } catch (e) { newRow[m.tarField] = needsFK() }
+                  } else { newRow[m.tarField] = needsFK() }
+                } else { newRow[m.tarField] = needsFK() }
               }
             } else if (isNumericFk && (m.dataFor ?? 'label') === 'value') {
               // Strategy 2a: dataFor='value' — raw IS the FK id — look up label from cached options
@@ -1489,10 +1939,19 @@ export default function GridDocumentView({ doc, style }: Props) {
                 for (const sp of sqlParams) {
                   const pName = sp.slice(1)
                   const pLow  = pName.toLowerCase()
-                  const pVal  = newRow[pLow] ?? newRow[pName] ?? (svc.values as any)[pLow]
+                  // Use || (not ??) so empty string "" falls through to srcRow/svc.values
+                  const pVal  = fillParamVal(pName, newRow, srcRow, fill)
                   const pRaw  = resolveBindParam(pLow, pVal, doc.fields)
-                  if (pRaw === null || pRaw === undefined || pRaw === '') { canLoad = false; break }
-                  bindP[pName] = pRaw
+                  // :param* = optional — an empty value is allowed (bound as null), the options still load
+                  if ((pRaw === null || pRaw === undefined || pRaw === '') && optionalSqlParams(fSchema?.sql?.sql).has(pLow)) { bindP[pName] = null; continue }
+                  if (pRaw === null || pRaw === undefined || pRaw === '') {
+                    const fldSchema = doc.fields.find((ff: any) => ff.name?.toLowerCase() === pLow)
+                    const isNumericParam = !fldSchema || fldSchema.fieldType === 'numeric'
+                    if (isNumericParam) { bindP[pName] = 0 }
+                    else { canLoad = false; break }
+                  } else {
+                    bindP[pName] = pRaw
+                  }
                 }
                 if (canLoad && fSchema?.sql?.sql) {
                   try {
@@ -1513,7 +1972,7 @@ export default function GridDocumentView({ doc, style }: Props) {
                     ;(svc as any).fieldOptions = { ...(svc as any).fieldOptions, [m.tarField]: loadedOpts }
                     const found = loadedOpts.find((o: any) => String(o.value) === String(rawNum))
                     newRow[m.tarField] = found ?? { value: rawNum, label: String(rawNum) }
-                  } catch {
+                  } catch (e) {
                     newRow[m.tarField] = { value: rawNum, label: String(rawNum) }
                   }
                 } else {
@@ -1533,13 +1992,10 @@ export default function GridDocumentView({ doc, style }: Props) {
                 newRow[m.tarField] = matchedByLabel
               } else if (opts.length > 0) {
                 // Options loaded but no label match — fill value is invalid for this field.
-                // Store __invalid__ sentinel so resolveAndNotify skips cross-cache matching.
-                // Also fire toast immediately so user sees the error right after fill applies.
                 const rawLabel = String(raw ?? '')
                 newRow[m.tarField] = { __invalid__: true, value: null, label: rawLabel, _rawFill: rawLabel }
                 const tarFieldSchema = fSchema
                 const tarCaption = tarFieldSchema?.caption || m.tarField
-                // Show error immediately after fill renders
                 setTimeout(() => toast.error(`Invalid selection for ${tarCaption}: '${rawLabel}' does not exist in ${tarCaption} list`), 100)
               } else if (fSchema?.sql?.sql && opts.length === 0) {
                 // Options cache empty (param-dependent field) — load on-demand by label
@@ -1550,12 +2006,21 @@ export default function GridDocumentView({ doc, style }: Props) {
                 for (const sp of sqlParams3) {
                   const pName = sp.slice(1)
                   const pLow  = pName.toLowerCase()
-                  const pVal  = newRow[pLow] ?? newRow[pName] ?? (svc.values as any)[pLow]
+                  // Use || (not ??) so empty string "" falls through to srcRow/svc.values
+                  const pVal  = fillParamVal(pName, newRow, srcRow, fill)
                   // Use resolveBindParam: character fields get .label (display text like docid),
                   // numeric FK fields get .value. This fixes :iono → docid text for styleno SQL.
                   const pRaw  = resolveBindParam(pLow, pVal, doc.fields)
-                  if (pRaw === null || pRaw === undefined || pRaw === '') { canLoad3 = false; break }
-                  bindP3[pName] = pRaw
+                  // :param* = optional — an empty value is allowed (bound as null), the options still load
+                  if ((pRaw === null || pRaw === undefined || pRaw === '') && optionalSqlParams(fSchema?.sql?.sql).has(pLow)) { bindP3[pName] = null; continue }
+                  if (pRaw === null || pRaw === undefined || pRaw === '') {
+                    const fldSchema = doc.fields.find((ff: any) => ff.name?.toLowerCase() === pLow)
+                    const isNumericParam = !fldSchema || fldSchema.fieldType === 'numeric'
+                    if (isNumericParam) { bindP3[pName] = 0; }
+                    else { canLoad3 = false; break }
+                  } else {
+                    bindP3[pName] = pRaw
+                  }
                 }
                 if (canLoad3) {
                   try {
@@ -1575,7 +2040,7 @@ export default function GridDocumentView({ doc, style }: Props) {
                       String(o.value ?? '') === rawStr
                     )
                     newRow[m.tarField] = found3 ?? { value: raw, label: String(raw) }
-                  } catch {
+                  } catch (e) {
                     newRow[m.tarField] = { value: raw, label: String(raw) }
                   }
                 } else {
@@ -1660,6 +2125,42 @@ export default function GridDocumentView({ doc, style }: Props) {
         if (fromSrc !== undefined && fromSrc !== null) newRow[fc.name] = fromSrc
       }
 
+      // ── autoSelect Select fields NOT in the fill map, whose SQL depends on this row ──
+      // (e.g. Stock Color ← :proname/:iono/:fabname/:colour/:reqno*): run the SQL with this
+      // row's values; exactly one option → pick it. The active-row dropdown only did this
+      // for the one row it shows (and the field may be read-only, so nobody can pick it).
+      for (const f of doc.fields as any[]) {
+        if (!f.autoSelect || f.modeOfEntry !== 'Select' || !f.sql?.sql?.trim()) continue
+        const cur = newRow[f.name]
+        if (cur !== null && cur !== undefined && cur !== '') continue
+        const names = [...new Set<string>((f.sql.sql.match(/:([a-zA-Z_][a-zA-Z0-9_]*)/g) ?? []).map((x: string) => x.slice(1)))]
+        if (!names.length) continue
+        const opt = optionalSqlParams(f.sql.sql)
+        const bind: Record<string, any> = {}
+        let ok = true
+        for (const pName of names) {
+          const pLow = pName.toLowerCase()
+          const pRaw = resolveBindParam(pLow, fillParamVal(pName, newRow, srcRow, fill), doc.fields)
+          if (pRaw === null || pRaw === undefined || pRaw === '') {
+            if (opt.has(pLow)) { bind[pName] = null; continue }
+            const fs2 = doc.fields.find((ff: any) => ff.name?.toLowerCase() === pLow)
+            if (!fs2 || fs2.fieldType === 'numeric') { bind[pName] = 0; continue }
+            ok = false; break
+          }
+          bind[pName] = pRaw
+        }
+        if (!ok) continue
+        try {
+          const oRows: any[] = (await queryData(svc.appName, f.sql.sql, bind))?.data?.rows ?? []
+          if (oRows.length !== 1) continue
+          const r0 = oRows[0]
+          const getCol = (c: string) => r0[c] ?? r0[c?.toLowerCase()] ?? r0[c?.toUpperCase()]
+          const srcF = f.sql.sourceField || Object.keys(r0)[0]
+          const lbl = (f.sql.fields ?? []).filter((c: string) => String(c).toLowerCase() !== String(srcF).toLowerCase())
+          newRow[f.name] = { value: getCol(srcF), label: String(getCol(lbl[0] ?? Object.keys(r0)[1] ?? srcF) ?? ''), ...Object.fromEntries(Object.keys(r0).map(k => [k, r0[k]])) }
+        } catch { /* leave it empty */ }
+      }
+
       // ── Apply field-level fills (modeOfEntry=Fill, fillSource) ──────────────
       // Fields like taxgroup (fillSource=process, fillTarget=TAXGROUP) get their
       // value from the option object of their fillSource field in the same row.
@@ -1694,7 +2195,12 @@ export default function GridDocumentView({ doc, style }: Props) {
     for (const [fieldName, { fSchema: rfs, labels }] of needsResolve) {
       fkCache[fieldName] = {}
       try {
-        const refTable = rfs.sourceTable ?? ''
+        // Table: field-level sourceTable, else sql.sourceTable (where the designer stores it),
+        // else the first table after FROM in the field's SQL. (fprmd iono / fabname have only
+        // sql.sourceTable → before, refTable was '' → no lookup → the row kept a plain label,
+        // the active-row select showed "— Select —" and Fill children (ioid, fabid) stayed empty.)
+        const fromTbl  = /\bfrom\s+([\w.]+)/i.exec(rfs.sql?.sql ?? '')?.[1] ?? ''
+        const refTable = rfs.sourceTable || rfs.sql?.sourceTable || fromTbl
         const refField = rfs.sql?.sourceField ?? ''
         const sqlCols  = (rfs.sql?.sql ?? '').match(/select\s+([\w.]+)\s*,\s*([\w.]+)/i)
         const labelCol = sqlCols ? sqlCols[2].replace(/.*\./, '') : ''
@@ -1727,6 +2233,37 @@ export default function GridDocumentView({ doc, style }: Props) {
       }
       return r
     })
+
+    // ── Fill children again, now that every Select has its FK ─────────────────
+    // (inside the per-row pass above, a Select still waiting for batch FK resolution
+    //  had no value yet, so e.g. fabid / ioid were never filled.)
+    const fillKids = (doc.fields as any[]).filter(f => f.modeOfEntry === 'Fill' && f.fillSource && f.fillTarget)
+    const mappedTargets = new Set((fill.dataMap ?? []).map((m: any) => m.tarField))
+    if (fillKids.length) {
+      for (const row of resolvedRows) {
+        for (const fc of fillKids) {
+          if (mappedTargets.has(fc.name)) continue                 // explicit fill value wins
+          const cur = row[fc.name]
+          if (cur !== null && cur !== undefined && cur !== '' && cur !== 0 && cur !== '0') continue
+          const srcVal = row[fc.fillSource]
+          if (!srcVal || typeof srcVal !== 'object' || !('value' in srcVal)) continue
+          const tgt = String(fc.fillTarget)
+          const ci = (o: any) => o && (o[tgt] ?? o[tgt.toUpperCase()] ?? o[tgt.toLowerCase()] ??
+            Object.entries(o).find(([k]) => k.toUpperCase() === tgt.toUpperCase())?.[1])
+          let v = ci(srcVal)
+          if (v === undefined || v === null) {
+            const srcSchema = fieldMap[fc.fillSource]
+            const srcKey = String(srcSchema?.sql?.sourceField ?? '').toUpperCase()
+            if (srcKey && srcKey === tgt.toUpperCase()) v = srcVal.value     // fabid = fabname's FABRICMASTERID
+          }
+          if (v === undefined || v === null) {
+            const opt = ((svc as any).fieldOptions?.[fc.fillSource] ?? []).find((o: any) => String(o?.value) === String(srcVal.value))
+            v = ci(opt)
+          }
+          if (v !== undefined && v !== null) row[fc.name] = v
+        }
+      }
+    }
 
     const merged = fill.fillAction === 'refill' ? resolvedRows : [...existingRows, ...resolvedRows]
     svc.setGridRows(doc.tableName, merged)
@@ -1793,8 +2330,16 @@ export default function GridDocumentView({ doc, style }: Props) {
         // Use merged directly — svc.values may lag or have empty Fill values
         // merged has the fresh Fill data applied
         const patchAll: Record<number, Record<string, any>> = {}
+        // Row = what setGridRows produced (expression fields such as cproname = proname are
+        // evaluated there, AFTER the fill values were applied) + the fill rows for anything
+        // still empty. Using `merged` alone sent the pre-fill expression results (0) as
+        // params — e.g. ftran poqty got :cproname = 0, :cfabname = 0 … and returned nothing.
+        const settled: any[] = (svc.values[doc.tableName] as any[]) ?? []
+        const isEmptyV = (v: any) => v === null || v === undefined || v === ''
         for (let ri = 0; ri < merged.length; ri++) {
-          const row = merged[ri]
+          const latestRow = settled[ri] ?? {}
+          const row: any = { ...merged[ri] }
+          for (const [k, v] of Object.entries(latestRow)) if (!isEmptyV(v)) row[k] = v
           for (const sf of sqlExprFieldsFill) {
             try {
               const sqlParams = (sf.sql.sql.match(/:([a-zA-Z_][a-zA-Z0-9_]*)/g) ?? []).map((p: string) => p.slice(1).toLowerCase())
@@ -1828,9 +2373,14 @@ export default function GridDocumentView({ doc, style }: Props) {
                 if (v === null || v === undefined || v === '') {
                   v = (svc.values as any)[p] ?? (svc.values as any)[p.toLowerCase()]
                 }
-                bindParams[p] = resolveBindParam(p, v, doc.fields)
+                let bound = resolveBindParam(p, v, doc.fields)
+                const pSchema = doc.fields.find((ff: any) => ff.name?.toLowerCase() === p)
+                if (bound === 0 && pSchema && (pSchema.fieldType ?? 'character') === 'character') bound = null
+                bindParams[p] = bound
               }
-              const hasMissing = Object.values(bindParams).some(v => v === null || v === undefined || v === '')
+              const optP = optionalSqlParams(sf.sql.sql)   // :param* — empty allowed (null)
+              for (const k of Object.keys(bindParams)) if (optP.has(k) && (bindParams[k] === undefined || bindParams[k] === '')) bindParams[k] = null
+              const hasMissing = Object.entries(bindParams).some(([k, v]) => !optP.has(k) && (v === null || v === undefined || v === ''))
               if (hasMissing) { continue }
               const res = await queryData(svc.appName, sf.sql.sql, bindParams)
               const rows2: any[] = res.data?.rows ?? []
@@ -1851,7 +2401,8 @@ export default function GridDocumentView({ doc, style }: Props) {
           // Resolve chain for each row — handles any depth (A→B→C→D→E)
           const chainPatch: Record<number, Record<string, any>> = {}
           await Promise.all(merged.map(async (row: any, ri: number) => {
-            const rowBase = { ...row, ...(patchAll[ri] ?? {}) }
+            const latestR = (svc.values[doc.tableName] as any[] ?? [])[ri] ?? {}
+            const rowBase = { ...row, ...Object.fromEntries(Object.entries(latestR).filter(([, v]) => v !== null && v !== undefined && v !== '')), ...(patchAll[ri] ?? {}) }
             const remaining = sqlExprFieldsFill.filter((sf: any) => patchAll[ri]?.[sf.name] === undefined)
             if (remaining.length === 0) return
             const chained = await resolveChainedSqlFields(remaining, rowBase, svc.values as any)
@@ -1968,9 +2519,44 @@ export default function GridDocumentView({ doc, style }: Props) {
     //     ;(svc as any)._setFieldHidden(m.tarField, true)
     //   }
     // }
+
+    // Signal that fill is complete — useEffect will reset scroll to start
+    setFillSignal(s => s + 1)
+  }
+  // Fill with the "Loading…" overlay: shown first (one paint), then the rows are built
+  const applyFillRows = async (srcRows: any[], fill: any, existingRows: any[]) => {
+    setFillBusy(srcRows.length ? `Filling ${srcRows.length} row${srcRows.length === 1 ? '' : 's'}…` : 'Loading…')
+    await new Promise(r => requestAnimationFrame(() => setTimeout(r, 0)))
+    try { return await applyFillRowsInner(srcRows, fill, existingRows) }
+    finally { setFillBusy(null) }
+  }
+  // The fill's SQL with the overlay on (applyFillRows takes it over; cleared on an error)
+  const fillQuery = async (sql: string, params: any) => {
+    setFillBusy('Loading…')
+    try { return await queryData(svc.appName, sql, params) }
+    catch (e) { setFillBusy(null); throw e }
   }
 
   const deleteRow = (idx: number) => {
+    // ── Row Delete Validation (deleteControl) ─────────────────────────────────
+    if (doc.deleteControl && String(doc.deleteControl).trim()) {
+      const rowData = rows[idx] ?? {}
+      const rowScope = {
+        ...FS_EXPR_BUILTINS,
+        ...svc.values,
+        ...svc.rowPositionVars(doc.name, rowData),
+        row: rowData,
+      }
+      try {
+        const allow = fsEvalExpr(doc.deleteControl, rowScope)
+        if (!allow) {
+          toast.error('This row cannot be deleted.')
+          return
+        }
+      } catch (e: any) {
+        console.warn('[deleteControl] expression error:', e?.message)
+      }
+    }
     // Capture the deleted row data BEFORE removing it
     const deletedRow = rows[idx] ? { ...rows[idx] } : undefined
 
@@ -2007,11 +2593,17 @@ export default function GridDocumentView({ doc, style }: Props) {
     }
   }
 
+  // height = used as maxHeight on scroll area (caps table body scroll)
+  // If designer set a height > 50, use it; else use 240 as fallback cap
+ 
+
   return (
     <>
+    {/* flex:1 + minHeight:0 → fills whatever height DataContainerLayout wrapper gives us.
+        Without flex:1 the wrapper shrinks to content and scroll area never activates.
+        Without minHeight:0 flex children won't shrink below their content size. */}
     <div style={{ display: 'flex', flexDirection: 'column', overflow: 'hidden',
-      flex: 1,
-      minHeight: 0,
+      flex: 1, minHeight: 0,
       border: '1px solid #e5e7eb', borderRadius: 6, margin: '8px 16px',
       // Note: doc.styles (width, minHeight etc.) are applied by DataContainerLayout wrapper.
       // Only apply non-layout styles here to avoid double-applying width/height.
@@ -2041,11 +2633,17 @@ export default function GridDocumentView({ doc, style }: Props) {
             fontFamily: 'var(--mono)' }}>{rows.length} rows</span>
         </span>
         <div style={{ display: 'flex', gap: 6, alignItems: 'center' }}>
-          {/* FillGrid dropdown — dcFillData entries targeting this DC */}
+          {/* FillGrid dropdown — fillData / dcFillData entries targeting this DC */}
           {/* Hidden when readonly (isDisabled) — data-load fills are not user actions */}
           {!isDisabled && (() => {
-            const fills = ((svc.schema as any).dcFillData ?? [])
-              .filter((f: any) => f.tarDCName === doc.name && !f.hidden)
+            const _allFills = [
+              ...((svc.schema as any).fillData    ?? []),
+              ...((svc.schema as any).dcFillData  ?? []),
+              ...((svc.schema as any).dcfillData  ?? []),
+            ].filter((f: any) => f.tarDCName === doc.name && !f.hidden)
+            // Deduplicate by name
+            const _seen = new Set<string>()
+            const fills = _allFills.filter((f: any) => { if (_seen.has(f.name)) return false; _seen.add(f.name); return true })
             if (!fills.length) return null
             return (
               <FillDropdown
@@ -2062,7 +2660,9 @@ export default function GridDocumentView({ doc, style }: Props) {
                   if (!fill.mSelect) {
                     // No popup — fetch and fill directly
                     try {
-                      const res = await queryData(svc.appName, fill.sql.sql, resolveFillParams(fill))
+                      const _fillParams = resolveFillParams(fill)
+                      console.log('[FillParams]', fill.name ?? fill.caption, _fillParams)
+                      const res = await fillQuery(fill.sql.sql, _fillParams)
                       const rows: any[] = res.data?.rows ?? []
                       await applyFillRows(rows, fill, existing)
                     } catch {}
@@ -2078,7 +2678,9 @@ export default function GridDocumentView({ doc, style }: Props) {
                     setFillMaximized(false)
                     setFillPos(null)
                     try {
-                      const res = await queryData(svc.appName, fill.sql.sql, resolveFillParams(fill))
+                      const _fillParams2 = resolveFillParams(fill)
+                      console.log('[FillParams mSelect]', fill.name ?? fill.caption, _fillParams2)
+                      const res = await queryData(svc.appName, fill.sql.sql, _fillParams2)
                       setFillRows(res.data?.rows ?? [])
                     } catch { setFillRows([]) }
                     finally { setFillLoading(false) }
@@ -2087,6 +2689,51 @@ export default function GridDocumentView({ doc, style }: Props) {
               />
             )
           })()}
+          {(doc as any).allowExport && (
+            <button onClick={exportRows} title="Export these rows to Excel"
+              style={{ padding: '4px 10px', borderRadius: 5, border: `1px solid ${primary}`, background: '#fff', color: primary,
+                fontSize: 11, fontWeight: 700, cursor: 'pointer', fontFamily: 'var(--font)' }}>
+              ⤓ Export
+            </button>
+          )}
+          {(doc as any).allowImport && !isDisabled && (
+            <>
+              <input ref={importInputRef} type="file" accept=".xlsx,.xls,.csv" style={{ display: 'none' }}
+                onChange={e => { const f = e.target.files?.[0]; if (f) void importFile(f) }} />
+              <button onClick={() => importInputRef.current?.click()} disabled={importing}
+                title={`Import rows from Excel / CSV (${(doc as any).importMode === 'replace' ? 'replaces the existing rows' : 'added after the existing rows'}) — first row = column captions`}
+                style={{ padding: '4px 10px', borderRadius: 5, border: `1px solid ${primary}`, background: '#fff', color: primary,
+                  fontSize: 11, fontWeight: 700, cursor: importing ? 'wait' : 'pointer', fontFamily: 'var(--font)', opacity: importing ? 0.6 : 1 }}>
+                {importing ? 'Importing…' : '⤒ Import'}
+              </button>
+            </>
+          )}
+          {importReport && (
+            <div onMouseDown={e => { if (e.target === e.currentTarget) setImportReport(null) }}
+              style={{ position: 'fixed', inset: 0, background: 'rgba(15,23,42,.45)', zIndex: 3000, display: 'flex', alignItems: 'center', justifyContent: 'center' }}>
+              <div role="dialog" style={{ background: '#fff', borderRadius: 10, width: 'min(560px, 94vw)', maxHeight: '75vh', display: 'flex', flexDirection: 'column', boxShadow: '0 18px 50px rgba(0,0,0,.3)', color: '#111827', fontFamily: 'var(--font)' }}>
+                <div style={{ padding: '12px 16px', borderBottom: '1px solid #e5e7eb', fontWeight: 700 }}>
+                  ✓ Imported {importReport.added} row{importReport.added === 1 ? '' : 's'} into {doc.caption || doc.name}
+                </div>
+                <div style={{ padding: '10px 16px', overflow: 'auto', fontSize: 12, lineHeight: 1.6 }}>
+                  {importReport.ignored.length > 0 && (
+                    <div style={{ marginBottom: 8 }}><b>Columns not imported</b>: {importReport.ignored.join(', ')}</div>
+                  )}
+                  {importReport.issues.length > 0 && (<>
+                    <div style={{ fontWeight: 700, color: '#b45309' }}>{importReport.issues.length} value{importReport.issues.length === 1 ? '' : 's'} left empty — please check:</div>
+                    {importReport.issues.slice(0, 100).map((it, i) => (
+                      <div key={i}>Row {it.row} · <b>{it.column}</b>: {it.message}</div>
+                    ))}
+                    {importReport.issues.length > 100 && <div>… and {importReport.issues.length - 100} more</div>}
+                  </>)}
+                </div>
+                <div style={{ padding: '10px 16px', borderTop: '1px solid #e5e7eb', textAlign: 'right' }}>
+                  <button onClick={() => setImportReport(null)} autoFocus
+                    style={{ padding: '6px 16px', borderRadius: 6, border: 'none', background: primary, color: '#fff', fontWeight: 600, cursor: 'pointer' }}>OK</button>
+                </div>
+              </div>
+            </div>
+          )}
           {!isDisabled && doc.allowNewRow && (
             <button
               onClick={addRow}
@@ -2100,7 +2747,10 @@ export default function GridDocumentView({ doc, style }: Props) {
       </div>
 
       {/* Table */}
-      <div ref={scrollRef} className="css-grid-scroll" style={{ flex: 1, overflowY: 'auto', overflowX: 'auto' }}>
+      {/* When doc.height is set by designer → maxHeight caps scroll to that height.
+          When no height set → maxHeight:undefined → flex:1 fills the parent container.
+          Either way flex:1 + minHeight:0 allows the div to shrink/grow correctly. */}
+      <div ref={scrollRef} className="css-grid-scroll" onKeyDownCapture={onGridKeyDown} style={{ flex: 1, minHeight: 0, overflowY: 'auto', overflowX: 'auto', maxHeight: doc.height && doc.height > 50 ? doc.height : undefined }}>
         <table style={{
           width: hasFrozenCols ? 'max-content' : `${doc.tableWidth ?? 100}%`,
           // border-collapse:separate is required for position:sticky on td to work
@@ -2173,7 +2823,20 @@ export default function GridDocumentView({ doc, style }: Props) {
               const aRow = activeRow === null ? svc.activeRowIndex[doc.name] : activeRow
               const rowOverride = svc.rowOverrides?.[doc.name]?.[ri]
               const rowStyle = rowOverride?.style ?? {}
-              const rowReadonly = isDisabled || (rowOverride?.readonly ?? false)
+              // ── rowControl: per-row readonly via JS expression ────────────────
+              const rowCtrlReadonly = (() => {
+                if (!doc.rowControl || !String(doc.rowControl).trim()) return false
+                try {
+                  const rowScope = {
+                    ...FS_EXPR_BUILTINS,
+                    ...svc.values,
+                    ...svc.rowPositionVars(doc.name, row),
+                    row,
+                  }
+                  return !fsEvalExpr(doc.rowControl, rowScope)
+                } catch { return false }
+              })()
+              const rowReadonly = isDisabled || (rowOverride?.readonly ?? false) || rowCtrlReadonly
 
               // Check if any field in this row has a duplicate-validation error
               const tblNameForErr = doc.tableName || doc.name
@@ -2184,7 +2847,8 @@ export default function GridDocumentView({ doc, style }: Props) {
                 )
 
               return (
-              <tr key={ri}
+              <React.Fragment key={ri}>
+              <tr
                 data-rowindex={ri}
                 onClick={() => { if (!rowReadonly) { if (aRow !== ri) (svc as any).triggerAutoOpen?.(doc.name, ri); setActiveRow(ri); svc.setActiveRowIndex(doc.name, ri) } }}
                 onKeyDown={e => {
@@ -2271,7 +2935,7 @@ export default function GridDocumentView({ doc, style }: Props) {
                   const isFrozen = freezeLeft !== undefined
                   const bgColor = ri % 2 === 0 ? '#fff' : '#fafafa'
                   return (
-                <td key={f.name} style={{
+                <td key={f.name} data-field={f.name} style={{
                   padding: '2px 4px', borderRight: '1px solid #e5e7eb',
                   width: getColWidth(f),
                   minWidth: getColWidth(f),
@@ -2281,9 +2945,9 @@ export default function GridDocumentView({ doc, style }: Props) {
                   background: isFrozen ? bgColor : undefined,
                   boxShadow: isFrozen ? '2px 0 4px rgba(0,0,0,0.08)' : undefined,
                   zIndex: isFrozen ? 1 : undefined,
-                  overflow: 'hidden',
+                  overflow: (f as any).allowSubButton ? 'visible' : 'hidden',
                 }}>
-                    {rowReadonly || aRow !== ri ? (() => {
+                    {!(f as any).allowSubButton && (rowReadonly || aRow !== ri) ? <FieldHint field={f} rowData={row} formValues={svc.values} appVars={(svc as any).appVars}>{(() => {
                       const raw = row[f.name]
                       let displayVal: string
                       if (f.fieldType === 'numeric' && raw != null) {
@@ -2303,9 +2967,9 @@ export default function GridDocumentView({ doc, style }: Props) {
                               if (f.dateMode === 'datetime') {
                                 const hh = String(d.getHours()).padStart(2, '0')
                                 const mi = String(d.getMinutes()).padStart(2, '0')
-                                formatted = `${dd}-${mm}-${yyyy} ${hh}:${mi}`
+                                formatted = `${dd}/${mm}/${yyyy} ${hh}:${mi}`
                               } else {
-                                formatted = `${dd}-${mm}-${yyyy}`
+                                formatted = `${dd}/${mm}/${yyyy}`
                               }
                             }
                           }
@@ -2371,7 +3035,7 @@ export default function GridDocumentView({ doc, style }: Props) {
                           {displayVal}
                         </span>
                       )
-                    })() : (
+                    })()}</FieldHint> : (
                       <SmartField
                         field={f}
                         value={
@@ -2379,10 +3043,10 @@ export default function GridDocumentView({ doc, style }: Props) {
                             ? parseFloat(Number(row[f.name]).toFixed(f.fieldDecimal ?? 2))
                             : row[f.name]
                         }
-                        onChange={(name, val) => setCell(ri, name, val)}
+                        onChange={(name, val) => { if (!(f as any).allowSubButton || !isDisabled) setCell(ri, name, val) }}
                         onProgrammaticChange={(name, val) => setProgrammaticCell(ri, name, val)}
-                        disabled={isDisabled || !!(rowOverride?.fieldOverrides?.[f.name]?.readonly) || (f.exprMode === 'expr' && f.isCalculated !== false)}
-                        readOnly={!!(rowOverride?.fieldOverrides?.[f.name]?.readonly) || (f.exprMode === 'expr' && f.isCalculated !== false)}
+                        disabled={!(f as any).allowSubButton && (isDisabled || !!f.readonly || !!(rowOverride?.fieldOverrides?.[f.name]?.readonly) || (f.exprMode === 'expr' && f.isCalculated !== false))}
+                        readOnly={(f as any).allowSubButton ? false : (!!f.readonly || !!(rowOverride?.fieldOverrides?.[f.name]?.readonly) || (f.exprMode === 'expr' && f.isCalculated !== false))}
                         appName={svc.appName}
                         formValues={svc.values}
 
@@ -2396,7 +3060,7 @@ export default function GridDocumentView({ doc, style }: Props) {
                   </td>
                   )
                 })}
-                {!isDisabled && doc.allowDelRow && (
+                {!isDisabled && doc.allowDelRow && !rowCtrlReadonly && (
                   <td style={{ padding: '2px 4px', textAlign: 'center' }}>
                     <button
                       className="grid-del-btn"
@@ -2411,6 +3075,30 @@ export default function GridDocumentView({ doc, style }: Props) {
                   </td>
                 )}
               </tr>
+              {_grp && _grp.ends.has(ri) && (
+                <tr data-group-total="1" style={{ background: '#f5f8ff' }}>
+                  <td style={{ padding: '4px 8px', borderRight: '1px solid #e5e7eb', borderBottom: '1px solid #e2e8f0' }} />
+                  {visibleFields.map(f => {
+                    const sum = _grp!.fields.includes(f.name) && f.fieldType === 'numeric'
+                    const isLabel = f.name === _grp!.labelField
+                    let content: React.ReactNode = null
+                    if (isLabel) content = _grp!.label
+                    else if (sum) {
+                      const start = _grp!.ends.get(ri)!
+                      const tot = rows.slice(start, ri + 1).reduce((t, r: any) => t + (Number(r?.[f.name]) || 0), 0)
+                      const dec = f.fieldDecimal ?? 2
+                      content = tot.toLocaleString(undefined, { minimumFractionDigits: dec, maximumFractionDigits: dec })
+                    }
+                    return (
+                      <td key={f.name} style={{ padding: '4px 8px', fontSize: 12.5, fontWeight: 700, color: primary,
+                        textAlign: sum ? 'right' : 'left', fontFamily: sum ? 'var(--mono)' : undefined,
+                        borderRight: '1px solid #e5e7eb', borderBottom: '1px solid #e2e8f0' }}>{content}</td>
+                    )
+                  })}
+                  {!isDisabled && doc.allowDelRow && <td style={{ borderBottom: '1px solid #e2e8f0' }} />}
+                </tr>
+              )}
+              </React.Fragment>
               )
             })}
           </tbody>
@@ -2422,6 +3110,15 @@ export default function GridDocumentView({ doc, style }: Props) {
       </div>
     </div>
 
+    {/* ── FillGrid running: Loading… overlay ── */}
+    {fillBusy && createPortal(
+      <div style={{ position: 'fixed', inset: 0, zIndex: 3000, background: 'rgba(15,23,42,.18)', display: 'flex', alignItems: 'center', justifyContent: 'center', cursor: 'progress' }}>
+        <style>{`@keyframes cssFillSpin{to{transform:rotate(360deg)}}`}</style>
+        <div style={{ display: 'flex', alignItems: 'center', gap: 12, padding: '14px 22px', background: '#fff', borderRadius: 10, boxShadow: '0 10px 30px rgba(0,0,0,.18)', fontSize: 14, fontWeight: 600, color: '#111827' }}>
+          <span style={{ width: 20, height: 20, borderRadius: '50%', border: `3px solid ${primary}33`, borderTopColor: primary, animation: 'cssFillSpin .8s linear infinite' }} />
+          <span>{doc.caption || doc.name}: {fillBusy}</span>
+        </div>
+      </div>, document.body)}
     {/* ── FillGrid selection dialog ── */}
     {/* ── Fill confirm dialog ── */}
     {fillConfirm && createPortal(
@@ -2497,12 +3194,14 @@ export default function GridDocumentView({ doc, style }: Props) {
                       m.srcField?.toLowerCase() === uk.toLowerCase()
                     )
                     const tarField = mapping?.tarField ?? uk
+
                     // Collect used values from existing grid rows
                     // The grid may store FK ids — also check fieldOptions labels for Select fields
                     const usedVals = new Set<string>()
                     const tarFieldOptions: any[] = svc.fieldOptions[tarField] ?? []
                     for (const row of existing) {
-                      const rawVal = row[tarField] ?? row[(tarField ?? '').toUpperCase()]
+                      // Check both target field AND source field directly (for cases where tarField=uk)
+                      const rawVal = row[tarField] ?? row[(tarField ?? '').toUpperCase()] ?? row[uk] ?? row[uk.toUpperCase()]
                       if (rawVal === null || rawVal === undefined || rawVal === '') continue
                       // If rawVal is an object (option), use label
                       if (typeof rawVal === 'object' && rawVal !== null) {
@@ -2526,7 +3225,7 @@ export default function GridDocumentView({ doc, style }: Props) {
                   }
                   if (!fill.mSelect) {
                     try {
-                      const res = await queryData(svc.appName, fill.sql.sql, resolveFillParams(fill))
+                      const res = await fillQuery(fill.sql.sql, resolveFillParams(fill))
                       await applyFillRows(excludeExisting(res.data?.rows ?? []), { ...fill, fillAction: 'append' }, existing)
                     } catch {}
                   } else {
@@ -2546,7 +3245,7 @@ export default function GridDocumentView({ doc, style }: Props) {
               <button onClick={async () => {
                   const fill = fillConfirm!.fill; setFillConfirm(null)
                   if (!fill.mSelect) {
-                    try { const res = await queryData(svc.appName, fill.sql.sql, resolveFillParams(fill)); await applyFillRows(res.data?.rows ?? [], { ...fill, fillAction: 'refill' }, []) } catch {}
+                    try { const res = await fillQuery(fill.sql.sql, resolveFillParams(fill)); await applyFillRows(res.data?.rows ?? [], { ...fill, fillAction: 'refill' }, []) } catch {}
                   } else {
                     setFillDialog({ fill: { ...fill, fillAction: 'refill' } }); setFillSelected(new Set()); setFillRows([]); setFillLoading(true)
                     try { const res = await queryData(svc.appName, fill.sql.sql, resolveFillParams(fill)); setFillRows(res.data?.rows ?? []) } catch { setFillRows([]) } finally { setFillLoading(false) }
@@ -2569,7 +3268,7 @@ export default function GridDocumentView({ doc, style }: Props) {
                   const fill = fillConfirm!.fill; setFillConfirm(null)
                   const existing: any[] = [...(svc.values[doc.tableName] ?? [])]
                   if (!fill.mSelect) {
-                    try { const res = await queryData(svc.appName, fill.sql.sql, resolveFillParams(fill)); await applyFillRows(res.data?.rows ?? [], fill, existing) } catch {}
+                    try { const res = await fillQuery(fill.sql.sql, resolveFillParams(fill)); await applyFillRows(res.data?.rows ?? [], fill, existing) } catch {}
                   } else {
                     setFillDialog({ fill }); setFillSelected(new Set()); setFillRows([]); setFillLoading(true)
                     try { const res = await queryData(svc.appName, fill.sql.sql, resolveFillParams(fill)); setFillRows(res.data?.rows ?? []) } catch { setFillRows([]) } finally { setFillLoading(false) }
@@ -2704,6 +3403,98 @@ export default function GridDocumentView({ doc, style }: Props) {
       const pagedIndices = paged.map((row: any) => fillRows.indexOf(row))
       const allPagedSelected = pagedIndices.length > 0 && pagedIndices.every((i: number) => fillSelected.has(i))
 
+      // Cell text exactly as shown (numbers formatted, dates DD/MM/YYYY) — used for display AND width
+      const fillCellText = (m: any, row: any): { text: string; align: 'left' | 'right' } => {
+        const fSchema = doc.fields.find((f: any) => f.name === m.tarField) as any
+        const rawVal = row[m.srcField] ?? row[m.srcField?.toUpperCase()] ?? ''
+        const cellType = (m.fieldType && m.fieldType !== '') ? m.fieldType : fSchema?.fieldType
+        if (cellType === 'numeric' && rawVal !== '' && rawVal != null) {
+          const dec = fSchema?.fieldDecimal ?? 2
+          return { text: Number(rawVal).toLocaleString(undefined, { minimumFractionDigits: dec, maximumFractionDigits: dec }), align: 'right' }
+        }
+        if ((cellType === 'date' || cellType === 'datetime') && rawVal) {
+          const s = String(rawVal).trim()
+          const iso = s.match(/^(\d{4})-(\d{2})-(\d{2})/)
+          if (iso) return { text: `${iso[3]}/${iso[2]}/${iso[1]}`, align: 'left' }
+          const dmy = s.match(/^(\d{1,2})[\/\-](\d{1,2})[\/\-](\d{4})/)
+          if (dmy) return { text: `${dmy[1].padStart(2, '0')}/${dmy[2].padStart(2, '0')}/${dmy[3]}`, align: 'left' }
+        }
+        return { text: String(rawVal), align: 'left' }
+      }
+      // Auto column width: widest of the caption and the cell values (all rows, up to 500),
+      // between 70 and 420 px. A width the user drags wins.
+      const fillAutoW: Record<string, number> = (() => {
+        const out: Record<string, number> = {}
+        const cv = _fillMeasureCanvas ?? (_fillMeasureCanvas = document.createElement('canvas'))
+        const ctx2 = cv.getContext('2d')
+        if (!ctx2) return out
+        const family = getComputedStyle(document.body).fontFamily || 'sans-serif'
+        const sample = fillRows.slice(0, 500)
+        for (const m of cols) {
+          ctx2.font = `800 12px ${family}`
+          const cap = String(resolveCaption(m.caption || m.tarField) ?? '').toUpperCase()
+          let w = ctx2.measureText(cap).width + cap.length * 12 * 0.04 + 24 + 22   // padding + sort arrow / resize grip
+          ctx2.font = `400 13px ${family}`
+          for (const r of sample) w = Math.max(w, ctx2.measureText(fillCellText(m, r).text).width + 24 + 8)
+          out[m.srcField] = Math.min(420, Math.max(70, Math.ceil(w)))
+        }
+        return out
+      })()
+      const fillW = (m: any) => fillColW[m.srcField] ?? fillAutoW[m.srcField] ?? 160
+
+      // ── Multi Select extras (css-dev → Fill → Row Disable Expression / On Row Select) ──
+      const fillMulti = !!fill.mSelect
+      const fillAppVars: Record<string, any> = (svc as any).appVars ?? {}
+      // Row Disable Expression (e.g. outstanding < 0): true → the row cannot be selected
+      const fillRowDisabled = (row: any): boolean => {
+        const ex = String(fill.rowDisableExpr ?? '').trim()
+        if (!fillMulti || !ex) return false
+        try { return !!fsEvalExpr(ex, { ...fillAppVars, ...row }) } catch { return false }
+      }
+      // On Row Select script: return false or 'message' to refuse the row; anything else accepts it.
+      // Available: row, api (axios), appname, username, vars (app variables)
+      const fillCheckSelect = async (row: any): Promise<string | null> => {
+        const code = String(fill.onRowSelect ?? '').trim()
+        if (!fillMulti || !code) return null
+        try {
+          const AsyncFn = Object.getPrototypeOf(async function () {}).constructor as any
+          const r = await new AsyncFn('row', 'api', 'appname', 'username', 'vars', code)(row, apiInstance, svc.appName, fillAppVars.username, fillAppVars)
+          if (r === false) return 'This row cannot be selected.'
+          if (typeof r === 'string' && r.trim()) return r
+          return null
+        } catch (e: any) { return 'On Row Select: ' + (e?.message ?? e) }
+      }
+      // select many (Select All / page checkbox): skip disabled rows, ask On Row Select for each
+      const fillSelectMany = async (rowsIdx: Array<[any, number]>) => {
+        // a row is named by the picker's first column (e.g. the voucher number)
+        const rowLabel = (row: any) => (cols[0] ? fillCellText(cols[0], row).text : '') || `Row ${fillRows.indexOf(row) + 1}`
+        const take: number[] = []; const refused: { label: string; msg: string }[] = []; const disabled: string[] = []
+        for (const [row, idx] of rowsIdx) {
+          if (fillSelected.has(idx)) continue
+          if (fillRowDisabled(row)) { disabled.push(rowLabel(row)); continue }
+          const msg = await fillCheckSelect(row)
+          if (msg) { refused.push({ label: rowLabel(row), msg }); continue }
+          take.push(idx)
+        }
+        if (take.length) setFillSelected(prev => { const n = new Set(prev); take.forEach(i => n.add(i)); return n })
+        if (!refused.length && !disabled.length) return
+        const MAX = 4
+        toast(
+          <div style={{ fontSize: 12.5, lineHeight: 1.45 }}>
+            <div style={{ fontWeight: 700, marginBottom: 2 }}>{take.length} selected · {refused.length + disabled.length} not selected</div>
+            {refused.slice(0, MAX).map((r, i) => (
+              <div key={'r' + i}><b>{r.label}</b> — {r.msg}</div>
+            ))}
+            {refused.length > MAX && <div>+{refused.length - MAX} more not selected</div>}
+            {disabled.length > 0 && (
+              <div style={{ color: '#6b7280', marginTop: refused.length ? 3 : 0 }}>
+                Disabled: {disabled.slice(0, MAX).join(', ')}{disabled.length > MAX ? ` +${disabled.length - MAX} more` : ''}
+              </div>
+            )}
+          </div>,
+          { icon: refused.length ? '⚠️' : 'ℹ️', duration: 7000 })
+      }
+
       // Dialog drag handler
       const startFillDrag = (e: React.MouseEvent) => {
         if (fillMaximized) return
@@ -2826,10 +3617,14 @@ export default function GridDocumentView({ doc, style }: Props) {
                     // Select every row in the current filter+sort across ALL pages.
                     // Build an index Map once (O(n)) instead of indexOf-per-row
                     // (which would be O(n²) — locks up at 15k+ rows).
+                    const idxMap = new Map<any, number>()
+                    for (let i = 0; i < fillRows.length; i++) idxMap.set(fillRows[i], i)
+                    if (fillMulti && (String(fill.rowDisableExpr ?? '').trim() || String(fill.onRowSelect ?? '').trim())) {
+                      void fillSelectMany(sorted.map((row: any) => [row, idxMap.get(row)!] as [any, number]).filter(([, i]) => i !== undefined))
+                      return
+                    }
                     setFillSelected(prev => {
                       const next = new Set(prev)
-                      const idxMap = new Map<any, number>()
-                      for (let i = 0; i < fillRows.length; i++) idxMap.set(fillRows[i], i)
                       for (const row of sorted) {
                         const idx = idxMap.get(row)
                         if (idx !== undefined) next.add(idx)
@@ -2874,7 +3669,7 @@ export default function GridDocumentView({ doc, style }: Props) {
                 <div style={{ padding: 24, textAlign: 'center', color: '#6b7280', fontSize: 13 }}>Loading…</div>
               ) : (
                 <table style={{ borderCollapse: 'collapse', fontSize: 13, tableLayout: 'fixed',
-                  width: cols.reduce((s: number, m: any) => s + (fillColW[m.srcField] ?? 160), 44) }}>
+                  width: cols.reduce((s: number, m: any) => s + fillW(m), 44) }}>
                   <thead style={{ position: 'sticky', top: 0, zIndex: 2 }}>
                     <tr>
                       {/* Checkbox col */}
@@ -2886,6 +3681,10 @@ export default function GridDocumentView({ doc, style }: Props) {
                           borderRadius: 4, background: allPagedSelected ? primary : '#fff',
                           transition: 'all .15s' }}
                           onClick={() => {
+                            if (!allPagedSelected && fillMulti && (String(fill.rowDisableExpr ?? '').trim() || String(fill.onRowSelect ?? '').trim())) {
+                              void fillSelectMany(paged.map((row: any, pi: number) => [row, pagedIndices[pi]] as [any, number]))
+                              return
+                            }
                             setFillSelected(prev => {
                               const next = new Set(prev)
                               if (allPagedSelected) pagedIndices.forEach((i: number) => next.delete(i))
@@ -2902,7 +3701,7 @@ export default function GridDocumentView({ doc, style }: Props) {
                         </label>
                       </th>
                       {cols.map((m: any) => {
-                        const cw = fillColW[m.srcField] ?? 160
+                        const cw = fillW(m)
                         const isSort = fillSort?.col === m.srcField
                         return (
                           <th key={m.srcField} style={{ width: cw, padding: '8px 12px', background: '#f1f5f9',
@@ -2946,8 +3745,10 @@ export default function GridDocumentView({ doc, style }: Props) {
                         const isOpen       = fillColDropdown === m.srcField
                         // Detect field type from the DC's field schema
                         const tarFieldSchema = doc.fields.find((f: any) => f.name === m.tarField)
-                        const isDateCol = tarFieldSchema?.fieldType === 'date' || tarFieldSchema?.fieldType === 'datetime'
-                        const isNumCol  = tarFieldSchema?.fieldType === 'numeric'
+                        // dataMap fieldType overrides field schema for popup column display
+                        const colFieldType = (m.fieldType && m.fieldType !== '') ? m.fieldType : tarFieldSchema?.fieldType
+                        const isDateCol = colFieldType === 'date' || colFieldType === 'datetime'
+                        const isNumCol  = colFieldType === 'numeric'
 
                         // Format a raw cell value for display in the dropdown
                         const fmtVal = (raw: any): string => {
@@ -3229,13 +4030,17 @@ export default function GridDocumentView({ doc, style }: Props) {
                     {paged.map((row: any, pi: number) => {
                       const ri = pagedIndices[pi]
                       const isSelected = fillSelected.has(ri)
+                      const rowOff = !isSelected && fillRowDisabled(row)
                       return (
-                        <tr key={ri} onClick={() => setFillSelected(prev => {
-                            const next = new Set(prev)
-                            next.has(ri) ? next.delete(ri) : next.add(ri)
-                            return next
-                          })}
-                          style={{ cursor: 'pointer',
+                        <tr key={ri} title={rowOff ? 'This row cannot be selected (Row Disable Expression)' : undefined}
+                          onClick={async () => {
+                            if (rowOff) return
+                            if (fillSelected.has(ri)) { setFillSelected(prev => { const n = new Set(prev); n.delete(ri); return n }); return }
+                            const msg = await fillCheckSelect(row)          // On Row Select
+                            if (msg) { toast.error(msg); return }
+                            setFillSelected(prev => { const n = new Set(prev); n.add(ri); return n })
+                          }}
+                          style={{ cursor: rowOff ? 'not-allowed' : 'pointer', opacity: rowOff ? 0.45 : 1,
                             background: isSelected ? `${primary}12` : pi % 2 === 0 ? '#fff' : '#fafafa',
                             borderLeft: isSelected ? `3px solid ${primary}` : '3px solid transparent',
                             borderBottom: '1px solid #e2e8f0',
@@ -3257,31 +4062,11 @@ export default function GridDocumentView({ doc, style }: Props) {
                             </label>
                           </td>
                           {cols.map((m: any) => {
-                            // Find the matching target field schema for display hints
-                            const fSchema = doc.fields.find((f: any) => f.name === m.tarField) as any
-                            const rawVal = row[m.srcField] ?? row[m.srcField?.toUpperCase()] ?? ''
-                            let displayVal = String(rawVal)
-                            let textAlign: 'left' | 'right' = 'left'
-                            if (fSchema?.fieldType === 'numeric' && rawVal !== '' && rawVal != null) {
-                              textAlign = 'right'
-                              const dec = fSchema.fieldDecimal ?? 2
-                              displayVal = Number(rawVal).toLocaleString(undefined, {
-                                minimumFractionDigits: dec, maximumFractionDigits: dec
-                              })
-                            } else if ((fSchema?.fieldType === 'date' || fSchema?.fieldType === 'datetime') && rawVal) {
-                              // Display as DD/MM/YYYY
-                              const s = String(rawVal).trim()
-                              const isoMatch = s.match(/^(\d{4})-(\d{2})-(\d{2})/)
-                              if (isoMatch) displayVal = `${isoMatch[3]}/${isoMatch[2]}/${isoMatch[1]}`
-                              else {
-                                const dmyMatch = s.match(/^(\d{1,2})[\/\-](\d{1,2})[\/\-](\d{4})/)
-                                if (dmyMatch) displayVal = `${dmyMatch[1].padStart(2,'0')}/${dmyMatch[2].padStart(2,'0')}/${dmyMatch[3]}`
-                              }
-                            }
+                            const { text: displayVal, align: textAlign } = fillCellText(m, row)
                             return (
                               <td key={m.srcField} style={{ padding: '6px 12px', color: '#111',
                                 overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap',
-                                maxWidth: fillColW[m.srcField] ?? 160, textAlign,
+                                maxWidth: fillW(m), textAlign,
                                 borderRight: '1px solid #e2e8f0' }}>
                                 {displayVal}
                               </td>

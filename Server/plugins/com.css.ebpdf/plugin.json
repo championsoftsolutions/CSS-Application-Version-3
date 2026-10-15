@@ -1,0 +1,35 @@
+{
+  "id": "com.css.ebpdf",
+  "name": "eb-bill-pdf",
+  "title": "EB Bill PDF Extractor",
+  "description": "Extract electricity bill data from Tamil Nadu EB PDF bills. Parses consumer number, period, consumption units, bill amount, due date and other fields automatically.",
+  "type": "in-build",
+  "version": "1.0.0",
+  "actions": [
+    {
+      "action": "EBPDF.INIT_DB",
+      "param": { "app": "" },
+      "description": "Create eb_bills table in the app DB to store extracted bill data"
+    },
+    {
+      "action": "EBPDF.EXTRACT",
+      "param": { "app": "", "pdf_base64": "", "filename": "" },
+      "description": "Extract bill data from a base64-encoded EB PDF and return structured JSON"
+    },
+    {
+      "action": "EBPDF.EXTRACT_AND_SAVE",
+      "param": { "app": "", "pdf_base64": "", "filename": "", "connection_id": "" },
+      "description": "Extract bill data from PDF and save to eb_bills table"
+    },
+    {
+      "action": "EBPDF.LIST",
+      "param": { "app": "", "connection_id": "", "from_date": "", "to_date": "" },
+      "description": "List saved EB bills with optional filters"
+    },
+    {
+      "action": "EBPDF.DELETE",
+      "param": { "app": "", "bill_id": "" },
+      "description": "Delete a saved EB bill record"
+    }
+  ]
+}

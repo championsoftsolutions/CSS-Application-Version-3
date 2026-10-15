@@ -225,6 +225,7 @@ function sqlCssdcfields(adapter) {
     ['savecontrol',     'boolean',      NUL],
     ['documenttsdocid', 'integer',      NUL],
     ['tablename',       'varchar(100)', NUL],
+    ['cindex',          'boolean',      NUL],
   ]);
 }
 

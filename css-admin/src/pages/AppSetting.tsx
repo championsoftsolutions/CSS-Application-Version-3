@@ -161,6 +161,36 @@ export default function AppSetting() {
                 onChange={e => set('logoPath', e.target.value)}
                 placeholder="/app/clogo.png" />
             </Field>
+            <Field label="Login Page Background Image">
+              <input style={inp} value={setting.loginBackgroundPath ?? ''}
+                onChange={e => set('loginBackgroundPath', e.target.value)}
+                placeholder="/app/bg-garment.jpg" />
+              <div style={{ fontSize: 11, color: '#6b7280', marginTop: 4 }}>
+                Behind the login page (designs 1, 2, 4, 5; design 3 keeps its denim look). Empty = plain colour.
+                Put the file in css-app <code>public/</code> — e.g. <code>public/bg-garment.jpg</code> → <code>/app/bg-garment.jpg</code>. About 1920×1080, under 300 KB.
+              </div>
+            </Field>
+            <Field label="Layout Background Image (after login)">
+              <input style={inp} value={setting.backgroundPath ?? ''}
+                onChange={e => set('backgroundPath', e.target.value)}
+                placeholder="/app/background.png" />
+              <div style={{ fontSize: 11, color: '#6b7280', marginTop: 4 }}>
+                Behind the main screen after login (menu page). Empty = plain.
+              </div>
+            </Field>
+            <Field label="Login Page Design">
+              <select style={inp} value={String(setting.loginDesign ?? 2)}
+                onChange={e => set('loginDesign', Number(e.target.value))}>
+                <option value="1">Design 1 — classic (wave header, card on the right)</option>
+                <option value="2">Design 2 — centred card with woven brand panel (default)</option>
+                <option value="3">Design 3 — sewn label on denim</option>
+                <option value="4">Design 4 — corporate split (brand panel + sign-in panel)</option>
+                <option value="5">Design 5 — centred card on a lit background</option>
+              </select>
+              <div style={{ fontSize: 11, color: '#6b7280', marginTop: 4 }}>
+                Preview any design without saving: add <code>?design=1</code> … <code>?design=5</code> to the login address.
+              </div>
+            </Field>
           </div>
         </Card>
 

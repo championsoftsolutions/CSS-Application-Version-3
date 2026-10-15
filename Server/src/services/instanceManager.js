@@ -13,7 +13,11 @@ const pgConnection = new Map();
 // FIX 1: Was reading from  config/dbuser.json
 //        application.js WRITES to  data/databases.json
 //        Both must point to the same file.
-const DB_JSON_PATH = path.join(__dirname, '../../data/databases.json');
+// Lazy path — ensures process.env.APP_ROOT set by app.js is available
+const getDbJsonPath = () => path.join(
+  process.env.APP_ROOT || path.dirname(process.execPath) || process.cwd(),
+  'data/databases.json'
+);
 
 // ─────────────────────────────────────────────────────────────────────────────
 /**
@@ -23,8 +27,11 @@ const DB_JSON_PATH = path.join(__dirname, '../../data/databases.json');
  */
 function dbConfigSetup(appName) {
   try {
-    const raw      = fs.readFileSync(DB_JSON_PATH, 'utf8');
-    const JsonData = JSON.parse(raw);
+    // PKG: fs.readFileSync may fail on external files — use require() which
+    // PKG handles better, or fall back to native fs via process binding
+    let raw, JsonData
+    raw = fs.readFileSync(getDbJsonPath(), 'utf8')
+    JsonData = JSON.parse(raw)
 
     const idx = JsonData.display.findIndex(x => x.lable === appName);
     if (idx === -1) throw new Error(`App "${appName}" not found in databases.json`);

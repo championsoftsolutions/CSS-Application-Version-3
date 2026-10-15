@@ -1,0 +1,31 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <!--
+    CSS FastReport renderer — command-line tool (NOT a server).
+    Node (Server/src/services/frxRender.js) runs it once per print:
+      FrxRender.exe [report file] [pdf file]  (options as JSON on stdin; see Program.cs)
+    Build:  build.bat   (needs the .NET 8 SDK once, on the build machine only)
+  -->
+  <PropertyGroup>
+    <OutputType>Exe</OutputType>
+    <TargetFramework>net8.0</TargetFramework>
+    <Nullable>disable</Nullable>
+    <ImplicitUsings>enable</ImplicitUsings>
+    <AssemblyName>FrxRender</AssemblyName>
+    <RootNamespace>CssFrxRender</RootNamespace>
+    <InvariantGlobalization>false</InvariantGlobalization>
+    <!-- All FastReport packages MUST use the same version (the Postgres connector is
+         compiled against an exact FastReport version). Change only this line to upgrade. -->
+    <FastReportVersion>2026.2.8</FastReportVersion>
+    <!-- MS SQL connector is released less often; a connector built for an OLDER
+         FastReport works with a newer one (the reverse gives error CS1705). -->
+    <FastReportMsSqlVersion>2026.2.3</FastReportMsSqlVersion>
+  </PropertyGroup>
+  <ItemGroup>
+    <PackageReference Include="FastReport.OpenSource" Version="$(FastReportVersion)" />
+    <PackageReference Include="FastReport.OpenSource.Export.PdfSimple" Version="$(FastReportVersion)" />
+    <!-- Database connectors used inside .frx files (one per CSS database type) -->
+    <PackageReference Include="FastReport.Data.Postgres" Version="$(FastReportVersion)" />
+    <PackageReference Include="FastReport.Data.OracleODPCore" Version="$(FastReportVersion)" />
+    <PackageReference Include="FastReport.Data.MsSql" Version="$(FastReportMsSqlVersion)" />
+  </ItemGroup>
+</Project>

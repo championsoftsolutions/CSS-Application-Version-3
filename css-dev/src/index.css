@@ -54,7 +54,7 @@ body {
   -webkit-font-smoothing: antialiased;
 }
 
-input,
+input:not([type="checkbox"]):not([type="radio"]),
 select {
   font-family: var(--font);
   font-size: 14px;
@@ -67,6 +67,20 @@ select {
   outline: none;
   transition: border-color .2s, box-shadow .2s;
   appearance: none;
+}
+
+/* Restore native checkbox and radio appearance */
+input[type="checkbox"],
+input[type="radio"] {
+  appearance: auto;
+  -webkit-appearance: auto;
+  width: auto;
+  height: auto;
+  padding: 0;
+  border: none;
+  background: none;
+  border-radius: 0;
+  cursor: pointer;
 }
 
 input:focus,

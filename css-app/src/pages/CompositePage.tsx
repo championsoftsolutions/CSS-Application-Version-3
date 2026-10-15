@@ -19,7 +19,8 @@ interface PageComp {
   children?: PageComp[]
 }
 interface Container {
-  name: string; kind?: 'screen' | 'report' | 'plain' | 'html'
+  name: string; kind?: 'screen' | 'report' | 'plain' | 'html' | 'iframe'
+  url?: string            // kind 'iframe': page shown before any relation fires (optional)
   width?: string; height?: string; position?: string
   justify?: string; align?: string; css?: string
   screen?: string; report?: string; components?: PageComp[]
@@ -27,7 +28,13 @@ interface Container {
 }
 interface PaneDef { kind: 'screen' | 'report'; name: string; title?: string }
 interface RelMap { target: string; source: string }
-interface Relation { name: string; master: string; detail: string; relateTo?: string; autoRefresh?: boolean; detailMode?: 'load' | 'new'; map?: RelMap[] }
+interface Relation { name: string; master: string; detail: string; relateTo?: string; autoRefresh?: boolean; detailMode?: 'load' | 'new'; map?: RelMap[]
+  openKind?: 'report' | 'screen'; openName?: string   // set → this relation OPENS that report / screen in the detail container
+  openTarget?: 'container' | 'popup' | 'tab'           // where it opens (default: the detail container)
+  popupWidth?: number; popupHeight?: number
+  openDynamic?: boolean; openNameCol?: string; openKindCol?: string   // name / type from the clicked row's columns
+  printName?: string; printNameCol?: string            // detail = iFrame container: which print of the screen (blank = its first print)
+}
 interface CompositeConfig {
   version?: number; layout?: 'custom' | 'tab' | 'row' | 'column'; page?: any; containers?: Container[]
   relations?: Relation[]
@@ -35,7 +42,7 @@ interface CompositeConfig {
 }
 interface ScreenFeed { mode: 'load' | 'new'; params: Record<string, any>; key: number }
 // A screen/report dynamically placed into a (plain) container by a button action.
-interface Slot { kind: 'screen' | 'report'; name: string; mode: 'load' | 'new'; params: Record<string, any>; key: number }
+interface Slot { kind: 'screen' | 'report' | 'pdf'; name: string; mode: 'load' | 'new'; params: Record<string, any>; key: number; printName?: string }
 
 // CSS declarations string → React style object
 function cssToObj(css?: string): React.CSSProperties {
@@ -243,6 +250,54 @@ function ComponentView({ m, onAction }: { m: PageComp; onAction?: (script: strin
   }
 }
 
+// ── iFrame container: a screen record's print as a PDF ─────────────────────────
+function PdfFrame({ screen, recid, printName }: { screen: string; recid: any; printName?: string }) {   // recid: id or { params }
+  const appSvc = useAppService()
+  const [state, setState] = useState<{ url?: string; err?: string; loading: boolean }>({ loading: true })
+  useEffect(() => {
+    let alive = true, made = ''
+    setState({ loading: true })
+    import('../form/print/screenPdf')
+      .then(m => m.screenPrintPdf(appSvc, screen, recid, printName))
+      .then(r => { made = r.url; if (alive) setState({ url: r.url, loading: false }); else URL.revokeObjectURL(r.url) })
+      .catch(e => { if (alive) setState({ err: e?.message || String(e), loading: false }) })
+    return () => { alive = false; if (made) URL.revokeObjectURL(made) }
+  }, [appSvc, screen, typeof recid === 'object' ? JSON.stringify(recid) : recid, printName])
+  if (state.loading) return (
+    <div style={{ flex: 1, display: 'flex', alignItems: 'center', justifyContent: 'center', gap: 10, color: '#6b7280', fontSize: 13 }}>
+      <div style={{ width: 22, height: 22, border: '3px solid #e5e7eb', borderTopColor: '#0747bd', borderRadius: '50%', animation: 'csspin .7s linear infinite' }} />
+      Preparing print…<style>{'@keyframes csspin{to{transform:rotate(360deg)}}'}</style>
+    </div>)
+  if (state.err) return <div style={{ padding: 20, color: '#ca0c45', fontSize: 13 }}>Print failed: {state.err}</div>
+  // #navpanes=0 → the PDF viewer opens with its thumbnail sidebar CLOSED (toggle still works); FitH = fit width
+  return <iframe src={`${state.url}#navpanes=0&view=FitH`} title={`${screen}-print`} style={{ flex: 1, width: '100%', minHeight: 0, border: 'none', display: 'block' }} />
+}
+
+// ── Popup window showing a screen record's print PDF (button action printPdf(..., 'popup')) ──
+interface PdfPopupState { screen: string; recid: any; printName?: string; width?: number; height?: number; full?: boolean; key: number }
+function PdfPopup({ p, onClose }: { p: PdfPopupState; onClose: () => void }) {
+  const [full, setFull] = useState(!!p.full)     // ⛶ full screen (toggle, or size { full: true })
+  useEffect(() => {
+    const k = (e: KeyboardEvent) => { if (e.key === 'Escape') onClose() }
+    window.addEventListener('keydown', k); return () => window.removeEventListener('keydown', k)
+  }, [onClose])
+  return (
+    <div onClick={onClose} style={{ position: 'fixed', inset: 0, zIndex: 1000, background: 'rgba(15,23,42,.45)', display: 'flex', alignItems: 'center', justifyContent: 'center' }}>
+      <div onClick={e => e.stopPropagation()} style={{ width: full ? '100vw' : p.width ? Math.min(p.width, window.innerWidth - 24) : 'min(1000px, 96vw)', height: full ? '100vh' : p.height ? Math.min(p.height, window.innerHeight - 24) : '92vh',
+        background: '#fff', borderRadius: full ? 0 : 10, boxShadow: '0 20px 50px rgba(0,0,0,.3)', display: 'flex', flexDirection: 'column', overflow: 'hidden' }}>
+        <div onDoubleClick={() => setFull(f => !f)} style={{ display: 'flex', alignItems: 'center', gap: 8, padding: '8px 12px', background: '#0d5aa7', color: '#fff', fontSize: 13, fontWeight: 600, userSelect: 'none' }}>
+          <span style={{ flex: 1 }}>Print — {p.screen}</span>
+          <button onClick={() => setFull(f => !f)} title={full ? 'Exit full screen' : 'Full screen'} style={{ background: 'rgba(255,255,255,.18)', border: 'none', color: '#fff', fontSize: 15, cursor: 'pointer', lineHeight: 1, width: 28, height: 26, borderRadius: 5 }}>{full ? '🗗' : '⛶'}</button>
+          <button onClick={onClose} title="Close" style={{ background: 'transparent', border: 'none', color: '#fff', fontSize: 18, cursor: 'pointer', lineHeight: 1 }}>✕</button>
+        </div>
+        <div style={{ flex: 1, display: 'flex', flexDirection: 'column', minHeight: 0 }}>
+          <PdfFrame key={p.key} screen={p.screen} recid={p.recid} printName={p.printName} />
+        </div>
+      </div>
+    </div>
+  )
+}
+
 // ── One container (div) ───────────────────────────────────────────────────────
 function ContainerView({ c, extra, onCellClick, onLink, feed, onAction, slot, onValues, external }: { c: Container; extra?: React.CSSProperties; onCellClick?: (cname: string, row: any, isLink?: boolean) => boolean | void; onLink?: (info: LinkClickInfo) => void; feed?: ScreenFeed; onAction?: (script: string) => void; slot?: Slot; onValues?: (values: Record<string, any>) => void; external?: boolean }) {
   const hasFixedH = !!(c.height && c.height.trim() && c.height.trim() !== 'auto')
@@ -268,14 +323,23 @@ function ContainerView({ c, extra, onCellClick, onLink, feed, onAction, slot, on
   // A screen/report dynamically placed here by a button action (openScreen/openReport/openIn with a target).
   const slotPane = slot ? (
     <div key={`slot-${slot.key}`} style={paneWrap}>
-      {slot.kind === 'report'
+      {slot.kind === 'pdf'
+        ? <PdfFrame screen={slot.name} recid={slot.params} printName={slot.printName} />
+        : slot.kind === 'report'
         ? <Pane kind="report" name={slot.name} onCellClick={onCellClick} onLinkClick={onLink} feed={{ mode: 'load', params: slot.params, key: slot.key }} />
         : <Pane kind="screen" name={slot.name} feed={{ mode: slot.mode, params: slot.params, key: slot.key }} />}
     </div>
   ) : null
 
   let body: React.ReactNode
-  if (c.kind === 'html') {
+  if (c.kind === 'iframe') {
+    const recid = slot?.kind === 'pdf' ? slot.params : undefined          // record id, or the mapped SQL params
+    body = slot?.kind === 'pdf'
+      ? <div key={`pdf-${slot.key}`} style={{ ...paneWrap, overflow: 'hidden', minHeight: hasFixedH ? 0 : 480 }}><PdfFrame screen={slot.name} recid={recid} printName={slot.printName} /></div>
+      : c.url?.trim()
+        ? <iframe src={c.url.trim()} title={c.name} style={{ width: '100%', flex: 1, minHeight: hasFixedH ? 0 : 480, border: 'none', display: 'block' }} />
+        : <div style={{ flex: 1, minHeight: 160, display: 'flex', alignItems: 'center', justifyContent: 'center', color: '#9ca3af', fontSize: 13, border: '1px dashed #d1d5db', borderRadius: 8 }}>Click a row to show its print here</div>
+  } else if (c.kind === 'html') {
     const html = c.htmlContent || ''
     const isFullHtml = /<(!DOCTYPE|html|script)/i.test(html)
     body = isFullHtml
@@ -308,36 +372,85 @@ function V2Page({ config, onExternalLink }: { config: CompositeConfig; onExterna
   const [feeds, setFeeds] = useState<Record<string, ScreenFeed>>({})
   // Dynamic slots: a button action can place a screen/report into a named container.
   const [slots, setSlots] = useState<Record<string, Slot>>({})
+  // Print PDF popup opened by a button action: printPdf(screen, recid, print, 'popup')
+  const [pdfPopup, setPdfPopup] = useState<PdfPopupState | null>(null)
+  const closePdfPopup = useCallback(() => setPdfPopup(null), [])
 
   // Keep the row handler in a ref so per-container callbacks stay stable
   // (changing feeds must NOT change the master report's handler, or the
   // master would re-render/flicker on every click).
   const relRef = useRef(relations); relRef.current = relations
+  const contRef = useRef(containers); contRef.current = containers
   const onMasterCell = useCallback((masterName: string, cname: string, row: any, isLink?: boolean): boolean => {
     let consumed = false
-    setFeeds(prev => {
-      const next = { ...prev }
-      relRef.current.forEach(rel => {
-        if (rel.master !== masterName) return
-        if (rel.relateTo) {
-          // Explicit column → fire only on that column (link cell or plain), and
-          // consume the click so the column's own link doesn't also run.
-          if (rel.relateTo !== cname) return
-          consumed = true
-        } else {
-          // Empty relateTo = any row click; don't hijack link cells (let links work)
-          if (isLink) return
-        }
-        const params: Record<string, any> = {}
-        ;(rel.map || []).forEach(m => {
-          const src = (m.source || '').trim()
-          const col = src.startsWith(':') ? src.slice(1) : src
-          params[(m.target || '').trim()] = row?.[col] ?? row?.[src] ?? ''
-        })
-        next[rel.detail] = { mode: rel.detailMode === 'new' ? 'new' : 'load', params, key: Date.now() }
-      })
-      return next
+    const feedUpd: Record<string, ScreenFeed> = {}
+    const slotUpd: Record<string, Slot> = {}
+    const mine = relRef.current.filter(rel => rel.master === masterName)
+    const pick = new Set<Relation>()
+    mine.forEach(rel => {
+      const relTo = (rel.relateTo || '').trim().toLowerCase()
+      if (relTo) {
+        // Explicit column → fire only on that column (link cell or plain), and
+        // consume the click so the column's own link doesn't also run.
+        // A value stacked inside that column counts too (row.__stackedIn = the column it sits in).
+        const hit = relTo === String(cname || '').toLowerCase() || relTo === String(row?.__stackedIn || '').toLowerCase()
+        if (!hit) return
+        consumed = true
+      } else {
+        // Empty relateTo = any row click; don't hijack link cells (let links work)
+        if (isLink) return
+      }
+      pick.add(rel)
     })
+    // Card view: a click on the card (or on a field no relation is tied to) → the "any row click"
+    // relations, else the master's first relation — so cards work like rows
+    if (!pick.size && !isLink && (cname === '__card__' || row?.__card)) {
+      const anyRow = mine.filter(r => !(r.relateTo || '').trim())
+      ;(anyRow.length ? anyRow : mine.slice(0, 1)).forEach(r => pick.add(r))
+    }
+    pick.forEach(rel => {
+      const params: Record<string, any> = {}
+      ;(rel.map || []).forEach(m => {
+        const src = (m.source || '').trim()
+        const col = src.startsWith(':') ? src.slice(1) : src
+        params[(m.target || '').trim()] = row?.[col] ?? row?.[src] ?? ''
+      })
+      const mode: 'load' | 'new' = rel.detailMode === 'new' ? 'new' : 'load'
+      // Dynamic: the report / screen NAME (and optionally its type) comes from columns of the clicked row
+      const colVal = (c?: string) => {
+        if (!c) return undefined
+        if (row && c in row) return row[c]
+        const k = row ? Object.keys(row).find(x => x.toLowerCase() === c.toLowerCase()) : undefined
+        return k !== undefined ? row[k] : undefined
+      }
+      const openName = String((rel.openDynamic ? colVal(rel.openNameCol) : rel.openName) ?? '').trim()
+      if (rel.openDynamic && !openName) return          // this row has no name → nothing to open
+      const kindVal = rel.openDynamic && rel.openKindCol ? String(colVal(rel.openKindCol) ?? '').trim().toLowerCase() : ''
+      const kind: 'report' | 'screen' = kindVal
+        ? (/^(screen|s|form|f|tstruct|entry)$/.test(kindVal) ? 'screen' : 'report')
+        : (rel.openKind === 'screen' ? 'screen' : 'report')
+      const detailIsFrame = (!rel.openTarget || rel.openTarget === 'container') && !!rel.detail &&
+        contRef.current.some(c => c.name === rel.detail && c.kind === 'iframe')
+      if (detailIsFrame) {
+        // iFrame container: show the print (PDF) of that screen's record — the 1st mapped param is the record id
+        if (!openName) return
+        const printName = String((rel.printNameCol ? colVal(rel.printNameCol) : rel.printName) ?? '').trim()
+        slotUpd[rel.detail] = { kind: 'pdf', name: openName, mode: 'load', params, printName: printName || undefined, key: Date.now() }
+      } else if (openName && (rel.openTarget === 'popup' || rel.openTarget === 'tab')) {
+        // open in a popup window / a new tab (no detail container needed)
+        const openType = rel.openTarget === 'popup' ? 'Popup' : 'Tab'
+        extRef.current?.({ ltype: kind, name: openName, lcate: kind === 'screen' && mode === 'load' ? 'load' : 'open',   // screen: load = record id (1st param), open = new record prefilled
+          openType, popUp: openType === 'Popup', refOnClose: false, params,
+          popupWidth: rel.popupWidth || undefined, popupHeight: rel.popupHeight || undefined } as LinkClickInfo)
+      } else if (openName && rel.detail) {
+        // this relation's own report / screen goes INTO the detail container (each relation can open a different one)
+        slotUpd[rel.detail] = { kind, name: openName, mode, params, key: Date.now() }
+      } else if (rel.detail) {
+        feedUpd[rel.detail] = { mode, params, key: Date.now() }
+      }
+    })
+    if (Object.keys(feedUpd).length) setFeeds(prev => ({ ...prev, ...feedUpd }))
+    if (Object.keys(slotUpd).length) setSlots(prev => ({ ...prev, ...slotUpd }))
     return consumed
   }, [])
 
@@ -348,12 +461,18 @@ function V2Page({ config, onExternalLink }: { config: CompositeConfig; onExterna
   // Screen → Report relation: when the master screen's field values change (and
   // Auto refresh is on), map them to the report's params and (re)run the report.
   const valueTimers = useRef<Record<string, any>>({})
+  // Button actions read the page's current data: row('report1') = last clicked row of a report container,
+  // values('screen1') = current field values of a screen container
+  const pageRowsRef = useRef<Record<string, any>>({})
+  const pageValsRef = useRef<Record<string, any>>({})
+  const lastRowRef = useRef<any>(null)
   const valueHandlers = useMemo(() => {
     const h: Record<string, (values: Record<string, any>) => void> = {}
     containers.forEach(c => {
       if (c.kind !== 'screen') return
-      if (!relRef.current.some(r => r.master === c.name)) return
       h[c.name] = (values: Record<string, any>) => {
+        pageValsRef.current[c.name.trim().toLowerCase()] = values      // for button actions: values('screen1')
+        if (!relRef.current.some(r => r.master === c.name)) return
         clearTimeout(valueTimers.current[c.name])
         valueTimers.current[c.name] = setTimeout(() => {
           setFeeds(prev => {
@@ -424,8 +543,8 @@ function V2Page({ config, onExternalLink }: { config: CompositeConfig; onExterna
       return
     }
     const norm = (n: any) => String(n ?? '').trim()
-    const open = (ltype: string, name: any, params: any, openType: 'Tab' | 'Popup') =>
-      extRef.current?.({ ltype, name: norm(name), lcate: 'open', openType, popUp: openType === 'Popup', refOnClose: false, params: params || {} } as LinkClickInfo)
+    const open = (ltype: string, name: any, params: any, openType: 'Tab' | 'Popup', popupSize?: { width?: number; height?: number }) =>
+      extRef.current?.({ ltype, name: norm(name), lcate: 'open', openType, popUp: openType === 'Popup', refOnClose: false, params: params || {}, popupWidth: popupSize?.width, popupHeight: popupSize?.height } as LinkClickInfo)
     // place a screen/report INTO a named container on this page (else fall back to a Tab)
     const place = (target: any, kind: 'screen' | 'report', name: any, params: any) => {
       const want = norm(target).toLowerCase()
@@ -445,11 +564,71 @@ function V2Page({ config, onExternalLink }: { config: CompositeConfig; onExterna
       },
       openReport: (name: any, params?: any, target?: any) => { if (target) { place(target, 'report', name, params); return } open('report', name, params, 'Tab') },
       // place anything into a named container: openIn('row2','cityma',{...})  (kind defaults to screen)
-      openIn:       (target: any, name: any, params?: any, kind?: string) => place(target, kind === 'report' ? 'report' : 'screen', name, params),
+      // special target 'popup': openIn('popup','vocapp',{...},'report',{width:1200,height:800})
+      openIn: (target: any, name: any, params?: any, kind?: string, popupSize?: { width?: number; height?: number }) => {
+        if (target === 'popup') { open(kind === 'report' ? 'report' : 'screen', name, params, 'Popup', popupSize); return }
+        place(target, kind === 'report' ? 'report' : 'screen', name, params)
+      },
       openInReport: (target: any, name: any, params?: any) => place(target, 'report', name, params),
       openInScreen: (target: any, name: any, params?: any) => place(target, 'screen', name, params),
       navigate:   (name: any, params?: any) => open('screen', name, params, 'Tab'),
-      popUp:      (name: any, params?: any, ltype?: string) => open(ltype || 'screen', name, params, 'Popup'),
+      popUp:      (name: any, params?: any, ltype?: string, popupSize?: { width?: number; height?: number }) => open(ltype || 'screen', name, params, 'Popup', popupSize),
+      // ── Form print as PDF ──────────────────────────────────────────────────
+      // printPdf(screen, recid, print?, target?, size?)
+      //   print  : '' = the screen's first print · 'invoice' (Visual design, else invoice.frx)
+      //            · 'invoice.frx' (FastReport only) · 'design:invoice' (Visual only)
+      //   target : 'popup' (default) · 'full' (popup in full screen) · '<container name>' · 'tab' (new browser tab)
+      //   size   : { width, height } or { full: true } for the popup — the ⛶ button toggles full screen too
+      printPdf: (screen: any, recid: any, printName?: any, target?: any, popupSize?: { width?: number; height?: number; full?: boolean } | 'full') => {
+        const scr = norm(screen), pn = printName ? norm(printName) : undefined
+        if (!scr) { toast.error('printPdf: screen name missing'); return }
+        const isParams = recid && typeof recid === 'object'
+        if (!isParams && !(Number(recid) > 0)) { toast.error('printPdf: record id (or { param: value }) missing'); return }
+        const t = norm(target || 'popup').toLowerCase()
+        if (t === 'popup' || t === 'full') { const ps: any = popupSize === 'full' ? { full: true } : (popupSize || {}); setPdfPopup({ screen: scr, recid, printName: pn, width: ps.width, height: ps.height, full: t === 'full' || !!ps.full, key: Date.now() }); return }
+        if (t === 'tab') {
+          const w = window.open('', '_blank')     // open now (inside the click) so the pop-up blocker allows it
+          if (w) w.document.write('<p style="font:14px sans-serif;color:#6b7280;padding:20px">Preparing print…</p>')
+          import('../form/print/screenPdf').then(m => m.screenPrintPdf(svc, scr, recid, pn))
+            .then(r => { if (w) w.location.href = r.url; else window.open(r.url, '_blank') })
+            .catch(e => { w?.close(); toast.error('Print failed: ' + (e?.message || e)) })
+          return
+        }
+        const c = containers.find(c => c.name.trim().toLowerCase() === t)
+        if (!c) { toast.error(`printPdf: container "${target}" not found`); return }
+        setSlots(prev => ({ ...prev, [c.name]: { kind: 'pdf', name: scr, mode: 'load', params: isParams ? { ...recid } : { _recid: recid }, printName: pn, key: Date.now() } }))
+      },
+      // downloadPdf(screen, recid, print?) — save the print as a .pdf file (no preview)
+      downloadPdf: async (screen: any, recid: any, printName?: any) => {
+        const id = toast.loading('Preparing PDF…')
+        try {
+          const m = await import('../form/print/screenPdf')
+          const r = await m.screenPrintPdf(svc, norm(screen), recid, printName ? norm(printName) : undefined)
+          const a = document.createElement('a'); a.href = r.url; a.download = r.filename; document.body.appendChild(a); a.click(); a.remove()
+          setTimeout(() => URL.revokeObjectURL(r.url), 5000)
+          toast.success('PDF downloaded', { id })
+        } catch (e: any) { toast.error('Print failed: ' + (e?.message || e), { id }) }
+      },
+      // ── the page's current data ─────────────────────────────────────────────
+      // row('report1')  → last clicked / selected row of that report container (row() = last clicked anywhere)
+      // values('screen1') → current field values of that screen container (Select fields → their value)
+      // e.g. printPdf('purord', { iono: row('report1').iono, styleno: row('report1').styleno }, '', 'plain2')
+      row: (name?: any) => (name ? pageRowsRef.current[norm(name).toLowerCase()] : lastRowRef.current) ?? {},
+      values: (name: any) => {
+        const key = norm(name).toLowerCase()
+        // a Plain container: the values of its input / select components (rows included), by component name
+        const pc = containers.find(c => c.name.trim().toLowerCase() === key && (c.components?.length ?? 0) > 0)
+        if (pc && !pageValsRef.current[key]) {
+          const out: Record<string, any> = {}
+          const walk = (list: PageComp[] = []) => list.forEach(m => { if (m.children?.length) walk(m.children); else if (m.name) out[m.name] = svc.variables?.[m.name] ?? '' })
+          walk(pc.components)
+          return out
+        }
+        const v = pageValsRef.current[key] ?? {}
+        const out: Record<string, any> = {}
+        Object.entries(v).forEach(([k, x]: [string, any]) => { out[k] = x && typeof x === 'object' && !Array.isArray(x) && 'value' in x ? x.value : x })
+        return out
+      },
       api: async (url: string, opts?: any) => { try { const r = await fetch(url, opts); return await r.json() } catch (e) { console.error('[page action api]', e); return null } },
       setVar: (k: string, v: any) => { if (!svc.variables) svc.variables = {}; svc.variables[k] = v },
       getVar: (k: string) => svc.variables?.[k],
@@ -467,10 +646,31 @@ function V2Page({ config, onExternalLink }: { config: CompositeConfig; onExterna
     }
   }, [containers, svc])
 
+  // printPdf(..., '<container>') from a REPORT action inside this page → show the PDF in that container
+  useEffect(() => {
+    const h = (e: Event) => {
+      const d: any = (e as CustomEvent).detail
+      if (!d || d.handled) return
+      const c = contRef.current.find(c => c.name.trim().toLowerCase() === String(d.target || '').trim().toLowerCase())
+      if (!c) return
+      d.handled = true
+      const isParams = d.recid && typeof d.recid === 'object'
+      setSlots(prev => ({ ...prev, [c.name]: { kind: 'pdf', name: d.screen, mode: 'load', params: isParams ? { ...d.recid } : { _recid: d.recid }, printName: d.printName, key: Date.now() } }))
+    }
+    window.addEventListener('css-page-print-pdf', h)
+    return () => window.removeEventListener('css-page-print-pdf', h)
+  }, [])
+
   // Stable per-container onRowSelect handlers + layout extras (don't change with feeds)
   const handlers = useMemo(() => {
     const h: Record<string, (cname: string, row: any, isLink?: boolean) => boolean | void> = {}
-    containers.forEach(c => { if (masterNames.has(c.name)) h[c.name] = (cname: string, row: any, isLink?: boolean) => onMasterCell(c.name, cname, row, isLink) })
+    containers.forEach(c => {
+      const isMaster = masterNames.has(c.name)
+      h[c.name] = (cname: string, row: any, isLink?: boolean) => {
+        if (row && typeof row === 'object') { pageRowsRef.current[c.name.trim().toLowerCase()] = row; lastRowRef.current = row }
+        return isMaster ? onMasterCell(c.name, cname, row, isLink) : undefined
+      }
+    })
     return h
   }, [containers, masterNames, onMasterCell])
   const extras = useMemo(() => {
@@ -491,7 +691,8 @@ function V2Page({ config, onExternalLink }: { config: CompositeConfig; onExterna
     return <div style={{ flex: 1, padding: 24, color: '#9ca3af', fontSize: 13 }}>This page has no containers.</div>
 
   const root = pageStyle(config.page)
-  if (layout === 'tab') return <TabbedContainers containers={containers} root={root} render={renderContainer} />
+  const pdfPop = pdfPopup ? <PdfPopup p={pdfPopup} onClose={closePdfPopup} /> : null
+  if (layout === 'tab') return <><TabbedContainers containers={containers} root={root} render={renderContainer} />{pdfPop}</>
 
   // custom / row / column → one flow container
   const wrap: React.CSSProperties = { ...root, height: (root as any).height || '100%' }
@@ -508,6 +709,7 @@ function V2Page({ config, onExternalLink }: { config: CompositeConfig; onExterna
       <div style={wrap}>
         {containers.map((c, i) => <React.Fragment key={i}>{renderContainer(c)}</React.Fragment>)}
       </div>
+      {pdfPop}
     </div>
   )
 }

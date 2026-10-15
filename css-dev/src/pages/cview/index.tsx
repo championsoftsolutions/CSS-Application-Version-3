@@ -23,6 +23,8 @@ import { useAuthStore } from '../../store/auth'
 import { getCViews, saveCView, deleteCView, runCViewSQL } from '../../api'
 import MonacoEditor from '@monaco-editor/react'
 import toast from 'react-hot-toast'
+import { useEditLock, EditLockBanner } from '../../hooks/useEditLock'
+import { downloadPacked, unpackText, pickFileText } from '../../utils/cssPack'
 import {
   BarChart, Bar, LineChart, Line, AreaChart, Area,
   PieChart, Pie, Cell, ScatterChart, Scatter,
@@ -4611,8 +4613,12 @@ export default function CViewPage() {
     }
   }, [view, cachedRows, filterValues, clickFilters, handleSavePanel, runPanels, autoLoadData])
 
+  // Designing a cView locks it (viewing does not): another developer/tab → Save and Delete disabled
+  const editLock = useEditLock('cview', mode === 'designer' ? view?.viewid ?? null : null)
+
   const saveView = async () => {
     if (!view || !app) return
+    if (editLock.readOnly) { toast.error(`${editLock.message} — not saved`); return }
     setSaving(true)
     try {
       const configToSave = {
@@ -4626,7 +4632,49 @@ export default function CViewPage() {
     finally { setSaving(false) }
   }
 
+  // ── Export / Import (encoded .cssview — not editable JSON; imports into the logged-in app) ──
+  const VIEW_MAGIC = 'CSSVIEW1'
+  const cleanConfig = (cfg: any) => ({
+    ...cfg,
+    datasets: (cfg?.datasets||[]).map((d:any) => ({ name:d.name, columns:(d.columns||[]).map((c:any)=>({ name:c.name, type:c.type, sample:c.sample, distinct:c.distinct })) })),
+  })
+  const exportViews = async (list: CView[], file: string) => {
+    if (!list.length) { toast.error('Nothing to export'); return }
+    try {
+      await downloadPacked(VIEW_MAGIC, { type:'css-cviews', version:1, exportedAt:new Date().toISOString(),
+        views: list.map(v => ({ viewname:v.viewname, viewcaption:v.viewcaption, viewconfig:cleanConfig(v.viewconfig) })) }, file)
+      toast.success(`${list.length} cView(s) exported`)
+    } catch (e:any) { toast.error(e.message) }
+  }
+  const importViews = async () => {
+    if (!app) return
+    const text = await pickFileText('.cssview')
+    if (text == null) return
+    let items: any[]
+    try {
+      const data = await unpackText(text, VIEW_MAGIC, 'cView export (.cssview)')
+      items = Array.isArray(data) ? data : Array.isArray(data?.views) ? data.views : data?.viewname ? [data] : []
+    } catch (e:any) { toast.error(e.message); return }
+    items = items.filter(v => v && v.viewname && v.viewconfig)
+    if (!items.length) { toast.error('No cViews found in file'); return }
+    let next = [...views], done = 0, last: CView | null = null
+    for (const it of items) {
+      const ex = next.find(v => (v.viewname||'').toLowerCase() === String(it.viewname).toLowerCase())
+      if (ex && !window.confirm(`cView "${it.viewname}" already exists. Replace it?`)) continue
+      const nv: CView = migrateViewContainers({ viewid: ex ? ex.viewid : uid(), viewname:it.viewname, viewcaption:it.viewcaption || it.viewname, viewconfig:it.viewconfig })
+      try {
+        await saveCView(app, { viewid:nv.viewid, viewname:nv.viewname, viewcaption:nv.viewcaption, viewconfig:cleanConfig(nv.viewconfig) })
+        next = ex ? next.map(v => v.viewid===ex.viewid ? nv : v) : [...next, nv]
+        done++; last = nv
+      } catch (e:any) { toast.error(`${it.viewname}: ${e.message}`) }
+    }
+    setViews(next)
+    if (last) { setActiveId(last.viewid); setView(last); setMode('viewer'); setCachedRows([]) }
+    if (done) toast.success(`${done} cView(s) imported`)
+  }
+
   const deleteView = async () => {
+    if (editLock.readOnly) { toast.error(editLock.message); return }
     if (!view || !app || !window.confirm(`Delete "${view.viewcaption}"?`)) return
     try {
       await deleteCView(app, view.viewid)
@@ -4642,6 +4690,9 @@ export default function CViewPage() {
         <span style={{ fontSize:14, fontWeight:700, color:'#0747bd', marginRight:4 }}>◈ cView</span>
         {view && <span style={{ fontSize:13, color:'#374151', fontWeight:600 }}>{view.viewcaption}</span>}
         <div style={{ flex:1 }} />
+        <button onClick={importViews} title="Import cViews (.cssview)" style={{ ...SS.btn(), color:'#0747bd' }}>⤒ Import</button>
+        <button onClick={() => exportViews(views, 'cviews_all.cssview')} title="Export all cViews" style={{ ...SS.btn(), color:'#0747bd' }}>⤓ All</button>
+        {view && <button onClick={() => exportViews([view], `cview_${view.viewname}.cssview`)} title="Export this cView" style={{ ...SS.btn(), color:'#0747bd' }}>⤓ Export</button>}
         {view && (
           <>
             <button onClick={() => setScriptOpen(true)} style={{ ...SS.btn(), color:'#6b7280' }}>⌨ Script Editor</button>
@@ -4651,13 +4702,16 @@ export default function CViewPage() {
             {mode==='viewer' && <button onClick={() => cachedRows.length>0 ? runPanels(view,filterValues,clickFilters,cachedRows) : autoLoadData(view)} style={SS.btn()}>↻ Refresh</button>}
             {mode==='designer' && (
               <>
-                <button onClick={saveView} disabled={saving} style={SS.btn(true)}>{saving ? 'Saving…' : '💾 Save'}</button>
-                <button onClick={deleteView} style={{ ...SS.btn(), color:'#dc2626', borderColor:'#fca5a5' }}>🗑 Delete</button>
+                <button onClick={saveView} disabled={saving || editLock.readOnly} title={editLock.message || undefined}
+                  style={{ ...SS.btn(true), ...(editLock.readOnly ? { opacity:.45, cursor:'not-allowed' } : {}) }}>{saving ? 'Saving…' : editLock.readOnly ? '🔒 Save' : '💾 Save'}</button>
+                <button onClick={deleteView} disabled={editLock.readOnly} title={editLock.message || undefined}
+                  style={{ ...SS.btn(), color:'#dc2626', borderColor:'#fca5a5', ...(editLock.readOnly ? { opacity:.45, cursor:'not-allowed' } : {}) }}>🗑 Delete</button>
               </>
             )}
           </>
         )}
       </div>
+      <EditLockBanner lock={editLock} />
 
       <div style={{ flex:1, display:'flex', overflow:'hidden' }}>
         <Sidebar views={views} activeId={activeId} loading={loading} open={sidebarOpen} onToggle={() => setSidebarOpen(o => !o)}

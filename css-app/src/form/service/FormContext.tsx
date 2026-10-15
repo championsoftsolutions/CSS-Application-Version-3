@@ -62,7 +62,7 @@ export function FormServiceProvider({
   // latest AppService callback.
   const appService = useAppService()
   useEffect(() => {
-    svc.onOpenPage = (ltype, name, params, popUp) => appService.onOpenPage?.(ltype, name, params, popUp)
+    svc.onOpenPage = (ltype, name, params, popUp, popupSize) => appService.onOpenPage?.(ltype, name, params, popUp, popupSize)
     return () => { svc.onOpenPage = undefined }
   }, [svc, appService])
 

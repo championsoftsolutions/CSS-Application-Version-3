@@ -52,32 +52,7 @@ function DefaultView({ docs }: { docs: IDocument[] }) {
   const headerDoc = nonGrids[0]
   const footerDocs = nonGrids.slice(1)
 
-  // ── DEBUG height ──
   const outerRef = useRef<HTMLDivElement>(null)
-  useEffect(() => {
-    const el = outerRef.current
-    if (!el) return
-    const log = () => {
-      const outer = el.getBoundingClientRect()
-      console.group('[DCLayout] Height Debug')
-      console.log('outer container  :', outer.height, 'px', outer)
-      el.querySelectorAll<HTMLElement>(':scope > div').forEach((child, i) => {
-        const r = child.getBoundingClientRect()
-        const cs = getComputedStyle(child)
-        console.log(`child[${i}]  h=${r.height}  flex=${cs.flex}  minH=${cs.minHeight}  maxH=${cs.maxHeight}  overflow=${cs.overflow}`)
-        const scroll = child.querySelector<HTMLElement>('.css-grid-scroll')
-        if (scroll) {
-          const sr = scroll.getBoundingClientRect()
-          const ss = getComputedStyle(scroll)
-          console.log(`  scroll h=${sr.height}  maxH=${ss.maxHeight}  scrollH=${scroll.scrollHeight}`)
-        }
-      })
-      console.groupEnd()
-    }
-    log()
-    window.addEventListener('resize', log)
-    return () => window.removeEventListener('resize', log)
-  }, [grids.length, footerDocs.length])
 
   // Responsive styles — re-evaluate on resize
   const [winWidth, setWinWidth] = useState(window.innerWidth)
@@ -210,6 +185,12 @@ function DefaultView({ docs }: { docs: IDocument[] }) {
       )}
 
       {/* Grid documents */}
+      {/* When designer sets height (e.g. 300px):
+            - flex: 0 0 300px  → exact fixed size, no grow/shrink
+            - minHeight + maxHeight = 300 → hard lock
+          When no height set:
+            - flex: 1 1 300px  → grows to fill remaining space, min 300px
+          GridDocumentView inner wrapper has flex:1+minHeight:0 so it fills this wrapper. */}
       {grids.map(dc => (
         <div key={dc.name} style={{
           flex: dc.height && dc.height > 50 ? `0 0 ${dc.height}px` : '1 1 300px',

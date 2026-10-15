@@ -5,6 +5,7 @@
 
 
 import toast from 'react-hot-toast'
+import { getPrintDesigns, findPrintDesign, printDesign, buildDesignHtml, DESIGN_PREFIX } from '../print/designPrint'
 import { apiInstance } from '../../api'
 import { useFormState } from '../service/FormContext'
 import { FormStatus } from '../service/FormService'
@@ -22,9 +23,9 @@ function getPrimary() {
 }
 
 // ── Toolbar button ────────────────────────────────────────────────────────────
-function Btn({ label, icon, onClick, disabled = false, danger = false, active = false }: {
+function Btn({ label, icon, onClick, disabled = false, danger = false, active = false, title }: {
   label: string; icon?: string; onClick: () => void
-  disabled?: boolean; danger?: boolean; active?: boolean
+  disabled?: boolean; danger?: boolean; active?: boolean; title?: string
 }) {
   const primary = getPrimary()
   const isMobile = window.innerWidth <= 900
@@ -41,7 +42,7 @@ function Btn({ label, icon, onClick, disabled = false, danger = false, active = 
     flexShrink: 0,
   }
   return (
-    <button disabled={disabled} onClick={onClick} style={base} title={label}
+    <button disabled={disabled} onClick={onClick} style={base} title={title || label}
       onMouseEnter={e => {
         if (!disabled) {
           (e.currentTarget as HTMLElement).style.background = danger ? '#fef2f2' : `${primary}12`
@@ -121,6 +122,27 @@ export default function FormToolbar({
   // ── Print state ───────────────────────────────────────────────────────────
   const [printOpen, setPrintOpen]   = useState(false)
   const [printUrl, setPrintUrl]     = useState<string | null>(null)
+  // Server-side report generation can take a few seconds — show progress meanwhile
+  const [printing, setPrinting]     = useState<{ label: string } | null>(null)
+  // "Always open print in a new tab" (remembered per browser)
+  const [printInTab, setPrintInTab] = useState<boolean>(() => {
+    try { return localStorage.getItem('css-print-new-tab') === '1' } catch { return false }
+  })
+  const togglePrintInTab = (v: boolean) => {
+    setPrintInTab(v)
+    try { localStorage.setItem('css-print-new-tab', v ? '1' : '0') } catch { /* private mode */ }
+  }
+  // A blob URL shown in another tab must outlive the modal (the tab's PDF viewer
+  // still needs it for Download / Print) — free it later instead of on close.
+  const releaseLater = (url: string) => window.setTimeout(() => URL.revokeObjectURL(url), 30 * 60_000)
+  const openUrlInTab = (url: string) => {
+    const w = window.open(url, '_blank')
+    if (!w) { toast.error('Pop-up blocked — allow pop-ups for this site'); return false }
+    releaseLater(url)
+    return true
+  }
+  const printLabel = (path: string) =>
+    String(path ?? '').replace(/\\/g, '/').split('/').pop()?.replace(/\.frx$/i, '') || 'Report'
   const [printReports, setPrintReports] = useState<{ path: string; label: string }[]>([])
 
   // Fetch available print reports on mount, filter by appName + formName
@@ -244,20 +266,6 @@ export default function FormToolbar({
     return changes
   }
 
-  const postAudit = async (changes: any[], recid: number) => {
-    if (!changes.length) { console.log('[audit] no changes detected'); return }
-    console.log('[audit] posting', changes.length, 'changes for recid', recid)
-    try {
-      await apiInstance.post(`/api/audit/${svc.appName}/log`, {
-        formname: svc.schema?.name?.trim(),
-        username: (appService.variables as any)?.username ?? '',
-        recid: String(recid),
-        changes,
-      })
-      console.log('[audit] saved OK')
-    } catch (e) { console.error('[audit] failed', e) }
-  }
-
   const handleSave = async () => {
     try {
       const changes = captureAuditChanges()
@@ -267,7 +275,7 @@ export default function FormToolbar({
       await uploadPendingAttachments(Number(newRecid ?? 0))
       const savedRecid = Number(newRecid ?? svc.recid ?? 0)
       if (savedRecid > 0) {
-        await postAudit(changes, savedRecid)
+        // audit log: written by the form service on every save (Save, Save & New, scripts)
         // DPDP: log edit of PII fields — capture independently of auditLog flag
         const piiFields = dpdpService.getPIIFields(svc.schema)
         if (piiFields.length > 0) {
@@ -328,12 +336,43 @@ export default function FormToolbar({
     } catch { }
   }
 
-  const handlePrint = async (name: string) => {
+  const handleCancelRecord = async () => {
+    if (!window.confirm('Cancel this record?\n\nIt stays in the system marked CANCELLED (read-only), and the entries it posted are cancelled too. This cannot be undone here.')) return
     try {
-      const url = await svc.print(name, false)
-      setPrintUrl(url); setPrintOpen(true)
+      await toast.promise(svc.cancelRecord(), { loading: 'Cancelling...', success: 'Record cancelled', error: (e: any) => e.message })
+    } catch { }
+  }
+
+  const handlePrint = async (name: string) => {
+    // Visual print design (css-dev → Print tab): same preview as FastReport —
+    // iframe in the modal, or a new tab ("Always open in new tab" / ↗ button)
+    const design = name.startsWith(DESIGN_PREFIX) ? findPrintDesign(svc, name) : null
+    if (name.startsWith(DESIGN_PREFIX) && !design) { toast.error('Print design not found'); return }
+    if (printing) return                                   // one print at a time
+    // New-tab mode: open the tab NOW, inside the click. Browsers block window.open()
+    // after an await (report generation can take seconds), so we fill it in later.
+    let tab: Window | null = null
+    if (printInTab) {
+      tab = window.open('', '_blank')
+      if (tab) {
+        tab.document.title = 'Preparing print…'
+        tab.document.body.innerHTML = '<div style="font:14px Arial,sans-serif;color:#374151;display:flex;height:90vh;align-items:center;justify-content:center">🖨️ Preparing print…</div>'
+      } else {
+        toast('Pop-up blocked — showing the preview here instead', { icon: 'ℹ️' })
+      }
+    }
+    setPrinting({ label: design ? (design.caption || design.name) : printLabel(name) })
+    try {
+      const url = design
+        ? URL.createObjectURL(new Blob([await buildDesignHtml(svc, design, { showClose: !!tab })], { type: 'text/html;charset=utf-8' }))
+        : await svc.print(name, false)
+      if (tab && !tab.closed) { tab.location.href = url; releaseLater(url) }
+      else { setPrintUrl(url); setPrintOpen(true) }
     } catch (e: any) {
       toast.error(e.message)
+      if (tab && !tab.closed) tab.close()
+    } finally {
+      setPrinting(null)
     }
   }
 
@@ -386,10 +425,44 @@ export default function FormToolbar({
     if (!req || req.seq === lastPrintSeqRef.current) return
     lastPrintSeqRef.current = req.seq
 
+    const mode = req.mode ?? (req.silent ? 'silent' : 'preview')
+    // New tab: open it now (the click that ran the action still counts as a user gesture);
+    // if the browser blocks it, fall back to the preview window.
+    let tab: Window | null = null
+    if (mode === 'tab') {
+      tab = window.open('', '_blank')
+      if (tab) {
+        tab.document.title = 'Preparing print…'
+        tab.document.body.innerHTML = '<div style="font:14px Arial,sans-serif;color:#374151;display:flex;height:90vh;align-items:center;justify-content:center">🖨️ Preparing print…</div>'
+      } else toast('Pop-up blocked — showing the preview here instead', { icon: 'ℹ️' })
+    }
+    const show = (url: string) => {
+      if (tab && !tab.closed) { tab.location.href = url; releaseLater(url) }
+      else { setPrintUrl(url); setPrintOpen(true) }
+    }
+
+    // Visual print design (design:<name>, or a bare name that matches a design)
+    const _design = findPrintDesign(svc, req.printName)
+    if (_design) {
+      if (mode === 'silent') {
+        printDesign(svc, _design, true)
+          .then(ok => { if (!ok) toast.error('Print failed') })
+          .catch((e: any) => toast.error(e?.message || 'Print failed'))
+      } else {
+        setPrinting({ label: _design.caption || _design.name })
+        buildDesignHtml(svc, _design, { showClose: !!tab })
+          .then(html => show(URL.createObjectURL(new Blob([html], { type: 'text/html;charset=utf-8' }))))
+          .catch((e: any) => { toast.error(e?.message || 'Print failed'); if (tab && !tab.closed) tab.close() })
+          .finally(() => setPrinting(null))
+      }
+      return
+    }
+
     ;(async () => {
+      setPrinting({ label: printLabel(req.printName) })
       try {
-        const url = await svc.print(req.printName, req.silent)
-        if (req.silent) {
+        const url = await svc.print(req.printName, mode === 'silent')
+        if (mode === 'silent') {
           // Silent print: hidden iframe + window.print(). Keep iframe alive
           // long enough for the user to interact with the print dialog.
           const iframe = document.createElement('iframe')
@@ -412,11 +485,13 @@ export default function FormToolbar({
             iframe.remove()
           }, 60_000)
         } else {
-          setPrintUrl(url)
-          setPrintOpen(true)
+          show(url)
         }
       } catch (e: any) {
         toast.error(e?.message ?? 'Print failed')
+        if (tab && !tab.closed) tab.close()
+      } finally {
+        setPrinting(null)
       }
     })()
   }, [svc._printRequest?.seq])
@@ -513,8 +588,10 @@ export default function FormToolbar({
   // ── Record badge ──────────────────────────────────────────────────────────
   const recBadge = (() => {
     if (svc.isNew) return { label: 'NEW', bg: '#dcfce7', color: '#16a34a' }
-    if (svc.modified) return { label: 'Unsaved', bg: '#fff7ed', color: '#ea580c' }
+    if (svc.isCancelled) return { label: 'CANCELLED', bg: '#fee2e2', color: '#b91c1c' }
+    // a read-only form can't be saved, so "Unsaved" would be misleading there
     if (svc.readonly) return { label: 'Read Only', bg: '#fef3c7', color: '#b45309' }
+    if (svc.modified) return { label: 'Unsaved', bg: '#fff7ed', color: '#ea580c' }
     return null
   })()
 
@@ -669,15 +746,26 @@ export default function FormToolbar({
           <Btn icon="🛡️" label="DPDP" onClick={() => setDpdpOpen(true)} />
         )}
 
-        {svc.enableDelete && svc.permCanDelete && (
+        {!!(schema as any).allowCancel && !svc.isNew && !svc.isCancelled && svc.permCanEdit && (
+          <Btn icon="⛔" label="Cancel" onClick={handleCancelRecord}
+            title={!svc.cancelControl ? 'Cancel is not allowed for this record (Cancel Expression)' : undefined}
+            disabled={!svc.canCancel || svc.isCancelling || !!lockedByOther} danger />
+        )}
+
+        {/* cancelled record = audit trail of a cancelled transaction: no Delete */}
+        {svc.enableDelete && svc.permCanDelete && !svc.isCancelled && (
           <Btn icon="🗑️" label="Delete" onClick={handleDelete}
             disabled={!svc.canDelete || svc.isDeleting || !!lockedByOther} danger />
         )}
 
-        {svc.enablePrint && printReports.length > 0 && (
-          <PrintDropdown reports={printReports} onSelect={handlePrint}
-            disabled={svc.recid <= 0} />
-        )}
+        {(() => {
+          // Visual designs first, then FastReport (.frx) reports
+          const designs = getPrintDesigns(svc).map(d => ({ path: `${DESIGN_PREFIX}${d.id}`, label: d.caption || d.name }))
+          const all = [...designs, ...(svc.enablePrint ? printReports : [])]
+          return all.length > 0 && (svc.enablePrint || designs.length > 0) ? (
+            <PrintDropdown reports={all} onSelect={handlePrint} disabled={svc.recid <= 0 || !!printing} />
+          ) : null
+        })()}
 
         {svc.enableListView && svc.permCanView && (
           <Btn icon="📋" label="ListView"
@@ -689,6 +777,9 @@ export default function FormToolbar({
         )}
         </>}
       </div>
+
+      {/* ── Print progress (report is generated on the server) ── */}
+      {printing && createPortal(<PrintProgress label={printing.label} />, document.body)}
 
       {/* ── PDF Preview modal — fullscreen with native browser PDF toolbar ── */}
       {printOpen && printUrl && createPortal(
@@ -709,6 +800,36 @@ export default function FormToolbar({
             }}>
               🖨️ Print Preview
             </span>
+            <div style={{ display: 'flex', alignItems: 'center', gap: 10 }}>
+            <label title="Next prints open directly in a new tab"
+              style={{ display: 'flex', alignItems: 'center', gap: 6, color: 'rgba(255,255,255,.8)', fontSize: 12,
+                       fontFamily: 'Outfit, sans-serif', cursor: 'pointer', userSelect: 'none' }}>
+              {/* Custom box: css-app's index.css sets appearance:none on inputs, so a native
+                  checkbox shows no tick. Real input kept (visually hidden) for keyboard/a11y. */}
+              <input type="checkbox" checked={printInTab} onChange={e => togglePrintInTab(e.target.checked)}
+                style={{ position: 'absolute', opacity: 0, width: 1, height: 1, margin: 0, pointerEvents: 'none' }} />
+              <span aria-hidden style={{
+                width: 15, height: 15, borderRadius: 3, flexShrink: 0, display: 'inline-flex',
+                alignItems: 'center', justifyContent: 'center', fontSize: 11, fontWeight: 700, lineHeight: 1,
+                border: `1.5px solid ${printInTab ? '#60a5fa' : 'rgba(255,255,255,.55)'}`,
+                background: printInTab ? '#2563eb' : 'transparent', color: '#fff',
+              }}>{printInTab ? '✓' : ''}</span>
+              Always open in new tab
+            </label>
+            <button
+              onClick={() => { if (openUrlInTab(printUrl)) { setPrintOpen(false); setPrintUrl(null) } }}
+              title="Open this report in a new browser tab"
+              style={{
+                padding: '4px 14px', borderRadius: 6,
+                border: '1px solid rgba(255,255,255,.25)',
+                background: 'rgba(255,255,255,.08)', color: '#fff',
+                cursor: 'pointer', fontSize: 12, fontFamily: 'Outfit, sans-serif',
+              }}
+              onMouseEnter={e => (e.currentTarget.style.background = 'rgba(37,99,235,.7)')}
+              onMouseLeave={e => (e.currentTarget.style.background = 'rgba(255,255,255,.08)')}
+            >
+              ↗ Open in new tab
+            </button>
             <button
               onClick={() => { setPrintOpen(false); URL.revokeObjectURL(printUrl) }}
               style={{
@@ -722,6 +843,7 @@ export default function FormToolbar({
             >
               ✕ Close
             </button>
+            </div>
           </div>
 
           {/* Full iframe — browser native PDF viewer with its own toolbar (page nav, zoom, download, print) */}
@@ -925,6 +1047,11 @@ export default function FormToolbar({
           app={svc.appName ?? ''}
           formname={svc.schema?.name?.trim() ?? ''}
           caption={(svc.schema?.caption ?? svc.schema?.name ?? '').trim()}
+          recid={svc.recid}
+          recordInfo={{
+            createdby: (svc as any).dbOriginal?.createdby ?? undefined, createdon: (svc as any).dbOriginal?.createdon ?? undefined,
+            updateby:  (svc as any).dbOriginal?.updateby ?? undefined,  updateon:  (svc as any).dbOriginal?.updateon ?? undefined,
+          }}
           apiInstance={apiInstance}
           primary={(appService as any).primary}
         />
@@ -946,6 +1073,51 @@ export default function FormToolbar({
 // ── Print dropdown ────────────────────────────────────────────────────────────
 // Styled identically to TaskDropdown — portal, SVG icons, same hover behaviour.
 // reports: [{ path: "Finance/comp/company.frx", label: "company" }]
+// ── PrintProgress — top progress bar + centred card while the report is generated ──
+function PrintProgress({ label }: { label: string }) {
+  const [secs, setSecs] = useState(0)
+  useEffect(() => {
+    const t0 = Date.now()
+    const id = window.setInterval(() => setSecs(Math.floor((Date.now() - t0) / 1000)), 500)
+    return () => window.clearInterval(id)
+  }, [])
+  const primary = getPrimary()
+  const step = secs < 2 ? 'Collecting data…' : secs < 6 ? 'Generating report…' : 'Almost there…'
+  return (
+    <div role="status" aria-live="polite" style={{
+      position: 'fixed', inset: 0, zIndex: 99997, background: 'rgba(15,23,42,.18)',
+      display: 'flex', alignItems: 'center', justifyContent: 'center', cursor: 'progress',
+    }}>
+      <style>{`
+        @keyframes cssPrintBar { 0% { left:-40%; width:40% } 50% { width:55% } 100% { left:100%; width:40% } }
+        @keyframes cssPrintSpin { to { transform: rotate(360deg) } }
+      `}</style>
+      {/* thin indeterminate bar at the very top */}
+      <div style={{ position: 'fixed', top: 0, left: 0, right: 0, height: 3, overflow: 'hidden', background: 'rgba(255,255,255,.4)' }}>
+        <div style={{ position: 'absolute', top: 0, height: '100%', background: primary, animation: 'cssPrintBar 1.2s ease-in-out infinite' }} />
+      </div>
+      <div style={{
+        minWidth: 280, maxWidth: 360, padding: '18px 22px', borderRadius: 12, background: '#fff',
+        boxShadow: '0 12px 40px rgba(15,23,42,.25)', display: 'flex', gap: 14, alignItems: 'center',
+        fontFamily: 'Outfit, sans-serif',
+      }}>
+        <div style={{
+          width: 30, height: 30, flexShrink: 0, borderRadius: '50%',
+          border: '3px solid #e5e7eb', borderTopColor: primary, animation: 'cssPrintSpin .8s linear infinite',
+        }} />
+        <div style={{ minWidth: 0 }}>
+          <div style={{ fontWeight: 700, fontSize: 14, color: '#111827' }}>🖨️ Preparing print…</div>
+          <div style={{ fontSize: 12, color: '#374151', marginTop: 2, overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>{label}</div>
+          <div style={{ fontSize: 11, color: '#6b7280', marginTop: 4 }}>
+            {step} {secs > 0 && <span>· {secs}s</span>}
+            {secs >= 15 && <div style={{ marginTop: 2 }}>Large reports can take longer — please wait.</div>}
+          </div>
+        </div>
+      </div>
+    </div>
+  )
+}
+
 function PrintDropdown({ reports, onSelect, disabled }: {
   reports: { path: string; label: string }[]
   onSelect: (path: string) => void

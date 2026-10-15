@@ -1,0 +1,9 @@
+{
+  "name": "com.css.ebpdf",
+  "version": "1.0.0",
+  "description": "EB Bill PDF Extractor plugin for CSS Platform V3",
+  "main": "index.js",
+  "dependencies": {
+    "pdf-parse": "^1.1.4"
+  }
+}

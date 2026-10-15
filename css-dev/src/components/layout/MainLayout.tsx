@@ -1,7 +1,18 @@
 import { useState } from 'react'
 import { Outlet, useNavigate, useLocation } from 'react-router-dom'
 import { useAuthStore } from '../../store/auth'
-import { Toaster } from 'react-hot-toast'
+import toast, { Toaster } from 'react-hot-toast'
+import { useIdleLogout } from '../../hooks/useIdleLogout'
+import TwoFactorModal from '../TwoFactorModal'
+import { useAskNotificationPermission, useIdleNotification, notifySessionExpired } from '../../hooks/useIdleNotification'
+
+// ── Idle logout settings ─────────────────────────────────────────────────────
+// Production: 30 minutes, warning for the last 60 seconds.
+// (For a quick test set IDLE_TIMEOUT_MIN = 1 and IDLE_WARN_SEC = 20.)
+// `: number` keeps TypeScript from narrowing to a literal type, so the
+// singular/plural check below compiles whatever value is set here.
+const IDLE_TIMEOUT_MIN: number = 30
+const IDLE_WARN_SEC: number    = 60
 
 const LOGO = (size: number) => (
   <img src="/develop/css-logo.png" alt="CSS Logo" width={size} height={size} style={{ objectFit: 'contain', borderRadius: 4 }} />
@@ -109,13 +120,67 @@ export default function MainLayout() {
   const navigate  = useNavigate()
   const location  = useLocation()
   const [collapsed, setCollapsed] = useState(false)
+  const [show2fa, setShow2fa]     = useState(false)
 
   const handleLogout = () => { logout(); navigate('/login') }
+
+  // ── Idle session: auto logout after IDLE_TIMEOUT_MIN minutes without activity ──
+  const { secondsLeft, stayActive } = useIdleLogout({
+    enabled:   !!user,
+    timeoutMs: IDLE_TIMEOUT_MIN * 60_000,
+    warnMs:    IDLE_WARN_SEC * 1000,
+    onTimeout: () => {
+      notifySessionExpired()
+      logout()
+      navigate('/login', { replace: true })
+      toast.error(`Session expired after ${IDLE_TIMEOUT_MIN} minute${IDLE_TIMEOUT_MIN === 1 ? '' : 's'} of inactivity. Please sign in again.`, { duration: 8000 })
+    },
+  })
+  // Browser / OS notification for the warning when this tab is hidden or unfocused
+  useAskNotificationPermission(!!user)
+  useIdleNotification({ secondsLeft, onStay: stayActive })
 
   const W = collapsed ? 56 : 220
 
   return (
     <div style={{ display: 'flex', height: '100vh', background: '#f0f2f7', fontFamily: "'Outfit', sans-serif" }}>
+
+      {/* ── Idle warning (last 60 s) ─────────────────────────────────────── */}
+      {secondsLeft !== null && (
+        <div style={{
+          position: 'fixed', inset: 0, zIndex: 10000, background: 'rgba(13,26,58,.45)',
+          display: 'flex', alignItems: 'center', justifyContent: 'center',
+        }}>
+          <div role="alertdialog" aria-live="assertive" style={{
+            width: 360, maxWidth: 'calc(100vw - 32px)', background: '#fff', borderRadius: 12,
+            padding: '22px 24px', boxShadow: '0 20px 50px rgba(13,26,58,.3)', textAlign: 'center',
+          }}>
+            <div style={{ fontWeight: 700, fontSize: 16, color: '#0d1a3a', marginBottom: 6 }}>
+              Session about to expire
+            </div>
+            <div style={{ fontSize: 13, color: '#5b6478', marginBottom: 14 }}>
+              No activity for a while. You will be logged out in
+            </div>
+            <div style={{ fontSize: 32, fontWeight: 700, color: '#ca0c45', fontFamily: "'JetBrains Mono', monospace", marginBottom: 18 }}>
+              {Math.floor(secondsLeft / 60)}:{String(secondsLeft % 60).padStart(2, '0')}
+            </div>
+            <div style={{ display: 'flex', gap: 10, justifyContent: 'center' }}>
+              <button onClick={handleLogout} style={{
+                padding: '8px 16px', borderRadius: 8, border: '1px solid #e5e8f0',
+                background: '#fff', color: '#0d1a3a', cursor: 'pointer', fontSize: 13,
+              }}>Logout now</button>
+              <button onClick={stayActive} autoFocus style={{
+                padding: '8px 16px', borderRadius: 8, border: 'none',
+                background: '#0747bd', color: '#fff', cursor: 'pointer', fontSize: 13, fontWeight: 600,
+              }}>Stay signed in</button>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {show2fa && app && user?.username && (
+        <TwoFactorModal app={app} username={user.username} onClose={() => setShow2fa(false)} />
+      )}
 
       {/* ── Sidebar ──────────────────────────────────────────────────────── */}
       <aside style={{
@@ -223,6 +288,22 @@ export default function MainLayout() {
               </div>
             </div>
           )}
+          <button onClick={() => setShow2fa(true)}
+            title={collapsed ? 'Two-factor / backup codes' : undefined}
+            style={{
+              width: '100%', padding: collapsed ? '9px 0' : '8px 12px', marginBottom: 6,
+              borderRadius: 8, border: '1px solid rgba(255,255,255,.15)',
+              background: 'transparent', color: 'rgba(255,255,255,.7)',
+              cursor: 'pointer', fontSize: 12, fontWeight: 600,
+              fontFamily: "'Outfit', sans-serif",
+              display: 'flex', alignItems: 'center', justifyContent: collapsed ? 'center' : 'flex-start',
+              gap: 8, transition: 'all .15s',
+            }}
+            onMouseEnter={e => { e.currentTarget.style.background = 'rgba(255,255,255,.08)'; e.currentTarget.style.color = '#fff' }}
+            onMouseLeave={e => { e.currentTarget.style.background = 'transparent'; e.currentTarget.style.color = 'rgba(255,255,255,.7)' }}
+          >
+            <span aria-hidden>🔐</span>{!collapsed && 'Two-factor / Backup codes'}
+          </button>
           <button onClick={handleLogout}
             title={collapsed ? 'Logout' : undefined}
             style={{

@@ -9,6 +9,12 @@ api.interceptors.request.use(cfg => {
     try {
       const { state } = JSON.parse(stored)
       if (state?.token) cfg.headers.Authorization = `Bearer ${state.token}`
+      // this browser tab's id — the server refuses a save while another tab/user holds the edit lock
+      try {
+        let cid = sessionStorage.getItem('css-dev-client')
+        if (!cid) { cid = `${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 10)}`; sessionStorage.setItem('css-dev-client', cid) }
+        cfg.headers['X-Edit-Client'] = cid
+      } catch { /* no sessionStorage */ }
     } catch {}
   }
   // CSRF double-submit cookie
@@ -33,6 +39,36 @@ api.interceptors.response.use(
 export const getApps    = ()                          => api.get('/api/v3/app/apps/Developer')
 export const loginApp   = (app: string, u: string, p: string) =>
   api.post(`/api/app-users/${app}/login`, { username: u, password: p, client: 'dev' })
+// ── Two-factor (TOTP) — second login step for css-dev ────────────────────────
+export const mfaSetup  = (app: string, mfaToken: string) =>
+  api.post(`/api/app-users/${app}/mfa/setup`, { mfaToken })
+export const mfaVerify = (app: string, mfaToken: string, body: { code?: string; backupCode?: string }) =>
+  api.post(`/api/app-users/${app}/mfa/verify`, { mfaToken, ...body })
+export const mfaStatus = (app: string) =>
+  api.get(`/api/app-users/${app}/mfa/status`)
+export const mfaRegenerateBackupCodes = (app: string, code: string) =>
+  api.post(`/api/app-users/${app}/mfa/backup-codes`, { code })
+// ── FastReport (.frx) files of a form (stored in the ReportServer reports folder) ──
+export const frxList     = (app: string, form: string) => api.get(`/api/app-users/${app}/frx/${encodeURIComponent(form)}`)
+export const frxDownload = (app: string, form: string, name: string) =>
+  api.get(`/api/app-users/${app}/frx/${encodeURIComponent(form)}/${encodeURIComponent(name)}`, { responseType: 'blob' })
+export const frxUpload   = (app: string, form: string, file: Blob, name: string) => {
+  const fd = new FormData(); fd.append('file', file, `${name}.frx`); fd.append('name', name)
+  return api.post(`/api/app-users/${app}/frx/${encodeURIComponent(form)}`, fd)
+}
+// Print designer: run a design's SELECT with test parameters → { data: { rows } }
+export const runPrintSql = (app: string, sql: string, params: Record<string, any>) =>
+  api.post(`/api/app-users/${app}/query`, { sql, params })
+export const frxSetOutput = (app: string, form: string, name: string, output: 'default' | 'pdf' | 'html') =>
+  api.put(`/api/app-users/${app}/frx/${encodeURIComponent(form)}/${encodeURIComponent(name)}/settings`, { output })
+export const frxImportFr3 = (app: string, form: string, file: File) => {
+  const fd = new FormData(); fd.append('file', file, file.name)
+  return api.post(`/api/app-users/${app}/frx/${encodeURIComponent(form)}/import-fr3`, fd, { timeout: 180000 })
+}
+export const frxTicket   = (app: string, form: string, name: string, server: string) =>
+  api.post(`/api/app-users/${app}/frx/${encodeURIComponent(form)}/${encodeURIComponent(name)}/ticket`, { server })
+export const frxDelete   = (app: string, form: string, name: string) =>
+  api.delete(`/api/app-users/${app}/frx/${encodeURIComponent(form)}/${encodeURIComponent(name)}`)
 export const getForms   = (app: string)               => api.get(`/api/app-users/${app}/forms`)
 export const execPlugin = (app: string, id: string, action: string, param: any) =>
   api.post(`/api/plugins/${app}/${encodeURIComponent(id)}/execute`, { action, param })
@@ -54,6 +90,10 @@ export const deleteReport   = (app: string, iviewId: number)     => api.delete(`
 export const createForm = (app: string, data: { name: string; caption: string; layout?: string }) =>
   api.post(`/api/app-users/${app}/forms`, data)
 
+/** css-app "Developer Mode": one-time code → css-dev session (no password; 2FA was done in css-app) */
+export const redeemDevHandoff = (app: string, code: string) =>
+  api.post(`/api/app-users/${app}/dev-handoff/redeem`, { code })
+
 // ── Full form save — sends complete IFormBase JSON to Oracle FormBuilder route
 // POST (new form) or PUT (update existing) based on tscId presence
 // Matches Oracle: tscId present → FormBuilder.updateForm, absent → FormBuilder.newForm
@@ -72,6 +112,10 @@ export const executeSQLWithParams = (app: string, sql: string, params: Record<st
   api.post(`/api/app-users/${app}/selectparam`, { sql, params })
 
 export const getAppProps  = (app: string)             => api.get(`/api/v3/app/appprops/${app}`)
+/** Table Partition: what converting the existing form tables would do / what blocks it */
+export const getPartitionStatus = (app: string, form: string) => api.get(`/api/app-users/${app}/form/${encodeURIComponent(form)}/partition-status`)
+/** Convert the existing form tables to partitioned tables: 'drop' (empty tables only) | 'rename' (backup + copy) */
+export const convertPartition = (app: string, form: string, mode: 'drop' | 'rename') => api.post(`/api/app-users/${app}/form/${encodeURIComponent(form)}/partition-convert`, { mode })
 export const saveAppProps = (app: string, data: any)  => api.put(`/api/v3/app/appprops/${app}`, data)
 export const getCssJs     = (app: string)             => api.get(`/api/v3/app/cssjs/${app}`)
 export const saveCssJs    = (app: string, code: string) => api.put(`/api/v3/app/cssjs/${app}`, { content: code })

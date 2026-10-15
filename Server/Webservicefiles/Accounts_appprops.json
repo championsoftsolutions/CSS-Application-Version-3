@@ -9,7 +9,7 @@
       "title": "Company",
       "type": "parameter",
       "valueType": "Query",
-      "value": "select companyname from company where companyid>1 order by 1",
+      "value": "select companyname from {username}_company_list where companyid>1 order by 1",
       "hidden": false
     },
     {
@@ -65,6 +65,15 @@
       "valueType": "Query",
       "value": "SELECT  case WHEN a.compcash = true OR a.compled = true THEN true ELSE false END AS ed FROM adminsetup a",
       "hidden": true
+    },
+    {
+      "id": "p_1790766137292_nbbwr",
+      "name": "login_finyear",
+      "title": "Financial Year",
+      "type": "parameter",
+      "valueType": "Query",
+      "value": "select sfinyrcode from financial_year fy  order by fy.startdate desc",
+      "hidden": false
     }
   ],
   "mail": {
@@ -86,10 +95,12 @@
     "passwordResetDays": "",
     "notifications": true,
     "chat": true,
-    "esslEnabled": true
+    "esslEnabled": true,
+    "aiAgent": true
   },
   "version": "2.0.0",
   "company": {
     "name": ""
-  }
+  },
+  "startupSql": "CREATE OR REPLACE VIEW {username}_company_list as\nSELECT companyid, companyname, companycode FROM company c\nWHERE (false = (SELECT usercomp FROM adminsetup a) or (true = (SELECT usercomp FROM adminsetup a) and companyname = 'ALL' )\nor (true = (SELECT usercomp FROM adminsetup a) and true = (select allcomp from uservcha where uname = '{username}' )))\nUNION ALL\nSELECT c.companyid, c.companyname, c.companycode FROM uservcha a, usercompb b, company c\nWHERE a.uservchaid = b.uservchaid AND b.company = c.companyid\n  AND a.uname = '{username}' and a.allcomp = false\n  AND true = (SELECT usercomp FROM adminsetup a);\n\nCREATE OR REPLACE VIEW {username}_voucher_list as\nselect vouchertypeid,vouchertype,vouchercode,tds,approval,trim(transname) transname from vouchertype \nwhere vouchercode!='TDS' and false = (select uservtype from adminsetup)\nunion all\nselect a.vouchertypeid,a.vouchertype,a.vouchercode,a.tds,approval,trim(transname) transname \nfrom vouchertype a,user_vocuher_type_list a1 where  a.vouchertypeid=a1.vouchertypeid\nand true = (select uservtype from adminsetup) and a.vouchercode!='TDS'   AND a1.uname = '{username}' ;\n\n"
 }

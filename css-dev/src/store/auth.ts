@@ -1,5 +1,6 @@
 import { create } from 'zustand'
 import { persist } from 'zustand/middleware'
+import { markActivityNow, clearActivity } from '../hooks/useIdleLogout'
 
 interface AuthState {
   token:   string | null
@@ -15,8 +16,10 @@ export const useAuthStore = create<AuthState>()(
       token:   null,
       user:    null,
       app:     null,
-      setAuth: (token, user, app) => set({ token, user, app }),
-      logout:  () => set({ token: null, user: null, app: null }),
+      // Fresh login starts a fresh idle clock (a stale timestamp from an old
+      // session must not log the user out right after signing in).
+      setAuth: (token, user, app) => { markActivityNow(); set({ token, user, app }) },
+      logout:  () => { clearActivity(); set({ token: null, user: null, app: null }) },
     }),
     { name: 'css-app-auth' }
   )

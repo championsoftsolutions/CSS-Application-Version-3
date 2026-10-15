@@ -10,6 +10,7 @@ interface MenuItem {
   caption: string
   visible: string       // 'T' | 'F'
   type: string          // 'h' (header/group) | 'p' (page)
+  orientation?: string  // 'vertical' | null/undefined=horizontal
   parent: string | null
   pageord: number
   levelno: number
@@ -211,7 +212,7 @@ function isAncestor(nodes: TreeNode[], ancestorName: string, nodeName: string): 
 interface EditModalProps {
   item: TreeNode
   onClose: () => void
-  onSave: (caption: string, visible: string, pagecat: string, url: string, pagetype: string, pagedata: string) => void
+  onSave: (caption: string, visible: string, pagecat: string, url: string, pagetype: string, pagedata: string, orientation?: string) => void
 }
 
 function EditModal({ item, onClose, onSave }: EditModalProps) {
@@ -231,6 +232,7 @@ function EditModal({ item, onClose, onSave }: EditModalProps) {
   const [dashList, setDashList] = useState<{id: string; name: string}[]>([])
   const [cviewList, setCviewList] = useState<{viewid: string; viewcaption: string}[]>([])
   const [inputFocused, setInputFocused] = useState(false)
+  const [isVertical, setIsVertical] = useState(item.orientation === 'vertical')
   const { app } = useAuthStore()
 
   // Load available dashboards when pagetype is Dashboard
@@ -321,6 +323,26 @@ function EditModal({ item, onClose, onSave }: EditModalProps) {
               }}
             />
           </div>
+
+          {/* Vertical orientation — groups only */}
+          {item.type === 'h' && (
+            <div style={{ marginBottom: 18, display: 'flex', alignItems: 'center', gap: 10 }}>
+              <label style={{ display: 'flex', alignItems: 'center', gap: 8, cursor: 'pointer', userSelect: 'none' as any }}>
+                <input
+                  type="checkbox"
+                  checked={isVertical}
+                  onChange={e => setIsVertical(e.target.checked)}
+                  style={{ width: 16, height: 16, accentColor: '#6366f1', cursor: 'pointer' }}
+                />
+                <span style={{ fontSize: 13, fontWeight: 600, color: '#374151', fontFamily: "'Outfit', sans-serif" }}>
+                  Vertical Menu
+                </span>
+              </label>
+              <span style={{ fontSize: 11, color: '#9ca3af' }}>
+                {isVertical ? '↕ Accordion expand in sidebar' : '↔ Flyout popup (default)'}
+              </span>
+            </div>
+          )}
 
           {/* Visible toggle */}
           <div style={{ marginBottom: 22 }}>
@@ -534,7 +556,7 @@ function EditModal({ item, onClose, onSave }: EditModalProps) {
               const finalPagedata = pagetype === 'cView'
                 ? selectedViewIds.join(',')
                 : pagedata
-              onSave(caption, visible, pagecat, url, pagetype, finalPagedata)
+              onSave(caption, visible, pagecat, url, pagetype, finalPagedata, item.type === 'h' ? (isVertical ? 'vertical' : 'horizontal') : undefined)
             }}
             style={{
               padding: '9px 28px', borderRadius: 10, border: 'none',
@@ -702,6 +724,10 @@ function MenuRow({
         overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap',
       }}>
         {node.caption}
+        {node.type === 'h' && node.orientation === 'vertical' && (
+          <span style={{ marginLeft: 6, fontSize: 10, padding: '1px 5px', borderRadius: 3,
+            background: '#f3f4f6', color: '#6b7280', fontWeight: 600 }}>↕</span>
+        )}
         {node.pagecat && (
           <span style={{
             marginLeft: 8, fontSize: 10.5, padding: '2px 6px', borderRadius: 4,
@@ -868,17 +894,19 @@ export default function MenuPage() {
   }
 
   // Edit save
-  const handleEditSave = async (caption: string, visible: string, pagecat: string, url: string, pagetype: string, pagedata: string) => {
+  const handleEditSave = async (caption: string, visible: string, pagecat: string, url: string, pagetype: string, pagedata: string, orientation?: string) => {
     if (!app || !editItem) return
     try {
       // Strip 'Name (id)' format for Dashboard — cView pagedata is already clean comma-separated ids
       const cleanPagedata = pagetype === 'cView'
         ? (pagedata || null)
         : pagedata ? (pagedata.match(/\(([^)]+)\)$/) ? pagedata.match(/\(([^)]+)\)$/)![1] : pagedata) : null
-      await patchMenuItem(app, editItem.name, { caption, visible, pagecat: pagecat || null, url: url || null, pagetype: pagetype || null, pagedata: cleanPagedata })
+      const patchData: any = { caption, visible, pagecat: pagecat || null, url: url || null, pagetype: pagetype || null, pagedata: cleanPagedata }
+      if (editItem.type === 'h') patchData.orientation = orientation || 'horizontal'
+      await patchMenuItem(app, editItem.name, patchData)
       setTree(prev => {
         const updateNode = (nodes: TreeNode[]): TreeNode[] => nodes.map(n => {
-          if (n.name === editItem.name) return { ...n, caption, visible, pagecat: pagecat || null, pagetype: pagetype || null, pagedata: cleanPagedata || null }
+          if (n.name === editItem.name) return { ...n, caption, visible, pagecat: pagecat || null, pagetype: pagetype || null, pagedata: cleanPagedata || null, ...(editItem.type === 'h' ? { orientation: orientation || 'horizontal' } : {}) }
           if (n.children.length) return { ...n, children: updateNode(n.children) }
           return n
         })

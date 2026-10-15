@@ -63,6 +63,11 @@ export const getAppUsers     = (app: string)                => api.get(`/api/app
 export const createAppUser   = (app: string, data: any)    => api.post(`/api/app-users/${app}`, data)
 export const updateAppUser   = (app: string, username: string, data: any) => api.put(`/api/app-users/${app}/${username}`, data)
 export const kickAppUser     = (app: string, username: string) => api.post(`/api/app-users/${app}/kick/${username}`)
+// ── css-dev two-factor (TOTP) management ─────────────────────────────────────
+export const getMfaUsers          = (app: string) => api.get(`/api/app-users/${app}/mfa/users`)
+export const resetUserMfa         = (app: string, username: string) => api.post(`/api/app-users/${app}/mfa/users/${encodeURIComponent(username)}/reset`)
+export const unlockUserMfa        = (app: string, username: string) => api.post(`/api/app-users/${app}/mfa/users/${encodeURIComponent(username)}/unlock`)
+export const regenUserBackupCodes = (app: string, username: string) => api.post(`/api/app-users/${app}/mfa/users/${encodeURIComponent(username)}/backup-codes`)
 
 // ── Export ────────────────────────────────────────────────────────────────────
 export const exportApp = (app: string) =>

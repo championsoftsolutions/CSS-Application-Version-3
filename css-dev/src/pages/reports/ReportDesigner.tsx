@@ -1,8 +1,9 @@
-import { useState, useCallback, useRef, useEffect } from 'react'
+import { useState, useCallback, useRef, useEffect, Fragment } from 'react'
 import MonacoEditor from '@monaco-editor/react'
 import toast from 'react-hot-toast'
 import { executeSQLWithParams, executeSQL, getForms, getReports, getFormData, getReportData, getPlugins } from '../../api'
 import { useAuthStore } from '../../store/auth'
+import { useEditLock, EditLockBanner } from '../../hooks/useEditLock'
 
 // ── decodePgTypeModifier ───────────────────────────────────────────────────────
 // The execute-sql endpoint returns `byteSize = f.columnLength` which is
@@ -57,7 +58,7 @@ export interface ParamData {
   paramDataType: 'character' | 'numeric' | 'date' | 'binary'
   paramWith: number
   paramDecimal: number
-  paramModeOfEntry: 'Input' | 'Select' | 'MutiSelect'
+  paramModeOfEntry: 'Input' | 'Select' | 'MutiSelect' | 'Button'
   paramDefaultValue: string
   paramExpression: string
   paramHidden: boolean
@@ -67,6 +68,11 @@ export interface ParamData {
   listType: 'sql' | 'list'
   paramList: string
   paramType: 'sql' | 'custom'
+  paramButtonAction?: string  // setParamValue action script for Button type
+  paramButtonBg?: string      // button background — a colour, or 'theme' (the app's theme colour); empty = #0747bd
+  paramButtonColor?: string   // button text color
+  /** conditional colours: the first rule whose condition is true sets the button's colours */
+  paramButtonRules?: { condition: string; bg?: string; color?: string }[]
   liveSearch?: boolean   // when true, re-queries server as user types instead of client-side filter
 }
 
@@ -84,6 +90,7 @@ export interface ColumnData {
     lstrName: string | null; lcate: string; popUp: boolean
     refOnClose: boolean; isdynamic: boolean
     openType?: 'Popup' | 'Tab' | 'DrillDown'
+    popupWidth?: number; popupHeight?: number
     dymValCol: string | null; dymScrCol: string | null
     mapFields: { lpname: string; lvalue: string; type?: string; lcol?: string }[]
   }
@@ -102,10 +109,19 @@ export interface ColumnData {
   colAction?: string       // action name to trigger on cell click (field must be CurrentRow)
   noRepeat?: boolean       // rowSpan this column — don't repeat same value per consecutive row
   zeroOff?: boolean        // blank the cell when the (numeric) value is 0
+  applyComma?: boolean     // thousands separator for numbers (default true): 12,500.00 vs 12500.00
   editableCell?: boolean   // (manual columns only) make cell editable in viewer
   cellEnterAction?: string // (manual columns only) action to run when Enter pressed in editable cell
+  cellEditMode?: 'input' | 'select'   // editable cell: free entry or a dropdown
+  cellListType?: 'sql' | 'list'       // select: options from an SQL query or a fixed list
+  cellSql?: string                    // select/sql: 1st column = value, 2nd = label; :param / :rowColumn / :appVariable
+  cellList?: string                   // select/list: comma-separated values
   cindex: number
   colGroup?: string
+  stackCols?: string[]   // other columns shown below this column's value in css-app (smaller, grey)
+  stackCaption?: boolean // CARD view + Next line: stacked values show their column caption ("Voucher Date: 04-10-2026")
+  stackInline?: boolean  // stacked values on the SAME line as the value (default: each on the next line)
+  stackSep?: string      // split this column's value at this separator: first part main, the rest stacked below
   format?: any
 }
 
@@ -145,11 +161,12 @@ export interface GroupCondFmt {
   underline: boolean
   indent: number
 }
-export interface PivotData { id: string; name: string; type: 'Pivot Column' | 'Value Column'; column: string }
-export interface TaskData  { key: string; caption: string; type: 'Group' | 'Task'; group?: string; action?: string }
+export interface PivotData { id: string; name: string; type: 'Pivot Column' | 'Value Column'; column: string; role?: 'row' | 'column' | 'measure' | 'kind'; kind?: 'dim' | 'measure'; agg?: 'sum' | 'count' | 'avg' | 'min' | 'max' | 'value'; orderBy?: string; orderDir?: 'asc' | 'desc'; split?: string }   // split: a value like "A|B|C" → one row per part (parts of split fields pair up by position)   // orderBy (ROWS / COLUMNS): sort this field's values by a column ('' = data order)   // role 'kind': the column is used as a Dimension / Measure regardless of its data type
+export interface PvViewData { id: string; name: string; caption: string; fields: PivotData[]; defaultType?: 'bar' | 'stacked' | 'line' | 'area' | 'pie'; title?: string }
+export interface TaskData  { key: string; caption: string; type: 'Group' | 'Task'; group?: string; action?: string; bg?: string; color?: string }
 export interface ReportLinkMapField { id: string; lpname: string; lcol: string; lvalue: string }
 
-export type ReportCmdType = 'if' | 'elseif' | 'else' | 'end' | 'eachrow' | 'variable' | 'message' | 'expression' | 'sql' | 'api' | 'link' | 'post' | 'refresh' | 'plugin'
+export type ReportCmdType = 'if' | 'elseif' | 'else' | 'end' | 'eachrow' | 'variable' | 'message' | 'expression' | 'sql' | 'api' | 'link' | 'post' | 'refresh' | 'plugin' | 'view'
 
 export interface ReportActionCommand {
   id: string
@@ -181,12 +198,18 @@ export interface ReportActionCommand {
   pluginApp?: string
   // refresh
   refreshTarget?: 'page' | 'data'
+  // view — Set View (Table / Card / Pivot / Chart [+ a named Pivot / Chart config]) or Get View (current view → a variable)
+  viewMode?: 'set' | 'get'
+  viewName?: 'table' | 'card' | 'pivot' | 'chart'
+  viewConfig?: string
+  viewResultVar?: string
   // link — mirrors ColumnData.colLink exactly
   linkLtype?: 'screen' | 'report' | ''
   linkIsDynamic?: boolean
   linkScreen?: string
   linkLcate?: string
   linkOpenType?: 'Popup' | 'Tab' | 'DrillDown'
+  linkPopupWidth?: number; linkPopupHeight?: number
   linkRefOnClose?: boolean
   linkMapFields?: ReportLinkMapField[]
   // post — POST data to a screen (form save endpoint)
@@ -216,11 +239,47 @@ export interface IViewData {
   groups: GroupData[]; grandTotal: boolean; hiddenCBox: boolean
   rowHeight: number; loadFormData: string
   exportExcel: boolean; showColumn: boolean; autoFitColumn: boolean
+  altRowColor?: boolean   // alternate rows tinted with the app theme colour in css-app
+  exportMenu?: boolean    // css-app Export ▾ menu: Excel, CSV, PDF, JSON, XML, Image
+  viewToggleHidden?: boolean       // css-app: hide the Table / Card toggle button (default true)
+  tableCardView?: 'table' | 'card' // css-app: opens as Table or Cards (default table)
+  cardsPerRow?: number             // css-app Card view on desktop: cards in one row (default 1; phones 1)
+  cardHideEmpty?: boolean          // css-app Card view: leave out fields with no value (default true)
+  cardRowNo?: boolean              // css-app Card view: show the row number in each card (default false)
+  cardCollapse?: 'none' | 'expanded' | 'collapsed'  // css-app Card view: ▾/▸ to collapse a card to its first line
+  cardCollapseRow?: boolean        // css-app Card view: cards of one row open / close together
+  /** Show column-level search inputs below the header row */
+  columnSearch?: boolean
+  showPivotChart?: boolean            // legacy: Pivot and Chart together (kept = showPivot || showChart for older viewers)
+  showPivot?: boolean                 // toolbar Pivot button / Pivot table tab
+  showChart?: boolean                 // toolbar Chart button / Chart tab
+  pivotUserConfig?: boolean           // false → css-app Pivot view: no Show Fields / ⚙ Fields / Clear all (default true)
+  chartUserConfig?: boolean           // false → css-app Chart view: no Show Fields / ⚙ Fields / Clear all (default true)
+  defaultView?: 'table' | 'pivot' | 'chart'
+  viewSwitch?: 'default' | 'onebyone' | 'tabs'   // css-app: Table / Pivot / Chart — toolbar buttons (default) · all one below the other · tabs
+  /** Several named Pivot configs (css-app: the user picks one). The first one is also kept in `pivot`. */
+  pivotViews?: PvViewData[]
+  /** Several named Chart configs (css-app: the user picks one). The first one is also kept in `chartConfig`. */
+  chartViews?: PvViewData[]
+  pivotViewsMode?: 'dropdown' | 'tabs'   // css-app: pick a Pivot config from a dropdown (one by one) or tabs
+  chartViewsMode?: 'dropdown' | 'tabs'   // css-app: pick a Chart config from a dropdown (one by one) or tabs
+  /** Default chart configuration for Pivot/Chart panel */
+  chartConfig?: {
+    defaultType?: 'bar' | 'stacked' | 'line' | 'area' | 'pie'
+    xAxis?: string          // legacy (kept in sync: the first Chart Row)
+    yAxis?: string[]        // legacy (kept in sync: the Chart Measures)
+    title?: string
+    fields?: PivotData[]    // the Chart's own Rows / Columns / Measure (+ aggregation, Order By, ⇄) — like the Pivot tab
+  }
   tasks: TaskData[]; actions: ReportAction[]
   title1: string; title2: string; title3: string
   summary: any[]; pivot: PivotData[]
   /** Number of leading columns exposed as param1…paramN in task/action scripts (0 = none) */
   paramColumn: 0 | 1 | 2 | 3 | 4
+  /** Show report parameters in the header area instead of a side panel */
+  paraminheader?: boolean
+  paramheaderlayout?: 'left' | 'top'
+  paramApplyHidden?: boolean    // Param In Header: hide the Apply button (params run on change)
   /** Enable client-side pagination */
   pagination: boolean
   /** Rows per page (10 | 20 | 50 | 100) */
@@ -262,9 +321,14 @@ const defaultView = (): IViewData => ({
   paramData: [], column: [], groups: [],
   grandTotal: false, hiddenCBox: false, rowHeight: 24,
   loadFormData: '', exportExcel: false, showColumn: false, autoFitColumn: true,
+  columnSearch: true,
+  showPivotChart: true,
+  defaultView: 'table',
   tasks: [], actions: [],
   title1: '', title2: '', title3: '', summary: [], pivot: [],
   paramColumn: 0,
+  paraminheader: false,
+  paramheaderlayout: 'left',
   pagination: false, perPageCount: 20, eachPageCall: false, grouping: false, print: false,
 })
 
@@ -322,10 +386,13 @@ export default function ReportDesigner({ initialData, onClose, onSave, onRemove 
   const [pendingParams, setPendingParams]   = useState<ParamData[]>([])
 
   const isEdit = !!report.iviewId
+  // Another developer (or tab) has this report open → Save / Remove disabled (Save As still works)
+  const editLock = useEditLock('report', report.iviewId ?? null)
   const upd = (patch: Partial<IViewData>) => setReport(r => ({ ...r, ...patch }))
 
   // ── Save ──────────────────────────────────────────────────────────────────
   const handleSave = async () => {
+    if (editLock.readOnly) { toast.error(`${editLock.message} — not saved (use Save As for a copy)`); return }
     let valid = true
     if (!report.rname.trim())    { setNameError('Name is required');    valid = false }
     if (!report.rcaption.trim()) { setCaptionError('Caption is required'); valid = false }
@@ -478,11 +545,34 @@ export default function ReportDesigner({ initialData, onClose, onSave, onRemove 
       // ── 4. Merge: SQL cols in result order (preserving existing config),
       //         then manual cols always appended at the end ──────────────────
       setReport(prev => {
-        // SQL columns: use saved config if cname already exists (preserves user edits)
-        const finalSqlCols = colArray.map(c => {
-          const existing = prev.column.find(p => !p.isManual && p.cname === c.cname)
-          return existing ?? c
-        })
+        const newColNames = new Set(colArray.map(c => c.cname))
+        const prevColNames = new Set(prev.column.filter(c => !c.isManual).map(c => c.cname))
+
+        // Check if SQL columns changed (added/removed)
+        const sqlChanged = colArray.some(c => !prevColNames.has(c.cname)) ||
+          prev.column.filter(c => !c.isManual).some(c => !newColNames.has(c.cname))
+
+        let finalSqlCols: ColumnData[]
+        if (!sqlChanged && prev.column.filter(c => !c.isManual).length > 0) {
+          // SQL columns unchanged — preserve user's column order exactly
+          // Keep existing order, update any new metadata (dataType, colWith etc.) from colArray
+          finalSqlCols = prev.column
+            .filter(c => !c.isManual && newColNames.has(c.cname))
+            .map(c => {
+              const fresh = colArray.find(fc => fc.cname === c.cname)
+              // Preserve all user edits; only update dataType/colWith if user hasn't customised
+              return { ...(fresh ?? c), ...c, dataType: c.dataType ?? fresh?.dataType ?? 'character' }
+            })
+        } else {
+          // SQL columns added/removed — use SQL order but preserve existing config
+          // Place existing columns first (in their current user order), then new ones
+          const existingOrdered = prev.column
+            .filter(c => !c.isManual && newColNames.has(c.cname))
+          const newCols = colArray
+            .filter(c => !prevColNames.has(c.cname))
+          finalSqlCols = [...existingOrdered, ...newCols]
+        }
+
         // Manual columns: always keep (never dropped by re-execute)
         const manualCols = prev.column.filter(c => c.isManual)
         const merged       = [...finalSqlCols, ...manualCols]
@@ -532,8 +622,8 @@ export default function ReportDesigner({ initialData, onClose, onSave, onRemove 
         <div style={{ flex: 1, fontWeight: 700, fontSize: 16, color: '#111827' }}>{report.rcaption || 'No Title'}</div>
         <div style={{ display: 'flex', gap: 8 }}>
           <TopBtn icon="+" label="New" onClick={() => { setReport(defaultView()); setTab('Basic') }} />
-          <TopBtn icon="💾" label="Save" primary onClick={handleSave} loading={saving} />
-          {isEdit && <TopBtn icon="🗑" label="Remove" danger onClick={handleRemove} />}
+          <TopBtn icon={editLock.readOnly ? '🔒' : '💾'} label="Save" primary onClick={handleSave} loading={saving} disabled={editLock.readOnly} title={editLock.message} />
+          {isEdit && <TopBtn icon="🗑" label="Remove" danger onClick={handleRemove} disabled={editLock.readOnly} title={editLock.message} />}
           <TopBtn icon="↻" label="Save As" onClick={() => {
             setReport(r => ({ ...r, iviewId: undefined, rname: r.rname + '_copy', rcaption: r.rcaption + ' (Copy)' }))
             toast('Edited as copy — click Save to store', { icon: 'ℹ️' })
@@ -544,6 +634,7 @@ export default function ReportDesigner({ initialData, onClose, onSave, onRemove 
           >✕ Close</button>
         </div>
       </div>
+      <EditLockBanner lock={editLock} />
 
       {/* Body */}
       <div style={{ flex: 1, display: 'flex', overflow: 'hidden' }}>
@@ -597,7 +688,7 @@ export default function ReportDesigner({ initialData, onClose, onSave, onRemove 
             <GroupTab groups={report.groups} columns={report.column} onChange={groups => upd({ groups })} label="Group" />
           )}
           {tab === 'Pivot' && (
-            <PivotTab pivots={report.pivot} columns={report.column} onChange={pivot => upd({ pivot })} />
+            <PivotViewsTab report={report} upd={upd} />
           )}
           {tab === 'Task' && (
             <TaskTab tasks={report.tasks} actions={report.actions} onChange={tasks => upd({ tasks })} />
@@ -606,12 +697,15 @@ export default function ReportDesigner({ initialData, onClose, onSave, onRemove 
             <ReportPropertyTab report={report} onChange={upd} />
           )}
           {tab === 'Summary' && (
-            <SummaryTab columns={report.column} />
+            <SummaryTab columns={report.column} summary={report.summary} onChange={rows => upd({ summary: rows })} />
           )}
           {tab === 'Action' && (
-            <ActionTab actions={report.actions} columns={report.column} params={report.paramData} app={app ?? ''} onChange={actions => upd({ actions })} />
+            <ActionTab actions={report.actions} columns={report.column} params={report.paramData} app={app ?? ''} onChange={actions => upd({ actions })}
+              viewCfgs={{ pivot: ((report as any).pivotViews ?? []).map((v: any) => v.name || v.id).filter(Boolean), chart: ((report as any).chartViews ?? []).map((v: any) => v.name || v.id).filter(Boolean) }} />
           )}
-          {['Chart'].includes(tab) && <PlaceholderTab tab={tab} />}
+          {tab === 'Chart' && (
+            <ChartViewsTab report={report} upd={upd} />
+          )}
 
           {/* Fixed bottom-right buttons */}
           <div style={{ position: 'fixed', bottom: 28, right: 32, display: 'flex', flexDirection: 'column', gap: 10, alignItems: 'flex-end' }}>
@@ -807,6 +901,7 @@ function ParameterTab({ params, onChange }: { params: ParamData[]; onChange: (p:
 
   const isInput  = sel?.paramModeOfEntry === 'Input'
   const isSelect = sel?.paramModeOfEntry === 'Select' || sel?.paramModeOfEntry === 'MutiSelect'
+  const isButton = sel?.paramModeOfEntry === 'Button'
   const showListInput = !!(sel && isSelect && sel.listType === 'list')
 
   const handleParamExec = async () => {
@@ -969,6 +1064,7 @@ function ParameterTab({ params, onChange }: { params: ParamData[]; onChange: (p:
                   { value: 'Input',      label: 'Input' },
                   { value: 'Select',     label: 'Select' },
                   { value: 'MutiSelect', label: 'Multi Select' },
+                  { value: 'Button',     label: 'Button' },
                 ]} />
               </div>
               <div>
@@ -1032,6 +1128,98 @@ function ParameterTab({ params, onChange }: { params: ParamData[]; onChange: (p:
                         </span>
                       </div>
                     )}
+                  </div>
+                )}
+
+                {/* Button Action editor — setParamValue script */}
+                {isButton && (
+                  <div style={{ marginBottom: 16 }}>
+                    <FieldLabel>Button Action <span style={{ fontSize:10, color:'#6b7280', fontWeight:400 }}>(setParamValue script — runs on click)</span></FieldLabel>
+                    <div style={{ border: '1px solid #e5e7eb', borderRadius: 7, overflow: 'hidden' }}>
+                      <MonacoEditor
+                        height="120px" language="javascript"
+                        value={sel.paramButtonAction || ''}
+                        onChange={v => upd({ paramButtonAction: v || '' })}
+                        options={{ minimap: { enabled: false }, fontSize: 13, lineNumbers: 'off', scrollBeyondLastLine: false, wordWrap: 'on' }}
+                      />
+                    </div>
+                    <div style={{ marginTop: 6, fontSize: 11, color: '#6b7280', lineHeight: 1.5 }}>
+                      Available: <code style={{ background:'#f3f4f6', padding:'1px 4px', borderRadius:3 }}>setParamValue(name, value)</code> · <code style={{ background:'#f3f4f6', padding:'1px 4px', borderRadius:3 }}>getParamValue(name)</code> · <code style={{ background:'#f3f4f6', padding:'1px 4px', borderRadius:3 }}>applyParams()</code>
+                    </div>
+                    {/* Button colours: background = a custom colour or the app theme colour (default #0747bd),
+                        text colour, and conditional colours (the first true rule wins) */}
+                    {(() => {
+                      const BTN_DEF_BG = '#0747bd', THEME_PREVIEW = '#0d5eaa'
+                      const isTheme = (v?: string) => (v ?? '').toLowerCase() === 'theme'
+                      const show = (v?: string) => isTheme(v) ? THEME_PREVIEW : (v || BTN_DEF_BG)
+                      const rules = sel.paramButtonRules ?? []
+                      const setRules = (r: typeof rules) => upd({ paramButtonRules: r.length ? r : undefined })
+                      const inp: React.CSSProperties = { width: 80, padding: '4px 8px', border: '1px solid #e5e7eb', borderRadius: 5, fontSize: 12, fontFamily: 'monospace', background: '#ffffff', color: '#111827' }
+                      const sw: React.CSSProperties = { width: 30, height: 27, border: '1px solid #e5e7eb', borderRadius: 4, cursor: 'pointer', padding: 1, background: '#fff' }
+                      const BgPicker = ({ value, onChange }: { value?: string; onChange: (v: string | undefined) => void }) => (
+                        <div style={{ display: 'flex', alignItems: 'center', gap: 6 }}>
+                          <select value={isTheme(value) ? 'theme' : 'custom'} onChange={e => onChange(e.target.value === 'theme' ? 'theme' : undefined)}
+                            style={{ padding: '4px 6px', border: '1px solid #e5e7eb', borderRadius: 5, fontSize: 12, background: '#ffffff', color: '#111827', width: 'auto', appearance: 'auto', cursor: 'pointer' }}>
+                            <option value="custom" style={{ background: '#ffffff', color: '#111827' }}>Custom colour</option>
+                            <option value="theme" style={{ background: '#ffffff', color: '#111827' }}>App theme colour</option>
+                          </select>
+                          {!isTheme(value) && <>
+                            <input type="color" value={value || BTN_DEF_BG} onChange={e => onChange(e.target.value)} style={sw} />
+                            <input type="text" value={value || ''} onChange={e => onChange(e.target.value || undefined)} placeholder={BTN_DEF_BG} style={inp} />
+                          </>}
+                        </div>
+                      )
+                      return (
+                        <div style={{ marginTop: 12, display: 'grid', gap: 12 }}>
+                          <div style={{ display: 'flex', gap: 16, alignItems: 'center', flexWrap: 'wrap' }}>
+                            <div style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
+                              <span style={{ fontSize: 11, fontWeight: 600, color: '#374151' }}>Background</span>
+                              <BgPicker value={sel.paramButtonBg} onChange={v => upd({ paramButtonBg: v })} />
+                            </div>
+                            <div style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
+                              <span style={{ fontSize: 11, fontWeight: 600, color: '#374151' }}>Text Color</span>
+                              <input type="color" value={sel.paramButtonColor || '#ffffff'} onChange={e => upd({ paramButtonColor: e.target.value })} style={sw} />
+                              <input type="text" value={sel.paramButtonColor || ''} onChange={e => upd({ paramButtonColor: e.target.value || undefined })} placeholder="#ffffff" style={inp} />
+                            </div>
+                            {/* Preview (the app theme colour is shown here as a sample blue) */}
+                            <button type="button" title={isTheme(sel.paramButtonBg) ? 'In the app: the user’s theme colour' : undefined}
+                              style={{ padding:'5px 16px', background: show(sel.paramButtonBg), color: sel.paramButtonColor || '#fff', border:'none', borderRadius:5, fontSize:12, fontWeight:600, cursor:'default', fontFamily:"'Outfit',sans-serif" }}>
+                              {sel.paramCaption || 'Button'}
+                            </button>
+                          </div>
+
+                          {/* Conditional colours */}
+                          <div style={{ border: '1px dashed #cbd5e1', borderRadius: 8, padding: '8px 10px', display: 'grid', gap: 8 }}>
+                            <div style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
+                              <span style={{ fontSize: 12, fontWeight: 600, color: '#374151', flex: 1 }}>
+                                Conditional colours <span style={{ fontWeight: 400, color: '#6b7280', fontSize: 11 }}>— the first rule whose condition is true sets the colours</span>
+                              </span>
+                              <button type="button" onClick={() => setRules([...rules, { condition: '', bg: '#dc2626', color: '#ffffff' }])}
+                                style={{ padding: '3px 10px', fontSize: 12, border: '1px solid #0747bd', borderRadius: 5, background: '#fff', color: '#0747bd', cursor: 'pointer' }}>+ Add rule</button>
+                            </div>
+                            {rules.length === 0 && <div style={{ fontSize: 11.5, color: '#9ca3af' }}>No rules — the colours above are always used. e.g. <code>status == 'Pending'</code> → red</div>}
+                            {rules.map((r, ri) => (
+                              <div key={ri} style={{ display: 'flex', alignItems: 'center', gap: 8, flexWrap: 'wrap' }}>
+                                <span style={{ fontSize: 11, color: '#6b7280', width: 16 }}>{ri + 1}.</span>
+                                <input value={r.condition} placeholder="status == 'Pending'"
+                                  onChange={e => setRules(rules.map((x, k) => k === ri ? { ...x, condition: e.target.value } : x))}
+                                  style={{ flex: '1 1 200px', minWidth: 170, padding: '5px 8px', border: '1px solid #e5e7eb', borderRadius: 5, fontSize: 12, fontFamily: "'JetBrains Mono', Consolas, monospace", background: '#ffffff', color: '#111827' }} />
+                                <BgPicker value={r.bg} onChange={v => setRules(rules.map((x, k) => k === ri ? { ...x, bg: v } : x))} />
+                                <span style={{ fontSize: 11, color: '#374151' }}>Text</span>
+                                <input type="color" value={r.color || '#ffffff'} onChange={e => setRules(rules.map((x, k) => k === ri ? { ...x, color: e.target.value } : x))} style={sw} />
+                                <button type="button" style={{ padding:'4px 12px', background: show(r.bg), color: r.color || '#fff', border:'none', borderRadius:5, fontSize:11.5, fontWeight:600, cursor:'default' }}>{sel.paramCaption || 'Button'}</button>
+                                <button type="button" title="Remove rule" onClick={() => setRules(rules.filter((_, k) => k !== ri))}
+                                  style={{ background: 'none', border: 'none', color: '#9ca3af', cursor: 'pointer', fontSize: 14 }}>✕</button>
+                              </div>
+                            ))}
+                            <div style={{ fontSize: 11, color: '#6b7280', lineHeight: 1.5 }}>
+                              Conditions can use parameter values by name, <code style={{ background:'#f3f4f6', padding:'1px 4px', borderRadius:3 }}>getParamValue('name')</code>,
+                              app variables (<code style={{ background:'#f3f4f6', padding:'1px 4px', borderRadius:3 }}>username</code>, <code style={{ background:'#f3f4f6', padding:'1px 4px', borderRadius:3 }}>finyear</code>) and functions like <code style={{ background:'#f3f4f6', padding:'1px 4px', borderRadius:3 }}>today()</code>.
+                            </div>
+                          </div>
+                        </div>
+                      )
+                    })()}
                   </div>
                 )}
 
@@ -1308,6 +1496,23 @@ function LinkSubTab({ app, sel, updLink, columns, params }: {
               )
             })}
           </div>
+          {/* Popup size — only when Popup selected */}
+          {(sel.colLink?.openType ?? 'Tab') === 'Popup' && (
+            <div style={{ display:'flex', gap:12, marginTop:8 }}>
+              <div style={{ display:'flex', flexDirection:'column', gap:4 }}>
+                <FieldLabel>Popup Width (px)</FieldLabel>
+                <input type="number" min={300} max={2400} value={sel.colLink?.popupWidth ?? ''} placeholder="default"
+                  onChange={e => updLink({ popupWidth: e.target.value ? Number(e.target.value) : undefined })}
+                  style={{ width:130, padding:'7px 10px', border:'1px solid #e5e7eb', borderRadius:6, fontSize:13, fontFamily:"'Outfit',sans-serif", background:'#fff', color:'#111' }} />
+              </div>
+              <div style={{ display:'flex', flexDirection:'column', gap:4 }}>
+                <FieldLabel>Popup Height (px)</FieldLabel>
+                <input type="number" min={200} max={1600} value={sel.colLink?.popupHeight ?? ''} placeholder="default"
+                  onChange={e => updLink({ popupHeight: e.target.value ? Number(e.target.value) : undefined })}
+                  style={{ width:130, padding:'7px 10px', border:'1px solid #e5e7eb', borderRadius:6, fontSize:13, fontFamily:"'Outfit',sans-serif", background:'#fff', color:'#111' }} />
+              </div>
+            </div>
+          )}
         </div>
 
         {/* Ref On Close */}
@@ -1580,9 +1785,16 @@ function ColumnTab({ columns, onChange, app, params, actions }: { columns: Colum
                       <button onClick={e => { e.stopPropagation(); moveDown(i) }} disabled={i === columns.length-1} style={{ ...arrowBtn, fontSize: 8, padding: 0 }}>▼</button>
                     </div>
                   )}
-                  <span style={{ overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap', flex: 1 }}>
-                    {c.cname || <span style={{ color: '#9ca3af', fontStyle: 'italic' }}>unnamed</span>}
-                  </span>
+                  <div style={{ overflow: 'hidden', flex: 1, minWidth: 0 }}>
+                    <div style={{ overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap', fontWeight: isActive ? 600 : 500 }}>
+                      {c.caption || c.cname || <span style={{ color: '#9ca3af', fontStyle: 'italic' }}>unnamed</span>}
+                    </div>
+                    {c.caption && (
+                      <div style={{ fontSize: 10, color: isActive ? '#0747bd99' : '#9ca3af', overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap', marginTop: 1 }}>
+                        {c.cname}
+                      </div>
+                    )}
+                  </div>
                   {c.isManual && (
                     <span style={{ fontSize: 9, fontWeight: 700, padding: '1px 5px', borderRadius: 100, background: 'rgba(7,71,189,.1)', color: '#0747bd', flexShrink: 0 }}>+</span>
                   )}
@@ -1646,7 +1858,7 @@ function ColumnTab({ columns, onChange, app, params, actions }: { columns: Colum
                   <div style={{ display: 'flex', gap: 14, alignItems: 'flex-end', marginBottom: 16, flexWrap: 'wrap' }}>
                     <div style={{ flex: '0 0 180px' }}>
                       <FieldLabel required>Data Type</FieldLabel>
-                      <CssSelect value={sel.dataType} onChange={v => upd({ dataType: v as any })} options={[
+                      <CssSelect value={sel.dataType} onChange={v => upd({ dataType: v as any, ...(v === 'numeric' && (sel.alignment ?? 'left') === 'left' ? { alignment: 'right' as const } : {}) })} options={[
                         { value: 'character', label: 'Character' },
                         { value: 'numeric',   label: 'Numeric'   },
                         { value: 'date',      label: 'Date'      },
@@ -1740,6 +1952,55 @@ function ColumnTab({ columns, onChange, app, params, actions }: { columns: Colum
                         </div>
                       )}
                     </div>
+                    {/* Stacked values: other columns shown below this column's value (like cview Custom Table) */}
+                    <div style={{ flex: '0 0 260px' }}>
+                      <FieldLabel>Stacked values <span style={{ fontWeight: 400, color: '#9ca3af', fontSize: 10 }}>(shown below)</span></FieldLabel>
+                      <div style={{ display: 'flex', flexWrap: 'wrap', gap: 4, marginBottom: 4 }}>
+                        {(sel.stackCols ?? []).map((sc, si) => {
+                          const sd = columns.find(c => c.cname === sc)
+                          return (
+                            <span key={sc} title={sc} style={{ display: 'inline-flex', alignItems: 'center', gap: 4, padding: '2px 4px 2px 8px', borderRadius: 12, background: '#eef2ff', color: '#3730a3', fontSize: 11.5 }}>
+                              <span style={{ color: '#6366f1', fontSize: 10 }}>{si + 1}.</span>{sd?.caption || sc}
+                              <button onClick={() => upd({ stackCols: (sel.stackCols ?? []).filter(x => x !== sc) })} title="Remove"
+                                style={{ border: 'none', background: 'none', color: '#6366f1', cursor: 'pointer', fontSize: 12, padding: '0 2px', lineHeight: 1 }}>✕</button>
+                            </span>
+                          )
+                        })}
+                      </div>
+                      <select value="" onChange={e => { const v = e.target.value; if (v) upd({ stackCols: [...(sel.stackCols ?? []), v] }) }}
+                        style={{ width: '100%', padding: '6px 8px', border: '1px solid #e5e7eb', borderRadius: 6, fontSize: 12.5, background: '#ffffff', color: '#111827', appearance: 'auto', cursor: 'pointer' }}>
+                        <option value="" style={{ background: '#ffffff', color: '#111827' }}>+ Add a column below…</option>
+                        {columns.filter(c => c.cname !== sel.cname && !(sel.stackCols ?? []).includes(c.cname)).map(c => (
+                          <option key={c.cname} value={c.cname} style={{ background: '#ffffff', color: '#111827' }}>{c.caption || c.cname}{c.hidden ? ' (hidden)' : ''}</option>
+                        ))}
+                      </select>
+                      <div style={{ display: 'flex', alignItems: 'center', gap: 6, marginTop: 6 }}>
+                        <span style={{ fontSize: 11.5, color: '#374151', whiteSpace: 'nowrap' }}>Split by</span>
+                        <input value={sel.stackSep ?? ''} maxLength={5} placeholder="e.g. ~"
+                          onChange={e => upd({ stackSep: e.target.value || undefined })}
+                          title="A~B~C → A, with B and C shown below"
+                          style={{ width: 70, padding: '5px 8px', border: '1px solid #e5e7eb', borderRadius: 6, fontSize: 12.5, fontFamily: 'monospace', background: '#ffffff', color: '#111827' }} />
+                        <span style={{ fontSize: 10.5, color: '#9ca3af' }}>A~B~C → A, B and C below</span>
+                      </div>
+                      {(sel.stackCols ?? []).length > 0 && (
+                        <div style={{ display: 'flex', alignItems: 'center', gap: 12, marginTop: 6, flexWrap: 'wrap' }}>
+                          <span style={{ fontSize: 11.5, color: '#374151' }}>Position</span>
+                          <select value={sel.stackInline ? 'inline' : 'below'} onChange={e => upd({ stackInline: e.target.value === 'inline' || undefined })}
+                            title="Next line = each stacked value below the value · Same line = beside the value"
+                            style={{ padding: '4px 6px', border: '1px solid #e5e7eb', borderRadius: 6, fontSize: 12, background: '#ffffff', color: '#111827', appearance: 'auto', cursor: 'pointer' }}>
+                            <option value="below">Next line</option>
+                            <option value="inline">Same line</option>
+                          </select>
+                          {!sel.stackInline && (
+                            <label style={{ display: 'flex', alignItems: 'center', gap: 5, fontSize: 11.5, color: '#374151', cursor: 'pointer' }}
+                              title="Card view: each stacked value shows its column caption, e.g. Voucher Date: 04-10-2026 (not in the table)">
+                              <input type="checkbox" checked={!!sel.stackCaption} onChange={e => upd({ stackCaption: e.target.checked || undefined })} />
+                              Show caption <span style={{ color: '#9ca3af', fontSize: 10.5 }}>(card view)</span>
+                            </label>
+                          )}
+                        </div>
+                      )}
+                    </div>
                     <div style={{ flex: '0 0 180px' }}>
                       <FieldLabel>onClick Action <span style={{ fontWeight:400, color:'#9ca3af', fontSize:10 }}>(CurrentRow)</span></FieldLabel>
                       <select
@@ -1827,6 +2088,11 @@ function ColumnTab({ columns, onChange, app, params, actions }: { columns: Colum
                       <FieldLabel>Zero Off</FieldLabel>
                       <CssToggle checked={sel.zeroOff ?? false} onChange={v => upd({ zeroOff: v })} />
                     </div>
+                    <div style={{ width:1, height:36, background:'#e5e7eb', alignSelf:'center' }} />
+                    <div style={{ display: 'flex', flexDirection: 'column', gap: 5 }} title="Thousands separator for numbers: on = 12,500.00 · off = 12500.00 (e.g. Emp ID, year, code)">
+                      <FieldLabel>Apply Comma</FieldLabel>
+                      <CssToggle checked={sel.applyComma ?? true} onChange={v => upd({ applyComma: v })} />
+                    </div>
                   </div>
 
                   {/* Editable Cell — manual columns only */}
@@ -1835,7 +2101,7 @@ function ColumnTab({ columns, onChange, app, params, actions }: { columns: Colum
                       <div style={{ display:'grid', gridTemplateColumns:'auto 1fr', gap:24, alignItems:'flex-end' }}>
                         <div style={{ display:'flex', flexDirection:'column', gap:5 }}>
                           <FieldLabel>Editable Cell</FieldLabel>
-                          <CssToggle checked={sel.editableCell ?? false} onChange={v => upd({ editableCell: v, cellEnterAction: v ? sel.cellEnterAction : undefined })} />
+                          <CssToggle checked={sel.editableCell ?? false} onChange={v => upd(v ? { editableCell: true } : { editableCell: false, cellEnterAction: undefined, cellEditMode: undefined, cellListType: undefined, cellSql: undefined, cellList: undefined })} />
                         </div>
                         <div style={{ opacity: sel.editableCell ? 1 : 0.4, pointerEvents: sel.editableCell ? 'auto' : 'none' }}>
                           <FieldLabel>Cell Enter Action <span style={{ fontWeight:400, color:'#9ca3af', fontSize:10 }}>(CurrentRow)</span></FieldLabel>
@@ -1852,6 +2118,45 @@ function ColumnTab({ columns, onChange, app, params, actions }: { columns: Colum
                           </select>
                         </div>
                       </div>
+
+                      {/* Edit Mode (Input / Select) — Editable Cell on only */}
+                      {sel.editableCell && (
+                        <div style={{ marginTop: 14, display: 'grid', gap: 12 }}>
+                          <div style={{ display: 'grid', gridTemplateColumns: '180px 180px', gap: 16 }}>
+                            <div>
+                              <FieldLabel>Edit Mode</FieldLabel>
+                              <CssSelect value={sel.cellEditMode ?? 'input'} onChange={v => upd(v === 'select' ? { cellEditMode: 'select', cellListType: sel.cellListType ?? 'list' } : { cellEditMode: 'input' })} options={[
+                                { value: 'input',  label: 'Input'  },
+                                { value: 'select', label: 'Select' },
+                              ]} />
+                            </div>
+                            {(sel.cellEditMode ?? 'input') === 'select' && (
+                              <div>
+                                <FieldLabel>List Type</FieldLabel>
+                                <CssSelect value={sel.cellListType ?? 'list'} onChange={v => upd({ cellListType: v as any })} options={[
+                                  { value: 'list', label: 'List' },
+                                  { value: 'sql',  label: 'SQL'  },
+                                ]} />
+                              </div>
+                            )}
+                          </div>
+                          {(sel.cellEditMode ?? 'input') === 'select' && (sel.cellListType ?? 'list') === 'list' && (
+                            <div>
+                              <FieldLabel>List <span style={{ fontWeight: 400, color: '#9ca3af', fontSize: 10 }}>(comma separated, e.g. Pending,Approved,Rejected)</span></FieldLabel>
+                              <input value={sel.cellList ?? ''} onChange={e => upd({ cellList: e.target.value || undefined })} placeholder="Pending,Approved,Rejected"
+                                style={{ width: '100%', boxSizing: 'border-box', padding: '7px 8px', border: '1px solid #e5e7eb', borderRadius: 6, fontSize: 13, outline: 'none', fontFamily: "'Outfit',sans-serif" }} />
+                            </div>
+                          )}
+                          {(sel.cellEditMode ?? 'input') === 'select' && sel.cellListType === 'sql' && (
+                            <div>
+                              <FieldLabel>SQL <span style={{ fontWeight: 400, color: '#9ca3af', fontSize: 10 }}>(1st column = value, 2nd = label · :param, :rowColumn, :appVariable)</span></FieldLabel>
+                              <textarea value={sel.cellSql ?? ''} onChange={e => upd({ cellSql: e.target.value || undefined })} rows={4}
+                                placeholder={"select uomid, uomname from uom order by uomname"}
+                                style={{ width: '100%', boxSizing: 'border-box', padding: '7px 8px', border: '1px solid #e5e7eb', borderRadius: 6, fontSize: 12.5, outline: 'none', fontFamily: "'JetBrains Mono', Consolas, monospace", resize: 'vertical' }} />
+                            </div>
+                          )}
+                        </div>
+                      )}
                     </div>
                   )}
 
@@ -1998,137 +2303,169 @@ function PivotTab({ pivots, columns, onChange }: {
   columns: ColumnData[]
   onChange: (p: PivotData[]) => void
 }) {
-  const [selectedIdx, setSelectedIdx] = useState<number>(pivots.length > 0 ? 0 : -1)
-
-  const add = () => {
-    const newPivot: PivotData = { id: uid(), name: '', type: 'Pivot Column', column: '' }
-    onChange([...pivots, newPivot])
-    setSelectedIdx(pivots.length)
+  // Dimension / Measure: by data type (numeric → Measure), unless moved with ⇄ (role 'kind' entries)
+  const kindOf = (c: ColumnData): 'dim' | 'measure' => {
+    const o = pivots.find(p => p.role === 'kind' && p.column === c.cname)?.kind
+    return o ?? (c.dataType === 'numeric' ? 'measure' : 'dim')
+  }
+  const dimCols  = columns.filter(c => kindOf(c) === 'dim')
+  const measCols = columns.filter(c => kindOf(c) === 'measure')
+  // ⇄ move a field between Dimension and Measure (its row / column / measure placement is cleared)
+  const moveKind = (c: ColumnData) => {
+    const to: 'dim' | 'measure' = kindOf(c) === 'dim' ? 'measure' : 'dim'
+    const natural: 'dim' | 'measure' = c.dataType === 'numeric' ? 'measure' : 'dim'
+    const rest = pivots.filter(p => p.column !== c.cname)
+    onChange(to === natural ? rest : [...rest, { id: uid(), name: c.cname.toUpperCase(), type: 'Pivot Column', column: c.cname, role: 'kind', kind: to }])
   }
 
-  const upd = (patch: Partial<PivotData>) => {
-    if (selectedIdx < 0) return
-    const updated = pivots.map((p, i) => {
-      if (i !== selectedIdx) return p
-      const merged = { ...p, ...patch }
-      // Auto-set name from column if name is empty
-      if (patch.column && !p.name) merged.name = patch.column.toUpperCase()
-      return merged
-    })
-    onChange(updated)
+  const rows    = pivots.filter(p => p.role === 'row').map(p => p.column)
+  const cols    = pivots.filter(p => p.role === 'column').map(p => p.column)
+  const meas    = pivots.filter(p => p.role === 'measure').map(p => p.column)
+
+  const setZone = (col: string, zone: 'row' | 'column' | 'measure' | null) => {
+    // Remove existing entry for this col (its ⇄ Dimension / Measure choice stays)
+    const filtered = pivots.filter(p => p.column !== col || p.role === 'kind')
+    if (zone === null) { onChange(filtered); return }
+    onChange([...filtered, { id: uid(), name: col.toUpperCase(), type: 'Pivot Column', column: col, role: zone }])
   }
 
-  const del = (i: number) => {
-    const next = pivots.filter((_, idx) => idx !== i)
-    onChange(next)
-    setSelectedIdx(Math.min(selectedIdx, next.length - 1))
+  const removeFromZone = (col: string) => setZone(col, null)
+  // ◀ ▶ change a field's position inside its zone (ROWS: outer → inner grouping order) — swaps the two entries in the saved list
+  const moveInZone = (col: string, dir: -1 | 1) => {
+    const ent = pivots.find(p => p.column === col && p.role !== 'kind')
+    if (!ent) return
+    const same = pivots.filter(p => p.role === ent.role)
+    const k = same.indexOf(ent) + dir
+    if (k < 0 || k >= same.length) return
+    const a = pivots.indexOf(ent), b = pivots.indexOf(same[k])
+    const n = [...pivots]; [n[a], n[b]] = [n[b], n[a]]; onChange(n)
   }
+  // Order By (ROWS / COLUMNS): sort the field's values by itself or another column (e.g. a process seq no), Asc / Desc
+  const ordOf = (col: string) => pivots.find(p => p.column === col && (p.role === 'row' || p.role === 'column'))
+  const setOrd = (col: string, patch: Partial<PivotData>) => onChange(pivots.map(p => p.column === col && (p.role === 'row' || p.role === 'column') ? { ...p, ...patch } : p))
+  const arrowSt: React.CSSProperties = { cursor: 'pointer', fontSize: 9, lineHeight: 1, padding: '1px 2px', borderRadius: 3, background: 'rgba(255,255,255,.22)' }
 
-  const sel = selectedIdx >= 0 && selectedIdx < pivots.length ? pivots[selectedIdx] : null
-  const colOptions = columns.map(c => ({ value: c.cname, label: c.cname }))
+  // measure aggregation: numeric → Sum, text / date → Value (the cell shows the value itself)
+  const aggOf = (col: string) => pivots.find(p => p.role === 'measure' && p.column === col)?.agg
+    ?? (columns.find(c => c.cname === col)?.dataType === 'numeric' ? 'sum' : 'value')
+  const setAgg = (col: string, agg: string) => onChange(pivots.map(p => p.role === 'measure' && p.column === col ? { ...p, agg: agg as PivotData['agg'] } : p))
+  const Zone = ({ label, items, color, withAgg, withOrder }: { label: string; items: string[]; color: string; withAgg?: boolean; withOrder?: boolean }) => (
+    <div style={{ marginBottom: 14 }}>
+      <div style={{ fontSize: 10, fontWeight: 700, color: '#6b7280', textTransform: 'uppercase', letterSpacing: '.06em', marginBottom: 5 }}>{label}</div>
+      <div style={{ minHeight: 36, background: '#f3f4f6', borderRadius: 6, padding: '5px 8px', display: 'flex', flexWrap: 'wrap', gap: 5, border: '1px dashed #d1d5db' }}>
+        {items.length === 0 && <span style={{ fontSize: 11, color: '#9ca3af', lineHeight: '26px' }}>drag or select from left</span>}
+        {items.map(v => (
+          <span key={v} style={{ display: 'inline-flex', alignItems: 'center', gap: 4, padding: '2px 10px', background: color, color: '#fff', borderRadius: 12, fontSize: 11, fontWeight: 600 }}>
+            {items.length > 1 && items.indexOf(v) > 0 && <span title="Move left (before)" onClick={() => moveInZone(v, -1)} style={arrowSt}>◀</span>}
+            {columns.find(c => c.cname === v)?.caption || v}
+            {items.length > 1 && items.indexOf(v) < items.length - 1 && <span title="Move right (after)" onClick={() => moveInZone(v, 1)} style={arrowSt}>▶</span>}
+            {withOrder && (() => { const o = ordOf(v); return (<>
+              <select value={o?.orderBy ?? ''} onChange={e => setOrd(v, { orderBy: e.target.value || undefined })} onClick={e => e.stopPropagation()} title="Order By"
+                style={{ width: 'auto', maxWidth: 120, padding: '0 4px', height: 18, fontSize: 10, borderRadius: 8, border: 'none', background: 'rgba(255,255,255,.25)', color: '#fff', boxShadow: 'none', cursor: 'pointer', appearance: 'auto' as any }}>
+                <option value="" style={{ color: '#111' }}>Order: data</option>
+                {columns.map(c => <option key={c.cname} value={c.cname} style={{ color: '#111' }}>Order: {c.caption || c.cname}{c.cname === v ? ' (self)' : ''}</option>)}
+              </select>
+              {o?.orderBy && <span title={o.orderDir === 'desc' ? 'Descending — click for Ascending' : 'Ascending — click for Descending'}
+                onClick={() => setOrd(v, { orderDir: o.orderDir === 'desc' ? 'asc' : 'desc' })} style={{ ...arrowSt, fontSize: 10 }}>{o.orderDir === 'desc' ? '↓' : '↑'}</span>}
+            </>) })()}
+            {(() => {
+              // Split: "AMC|CGST|SGST" + "1500|37.50|37.50" → 3 rows, the parts of every split field paired by position
+              const ent = pivots.find(p => p.column === v && p.role !== 'kind')
+              const setSplit = (d: string) => onChange(pivots.map(p => p === ent ? { ...p, split: d || undefined } : p))
+              return (
+                <select value={ent?.split ?? ''} onChange={e => setSplit(e.target.value)} onClick={e => e.stopPropagation()} title="Split the value into several rows by this character"
+                  style={{ width: 'auto', padding: '0 4px', height: 18, fontSize: 10, borderRadius: 8, border: 'none', background: ent?.split ? 'rgba(255,255,255,.55)' : 'rgba(255,255,255,.25)', color: ent?.split ? '#111' : '#fff', boxShadow: 'none', cursor: 'pointer', appearance: 'auto' as any }}>
+                  <option value="" style={{ color: '#111' }}>No split</option>
+                  {['|', ',', ';', '~', '/'].map(d => <option key={d} value={d} style={{ color: '#111' }}>Split {d}</option>)}
+                </select>
+              )
+            })()}
+            {withAgg && (
+              <select value={aggOf(v)} onChange={e => setAgg(v, e.target.value)} onClick={e => e.stopPropagation()} title="Aggregation"
+                style={{ width: 'auto', padding: '0 4px', height: 18, fontSize: 10, borderRadius: 8, border: 'none', background: 'rgba(255,255,255,.25)', color: '#fff', boxShadow: 'none', cursor: 'pointer', appearance: 'auto' as any }}>
+                {[['sum','Sum'],['count','Count'],['avg','Avg'],['min','Min'],['max','Max'],['value','Value']].map(([k, t]) => <option key={k} value={k} style={{ color: '#111' }}>{t}</option>)}
+              </select>
+            )}
+            <span onClick={() => removeFromZone(v)} style={{ cursor: 'pointer', opacity: .75, fontWeight: 700, fontSize: 12 }}>✕</span>
+          </span>
+        ))}
+      </div>
+    </div>
+  )
+
+  const ColItem = ({ c, isDim }: { c: ColumnData; isDim: boolean }) => {
+    const inRow  = rows.includes(c.cname)
+    const inCol  = cols.includes(c.cname)
+    const inMeas = meas.includes(c.cname)
+    const active = inRow || inCol || inMeas
+    const badge  = inRow ? 'ROW' : inCol ? 'COL' : inMeas ? 'Σ' : null
+
+    const handleClick = () => {
+      if (isDim) {
+        if (inRow)  setZone(c.cname, 'column')
+        else if (inCol) setZone(c.cname, null)
+        else setZone(c.cname, 'row')
+      } else {
+        setZone(c.cname, inMeas ? null : 'measure')
+      }
+    }
+
+    return (
+      <div onClick={handleClick}
+        style={{ display: 'flex', alignItems: 'center', gap: 7, padding: '5px 8px', borderRadius: 5, cursor: 'pointer', background: active ? '#0747bd12' : 'transparent', marginBottom: 2 }}
+        onMouseEnter={e => (e.currentTarget as HTMLElement).style.background = active ? '#0747bd1a' : '#f3f4f6'}
+        onMouseLeave={e => (e.currentTarget as HTMLElement).style.background = active ? '#0747bd12' : 'transparent'}
+      >
+        <div style={{ width: 14, height: 14, borderRadius: 3, border: `2px solid ${active ? '#0747bd' : '#d1d5db'}`, background: active ? '#0747bd' : '#fff', display: 'flex', alignItems: 'center', justifyContent: 'center', flexShrink: 0 }}>
+          {active && <span style={{ color: '#fff', fontSize: 8, lineHeight: 1 }}>✓</span>}
+        </div>
+        <span style={{ fontSize: 12, color: '#374151', flex: 1 }}>{c.caption || c.cname}</span>
+        <span style={{ fontSize: 9, color: '#6b7280', fontFamily: 'monospace' }}>{c.cname}</span>
+        {(c.dataType === 'numeric') !== !isDim && <span title={isDim ? 'Numeric field used as a Dimension' : 'Text field used as a Measure (values summed)'} style={{ fontSize: 9, color: '#b45309' }}>moved</span>}
+        <span onClick={e => { e.stopPropagation(); moveKind(c) }} title={isDim ? 'Move to Measure' : 'Move to Dimension'}
+          style={{ fontSize: 11, fontWeight: 700, color: '#6b7280', padding: '0 4px', borderRadius: 4, border: '1px solid #d1d5db', background: '#fff', lineHeight: '14px', cursor: 'pointer' }}
+          onMouseEnter={e => { e.currentTarget.style.color = '#0747bd'; e.currentTarget.style.borderColor = '#0747bd' }}
+          onMouseLeave={e => { e.currentTarget.style.color = '#6b7280'; e.currentTarget.style.borderColor = '#d1d5db' }}>⇄</span>
+        {badge && <span style={{ fontSize: 9, fontWeight: 700, padding: '1px 5px', borderRadius: 8, background: isDim ? '#0747bd22' : '#10b98122', color: isDim ? '#0747bd' : '#059669' }}>{badge}</span>}
+      </div>
+    )
+  }
 
   return (
-    <div style={{ display: 'flex', height: 'calc(100vh - 230px)', minHeight: 360, border: '1px solid #d1d5db', borderRadius: 8, overflow: 'hidden', background: '#f3f4f6' }}>
-
-      {/* Left: pivot list */}
-      <div style={{ width: 200, flexShrink: 0, background: '#e5e7eb', borderRight: '1px solid #d1d5db', display: 'flex', flexDirection: 'column' }}>
-        {/* Header */}
-        <div style={{ padding: '8px 12px', display: 'flex', alignItems: 'center', justifyContent: 'space-between', background: '#d1d5db', borderBottom: '1px solid #c4c4c4' }}>
-          <span style={{ fontSize: 13, fontWeight: 700, color: '#111827' }}>Pivot</span>
-          <button onClick={add} style={{ width: 22, height: 22, borderRadius: 4, border: '1px solid #9ca3af', background: '#fff', cursor: 'pointer', fontSize: 14, fontWeight: 700, color: '#374151', display: 'flex', alignItems: 'center', justifyContent: 'center', lineHeight: 1 }}>+</button>
-        </div>
-
-        {/* List */}
-        <div style={{ flex: 1, overflowY: 'auto' }}>
-          {pivots.length === 0 ? (
-            <div style={{ padding: 16, textAlign: 'center', color: '#9ca3af', fontSize: 12 }}>Click + to add</div>
-          ) : pivots.map((p, i) => {
-            const isActive = selectedIdx === i
-            return (
-              <div key={p.id} onClick={() => setSelectedIdx(i)}
-                style={{
-                  padding: '8px 10px', display: 'flex', alignItems: 'center', gap: 6,
-                  cursor: 'pointer', borderBottom: '1px solid #d1d5db',
-                  background: isActive ? 'rgba(0,0,0,.06)' : 'transparent',
-                  color: isActive ? '#111827' : '#374151',
-                  fontWeight: isActive ? 600 : 400,
-                }}
-                onMouseEnter={e => { if (!isActive) (e.currentTarget as HTMLElement).style.background = 'rgba(0,0,0,.04)' }}
-                onMouseLeave={e => { if (!isActive) (e.currentTarget as HTMLElement).style.background = 'transparent' }}
-              >
-                {/* drag dots */}
-                <svg width="8" height="14" viewBox="0 0 8 14" fill="#9ca3af" style={{ flexShrink: 0 }}>
-                  {([0,4,8] as number[]).map(y => ([0,4] as number[]).map(x => <circle key={`${x}-${y}`} cx={x+2} cy={y+3} r="1.2"/>))}
-                </svg>
-                <span style={{ flex: 1, fontSize: 13, overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap', textTransform: 'uppercase' }}>
-                  {p.name || p.column || <span style={{ color: '#9ca3af', fontStyle: 'italic', textTransform: 'none' }}>unnamed</span>}
-                </span>
-                {/* delete */}
-                <button onClick={e => { e.stopPropagation(); del(i) }}
-                  style={{ background: 'none', border: 'none', cursor: 'pointer', color: '#9ca3af', fontSize: 13, padding: '0 2px', flexShrink: 0 }}
-                  onMouseEnter={e => e.currentTarget.style.color = '#ca0c45'}
-                  onMouseLeave={e => e.currentTarget.style.color = '#9ca3af'}
-                >🗑</button>
-              </div>
-            )
-          })}
+    <div style={{ display: 'flex', gap: 0, height: 'calc(100vh - 230px)', minHeight: 360, border: '1px solid #d1d5db', borderRadius: 8, overflow: 'hidden', background: '#fff' }}>
+      {/* Left: field selector */}
+      <div style={{ width: 240, borderRight: '1px solid #e5e7eb', overflowY: 'auto', padding: '14px 12px', flexShrink: 0, background: '#fafafa' }}>
+        <div style={{ fontSize: 10, fontWeight: 700, color: '#9ca3af', textTransform: 'uppercase', letterSpacing: '.06em', marginBottom: 8 }}>Dimension</div>
+        {dimCols.map(c => <ColItem key={c.cname} c={c} isDim={true} />)}
+        <div style={{ fontSize: 10, fontWeight: 700, color: '#9ca3af', textTransform: 'uppercase', letterSpacing: '.06em', margin: '14px 0 8px' }}>Measure</div>
+        {measCols.map(c => <ColItem key={c.cname} c={c} isDim={false} />)}
+        <div style={{ marginTop: 14, padding: '8px', background: '#f0f9ff', borderRadius: 6, fontSize: 10, color: '#0369a1', lineHeight: 1.5 }}>
+          Dim click: <b>Row → Col → Remove</b><br/>
+          Measure click: <b>toggle Σ</b><br/>
+          <b>⇄</b>: move a field to Measure / Dimension
         </div>
       </div>
 
-      {/* Right: detail form */}
-      <div style={{ flex: 1, background: '#f9fafb', display: 'flex', flexDirection: 'column' }}>
-        {/* Header */}
-        <div style={{ padding: '8px 16px', display: 'flex', alignItems: 'center', justifyContent: 'space-between', background: '#d1d5db', borderBottom: '1px solid #c4c4c4' }}>
-          <span style={{ fontSize: 13, fontWeight: 700, color: '#111827' }}>Pivot</span>
-          <button onClick={add} style={{ width: 22, height: 22, borderRadius: 4, border: '1px solid #9ca3af', background: '#fff', cursor: 'pointer', fontSize: 14, fontWeight: 700, color: '#374151', display: 'flex', alignItems: 'center', justifyContent: 'center', lineHeight: 1 }}>+</button>
+      {/* Right: zones */}
+      <div style={{ flex: 1, padding: '20px 24px', overflowY: 'auto' }}>
+        <Zone label="ROWS"    items={rows} color="#0747bd" withOrder />
+        <Zone label="COLUMNS" items={cols} color="#f59e0b" withOrder />
+        <Zone label="MEASURE" items={meas} color="#10b981" withAgg />
+        <div style={{ marginTop: -6, marginBottom: 12, fontSize: 10, color: '#6b7280' }}>
+          <b>Split</b> (any field): a value like "AMC|CGST|SGST" becomes one row per part; split fields pair up by position (e.g. out1 "A|B" with outval "1500|37.50").<br />
+          Rows / Columns: <b>Order</b> — sort a field's values by itself or another column (e.g. a process sequence no, can be a hidden column), ↑ Asc / ↓ Desc; "data" keeps the report's row order.<br />
+          Measure: <b>Sum</b> / Count / Avg / Min / Max, or <b>Value</b> — the cell shows the value itself (dates, text like "-4.42 %"); totals are shown only for Sum / Count.
         </div>
-
-        {/* Form */}
-        <div style={{ flex: 1, padding: '20px 20px', overflowY: 'auto' }}>
-          {!sel ? (
-            <div style={{ display: 'flex', flexDirection: 'column', alignItems: 'center', justifyContent: 'center', height: '100%', color: '#9ca3af' }}>
-              <div style={{ fontSize: 28, marginBottom: 8, opacity: .25 }}>⊞</div>
-              <div style={{ fontSize: 13 }}>Select a pivot item or click + to add</div>
-            </div>
-          ) : (
-            <div style={{ maxWidth: 560 }}>
-              {/* Type */}
-              <div style={{ marginBottom: 20 }}>
-                <div style={{ fontSize: 13, color: '#374151', marginBottom: 6 }}>Type</div>
-                <select
-                  value={sel.type}
-                  onChange={e => upd({ type: e.target.value as PivotData['type'] })}
-                  style={{ width: '100%', padding: '9px 12px', border: '1px solid #d1d5db', borderRadius: 6, fontSize: 14, color: '#111827', background: '#fff', outline: 'none', cursor: 'pointer', appearance: 'auto' }}
-                >
-                  <option value="Pivot Column">Pivot Column</option>
-                  <option value="Value Column">Value Column</option>
-                </select>
-              </div>
-
-              {/* Column */}
-              <div style={{ marginBottom: 24 }}>
-                <div style={{ fontSize: 13, color: '#374151', marginBottom: 6 }}>
-                  <span style={{ color: '#ca0c45', marginRight: 2 }}>*</span>Column
-                </div>
-                <select
-                  value={sel.column}
-                  onChange={e => upd({ column: e.target.value, name: e.target.value.toUpperCase() })}
-                  style={{ width: '100%', padding: '9px 12px', border: '1px solid #d1d5db', borderRadius: 6, fontSize: 14, color: sel.column ? '#111827' : '#9ca3af', background: '#fff', outline: 'none', cursor: 'pointer', appearance: 'auto' }}
-                >
-                  <option value="">-- select column --</option>
-                  {colOptions.map(o => <option key={o.value} value={o.value}>{o.value}</option>)}
-                </select>
-              </div>
-
-              {/* Apply */}
-              <button
-                style={{ padding: '9px 28px', borderRadius: 6, border: 'none', background: '#2563eb', color: '#fff', fontSize: 14, fontWeight: 600, cursor: 'pointer', fontFamily: "'Outfit', sans-serif" }}
-                onMouseEnter={e => e.currentTarget.style.background = '#1d4ed8'}
-                onMouseLeave={e => e.currentTarget.style.background = '#2563eb'}
-              >Apply</button>
-            </div>
-          )}
-        </div>
+        {(rows.length > 0 || cols.length > 0) && meas.length > 0 && (
+          <div style={{ marginTop: 20, padding: '10px 14px', background: '#f0fdf4', borderRadius: 6, border: '1px solid #bbf7d0', fontSize: 12, color: '#15803d' }}>
+            ✓ Pivot configured — {rows.length} row(s), {cols.length} col(s), {meas.length} measure(s). Saved with report.
+          </div>
+        )}
+        {meas.length === 0 && (
+          <div style={{ marginTop: 20, padding: '10px 14px', background: '#fff7ed', borderRadius: 6, border: '1px solid #fed7aa', fontSize: 12, color: '#c2410c' }}>
+            ⚠ Select at least one Measure to build a pivot.
+          </div>
+        )}
       </div>
     </div>
   )
@@ -2509,6 +2846,23 @@ function HelperSidebar({ columns, params, onInsert }: {
       <HelperSection title="runQuery" color="#4f46e5">
         <HelperSnippet label="Run Query" code={`const rows = await runQuery(\n  "SELECT col FROM tbl WHERE id=:id",\n  { id: param.id }\n)`} onInsert={onInsert} />
         <HelperSnippet label="Run DDL" code={`await runDDL(\n  \`CREATE TABLE IF NOT EXISTS ...\`,\n  { param: value }\n)`} onInsert={onInsert} />
+      </HelperSection>
+
+      <HelperSection title="View" color="#be185d">
+        <HelperSnippet label="Set View: Table" code={`setView('table')`} onInsert={onInsert} />
+        <HelperSnippet label="Set View: Card" code={`setView('card')`} onInsert={onInsert} />
+        <HelperSnippet label="Set View: Pivot (config)" code={`setView('pivot', 'pivot1')   // config name / caption · 'All' · omit = current`} onInsert={onInsert} />
+        <HelperSnippet label="Set View: Chart" code={`setView('chart')`} onInsert={onInsert} />
+        <HelperSnippet label="Get Current View" code={`const v = getView()            // 'table' | 'card' | 'pivot' | 'chart'\nconst cfg = getViewConfig()    // open Pivot / Chart config name ('' for table / card)\nif (v === 'pivot') { /* … */ }`} onInsert={onInsert} />
+        <HelperSnippet label="Previous Param Values" code={`// prevParams — values from the PREVIOUS Apply\nconst old = getPrevParam('FromDate')   // single param\nconst allOld = prevParams              // object with all previous values\nif (prevParams.Branch !== Branch) { /* branch changed */ }`} onInsert={onInsert} />
+      </HelperSection>
+
+      <HelperSection title="Print PDF" color="#b45309">
+        <HelperSnippet label="Print PDF (record id)" code={`printPdf('purord', CURRENT_ROW.docid, '', 'popup')`} onInsert={onInsert} />
+        <HelperSnippet label="Print PDF (SQL params)" code={`printPdf('purord', { iono: CURRENT_ROW.iono, styleno: CURRENT_ROW.styleno }, '', 'popup')`} onInsert={onInsert} />
+        <HelperSnippet label="Print PDF (full screen)" code={`printPdf('purord', { iono: CURRENT_ROW.iono, styleno: CURRENT_ROW.styleno }, '', 'full')`} onInsert={onInsert} />
+        <HelperSnippet label="Print PDF in a Page container" code={`printPdf('purord', { iono: CURRENT_ROW.iono }, '', 'pdf1')`} onInsert={onInsert} />
+        <HelperSnippet label="Download PDF" code={`await downloadPdf('purord', CURRENT_ROW.docid, '')`} onInsert={onInsert} />
       </HelperSection>
 
       <HelperSection title="Plugins" color="#0891b2">
@@ -2983,6 +3337,23 @@ function ActionLinkEditor({ cmd, columns, params, app, onChange }: {
               )
             })}
           </div>
+          {/* Popup size */}
+          {(cmd.linkOpenType ?? 'Tab') === 'Popup' && (
+            <div style={{ display:'flex', gap:12, marginTop:8 }}>
+              <div style={{ display:'flex', flexDirection:'column', gap:4 }}>
+                <FieldLabel>Popup Width (px)</FieldLabel>
+                <input type="number" min={300} max={2400} value={cmd.linkPopupWidth ?? ''} placeholder="default"
+                  onChange={e => onChange({ linkPopupWidth: e.target.value ? Number(e.target.value) : undefined })}
+                  style={{ width:130, padding:'6px 10px', border:'1px solid #e5e7eb', borderRadius:6, fontSize:12, fontFamily:"'Outfit',sans-serif", background:'#fff', color:'#111' }} />
+              </div>
+              <div style={{ display:'flex', flexDirection:'column', gap:4 }}>
+                <FieldLabel>Popup Height (px)</FieldLabel>
+                <input type="number" min={200} max={1600} value={cmd.linkPopupHeight ?? ''} placeholder="default"
+                  onChange={e => onChange({ linkPopupHeight: e.target.value ? Number(e.target.value) : undefined })}
+                  style={{ width:130, padding:'6px 10px', border:'1px solid #e5e7eb', borderRadius:6, fontSize:12, fontFamily:"'Outfit',sans-serif", background:'#fff', color:'#111' }} />
+              </div>
+            </div>
+          )}
         </div>
         <div style={{ display: 'flex', flexDirection: 'column', gap: 5 }}>
           <FieldLabel>Ref On Close</FieldLabel>
@@ -3072,7 +3443,8 @@ const ACTION_EVENTS: { label: string; value: ReportAction['event'] }[] = [
 ]
 const FIELD_OPTIONS: ReportAction['field'][] = ['SelectedRow', 'CurrentRow', 'None']
 
-function ActionTab({ actions, columns, params, app, onChange }: {
+function ActionTab({ actions, columns, params, app, onChange, viewCfgs }: {
+  viewCfgs?: { pivot: string[]; chart: string[] }
   actions: ReportAction[]
   columns: ColumnData[]
   params: ParamData[]
@@ -3090,6 +3462,24 @@ function ActionTab({ actions, columns, params, app, onChange }: {
   const delAction = (i: number) => {
     const next = actions.filter((_, idx) => idx !== i)
     onChange(next); setSelAction(Math.min(selAction, next.length - 1)); setSelCmd(-1)
+  }
+  /** Duplicate an action with all its commands: unique name (…_copy, …_copy2), caption "(Copy)",
+   *  fresh ids for the action and every command; inserted below the original and selected. */
+  const copyAction = (i: number) => {
+    const src = actions[i]; if (!src) return
+    const clone: ReportAction = JSON.parse(JSON.stringify(src))
+    const taken = new Set(actions.map(a => (a.name ?? '').toLowerCase()))
+    let name = ''
+    if (src.name) {
+      name = `${src.name}_copy`
+      for (let k = 2; taken.has(name.toLowerCase()); k++) name = `${src.name}_copy${k}`
+    }
+    clone.id = uid()
+    clone.name = name
+    clone.caption = src.caption ? `${src.caption} (Copy)` : ''
+    clone.commands = (clone.commands ?? []).map((c: any) => ({ ...c, id: uid() }))
+    const next = [...actions.slice(0, i + 1), clone, ...actions.slice(i + 1)]
+    onChange(next); setSelAction(i + 1); setSelCmd(-1)
   }
   const updAction = (patch: Partial<ReportAction>) => {
     if (selAction < 0) return
@@ -3117,6 +3507,7 @@ function ActionTab({ actions, columns, params, app, onChange }: {
       post:       { postScreen: '', postSourceVar: '', postMapFields: [], postResultVar: '', postErrorVar: '' },
       refresh:    { refreshTarget: 'page' as const },
       plugin:     { pluginId: '', pluginAction: '', pluginParam: '', pluginResultVar: '', pluginApp: '' },
+      view:       { viewMode: 'set' as const, viewName: 'table' as const, viewConfig: '', viewResultVar: '' },
     }[type] ?? {}
     const nc: ReportActionCommand = { ...base, ...extras } as ReportActionCommand
     // Insert AFTER selected command, or append if none selected
@@ -3171,12 +3562,22 @@ function ActionTab({ actions, columns, params, app, onChange }: {
                   onMouseEnter={e => { if (!isActive) (e.currentTarget as HTMLElement).style.background = '#f9fafb' }}
                   onMouseLeave={e => { if (!isActive) (e.currentTarget as HTMLElement).style.background = 'transparent' }}
                 >
-                  <div style={{ display: 'flex', alignItems: 'center', gap: 4, marginBottom: 2 }}>
-                    <span style={{ fontSize: 13, fontWeight: 600, color: isActive ? '#0747bd' : '#111827', overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap', flex: 1 }}>{a.name || <span style={{ color: '#9ca3af', fontStyle: 'italic' }}>unnamed</span>}</span>
-                    <span style={{ fontSize: 11, color: '#6b7280', whiteSpace: 'nowrap', flexShrink: 0 }}>{a.caption}</span>
-                    <button onClick={e => { e.stopPropagation(); delAction(i) }} style={{ background: 'none', border: 'none', cursor: 'pointer', color: '#9ca3af', fontSize: 13, padding: 0, marginLeft: 2 }}
-                      onMouseEnter={e => e.currentTarget.style.color = '#ca0c45'}
-                      onMouseLeave={e => e.currentTarget.style.color = '#9ca3af'}>✕</button>
+                  <div style={{ display: 'flex', alignItems: 'center', gap: 6, marginBottom: 2, minWidth: 0 }}>
+                    <span title={a.name || 'unnamed'} style={{ fontSize: 13, fontWeight: 600, color: isActive ? '#0747bd' : '#111827', overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap', flex: 1, minWidth: 0 }}>{a.name || <span style={{ color: '#9ca3af', fontStyle: 'italic' }}>unnamed</span>}</span>
+                    {a.caption && a.caption !== a.name && (
+                      <span title={a.caption} style={{ fontSize: 11, color: '#6b7280', whiteSpace: 'nowrap', overflow: 'hidden', textOverflow: 'ellipsis', minWidth: 0, maxWidth: '45%', flexShrink: 1 }}>{a.caption}</span>
+                    )}
+                    {/* copy / delete — a fixed group that never shrinks or overlaps the text */}
+                    <span style={{ display: 'flex', gap: 2, flexShrink: 0 }}>
+                      {([['⧉', 'Copy action', '#0747bd', 'rgba(7,71,189,.08)', () => copyAction(i)],
+                         ['✕', 'Delete action', '#ca0c45', 'rgba(202,12,69,.08)', () => delAction(i)]] as const).map(([icon, title, hc, hb, fn]) => (
+                        <button key={title} title={title} aria-label={title} onClick={e => { e.stopPropagation(); fn() }}
+                          style={{ width: 22, height: 22, display: 'flex', alignItems: 'center', justifyContent: 'center', padding: 0,
+                            background: 'none', border: 'none', borderRadius: 5, cursor: 'pointer', color: '#9ca3af', fontSize: 13, lineHeight: 1 }}
+                          onMouseEnter={e => { e.currentTarget.style.color = hc; e.currentTarget.style.background = hb }}
+                          onMouseLeave={e => { e.currentTarget.style.color = '#9ca3af'; e.currentTarget.style.background = 'none' }}>{icon}</button>
+                      ))}
+                    </span>
                   </div>
                   <div style={{ fontSize: 11, color: '#6b7280', overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>
                     <span style={{ color: isActive ? '#0747bd' : '#6b7280' }}>{a.event}</span>
@@ -3268,6 +3669,7 @@ function ActionTab({ actions, columns, params, app, onChange }: {
                         { type: 'post',       label: 'Post',      color: '#0e7490' },
                         { type: 'refresh',    label: 'Refresh',   color: '#059669' },
                         { type: 'plugin',     label: 'Plugin',    color: '#0891b2' },
+                        { type: 'view',       label: 'View',      color: '#be185d' },
                       ]) as { type: ReportCmdType; label: string; color: string }[]).map(opt => (
                         <button key={opt.type} onClick={() => addCmd(opt.type)}
                           style={{ display: 'flex', alignItems: 'center', gap: 8, width: '100%', padding: '7px 14px', border: 'none', background: 'transparent', cursor: 'pointer', fontSize: 13, color: '#111827', textAlign: 'left' }}
@@ -3289,12 +3691,12 @@ function ActionTab({ actions, columns, params, app, onChange }: {
                     const typeColors: Record<ReportCmdType, string> = {
                       if: '#7c3aed', elseif: '#7c3aed', else: '#7c3aed', end: '#7c3aed',
                       eachrow: '#059669', variable: '#0891b2', message: '#d97706',
-                      expression: '#b45309', sql: '#374151', api: '#4f46e5', link: '#0747bd', post: '#0e7490', refresh: '#059669', plugin: '#0891b2',
+                      expression: '#b45309', sql: '#374151', api: '#4f46e5', link: '#0747bd', post: '#0e7490', refresh: '#059669', plugin: '#0891b2', view: '#be185d',
                     }
                     const typeLabels: Record<ReportCmdType, string> = {
                       if: 'IF', elseif: 'ELSE IF', else: 'ELSE', end: 'END',
                       eachrow: 'EACH ROW', variable: 'VARIABLE', message: 'MESSAGE',
-                      expression: 'SCRIPT', sql: 'SQL', api: 'API', link: 'LINK', post: 'POST', refresh: 'REFRESH', plugin: 'PLUGIN',
+                      expression: 'SCRIPT', sql: 'SQL', api: 'API', link: 'LINK', post: 'POST', refresh: 'REFRESH', plugin: 'PLUGIN', view: 'VIEW',
                     }
                     const dotColor  = typeColors[c.type] ?? '#374151'
                     const bgActive  = dotColor + '15'
@@ -3343,12 +3745,12 @@ function ActionTab({ actions, columns, params, app, onChange }: {
                 const typeColors: Record<ReportCmdType, string> = {
                   if:'#7c3aed',elseif:'#7c3aed',else:'#7c3aed',end:'#7c3aed',
                   eachrow:'#059669',variable:'#0891b2',message:'#d97706',
-                  expression:'#b45309',sql:'#374151',api:'#4f46e5',link:'#0747bd',post:'#0e7490',refresh:'#059669',plugin:'#0891b2',
+                  expression:'#b45309',sql:'#374151',api:'#4f46e5',link:'#0747bd',post:'#0e7490',refresh:'#059669',plugin:'#0891b2',view:'#be185d',
                 }
                 const typeLabels: Record<ReportCmdType, string> = {
                   if:'IF',elseif:'ELSE IF',else:'ELSE',end:'END',eachrow:'EACH ROW',refresh:'REFRESH',
                   variable:'VARIABLE',message:'MESSAGE',expression:'SCRIPT',
-                  sql:'SQL',api:'API',link:'LINK',post:'POST',plugin:'PLUGIN',
+                  sql:'SQL',api:'API',link:'LINK',post:'POST',plugin:'PLUGIN',view:'VIEW',
                 }
                 const tc = typeColors[cmd.type] ?? '#374151'
                 const tl = typeLabels[cmd.type] ?? cmd.type.toUpperCase()
@@ -3593,6 +3995,62 @@ function ActionTab({ actions, columns, params, app, onChange }: {
                   </>
                 )
 
+                // view command — Set View / Get View
+                if (cmd.type === 'view') {
+                  const mode = cmd.viewMode === 'get' ? 'get' : 'set'
+                  const vn = cmd.viewName || 'table'
+                  const cfgList = vn === 'pivot' ? (viewCfgs?.pivot ?? []) : vn === 'chart' ? (viewCfgs?.chart ?? []) : []
+                  const lbl: React.CSSProperties = { fontSize: 11, fontWeight: 700, color: '#6b7280', textTransform: 'uppercase', letterSpacing: '0.04em', margin: '0 0 8px' }
+                  const chip = (on: boolean): React.CSSProperties => ({ padding: '7px 16px', borderRadius: 6, border: `2px solid ${on ? tc : '#e5e7eb'}`, background: on ? tc + '12' : '#f9fafb', color: on ? tc : '#374151', fontSize: 12, fontWeight: 700, cursor: 'pointer' })
+                  return (
+                    <>
+                      <CmdHeader />
+                      <div style={{ padding: 16, display: 'flex', flexDirection: 'column', gap: 16, overflowY: 'auto' }}>
+                        <div>
+                          <div style={lbl}>Mode</div>
+                          <div style={{ display: 'flex', gap: 8 }}>
+                            <div style={chip(mode === 'set')} onClick={() => updCmd(selCmd, { viewMode: 'set' })}>Set View</div>
+                            <div style={chip(mode === 'get')} onClick={() => updCmd(selCmd, { viewMode: 'get' })}>Get Current View</div>
+                          </div>
+                        </div>
+                        {mode === 'set' ? (<>
+                          <div>
+                            <div style={lbl}>View</div>
+                            <div style={{ display: 'flex', gap: 8, flexWrap: 'wrap' }}>
+                              {(['table', 'card', 'pivot', 'chart'] as const).map(v => (
+                                <div key={v} style={chip(vn === v)} onClick={() => updCmd(selCmd, { viewName: v, viewConfig: v === vn ? cmd.viewConfig : '' })}>
+                                  {v === 'table' ? '☰ Table' : v === 'card' ? '⊞ Card' : v === 'pivot' ? '▦ Pivot' : '📊 Chart'}
+                                </div>
+                              ))}
+                            </div>
+                          </div>
+                          {(vn === 'pivot' || vn === 'chart') && (
+                            <div>
+                              <div style={lbl}>{vn === 'pivot' ? 'Pivot' : 'Chart'} Config <span style={{ textTransform: 'none', fontWeight: 400 }}>(name · All · empty = current)</span></div>
+                              <input list={`vcfg-${cmd.id}`} value={cmd.viewConfig ?? ''} onChange={e => updCmd(selCmd, { viewConfig: e.target.value })} placeholder="empty = current config"
+                                style={{ ...inp, maxWidth: 320 }} />
+                              <datalist id={`vcfg-${cmd.id}`}>
+                                <option value="All" />
+                                {cfgList.map(n => <option key={n} value={n} />)}
+                              </datalist>
+                            </div>
+                          )}
+                        </>) : (
+                          <div>
+                            <div style={lbl}>Result Variable</div>
+                            <input value={cmd.viewResultVar ?? ''} onChange={e => updCmd(selCmd, { viewResultVar: e.target.value.replace(/[^\w$]/g, '') })} placeholder="e.g. curView"
+                              style={{ ...inp, maxWidth: 320 }} />
+                            <div style={{ fontSize: 11, color: '#6b7280', marginTop: 6, lineHeight: 1.6 }}>
+                              Variable gets <b>'table' | 'card' | 'pivot' | 'chart'</b>; <b>{(cmd.viewResultVar || 'var') + '_config'}</b> gets the open Pivot / Chart config name.<br />
+                              Then: If <code>curView === 'pivot'</code> … · Script: <code>getView()</code>, <code>getViewConfig()</code>, <code>setView('chart', 'All')</code>
+                            </div>
+                          </div>
+                        )}
+                      </div>
+                    </>
+                  )
+                }
+
                 // refresh command
                 if (cmd.type === 'refresh') return (
                   <>
@@ -3790,6 +4248,46 @@ function TaskTab({ tasks, actions, onChange }: {
                       {actionNames.map(a => <option key={a} value={a}>{a}</option>)}
                     </select>
                   </div>
+
+                  {/* Button colours: a custom colour or the app theme colour (Background and Text) */}
+                  {(() => {
+                    const isTheme = (v?: string) => (v ?? '').toLowerCase() === 'theme'
+                    const THEME_PREVIEW = '#0d5eaa'
+                    const ColourField = ({ label, value, def, onChange }: { label: string; value?: string; def: string; onChange: (v: string | undefined) => void }) => (
+                      <div>
+                        <label style={label_}>{label}</label>
+                        <div style={{ display:'flex', gap:8, alignItems:'center', marginTop:4 }}>
+                          <select value={isTheme(value) ? 'theme' : 'custom'} onChange={e => onChange(e.target.value === 'theme' ? 'theme' : undefined)}
+                            style={{ padding:'6px 8px', border:'1px solid #e5e7eb', borderRadius:5, fontSize:12, background:'#ffffff', color:'#111827', width:'auto', appearance:'auto', cursor:'pointer' }}>
+                            <option value="custom" style={{ background:'#ffffff', color:'#111827' }}>Custom colour</option>
+                            <option value="theme" style={{ background:'#ffffff', color:'#111827' }}>App theme colour</option>
+                          </select>
+                          {!isTheme(value) && <>
+                            <input type="color" value={value || def} onChange={e => onChange(e.target.value)}
+                              style={{ width:36, height:32, border:'1px solid #e5e7eb', borderRadius:5, cursor:'pointer', padding:2, background:'#fff' }} />
+                            <input type="text" value={value || ''} placeholder={def} onChange={e => onChange(e.target.value || undefined)}
+                              style={{ width:90, padding:'6px 8px', border:'1px solid #e5e7eb', borderRadius:5, fontSize:12, fontFamily:'monospace', background:'#ffffff', color:'#111827' }} />
+                            {value && <button onClick={() => onChange(undefined)} style={{ fontSize:11, color:'#9ca3af', background:'none', border:'none', cursor:'pointer' }}>reset</button>}
+                          </>}
+                        </div>
+                      </div>
+                    )
+                    // the preview shows what css-app draws: by default a white button with grey text
+                    const pBg = isTheme(sel.bg) ? THEME_PREVIEW : (sel.bg || '#ffffff')
+                    const pFg = isTheme(sel.color) ? THEME_PREVIEW : (sel.color || '#374151')
+                    return (
+                      <div style={{ display:'flex', gap:20, marginBottom:20, flexWrap:'wrap' }}>
+                        <ColourField label="Background Color" value={sel.bg} def="#0747bd" onChange={v => upd({ bg: v })} />
+                        <ColourField label="Text Color" value={sel.color} def="#ffffff" onChange={v => upd({ color: v })} />
+                        <div style={{ alignSelf:'flex-end', marginBottom:4 }}>
+                          <button title={isTheme(sel.bg) || isTheme(sel.color) ? 'In the app: the user’s theme colour' : undefined}
+                            style={{ padding:'6px 16px', background: pBg, color: pFg, border:`1px solid ${sel.bg ? pBg : '#d1d5db'}`, borderRadius:5, fontSize:12, fontWeight:600, cursor:'default', fontFamily:"'Outfit',sans-serif" }}>
+                            {sel.caption || 'Preview'}
+                          </button>
+                        </div>
+                      </div>
+                    )
+                  })()}
                 </>
               )}
             </div>
@@ -3836,6 +4334,10 @@ function ReportPropertyTab({ report, onChange }: { report: IViewData; onChange: 
       <div style={{ ...sectionBox, marginBottom: 20 }}>
         <div style={sectionBoxTitle}>Export & View</div>
         <div style={{ display: 'flex', gap: 28, flexWrap: 'wrap', alignItems: 'center' }}>
+          <div style={{ display: 'flex', flexDirection: 'column', gap: 5 }} title="Export ▾ button in the app: Excel, CSV, PDF, JSON, XML, Image">
+            <FieldLabel>Export</FieldLabel>
+            <CssToggle checked={report.exportMenu ?? false} onChange={v => onChange({ exportMenu: v })} />
+          </div>
           <div style={{ display: 'flex', flexDirection: 'column', gap: 5 }}>
             <FieldLabel>Export Excel</FieldLabel>
             <CssToggle checked={report.exportExcel ?? false} onChange={v => onChange({ exportExcel: v })} />
@@ -3848,6 +4350,66 @@ function ReportPropertyTab({ report, onChange }: { report: IViewData; onChange: 
             <FieldLabel>Auto Fit Column</FieldLabel>
             <CssToggle checked={report.autoFitColumn ?? true} onChange={v => onChange({ autoFitColumn: v })} />
           </div>
+          <div style={{ display: 'flex', flexDirection: 'column', gap: 5 }} title="Hide the ☰ Table / ⊞ Cards button in the app toolbar">
+            <FieldLabel>Table/Card Button Hidden</FieldLabel>
+            <CssToggle checked={report.viewToggleHidden ?? true} onChange={v => onChange({ viewToggleHidden: v })} />
+          </div>
+          <div style={{ display: 'flex', flexDirection: 'column', gap: 5 }} title="The view the report opens in">
+            <FieldLabel>Table/Card Default View</FieldLabel>
+            <div style={{ display: 'flex', gap: 6 }}>
+              {(['table', 'card'] as const).map(opt => (
+                <button key={opt} onClick={() => onChange({ tableCardView: opt })}
+                  style={{ padding: '5px 14px', borderRadius: 5, fontSize: 12, fontWeight: 600, cursor: 'pointer', border: '1px solid', fontFamily: "'Outfit',sans-serif",
+                    borderColor: (report.tableCardView ?? 'table') === opt ? '#0747bd' : '#d1d5db',
+                    background:  (report.tableCardView ?? 'table') === opt ? '#eff6ff' : '#fff',
+                    color:       (report.tableCardView ?? 'table') === opt ? '#0747bd' : '#374151' }}>
+                  {opt === 'table' ? '☰ Table' : '⊞ Card'}
+                </button>
+              ))}
+            </div>
+          </div>
+          <div style={{ display: 'flex', flexDirection: 'column', gap: 5 }} title="Card view on desktop: how many cards in one row (phones always show one)">
+            <FieldLabel>Cards Per Row</FieldLabel>
+            <div style={{ display: 'flex', gap: 4 }}>
+              {[1, 2, 3, 4].map(n => (
+                <button key={n} onClick={() => onChange({ cardsPerRow: n })}
+                  style={{ width: 32, padding: '5px 0', borderRadius: 5, fontSize: 12, fontWeight: 600, cursor: 'pointer', border: '1px solid', fontFamily: "'Outfit',sans-serif",
+                    borderColor: (report.cardsPerRow ?? 1) === n ? '#0747bd' : '#d1d5db',
+                    background:  (report.cardsPerRow ?? 1) === n ? '#eff6ff' : '#fff',
+                    color:       (report.cardsPerRow ?? 1) === n ? '#0747bd' : '#374151' }}>{n}</button>
+              ))}
+            </div>
+          </div>
+          <div style={{ display: 'flex', flexDirection: 'column', gap: 5 }} title="Card view: ▾ / ▸ button on each card — collapsed shows only the card's first line">
+            <FieldLabel>Card Expand / Collapse</FieldLabel>
+            <div style={{ display: 'flex', gap: 4 }}>
+              {([['none', 'Off'], ['expanded', 'Expanded'], ['collapsed', 'Collapsed']] as const).map(([v, l]) => (
+                <button key={v} onClick={() => onChange({ cardCollapse: v })}
+                  style={{ padding: '5px 10px', borderRadius: 5, fontSize: 12, fontWeight: 600, cursor: 'pointer', border: '1px solid', fontFamily: "'Outfit',sans-serif",
+                    borderColor: (report.cardCollapse ?? 'none') === v ? '#0747bd' : '#d1d5db',
+                    background:  (report.cardCollapse ?? 'none') === v ? '#eff6ff' : '#fff',
+                    color:       (report.cardCollapse ?? 'none') === v ? '#0747bd' : '#374151' }}>{l}</button>
+              ))}
+            </div>
+          </div>
+          {(report.cardCollapse ?? 'none') !== 'none' && (
+            <div style={{ display: 'flex', flexDirection: 'column', gap: 5 }} title="Cards Per Row > 1: ▾ / ▸ on one card opens / closes every card of that row together">
+              <FieldLabel>Collapse Same Row Together</FieldLabel>
+              <CssToggle checked={report.cardCollapseRow ?? false} onChange={v => onChange({ cardCollapseRow: v })} />
+            </div>
+          )}
+          <div style={{ display: 'flex', flexDirection: 'column', gap: 5 }} title="Card view: show the row number (1, 2, 3 …) in the corner of each card">
+            <FieldLabel>Card Row No</FieldLabel>
+            <CssToggle checked={report.cardRowNo ?? false} onChange={v => onChange({ cardRowNo: v })} />
+          </div>
+          <div style={{ display: 'flex', flexDirection: 'column', gap: 5 }} title="Card view: a field whose value is empty / null is not shown in that card">
+            <FieldLabel>Card Hide Empty Fields</FieldLabel>
+            <CssToggle checked={report.cardHideEmpty ?? true} onChange={v => onChange({ cardHideEmpty: v })} />
+          </div>
+          <div style={{ display: 'flex', flexDirection: 'column', gap: 5 }} title="Every second row tinted with a light shade of the app theme colour">
+            <FieldLabel>Alternate Row Color</FieldLabel>
+            <CssToggle checked={report.altRowColor ?? false} onChange={v => onChange({ altRowColor: v })} />
+          </div>
           <div style={{ display: 'flex', flexDirection: 'column', gap: 5 }}>
             <FieldLabel>Grouping</FieldLabel>
             <CssToggle checked={report.grouping ?? false} onChange={v => onChange({ grouping: v })} />
@@ -3855,6 +4417,58 @@ function ReportPropertyTab({ report, onChange }: { report: IViewData; onChange: 
           <div style={{ display: 'flex', flexDirection: 'column', gap: 5 }}>
             <FieldLabel>Print</FieldLabel>
             <CssToggle checked={report.print ?? false} onChange={v => onChange({ print: v })} />
+          </div>
+          <div style={{ display: 'flex', flexDirection: 'column', gap: 5 }}>
+            <FieldLabel>Column Search</FieldLabel>
+            <CssToggle checked={report.columnSearch ?? true} onChange={v => onChange({ columnSearch: v })} />
+          </div>
+          <div style={{ display: 'flex', flexDirection: 'column', gap: 5 }}>
+            <FieldLabel>Pivot</FieldLabel>
+            <CssToggle checked={report.showPivot ?? report.showPivotChart ?? true}
+              onChange={v => onChange({ showPivot: v, showChart: report.showChart ?? report.showPivotChart ?? true, showPivotChart: v || (report.showChart ?? report.showPivotChart ?? true) })} />
+          </div>
+          <div style={{ display: 'flex', flexDirection: 'column', gap: 5 }}>
+            <FieldLabel>Chart</FieldLabel>
+            <CssToggle checked={report.showChart ?? report.showPivotChart ?? true}
+              onChange={v => onChange({ showChart: v, showPivot: report.showPivot ?? report.showPivotChart ?? true, showPivotChart: v || (report.showPivot ?? report.showPivotChart ?? true) })} />
+          </div>
+          <div style={{ display: 'flex', flexDirection: 'column', gap: 5 }} title="Users can change the Pivot's Rows / Columns / Measure (Show Fields, Fields, Clear all)">
+            <FieldLabel>Pivot User Config</FieldLabel>
+            <CssToggle checked={report.pivotUserConfig ?? true} onChange={v => onChange({ pivotUserConfig: v })} />
+          </div>
+          <div style={{ display: 'flex', flexDirection: 'column', gap: 5 }} title="Users can change the Chart's Rows / Columns / Measure (Show Fields, Fields, Clear all)">
+            <FieldLabel>Chart User Config</FieldLabel>
+            <CssToggle checked={report.chartUserConfig ?? true} onChange={v => onChange({ chartUserConfig: v })} />
+          </div>
+          <div style={{ display: 'flex', flexDirection: 'column', gap: 5 }}>
+            <FieldLabel>Default View</FieldLabel>
+            <div style={{ display: 'flex', gap: 6 }}>
+              {(['table', 'pivot', 'chart'] as const).map(opt => (
+                <button key={opt} onClick={() => onChange({ defaultView: opt })}
+                  style={{ padding: '5px 14px', borderRadius: 5, fontSize: 12, fontWeight: 600, cursor: 'pointer', border: '1px solid', fontFamily: "'Outfit',sans-serif",
+                    borderColor: (report.defaultView ?? 'table') === opt ? '#0747bd' : '#d1d5db',
+                    background:  (report.defaultView ?? 'table') === opt ? '#eff6ff' : '#fff',
+                    color:       (report.defaultView ?? 'table') === opt ? '#0747bd' : '#374151',
+                  }}>
+                  {opt === 'table' ? 'Table' : opt === 'pivot' ? 'Pivot' : 'Chart'}
+                </button>
+              ))}
+            </div>
+          </div>
+          <div style={{ display: 'flex', flexDirection: 'column', gap: 5 }} title="How css-app switches between Table, Pivot and Chart">
+            <FieldLabel>View Switch</FieldLabel>
+            <div style={{ display: 'flex', gap: 6 }}>
+              {(['default', 'onebyone', 'tabs'] as const).map(opt => (
+                <button key={opt} onClick={() => onChange({ viewSwitch: opt })}
+                  style={{ padding: '5px 14px', borderRadius: 5, fontSize: 12, fontWeight: 600, cursor: 'pointer', border: '1px solid', fontFamily: "'Outfit',sans-serif",
+                    borderColor: ((report.viewSwitch as string) === 'onebyone' || (report.viewSwitch as string) === 'tabs' ? report.viewSwitch : 'default') === opt ? '#0747bd' : '#d1d5db',
+                    background:  ((report.viewSwitch as string) === 'onebyone' || (report.viewSwitch as string) === 'tabs' ? report.viewSwitch : 'default') === opt ? '#eff6ff' : '#fff',
+                    color:       ((report.viewSwitch as string) === 'onebyone' || (report.viewSwitch as string) === 'tabs' ? report.viewSwitch : 'default') === opt ? '#0747bd' : '#374151',
+                  }}>
+                  {opt === 'default' ? 'Default' : opt === 'onebyone' ? 'One By One' : 'Tab'}
+                </button>
+              ))}
+            </div>
           </div>
         </div>
       </div>
@@ -3876,20 +4490,50 @@ function ReportPropertyTab({ report, onChange }: { report: IViewData; onChange: 
       {/* Parameter Column */}
       <div style={{ ...sectionBox, marginBottom: 20 }}>
         <div style={sectionBoxTitle}>Parameter Column</div>
-        <div style={{ position: 'relative', width: 180 }}>
-          <select
-            value={report.paramColumn ? String(report.paramColumn) : ''}
-            onChange={e => onChange({ paramColumn: (Number(e.target.value) || 0) as 0|1|2|3|4 })}
-            style={{ width: '100%', padding: '8px 28px 8px 10px', border: '1px solid #e5e7eb', borderRadius: 6, fontSize: 13, appearance: 'none' as const, background: '#fff', cursor: 'pointer', outline: 'none', fontFamily: "'Outfit', sans-serif", color: '#111' }}
-            onFocus={e => e.currentTarget.style.borderColor = '#0747bd'}
-            onBlur={e => e.currentTarget.style.borderColor = '#e5e7eb'}
-          >
-            <option value="">— None —</option>
-            {[1,2,3,4].map(n => (
-              <option key={n} value={String(n)}>{n} Column{n > 1 ? 's' : ''}</option>
-            ))}
-          </select>
-          <span style={{ position: 'absolute', right: 8, top: '50%', transform: 'translateY(-50%)', pointerEvents: 'none', fontSize: 9, color: '#9ca3af' }}>▼</span>
+        <div style={{ display: 'flex', gap: 28, flexWrap: 'wrap', alignItems: 'flex-end' }}>
+          <div style={{ position: 'relative', width: 180 }}>
+            <FieldLabel>Columns</FieldLabel>
+            <select
+              value={report.paramColumn ? String(report.paramColumn) : ''}
+              onChange={e => onChange({ paramColumn: (Number(e.target.value) || 0) as 0|1|2|3|4 })}
+              style={{ width: '100%', padding: '8px 28px 8px 10px', border: '1px solid #e5e7eb', borderRadius: 6, fontSize: 13, appearance: 'none' as const, background: '#fff', cursor: 'pointer', outline: 'none', fontFamily: "'Outfit', sans-serif", color: '#111' }}
+              onFocus={e => e.currentTarget.style.borderColor = '#0747bd'}
+              onBlur={e => e.currentTarget.style.borderColor = '#e5e7eb'}
+            >
+              <option value="">— None —</option>
+              {[1,2,3,4].map(n => (
+                <option key={n} value={String(n)}>{n} Column{n > 1 ? 's' : ''}</option>
+              ))}
+            </select>
+            <span style={{ position: 'absolute', right: 8, bottom: 10, pointerEvents: 'none', fontSize: 9, color: '#9ca3af' }}>▼</span>
+          </div>
+          <div style={{ display: 'flex', flexDirection: 'column', gap: 5 }}>
+            <FieldLabel>Param In Header</FieldLabel>
+            <CssToggle checked={report.paraminheader ?? false} onChange={v => onChange({ paraminheader: v })} />
+          </div>
+          {report.paraminheader && (
+            <div style={{ display: 'flex', flexDirection: 'column', gap: 5 }}>
+              <FieldLabel>Label Layout</FieldLabel>
+              <div style={{ display: 'flex', gap: 6 }}>
+                {(['left', 'top'] as const).map(opt => (
+                  <button key={opt} onClick={() => onChange({ paramheaderlayout: opt })}
+                    style={{ padding: '5px 14px', borderRadius: 5, fontSize: 12, fontWeight: 600, cursor: 'pointer', border: '1px solid', fontFamily: "'Outfit',sans-serif",
+                      borderColor: (report.paramheaderlayout ?? 'left') === opt ? '#0747bd' : '#d1d5db',
+                      background:  (report.paramheaderlayout ?? 'left') === opt ? '#eff6ff' : '#fff',
+                      color:       (report.paramheaderlayout ?? 'left') === opt ? '#0747bd' : '#374151',
+                    }}>
+                    {opt === 'left' ? 'Label Left (B)' : 'Label Top (A)'}
+                  </button>
+                ))}
+              </div>
+            </div>
+          )}
+          {report.paraminheader && (
+            <div style={{ display: 'flex', flexDirection: 'column', gap: 5 }} title="Hide the Apply button next to the header params — the report runs when a param changes">
+              <FieldLabel>Apply Button Hidden</FieldLabel>
+              <CssToggle checked={report.paramApplyHidden ?? false} onChange={v => onChange({ paramApplyHidden: v })} />
+            </div>
+          )}
         </div>
       </div>
 
@@ -3929,31 +4573,128 @@ function ReportPropertyTab({ report, onChange }: { report: IViewData; onChange: 
 }
 
 // ── Summary Tab ───────────────────────────────────────────────────────────────
-function SummaryTab({ columns }: { columns: ColumnData[] }) {
-  const displayCols = columns.filter(c => c.displayToatl)
+// ── Summary Tab ───────────────────────────────────────────────────────────────
+// Rows shown under the Grand Total in css-app (table / card view, print, Excel).
+// One formula per column cell — see SUMMARY_HELP. Saved in report.summary (summarydata).
+interface SummaryRow { id: string; cells: Record<string, string>; color?: string; bold?: boolean; position?: 'header' | 'footer' }   // position: default footer
+const SUMMARY_AGG = ['total', 'sum', 'avg', 'min', 'max', 'first', 'last']
+const prepSummaryFormula = (f: string) => f.split(/("(?:[^"\\]|\\.)*"|'(?:[^'\\]|\\.)*')/).map((part, i) => i % 2 ? part : part
+  .replace(/\bif\s*\(/g, 'iif(')
+  .replace(new RegExp(`\\b(${SUMMARY_AGG.join('|')})\\s*\\(\\s*([A-Za-z_$][\\w$]*)\\s*\\)`, 'g'), "$1('$2')")).join('')
+const SUMMARY_HELP: [string, string][] = [
+  ['"Opening"', 'text'],
+  ['total(debit)', 'Σ of a column (also sum / avg / min / max / first / last)'],
+  ['debit', 'same as total(debit) · count = number of rows'],
+  ["getRow(0,'OPBAL')", 'value of data row 0 — any SQL column, hidden too'],
+  ['f1.debit + f2.debit', 'result of summary row 1 / 2 (earlier cells of the same row too)'],
+  ['if(cond, a, b)', 'condition · abs(v) · round(v, 2) · nz(v) · Math.max(…)'],
+  ['fromdate', 'report parameters / app variables by name'],
+  ['Position', 'Footer (default) = under the Grand Total · Header = first, above the data rows (f1, f2… keep the row order)'],
+]
+
+function SummaryTab({ columns, summary, onChange }: { columns: ColumnData[]; summary: any[]; onChange: (rows: SummaryRow[]) => void }) {
+  const cols = columns.filter(c => !c.hidden)
+  const rows: SummaryRow[] = (Array.isArray(summary) ? summary : []).filter(r => r && typeof r === 'object' && r.cells)
+  const [bad, setBad] = useState<Record<string, string>>({})   // `${rowId}|${cname}` → error message
+  const newRow = (): SummaryRow => ({ id: `s${Date.now().toString(36)}${Math.random().toString(36).slice(2, 6)}`, cells: {} })
+  const setRows = (next: SummaryRow[]) => onChange(next)
+  const setCell = (ri: number, cname: string, v: string) => {
+    setRows(rows.map((r, i) => i === ri ? { ...r, cells: { ...r.cells, [cname]: v } } : r))
+    const k = `${rows[ri].id}|${cname}`
+    if (bad[k]) setBad(b => { const n = { ...b }; delete n[k]; return n })
+  }
+  const setStyle = (ri: number, patch: Partial<SummaryRow>) => setRows(rows.map((r, i) => i === ri ? { ...r, ...patch } : r))
+  const insertAt = (ri: number) => { const n = [...rows]; n.splice(ri, 0, newRow()); setRows(n) }
+  const removeAt = (ri: number) => setRows(rows.filter((_, i) => i !== ri))
+  const apply = () => {
+    const errs: Record<string, string> = {}
+    rows.forEach((r, ri) => Object.entries(r.cells ?? {}).forEach(([cname, f]) => {
+      const t = String(f ?? '').trim(); if (!t) return
+      // eslint-disable-next-line no-new-func
+      try { new Function(`"use strict";return (${prepSummaryFormula(t)})`) } catch (e: any) { errs[`${r.id}|${cname}`] = `Row ${ri + 1} · ${cname}: ${e?.message ?? e}` }
+    }))
+    setBad(errs)
+    // drop fully empty rows
+    const kept = rows.filter(r => Object.values(r.cells ?? {}).some(v => String(v ?? '').trim()))
+    if (kept.length !== rows.length) setRows(kept)
+    const n = Object.keys(errs).length
+    if (n) toast.error(`${n} formula error(s) — ${Object.values(errs)[0]}`)
+    else toast.success(kept.length ? `Summary applied — ${kept.length} row(s). Save the report to keep it.` : 'Summary cleared')
+  }
+  const th: React.CSSProperties = { padding: '8px 6px', textAlign: 'left', fontSize: 13, fontWeight: 700, color: '#374151', whiteSpace: 'nowrap', overflow: 'hidden', textOverflow: 'ellipsis' }
+  const iconBtn = (color: string): React.CSSProperties => ({ width: 20, height: 20, borderRadius: '50%', border: `1.5px solid ${color}`, background: '#fff', color, fontSize: 14, lineHeight: '15px', fontWeight: 700, cursor: 'pointer', padding: 0, display: 'inline-flex', alignItems: 'center', justifyContent: 'center' })
   return (
     <div>
-      <SectionHeader title="Summary" />
-      {displayCols.length === 0
-        ? <EmptyState icon="Σ" msg="No total columns. Enable 'Display Total' on numeric columns in the Column tab." />
+      <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', marginBottom: 12 }}>
+        <h3 style={{ margin: 0, fontSize: 20, fontWeight: 700, color: '#111827' }}>Report Summary</h3>
+        <button onClick={apply} style={{ padding: '7px 16px', background: '#0b6cf0', color: '#fff', border: 'none', borderRadius: 4, fontSize: 14, fontWeight: 500, cursor: 'pointer' }}>Apply</button>
+      </div>
+      {cols.length === 0
+        ? <EmptyState icon="Σ" msg="No columns yet. Execute the query in the Basic tab first." />
         : (
-          <div style={{ background: '#fff', borderRadius: 8, border: '1px solid #e5e7eb', overflow: 'hidden' }}>
-            <table style={{ width: '100%', borderCollapse: 'collapse' }}>
+          <div style={{ background: '#ebcfb2', borderRadius: 4, padding: '10px 0 10px', overflowX: 'auto' }}>
+            <div style={{ display: 'flex', justifyContent: 'flex-end', padding: '0 92px 8px 10px' }}>
+              <button onClick={() => setRows([...rows, newRow()])} style={{ padding: '4px 8px', background: '#fff', border: '1px solid #d1d5db', borderRadius: 3, fontSize: 13, cursor: 'pointer', color: '#111827' }}>Add Row</button>
+            </div>
+            <table style={{ borderCollapse: 'separate', borderSpacing: '3px 4px', minWidth: '100%', tableLayout: 'fixed' }}>
+              <colgroup>
+                <col style={{ width: 28 }} />
+                {cols.map(c => <col key={c.cname} style={{ width: Math.max(110, Math.min(260, (c.colWith || 120))) }} />)}
+                <col style={{ width: 92 }} />
+                <col style={{ width: 64 }} />
+                <col style={{ width: 64 }} />
+              </colgroup>
               <thead>
-                <tr style={{ background: '#f9fafb' }}>
-                  {['cname', 'Caption', 'Data Type', 'Width', 'Decimal'].map(h => (
-                    <th key={h} style={{ padding: '9px 14px', textAlign: 'left', fontSize: 11, fontWeight: 700, color: '#6b7280', borderBottom: '1px solid #e5e7eb', textTransform: 'uppercase', letterSpacing: '0.06em', fontFamily: "'JetBrains Mono', monospace" }}>{h}</th>
-                  ))}
+                <tr>
+                  <th style={{ ...th, textAlign: 'center' }}>#</th>
+                  {cols.map(c => <th key={c.cname} style={th} title={c.cname}>{c.caption || c.cname}</th>)}
+                  <th style={{ ...th, textAlign: 'center', fontSize: 11 }} title="Footer: under the Grand Total (default) · Header: first, above the data rows">Position</th>
+                  <th style={{ ...th, textAlign: 'center', fontSize: 11 }} title="Text colour / bold of the row">Style</th>
+                  <th style={{ ...th, textAlign: 'center' }}>#</th>
                 </tr>
               </thead>
               <tbody>
-                {displayCols.map((c, i) => (
-                  <tr key={i} style={{ borderBottom: '1px solid #f3f4f6' }}>
-                    <td style={{ padding: '10px 14px', fontFamily: "'JetBrains Mono', monospace", fontSize: 12, color: '#6b7280' }}>{c.cname}</td>
-                    <td style={{ padding: '10px 14px', fontSize: 13 }}>{c.caption}</td>
-                    <td style={{ padding: '10px 14px' }}><span style={{ padding: '2px 8px', borderRadius: 100, background: 'rgba(7,71,189,.08)', color: '#0747bd', fontSize: 11, fontWeight: 600 }}>{c.dataType}</span></td>
-                    <td style={{ padding: '10px 14px', fontSize: 12, color: '#374151' }}>{c.colWith}</td>
-                    <td style={{ padding: '10px 14px', fontSize: 12, color: '#374151' }}>{c.colDecimal}</td>
+                {rows.length === 0 && (
+                  <tr><td colSpan={cols.length + 4} style={{ padding: '14px 8px', textAlign: 'center', fontSize: 13, color: '#6b4f33' }}>No summary rows — click <b>Add Row</b>.</td></tr>
+                )}
+                {rows.map((r, ri) => (
+                  <tr key={r.id}>
+                    <td style={{ textAlign: 'center', fontSize: 13, color: '#374151' }}>{ri + 1}</td>
+                    {cols.map(c => {
+                      const k = `${r.id}|${c.cname}`, v = r.cells?.[c.cname] ?? ''
+                      return (
+                        <td key={c.cname} style={{ padding: 0 }}>
+                          <input value={v} onChange={e => setCell(ri, c.cname, e.target.value)} title={bad[k] || v || c.caption}
+                            spellCheck={false}
+                            style={{ width: '100%', boxSizing: 'border-box', height: 28, padding: '3px 4px', borderRadius: 0, boxShadow: 'none', border: bad[k] ? '1.5px solid #dc2626' : '1px solid transparent', background: bad[k] ? '#fef2f2' : '#fff', fontSize: 13, fontFamily: "'Segoe UI', Arial, sans-serif", color: '#111827', outline: 'none' }}
+                            onFocus={e => { if (!bad[k]) e.currentTarget.style.borderColor = '#0b6cf0' }}
+                            onBlur={e => { if (!bad[k]) e.currentTarget.style.borderColor = 'transparent' }} />
+                        </td>
+                      )
+                    })}
+                    <td style={{ padding: 0 }}>
+                      <div style={{ position: 'relative' }}>
+                        {/* explicit padding / radius: the global select style (padding 12px 16px) hides the text in a 28px cell */}
+                        <select value={r.position === 'header' ? 'header' : 'footer'} onChange={e => setStyle(ri, { position: e.target.value as 'header' | 'footer' })}
+                          title="Footer: under the Grand Total · Header: first, above the data rows"
+                          style={{ width: '100%', height: 28, boxSizing: 'border-box', padding: '0 20px 0 6px', lineHeight: '26px', borderRadius: 0, border: '1px solid transparent', boxShadow: 'none',
+                            background: r.position === 'header' ? '#dbe8ff' : '#fff', fontSize: 13, fontWeight: r.position === 'header' ? 600 : 400, color: r.position === 'header' ? '#0747bd' : '#111827', cursor: 'pointer', outline: 'none' }}>
+                          <option value="footer">Footer</option>
+                          <option value="header">Header</option>
+                        </select>
+                        <span style={{ position: 'absolute', right: 6, top: '50%', transform: 'translateY(-50%)', pointerEvents: 'none', fontSize: 9, color: '#6b7280' }}>▼</span>
+                      </div>
+                    </td>
+                    <td style={{ textAlign: 'center', whiteSpace: 'nowrap' }}>
+                      <input type="color" value={r.color || '#8b1a1a'} onChange={e => setStyle(ri, { color: e.target.value })} title="Text colour"
+                        style={{ width: 24, height: 22, padding: 1, boxSizing: 'border-box', border: '1px solid #d1d5db', borderRadius: 3, cursor: 'pointer', verticalAlign: 'middle', background: '#fff', appearance: 'auto', WebkitAppearance: 'auto' as any, boxShadow: 'none' }} />
+                      <button onClick={() => setStyle(ri, { bold: !r.bold })} title="Bold"
+                        style={{ marginLeft: 4, width: 22, height: 22, padding: 0, border: '1px solid #d1d5db', borderRadius: 3, cursor: 'pointer', verticalAlign: 'middle', fontWeight: 800, fontSize: 12, background: r.bold ? '#0b6cf0' : '#fff', color: r.bold ? '#fff' : '#374151' }}>B</button>
+                    </td>
+                    <td style={{ textAlign: 'center', whiteSpace: 'nowrap' }}>
+                      <button onClick={() => insertAt(ri + 1)} title="Insert a row below" style={iconBtn('#0b6cf0')}>+</button>
+                      <button onClick={() => removeAt(ri)} title="Remove this row" style={{ ...iconBtn('#0b6cf0'), marginLeft: 6 }}>−</button>
+                    </td>
                   </tr>
                 ))}
               </tbody>
@@ -3961,11 +4702,169 @@ function SummaryTab({ columns }: { columns: ColumnData[] }) {
           </div>
         )
       }
+      <div style={{ marginTop: 14, background: '#fff', border: '1px solid #e5e7eb', borderRadius: 6, padding: '10px 14px' }}>
+        <div style={{ fontSize: 12, fontWeight: 700, color: '#374151', marginBottom: 6 }}>Formula help</div>
+        <div style={{ display: 'grid', gridTemplateColumns: 'max-content 1fr', columnGap: 16, rowGap: 3 }}>
+          {SUMMARY_HELP.map(([code, txt]) => (
+            <Fragment key={code}>
+              <code style={{ fontFamily: "'JetBrains Mono', monospace", fontSize: 12, color: '#0747bd' }}>{code}</code>
+              <span style={{ fontSize: 12, color: '#6b7280' }}>{txt}</span>
+            </Fragment>
+          ))}
+        </div>
+      </div>
     </div>
   )
 }
 
 // ── Placeholder ───────────────────────────────────────────────────────────────
+// ── Chart Tab ─────────────────────────────────────────────────────────────────
+function ChartTab({ chartConfig, columns, onChange }: {
+  chartConfig: { defaultType?: string; xAxis?: string; yAxis?: string[]; title?: string; fields?: PivotData[] }
+  columns: ColumnData[]
+  onChange: (cfg: any) => void
+}) {
+  const upd = (patch: any) => onChange({ ...chartConfig, ...patch })
+  const chartTypes = ['bar','stacked','line','area','pie'] as const
+  // the Chart's own fields — separate from the Pivot tab. Older reports: built from X-Axis / Y-Axis.
+  const chartFields: PivotData[] = chartConfig.fields ?? [
+    ...(chartConfig.xAxis ? [{ id: 'cx', name: chartConfig.xAxis.toUpperCase(), type: 'Pivot Column' as const, column: chartConfig.xAxis, role: 'row' as const }] : []),
+    ...(chartConfig.yAxis ?? []).map((y, i) => ({ id: 'cy' + i, name: y.toUpperCase(), type: 'Pivot Column' as const, column: y, role: 'measure' as const })),
+  ]
+  const setFields = (f: PivotData[]) => upd({
+    fields: f,
+    xAxis: f.find(p => p.role === 'row')?.column ?? '',
+    yAxis: f.filter(p => p.role === 'measure').map(p => p.column),
+  })
+  const measCols = columns.filter(c => c.dataType === 'numeric')
+
+  return (
+    <div style={{ padding: 24, maxWidth: 1100 }}>
+      <SectionHeader title="Chart Configuration" />
+      <div style={{ ...sectionBox, marginBottom: 20 }}>
+        <div style={sectionBoxTitle}>Default Chart Type</div>
+        <div style={{ display:'flex', gap:8, flexWrap:'wrap' }}>
+          {chartTypes.map(t => (
+            <button key={t} onClick={() => upd({ defaultType: t })}
+              style={{ padding:'6px 18px', borderRadius:5, border:'1px solid', fontSize:12, fontWeight:600, cursor:'pointer', fontFamily:"'Outfit',sans-serif",
+                borderColor: (chartConfig.defaultType||'bar') === t ? '#0747bd' : '#d1d5db',
+                background:  (chartConfig.defaultType||'bar') === t ? '#eff6ff' : '#fff',
+                color:       (chartConfig.defaultType||'bar') === t ? '#0747bd' : '#374151',
+              }}>
+              {t.charAt(0).toUpperCase()+t.slice(1)}
+            </button>
+          ))}
+        </div>
+      </div>
+      <div style={{ ...sectionBox, marginBottom: 20 }}>
+        <div style={sectionBoxTitle}>Chart Title (optional)</div>
+        <input value={chartConfig.title||''} onChange={e=>upd({ title: e.target.value })}
+          placeholder="Leave blank to use report caption"
+          style={{ width:'100%', padding:'8px 10px', border:'1px solid #e5e7eb', borderRadius:6, fontSize:13, fontFamily:"'Outfit',sans-serif", boxSizing:'border-box' as const, background:'#fff', color:'#111' }} />
+      </div>
+      <div style={{ ...sectionBox, marginBottom: 20, padding: 0, overflow: 'hidden' }}>
+        <div style={{ ...sectionBoxTitle, padding: '14px 18px 0' }}>Chart Fields — Rows (X axis) · Columns (series) · Measure (Y values)</div>
+        <PivotTab pivots={chartFields} columns={columns} onChange={setFields} />
+      </div>
+      <div style={{ ...sectionBox, background:'#f0f9ff', border:'1px solid #bae6fd' }}>
+        <div style={{ fontSize:12, color:'#0369a1', lineHeight:1.6 }}>
+          <strong>ℹ In the viewer:</strong> Users can switch chart types dynamically (Bar / Stacked / Line / Area / Pie).
+          The settings here only set the <em>defaults</em> when the Chart tab is first opened.
+          The Chart Fields here are the Chart's own — separate from the Pivot tab. No fields → the chart opens empty (users pick fields when Chart User Config is on).
+          {measCols.length === 0 && <div style={{ marginTop:8, color:'#6b7280' }}>No numeric columns — use ⇄ to move a field to Measure (Count / Value aggregation).</div>}
+        </div>
+      </div>
+    </div>
+  )
+}
+
+// ── Several named Pivot / Chart configs ──────────────────────────────────────────
+// The list is kept in report.pivotViews / report.chartViews; the FIRST one is also written to report.pivot /
+// report.chartConfig, so older viewers (and the report's defaults) keep working.
+function ViewConfigBar({ kind, views, active, setActive, onChange, mode, onMode }: {
+  kind: 'Pivot' | 'Chart'; views: PvViewData[]; active: number; setActive: (i: number) => void; onChange: (v: PvViewData[]) => void
+  mode: 'dropdown' | 'tabs'; onMode: (m: 'dropdown' | 'tabs') => void
+}) {
+  const v = views[active] ?? views[0]
+  const set = (patch: Partial<PvViewData>) => onChange(views.map((x, i) => i === active ? { ...x, ...patch } : x))
+  const add = () => {
+    const n = views.length + 1
+    onChange([...views, { id: uid(), name: `${kind.toLowerCase()}${n}`, caption: `${kind} ${n}`, fields: [] }]); setActive(views.length)
+  }
+  const copy = () => { onChange([...views, { ...v, id: uid(), name: v.name + '_copy', caption: v.caption + ' (copy)', fields: v.fields.map(f => ({ ...f, id: uid() })) }]); setActive(views.length) }
+  const del = () => { if (views.length < 2) return; onChange(views.filter((_, i) => i !== active)); setActive(Math.max(0, active - 1)) }
+  const makeDefault = () => { if (active === 0) return; const rest = views.filter((_, i) => i !== active); onChange([v, ...rest]); setActive(0) }
+  const inp: React.CSSProperties = { padding: '6px 10px', border: '1px solid #e5e7eb', borderRadius: 6, fontSize: 13, fontFamily: "'Outfit',sans-serif", background: '#fff', color: '#111', boxSizing: 'border-box', width: '100%' }
+  const btn: React.CSSProperties = { padding: '5px 12px', borderRadius: 5, border: '1px solid #d1d5db', background: '#fff', color: '#374151', fontSize: 12, fontWeight: 600, cursor: 'pointer', fontFamily: "'Outfit',sans-serif", whiteSpace: 'nowrap' }
+  return (
+    <div style={{ ...sectionBox, margin: '20px 24px 0' }}>
+      <div style={{ ...sectionBoxTitle, display: 'flex', alignItems: 'center', gap: 8 }}>{kind} configs <span style={{ textTransform: 'none', letterSpacing: 0, fontWeight: 400, color: '#9ca3af' }}>— with more than one, css-app lets the user pick (dropdown or tabs); the first ★ is the default</span></div>
+      <div style={{ display: 'flex', gap: 6, flexWrap: 'wrap', marginBottom: 12 }}>
+        {views.map((x, i) => (
+          <button key={x.id} onClick={() => setActive(i)}
+            style={{ ...btn, borderColor: i === active ? '#0747bd' : '#d1d5db', background: i === active ? '#eff6ff' : '#fff', color: i === active ? '#0747bd' : '#374151' }}>
+            {i === 0 && '★ '}{x.caption || x.name}
+          </button>
+        ))}
+        <button onClick={add} style={{ ...btn, borderStyle: 'dashed', color: '#0747bd' }}>＋ Add</button>
+        <div style={{ flex: 1 }} />
+        <span style={{ fontSize: 12, color: '#6b7280', alignSelf: 'center' }}>css-app shows as</span>
+        {(['dropdown', 'tabs'] as const).map(m => (
+          <button key={m} onClick={() => onMode(m)} title={m === 'dropdown' ? 'One by one — pick a config from a dropdown' : 'Each config as its own tab'}
+            style={{ ...btn, borderColor: mode === m ? '#0747bd' : '#d1d5db', background: mode === m ? '#eff6ff' : '#fff', color: mode === m ? '#0747bd' : '#374151' }}>
+            {m === 'dropdown' ? '▾ Dropdown' : '▭ Tabs'}
+          </button>
+        ))}
+      </div>
+      <div style={{ display: 'flex', gap: 12, alignItems: 'flex-end', flexWrap: 'wrap' }}>
+        <div style={{ flex: '0 0 200px' }}><FieldLabel>Name</FieldLabel><input value={v.name} onChange={e => set({ name: e.target.value.replace(/\s+/g, '_') })} style={inp} /></div>
+        <div style={{ flex: '1 1 240px' }}><FieldLabel>Caption</FieldLabel><input value={v.caption} onChange={e => set({ caption: e.target.value })} style={inp} /></div>
+        <button onClick={copy} style={btn} title="Copy this config">⧉ Copy</button>
+        {active > 0 && <button onClick={makeDefault} style={btn} title="Make this the first (default) config">★ Make default</button>}
+        {views.length > 1 && <button onClick={del} style={{ ...btn, color: '#ca0c45', borderColor: '#fca5a5' }}>🗑 Delete</button>}
+      </div>
+    </div>
+  )
+}
+
+function PivotViewsTab({ report, upd }: { report: IViewData; upd: (p: Partial<IViewData>) => void }) {
+  const [active, setActive] = useState(0)
+  const views: PvViewData[] = report.pivotViews?.length ? report.pivotViews : [{ id: 'default', name: 'pivot', caption: 'Pivot', fields: report.pivot ?? [] }]
+  const onChange = (list: PvViewData[]) => upd({ pivotViews: list, pivot: list[0]?.fields ?? [] })
+  const i = Math.min(active, views.length - 1)
+  return (
+    <div>
+      <ViewConfigBar kind="Pivot" views={views} active={i} setActive={setActive} onChange={onChange} mode={report.pivotViewsMode ?? 'dropdown'} onMode={m => upd({ pivotViewsMode: m })} />
+      <PivotTab key={views[i].id} pivots={views[i].fields} columns={report.column} onChange={f => onChange(views.map((x, j) => j === i ? { ...x, fields: f } : x))} />
+    </div>
+  )
+}
+
+function ChartViewsTab({ report, upd }: { report: IViewData; upd: (p: Partial<IViewData>) => void }) {
+  const [active, setActive] = useState(0)
+  const cc = report.chartConfig ?? {}
+  const views: PvViewData[] = report.chartViews?.length ? report.chartViews : [{
+    id: 'default', name: 'chart', caption: 'Chart', defaultType: cc.defaultType, title: cc.title,
+    fields: cc.fields ?? [
+      ...(cc.xAxis ? [{ id: 'cx', name: cc.xAxis.toUpperCase(), type: 'Pivot Column' as const, column: cc.xAxis, role: 'row' as const }] : []),
+      ...(cc.yAxis ?? []).map((y, k) => ({ id: 'cy' + k, name: y.toUpperCase(), type: 'Pivot Column' as const, column: y, role: 'measure' as const })),
+    ],
+  }]
+  const onChange = (list: PvViewData[]) => {
+    const f = list[0]
+    upd({ chartViews: list, chartConfig: { defaultType: f?.defaultType, title: f?.title, fields: f?.fields ?? [],
+      xAxis: f?.fields.find(p => p.role === 'row')?.column ?? '', yAxis: (f?.fields ?? []).filter(p => p.role === 'measure').map(p => p.column) } })
+  }
+  const i = Math.min(active, views.length - 1), v = views[i]
+  return (
+    <div>
+      <ViewConfigBar kind="Chart" views={views} active={i} setActive={setActive} onChange={onChange} mode={report.chartViewsMode ?? 'dropdown'} onMode={m => upd({ chartViewsMode: m })} />
+      <ChartTab key={v.id} chartConfig={{ defaultType: v.defaultType, title: v.title, fields: v.fields }} columns={report.column}
+        onChange={cfg => onChange(views.map((x, j) => j === i ? { ...x, defaultType: cfg.defaultType, title: cfg.title, fields: cfg.fields ?? x.fields } : x))} />
+    </div>
+  )
+}
+
 function PlaceholderTab({ tab }: { tab: string }) {
   return (
     <div style={{ display: 'flex', flexDirection: 'column', alignItems: 'center', justifyContent: 'center', height: '60%', color: '#9ca3af' }}>
@@ -3977,12 +4876,12 @@ function PlaceholderTab({ tab }: { tab: string }) {
 }
 
 // ── Shared helpers ────────────────────────────────────────────────────────────
-function TopBtn({ icon, label, primary, danger, loading, onClick }: { icon: string; label: string; primary?: boolean; danger?: boolean; loading?: boolean; onClick: () => void }) {
+function TopBtn({ icon, label, primary, danger, loading, onClick, disabled, title }: { icon: string; label: string; primary?: boolean; danger?: boolean; loading?: boolean; onClick: () => void; disabled?: boolean; title?: string }) {
   const bg = primary ? '#0747bd' : danger ? '#fff' : '#fff'
   const color = primary ? '#fff' : danger ? '#ca0c45' : '#374151'
   const border = primary ? 'none' : danger ? '1px solid #fca5a5' : '1px solid #e5e7eb'
   return (
-    <button onClick={onClick} disabled={loading} style={{ padding: '6px 16px', borderRadius: 7, border, background: bg, color, fontSize: 13, fontWeight: 600, cursor: loading ? 'wait' : 'pointer', fontFamily: "'Outfit', sans-serif", display: 'flex', alignItems: 'center', gap: 6, boxShadow: primary ? '0 1px 6px rgba(7,71,189,.25)' : 'none', transition: 'all .12s' }}
+    <button onClick={onClick} disabled={loading || disabled} title={title || undefined} style={{ opacity: disabled ? 0.45 : 1, padding: '6px 16px', borderRadius: 7, border, background: bg, color, fontSize: 13, fontWeight: 600, cursor: loading ? 'wait' : disabled ? 'not-allowed' : 'pointer', fontFamily: "'Outfit', sans-serif", display: 'flex', alignItems: 'center', gap: 6, boxShadow: primary ? '0 1px 6px rgba(7,71,189,.25)' : 'none', transition: 'all .12s' }}
       onMouseEnter={e => e.currentTarget.style.background = primary ? '#0636a0' : danger ? '#fff5f5' : '#f9fafb'}
       onMouseLeave={e => e.currentTarget.style.background = bg}
     >

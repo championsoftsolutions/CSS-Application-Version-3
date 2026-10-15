@@ -3,6 +3,8 @@
 // Mirrors the FormService.tsx API surface from the full BSS platform.
 
 import { apiInstance, queryData, executeSQL } from '../../api'
+import { findPrintDesign, DESIGN_PREFIX } from '../print/designPrint'
+export type PrintMode = 'preview' | 'tab' | 'silent'
 import { emit } from '../../services/eventBus'
 import toast from 'react-hot-toast'
 import { runApiCallsForEvent } from './ApiCallRunner'
@@ -114,6 +116,12 @@ export interface IDCFillData {
 
 export interface IFormMeta {
   name: string; caption: string; version: string; layout: string
+  /** Form Properties → Table Partition (PostgreSQL); filterVar = ListView / Search filter variable */
+  partition?: { enabled?: boolean; method?: 'list' | 'range'; field?: string; interval?: 'month' | 'year'; filterVar?: string }
+  /** Form Properties → Cancel: opened records get a Cancel button (marks cancel = 'T') */
+  allowCancel?: boolean
+  /** From the server: tables that really are partitioned → { field, cols: { table: partition column } } */
+  partitionActive?: { field: string; cols: Record<string, string> }
   mobileLayout?: string; tabletLayout?: string
   viewMode: 'page' | 'list'
   advancedMode?: boolean
@@ -121,9 +129,13 @@ export interface IFormMeta {
   dpdpAudit?: boolean
   debug?: boolean
   saveCtrl?: string; delCtrl?: string; readonlyCtrl?: string; filterData?: string
+  /** Cancel Expression: empty or true → the Cancel button is enabled for the opened record */
+  cancelCtrl?: string
   documents: IDocument[]
   action: any[]; sdPost: any[]; sdMap: any[]
   fillData: IFillData[]; dcFillData?: IDCFillData[]; variables: any[]; prints: string[]
+  /** Visual print designs from css-dev → Print tab (see form/print/printTypes.ts) */
+  printDesigns?: any[]
   events: Record<string, string>
   buttons: {
     showNew: boolean; showSave: boolean; showDelete: boolean; showSearch: boolean
@@ -228,12 +240,9 @@ async function getAutoGenerateValue(
     const tbl = field.tableName.toUpperCase()
     const col = field.name.toUpperCase()   // AutoGenerate field e.g. DOCID
 
-    // Sequence Column = DB column name WHERE stores the prefix
-    // Sequence expression can be:
-    //   single col: "dprefix" → WHERE dprefix = colPrefix
-    //   multi-part: "compcode,finyear,etype" → seqValue = resolved join → WHERE docidsequence = seqValue
+    // seqValue = stored in {name}sequence companion field in DB
+    // (kept for _sideEffects so the column saves correctly for reference)
     const seqRaw = (field.agSeqExpr || '').trim()
-    const isSimpleCol = seqRaw && !seqRaw.includes(',') && !seqRaw.includes("'")
 
     // Resolve seqValue = Sequence expression evaluated
     let seqValue = colPrefix  // default
@@ -258,50 +267,34 @@ async function getAutoGenerateValue(
       if (seqOk) seqValue = resolved.join(sep)
     }
 
-    // WHERE column: single identifier = seqRaw, multi-part = companion sequence field
-    const seqColName = isSimpleCol ? seqRaw.toUpperCase()
-      : seqRaw ? (field.name + 'sequence').toUpperCase()
-      : null
-
-    // companion prefix field name e.g. docidprefix
-    const pfxCol = (field.name + 'prefix').toUpperCase()
-
-    let sql: string
-    if (seqColName) {
-      // WHERE docidsequence = 'CSS/26-27/E/'
-      // Number = SUBSTR(docid, LENGTH(docidprefix) + 1)
-      sql = [
-        'SELECT COALESCE(',
-        `  MAX(CAST(SUBSTR(${col}, LENGTH(${pfxCol}) + 1) AS INTEGER)),`,
-        '  0',
-        ') + 1 AS MAXNO',
-        `FROM ${tbl}`,
-        `WHERE ${seqColName} = '${seqValue.replace(/'/g, "''")}'`,
-      ].join('\n')
-    } else {
-      // No seqColumn — LIKE scan using docidprefix length
-      sql = [
-        'SELECT COALESCE(',
-        `  MAX(CAST(NULLIF(REGEXP_REPLACE(SUBSTR(${col}, LENGTH(${pfxCol}) + 1), '[^0-9]', '', 'g'), '') AS INTEGER)),`,
-        '  0',
-        ') + 1 AS MAXNO',
-        `FROM ${tbl}`,
-        `WHERE ${col} LIKE '${colPrefix.replace(/'/g, "''")}${sep}%'`,
-      ].join('\n')
-    }
+    // Always use LIKE on the col itself — reliable regardless of seqColumn data.
+    // LIKE 'prefix/%' matches all existing records with this prefix.
+    // REGEXP_REPLACE strips any non-digit characters from SUBSTR result before CAST.
+    // Use TRIM() on SUBSTR to handle any trailing spaces.
+    const prefixForLike = colPrefix + sep
+    const sql = [
+      'SELECT COALESCE(',
+      `  MAX(CAST(NULLIF(TRIM(REGEXP_REPLACE(SUBSTR(${col}, ${prefixForLike.length + 1}), '[^0-9]', '', 'g')), '') AS INTEGER)),`,
+      '  0',
+      ') + 1 AS MAXNO',
+      `FROM ${tbl}`,
+      `WHERE ${col} LIKE '${prefixForLike.replace(/'/g, "''")}%'`,
+    ].join('\n')
     try {
-      const res = await queryData(appName, sql, {})
+      // Use _autoGenSeq flag to bypass queryData deduplication.
+      // Without this, if two records share the same prefix (same SQL),
+      // the 500ms inflight cache returns the first result for all subsequent
+      // calls → every record gets the same sequence number.
+      const res = await queryData(appName, sql, {}, {}, { fieldname: '_autoGenSeq' })
       const rows: any[] = res.data?.rows ?? res.data?.data ?? []
       const next = rows.length ? Number(rows[0]['maxno'] ?? rows[0]['MAXNO'] ?? 1) : 1
       const result = `${colPrefix}${sep}${String(next).padStart(field.agNumLength ?? 0, '0')}`
-      // Set companion fields: {fieldname}prefix and {fieldname}sequence
+
       const pfxField = field.name + 'prefix'
       const seqField = field.name + 'sequence'
-      if (isSimpleCol && seqColName) {
-        // seqField stores colPrefix (WHERE value for next time)
-        ;(getAutoGenerateValue as any)._sideEffects = { [pfxField]: colPrefix, [seqField]: colPrefix }
-      } else {
-        ;(getAutoGenerateValue as any)._sideEffects = { [pfxField]: colPrefix }
+      ;(getAutoGenerateValue as any)._sideEffects = {
+        [pfxField]: colPrefix + sep,
+        [seqField]: seqValue,
       }
       return result
     } catch (e) { console.warn('[AutoGenerate] Expression error:', e); return null }
@@ -357,7 +350,7 @@ async function getAutoGenerateValue(
       const seqCol = (field.name + 'sequence').toUpperCase()
 
       const maxSQL = `SELECT COALESCE(MAX(CAST(SUBSTR(${col}, LENGTH(${pfxCol}) + 1) AS INTEGER)), 0) + 1 AS MAXNO FROM ${tbl} WHERE ${seqCol} = '${seqValue.replace(/'/g, "''")}'`
-      const maxRes  = await queryData(appName, maxSQL, {})
+      const maxRes  = await queryData(appName, maxSQL, {}, {}, { fieldname: '_autoGenSeq' })
       const maxRows: any[] = maxRes.data?.rows ?? maxRes.data?.data ?? []
       const next = maxRows.length ? Number(maxRows[0]['MAXNO'] ?? maxRows[0]['maxno'] ?? 1) : 1
 
@@ -420,7 +413,7 @@ async function getAutoGenerateValue(
     ].join('\n')
   }
   try {
-    const res = await queryData(appName, sql, {})
+    const res = await queryData(appName, sql, {}, {}, { fieldname: '_autoGenSeq' })
     const rows: any[] = res.data?.rows ?? res.data?.data ?? []
     const next = rows.length ? Number(rows[0]['maxno'] ?? rows[0]['MAXNO'] ?? 1) : 1
     return `${colPrefix}${fieldSep}${String(next).padStart(field.agNumLength ?? 0, '0')}`
@@ -447,7 +440,24 @@ function _toTs(v: any): number {
   return new Date(s).getTime()                                // fallback
 }
 
-const EXPR_BUILTINS: Record<string, any> = {
+/** :param* in a SQL = optional param — an empty value is allowed (sent as null). Lower-case names. */
+/**
+ * Which SQL column is a Select option's label (what the field shows after a pick).
+ *  - Is Reference = false: the stored value itself (the Source Field column) — the field holds that text,
+ *    so it must also show it (not the SQL's 2nd column, e.g. iono picked → iono shown, not stylenumber).
+ *  - Is Reference: the 2nd column (value = id, label = name), as before.
+ */
+export function optLabelCol(field: any, cols: string[], valueCol: string): string {
+  if (field && field.isReference !== true && valueCol) return valueCol
+  return cols.length > 1 ? cols[1] : (cols[0] ?? '')
+}
+
+export function optionalSqlParams(sql?: string): Set<string> {
+  return new Set([...String(sql ?? '').matchAll(/:([a-zA-Z_][a-zA-Z0-9_]*)\*/g)].map(m => m[1].toLowerCase()))
+}
+const _isOptP = (sql: string | undefined, p: string) => optionalSqlParams(sql).has(String(p).toLowerCase())
+
+export const EXPR_BUILTINS: Record<string, any> = {
   randomNo(length: number = 15): string {
     const chars = 'ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789'
     return Array.from({ length }, () => chars[Math.floor(Math.random() * chars.length)]).join('')
@@ -784,7 +794,7 @@ function sanitizeExpr(expr: string): string {
   return expr
 }
 
-function evalExpr(expr: string, scope: Record<string, any>): any {
+export function evalExpr(expr: string, scope: Record<string, any>): any {
   if (!expr) return undefined
   try {
     const merged = { ...EXPR_BUILTINS, ...scope }
@@ -901,6 +911,8 @@ const ACTION_EVENT = {
   OnFieldUserValueChange: 23,
   OnQRScan: 24,
   OnOptionAfterLoad: 25,  // fired after a Select field's options finish loading
+  OnBeforeCancel: 26,     // Cancel button — return false / setError to stop the cancel
+  OnAfterCancel: 27,      // after the record (and what it posted) is cancelled
 } as const
 
 // ── runActionCommand ──────────────────────────────────────────────────────────
@@ -1185,6 +1197,12 @@ async function runActionCommand(
       }
       break
     }
+    case 'print': {
+      // Print command (css-dev Action designer): Visual design or FastReport .frx
+      const c: any = cmd
+      svc.printTarget(c.printName ?? '', c.printType ?? 'auto', c.printMode ?? 'preview')
+      break
+    }
     case 'closePopup': {
       // Closes SubGridDialog + screen popup + script popup
       const subFn = (svc as any)._closePopupFn
@@ -1276,8 +1294,11 @@ async function runActionCommand(
             const rows: any[][] = XLSX.utils.sheet_to_json(ws, { header: 1, defval: '' })
             if (!rows.length) { alert('Excel file is empty.'); resolve(); return }
 
-            // Skip header row, get data rows
-            const dataRows = rows.slice(1).filter((r: any[]) => r.some((c: any) => c !== '' && c !== null))
+            // Skip header row if importSkipHeader is true (default=true for backward compat).
+            // Set importSkipHeader=false in designer when Excel has NO header row — data starts row 1.
+            const _skipHeader = cmd.importSkipHeader !== false  // default true
+            const dataRows = (_skipHeader ? rows.slice(1) : rows).filter((r: any[]) => r.some((c: any) => c !== '' && c !== null))
+
 
             // importFields: [{ fieldname }] in column order
             const fieldMap: string[] = (cmd.importFields ?? []).map((mf: any) => mf.fieldname ?? '')
@@ -1646,6 +1667,37 @@ async function runActionCommand(
                   }
                 })
 
+                // Resolve header Fill fields from their fillSource option data
+                // e.g. mcategory, natofgrp, mcode, clevel fill from mparent selection
+                const headerFillFields = allSchemaFields.filter((sf: any) =>
+                  !getFieldIsGrid(sf.name) &&
+                  sf.modeOfEntry === 'Fill' &&
+                  sf.fillSource && sf.fillTarget
+                )
+                headerFillFields.forEach((fillField: any) => {
+                  const srcFieldName = fillField.fillSource
+                  const targetCol = fillField.fillTarget?.toUpperCase()
+                  const srcVal = (svc.values as any)?.[srcFieldName]
+                  if (!srcVal) return
+                  const opts = importSelectOpts[srcFieldName] ?? svc.fieldOptions[srcFieldName] ?? []
+                  const srcId = typeof srcVal === 'object' ? String(srcVal.value ?? '') : String(srcVal)
+                  const opt = opts.find((o: any) =>
+                    String(o.value ?? '') === srcId ||
+                    String(o.label ?? '').toLowerCase() === srcId.toLowerCase()
+                  )
+                  if (!opt) return
+                  const fillVal = opt[targetCol] ?? opt[targetCol.toLowerCase()] ??
+                    Object.entries(opt).find(([k]) => k.toUpperCase() === targetCol)?.[1]
+                  if (fillVal !== undefined && fillVal !== null) {
+                    // Force-set by clearing first to bypass setFieldValue early-exit guard.
+                    // Without this, if newForm() auto-resolved the same value,
+                    // setFieldValue skips (same value) → _evaluateExprFields not called
+                    // → expr fields like aprefix stay stale → AutoGenerate gets wrong values.
+                    ;(svc.values as any)[fillField.name] = null
+                    svc.setFieldValue(fillField.name, fillVal)
+                  }
+                })
+
                 // Resolve parameterized Select fields in dependency order.
                 // Some depend on others (tdssection needs natofpay already resolved).
                 // Run up to 3 passes so chained dependencies resolve correctly.
@@ -1654,26 +1706,32 @@ async function runActionCommand(
                   sf.modeOfEntry === 'Select' &&
                   (sf.sql?.params ?? []).length > 0
                 )
-                // Store original raw string values before any resolution
-                // Skip binary default values ('false'/'true') — those aren't real import strings
+                // Build rawImportVals from Excel fieldMap columns directly —
+                // NOT from svc.values, which may already have been overridden by
+                // newForm() → resolveHiddenAutoSelectFields() → autoSelect first row.
                 const rawImportVals: Record<string, string> = {}
                 paramSelects.forEach((psf: any) => {
-                  const v = (svc.values as any)[psf.name]
-                  if (v && typeof v === 'string' && v.trim() &&
-                      v !== 'false' && v !== 'true') {
-                    rawImportVals[psf.name] = v
+                  // Find this field's column index in fieldMap
+                  const colIdx = fieldMap.findIndex((fn: string) =>
+                    fn.toLowerCase() === psf.name.toLowerCase()
+                  )
+                  if (colIdx < 0) return  // not in Excel import map
+                  const cellVal = getCell(firstRow, colIdx)
+                  const strVal = cellVal !== null && cellVal !== undefined
+                    ? String(cellVal).trim() : ''
+                  if (strVal && strVal !== 'false' && strVal !== 'true') {
+                    rawImportVals[psf.name] = strVal
                   }
                 })
-                // Multi-pass: resolve fields whose params are now available
+                // Multi-pass: resolve parameterized Select fields using Excel raw values.
+                // Always re-resolve — newForm() auto-select may have set wrong first-row value.
                 for (let pass = 0; pass < 3; pass++) {
                   for (const psf of paramSelects) {
                     const rawV = rawImportVals[psf.name]
                     if (!rawV) continue
-                    const curV = (svc.values as any)[psf.name]
-                    // Already resolved to an option object — skip
-                    if (curV && typeof curV === 'object' && 'value' in curV) continue
                     const resolved = await resolveSelectValAsync(psf.name, rawV)
                     if (resolved !== rawV) {
+                      ;(svc.values as any)[psf.name] = null
                       svc.setFieldValue(psf.name, resolved)
                     }
                   }
@@ -1732,31 +1790,6 @@ async function runActionCommand(
                   } catch { /* non-fatal — skip SVR field if lookup fails */ }
                 }
 
-                // Resolve header Fill fields from their fillSource option data
-                // e.g. mcategory, natofgrp, mcode, clevel fill from mparent selection
-                const headerFillFields = allSchemaFields.filter((sf: any) =>
-                  !getFieldIsGrid(sf.name) &&
-                  sf.modeOfEntry === 'Fill' &&
-                  sf.fillSource && sf.fillTarget
-                )
-                headerFillFields.forEach((fillField: any) => {
-                  const srcFieldName = fillField.fillSource
-                  const targetCol = fillField.fillTarget?.toUpperCase()
-                  const srcVal = (svc.values as any)?.[srcFieldName]
-                  if (!srcVal) return
-                  const opts = importSelectOpts[srcFieldName] ?? svc.fieldOptions[srcFieldName] ?? []
-                  const srcId = typeof srcVal === 'object' ? String(srcVal.value ?? '') : String(srcVal)
-                  const opt = opts.find((o: any) =>
-                    String(o.value ?? '') === srcId ||
-                    String(o.label ?? '').toLowerCase() === srcId.toLowerCase()
-                  )
-                  if (!opt) return
-                  const fillVal = opt[targetCol] ?? opt[targetCol.toLowerCase()] ??
-                    Object.entries(opt).find(([k]) => k.toUpperCase() === targetCol)?.[1]
-                  if (fillVal !== undefined && fillVal !== null) {
-                    svc.setFieldValue(fillField.name, fillVal)
-                  }
-                })
 
                 // Resolve SQL-expr fields (exprMode='sql') for header DC
                 // These fields auto-populate from a SELECT based on other field values
@@ -1787,31 +1820,77 @@ async function runActionCommand(
                         : keys[0]
                       const lblKey = keys.find(k => k.toUpperCase() !== srcField?.toUpperCase()) ?? keys[0]
                       const optObj = { value: firstResult[valKey], label: firstResult[lblKey] }
+                      // Force-clear to bypass early-exit guard (same value from newForm auto-resolve)
+                      ;(svc.values as any)[sf.name] = null
                       svc.setFieldValue(sf.name, sf.autoSelect ? optObj : firstResult[valKey])
                     }
                   } catch { /* skip if SQL-expr fails */ }
                 }
 
-                // Resolve AutoGenerate fields (modeOfEntry='AutoGenerate') for header DC
-                // These generate prefixed sequence numbers — call the seq endpoint
-                const autoGenFields = allSchemaFields.filter((sf: any) =>
-                  sf.modeOfEntry === 'AutoGenerate' && !getFieldIsGrid(sf.name)
-                )
-                for (const sf of autoGenFields) {
-                  try {
-                    // Build AutoGenerate via the existing _resolveAutoGenerate path if available,
-                    // or call the server sequence endpoint directly
-                    const scope = { ...EXPR_BUILTINS, ...(svc.appVars ?? {}), ...(svc.values ?? {}) }
-                    // Evaluate prefix expression if present
-                    const prefixExpr = sf.agPrefix ?? sf.expression ?? ''
-                    let prefix = ''
-                    if (prefixExpr?.trim()) {
-                      try { prefix = String(evalExpr(prefixExpr, scope) ?? '') } catch { prefix = '' }
+                // AutoGenerate fields — import mode logic:
+                // If the AutoGenerate field is IN the fieldMap (Excel column mapped to it),
+                // the Excel value is already set above via setFieldValue — use it directly.
+                // Do NOT call resolveAutoGenerateFields for those fields.
+                //
+                // If the AutoGenerate field is NOT in the fieldMap, generate it from DB sequence.
+                {
+                  // Set of AutoGenerate field names that are mapped in Excel (value already set)
+                  const mappedAutoGenNames = new Set(
+                    fieldMap
+                      .filter((fname: string) => {
+                        if (!fname) return false
+                        const sf = allSchemaFields.find((s: any) => s.name?.toLowerCase() === fname.toLowerCase())
+                        return sf?.modeOfEntry === 'AutoGenerate' && !getFieldIsGrid(fname)
+                      })
+                      .map((fname: string) => fname.toLowerCase())
+                  )
+
+                  // Only call resolveAutoGenerateFields for unmapped AutoGenerate fields
+                  const unmappedAutoGenFields = allSchemaFields.filter((sf: any) =>
+                    sf.modeOfEntry === 'AutoGenerate' &&
+                    !getFieldIsGrid(sf.name) &&
+                    !mappedAutoGenNames.has(sf.name?.toLowerCase())
+                  )
+                  // Call getAutoGenerateValue directly — bypasses all guards in
+                  // resolveAutoGenerateFields (hasValue, cacheKey, changedField checks)
+                  // that prevent re-generation for every import record.
+                  // Build a plain values snapshot with option objects unwrapped to labels.
+                  const _importValues: Record<string, any> = {}
+                  for (const [_k, _v] of Object.entries(svc.values ?? {})) {
+                    if (_v && typeof _v === 'object' && !Array.isArray(_v) && 'value' in (_v as any)) {
+                      _importValues[_k] = (_v as any).label ?? (_v as any).value ?? _v
+                    } else {
+                      _importValues[_k] = _v
                     }
-                    const seqLen = sf.agNumLength ?? sf.agLength ?? 4
-                    const res = await (svc as any)._getNextSequence?.(sf.name, prefix, seqLen)
-                    if (res) svc.setFieldValue(sf.name, res)
-                  } catch { /* skip if AutoGenerate fails */ }
+                  }
+
+                  for (const sf of unmappedAutoGenFields) {
+                    try {
+                      // Rebuild values snapshot fresh for each field
+                      const _vals: Record<string, any> = {}
+                      for (const [_k, _v] of Object.entries(svc.values ?? {})) {
+                        if (_v && typeof _v === 'object' && !Array.isArray(_v) && 'value' in (_v as any)) {
+                          _vals[_k] = (_v as any).label ?? (_v as any).value ?? _v
+                        } else {
+                          _vals[_k] = _v
+                        }
+                      }
+                      const _genVal = await getAutoGenerateValue(sf, svc.appName, _vals)
+                      if (_genVal !== null) {
+                        // Set the AutoGenerate field value
+                        svc.setFieldValue(sf.name, _genVal)
+                        // Set companion prefix/sequence fields from _sideEffects
+                        // These MUST be in svc.values so _buildSavePayload includes them in DB save
+                        const _se: Record<string, any> = (getAutoGenerateValue as any)._sideEffects ?? {}
+                        for (const [_sk, _sv] of Object.entries(_se)) {
+                          svc.setFieldValue(_sk, _sv as any)
+                        }
+
+                      }
+                    } catch (e) {
+                      console.error('[Import] AutoGenerate ' + sf.name + ' FAILED:', e)
+                    }
+                  }
                 }
 
                 // Set grid DCs: group rows by dcname
@@ -1912,18 +1991,44 @@ async function runActionCommand(
                   if (gridRows.length) svc.setGridRows(tblName, gridRows)
                 }
 
+                // Block any background resolveHiddenAutoSelectFields from overriding
+                // the location/param-select values we just resolved above.
+                // Without this, _maybeResolveHiddenAutoSelect (fire-and-forget) triggered
+                // by setFieldValue('unitcode') runs async and overwrites location with the
+                // first option (e.g. CUTTING) before save completes.
+                ;(svc as any)._resolvingHiddenAS = true
+
+                // Validate mapped parameterized Select fields — if still unresolved
+                // (raw string, not option object), throw a clear error before save.
+                const mappedNames = new Set(fieldMap.filter(Boolean).map((fn: string) => fn.toLowerCase()))
+                for (const sf of allSchemaFields) {
+                  if (getFieldIsGrid(sf.name)) continue
+                  if (sf.modeOfEntry !== 'Select') continue
+                  if ((sf.sql?.params ?? []).length === 0) continue
+                  if (!mappedNames.has(sf.name?.toLowerCase())) continue
+                  if (sf.allowEmpty !== false) continue
+                  const curVal = (svc.values as any)?.[sf.name]
+                  const isResolved = curVal && typeof curVal === 'object' && 'value' in curVal
+                  if (!isResolved) {
+                    const rawVal = typeof curVal === 'string' ? curVal : ''
+                    const cap = sf.caption || sf.name
+                    throw new Error(
+                      rawVal
+                        ? '"' + cap + '": value "' + rawVal + '" not found in options. Check spelling or DB data.'
+                        : '"' + cap + '" is required.'
+                    )
+                  }
+                }
+
                 // Temporarily relax allowEmpty on fields not in the import map
                 // (e.g. Fill fields like taxper, or unmapped required fields)
-                const mappedNames = new Set(fieldMap.filter(Boolean).map((fn: string) => fn.toLowerCase()))
                 const patchedFields: Array<{ f: any; orig: boolean }> = []
                 ;(svc.schema?.documents ?? []).forEach((doc: any) => {
                   ;(doc.fields ?? []).forEach((f: any) => {
-                    // Relax validation for:
-                    // 1. Fields not in the import map
-                    // 2. Fill fields (resolve async from another field's selection)
+                    if (f.allowEmpty !== false) return
                     const isFill = f.modeOfEntry === 'Fill'
                     const isUnmapped = !mappedNames.has(f.name?.toLowerCase())
-                    if (f.allowEmpty === false && (isUnmapped || isFill)) {
+                    if (isUnmapped || isFill) {
                       patchedFields.push({ f, orig: f.allowEmpty })
                       f.allowEmpty = true
                     }
@@ -1938,6 +2043,8 @@ async function runActionCommand(
                 } finally {
                   // Always restore patched allowEmpty values
                   patchedFields.forEach(({ f, orig }) => { f.allowEmpty = orig })
+                  // Re-enable background auto-resolve for next record
+                  ;(svc as any)._resolvingHiddenAS = false
                 }
               } catch (err: any) {
                 // Restore on error too
@@ -2260,6 +2367,77 @@ export class FormService {
   // AutoGenerate re-runs only when the resolved prefix changes — not on every
   // upstream field change that leaves the prefix identical.
   private _autoGenPrefixCache: Record<string, string> = {}
+  private _gridSqlHdrTimer: ReturnType<typeof setTimeout> | null = null
+  private _gridSqlHdrPending = new Set<string>()
+  private _debouncedGridSqlForHeader(name: string) {
+    this._gridSqlHdrPending.add(String(name).toLowerCase())
+    if (this._gridSqlHdrTimer) clearTimeout(this._gridSqlHdrTimer)
+    this._gridSqlHdrTimer = setTimeout(() => {
+      this._gridSqlHdrTimer = null
+      const names = [...this._gridSqlHdrPending]; this._gridSqlHdrPending.clear()
+      void this.rerunGridSqlForHeader(names)
+    }, 120)
+  }
+
+  /**
+   * Header field(s) changed → for every grid (not pop-grid) SQL-calculated field whose SQL uses one
+   * of them as a :param, run the SQL again for each row (row params from the row, the rest from the
+   * header) and write the first column of the first row (no row → null), like a cell edit does.
+   */
+  async rerunGridSqlForHeader(changed: string[]) {
+    if (!changed.length || this._isOpenForm) return
+    const allFields: any[] = this.schema.documents.flatMap((d: any) => d.fields ?? [])
+    const typeOf = (p: string) => String(allFields.find(f => String(f.name).toLowerCase() === p)?.fieldType ?? 'character').toLowerCase()
+    const unwrap = (p: string, v: any) => (v && typeof v === 'object' && !Array.isArray(v) && 'value' in v)
+      ? (typeOf(p) === 'character' && v.label !== undefined ? v.label : v.value) : v
+    const getCI = (o: any, k: string) => { if (!o) return undefined; if (k in o) return o[k]; const kk = Object.keys(o).find(x => x.toLowerCase() === k); return kk === undefined ? undefined : o[kk] }
+    for (const doc of this.schema.documents.filter((d: any) => d.asGrid && !d.asPopGrid)) {
+      const gridNames = new Set<string>((doc.fields ?? []).map((f: any) => String(f.name).toLowerCase()))
+      const sqlFs = (doc.fields as any[]).filter(f => {
+        if (!(f.exprMode === 'sql' && f.sql?.sql?.trim())) return false
+        const ps = (String(f.sql.sql).match(/:([a-zA-Z_][a-zA-Z0-9_]*)/g) ?? []).map(x => x.slice(1).toLowerCase())
+        return ps.some(p => changed.includes(p) && !gridNames.has(p))
+      })
+      const rows: any[] = (this.values[doc.tableName] as any[]) ?? []
+      if (!sqlFs.length || !rows.length) continue
+      const patch: Record<number, Record<string, any>> = {}
+      await Promise.all(rows.map(async (row, ri) => {
+        for (const f of sqlFs) {
+          if (!f.readonly && f.isCalculated === false && this.userModifiedFields?.has(`${doc.tableName}.${ri}.${f.name}`)) continue
+          const names = [...new Set((String(f.sql.sql).match(/:([a-zA-Z_][a-zA-Z0-9_]*)/g) ?? []).map(x => x.slice(1)))]
+          const opt = optionalSqlParams(f.sql.sql)
+          const params: Record<string, any> = {}
+          let missing = false
+          for (const n of names) {
+            const p = n.toLowerCase()
+            let v = gridNames.has(p) ? getCI(row, p) : undefined
+            if (v === null || v === undefined || v === '') v = getCI(this.values, p)
+            if (v === null || v === undefined || v === '') v = getCI(this.appVars, p)
+            v = unwrap(p, v)
+            if (v === null || v === undefined || v === '') {
+              if (opt.has(p)) { params[n] = null; continue }
+              missing = true; break
+            }
+            params[n] = v
+          }
+          let val: any = null
+          if (!missing) {
+            try {
+              const res: any = await queryData(this.appName, String(f.sql.sql).trim().replace(/;+$/, ''), params)
+              const r0 = (res?.data?.rows ?? [])[0]
+              val = r0 ? (Object.values(r0)[0] ?? null) : null
+            } catch { continue }
+          }
+          if (row[f.name] !== val) (patch[ri] ??= {})[f.name] = val
+        }
+      }))
+      if (!Object.keys(patch).length) continue
+      const cur: any[] = (this.values[doc.tableName] as any[]) ?? []
+      this.setGridRows(doc.tableName, cur.map((r: any, i: number) => patch[i] ? { ...r, ...patch[i] } : r))
+      this.notify?.()
+    }
+  }
+
   private _debouncedResolveSQLExpr() {
     if (this._sqlExprTimer) clearTimeout(this._sqlExprTimer)
     this._sqlExprTimer = setTimeout(() => {
@@ -2306,6 +2484,7 @@ export class FormService {
   private _batchPending = false
   private notify() {
     if (this._batchDepth > 0) { this._batchPending = true; return }
+    this._restoreLinkKeys()
     this.listeners.forEach(fn => fn())
   }
   /**
@@ -2320,6 +2499,7 @@ export class FormService {
       this._batchDepth--
       if (this._batchDepth === 0 && this._batchPending) {
         this._batchPending = false
+        this._restoreLinkKeys()
         this.listeners.forEach(fn => fn())
       }
     }
@@ -2367,7 +2547,7 @@ export class FormService {
 
   // Host (Home) registers this so action scripts can open a screen/report as a
   // tab via form.openReport(...) / form.navigate(...). No-op until registered.
-  onOpenPage?: (ltype: 'screen' | 'report', name: string, params?: Record<string, any>, popUp?: boolean) => void
+  onOpenPage?: (ltype: 'screen' | 'report', name: string, params?: Record<string, any>, popUp?: boolean, popupSize?: { width?: number; height?: number }) => void
 
   // ── openForm guard — suppresses SQL expr re-resolution while loading ────────
   // Set to true during openForm so that resolvePendingSelectValues / setFieldValue
@@ -2417,12 +2597,139 @@ export class FormService {
   // Set by the `print` scheme-action helper. FormToolbar subscribes via
   // useEffect-on-seq and performs the actual UI work (iframe modal for
   // non-silent print, hidden-iframe + window.print() for silent).
-  _printRequest: { printName: string; silent: boolean; seq: number } | null = null
+  _printRequest: { printName: string; silent: boolean; mode: PrintMode; seq: number } | null = null
   private _printSeq = 0
 
-  requestPrint(printName: string, silent: boolean) {
-    this._printRequest = { printName, silent, seq: ++this._printSeq }
+  /**
+   * Row-position variables for grid / sub-grid expressions:
+   *   rowNo / rowIndex             — this row's number (1-based / 0-based). In a pop-up
+   *                                  sub-grid: its number WITHIN ITS PARENT's rows.
+   *   parentRowNo / parentRowIndex — the parent row's number (sub-grid rows only)
+   *   row<dc>                      — 1-based number at every level: rowdc3, rowdc2, …
+   *   runningRowNo                 — number that continues across parents, in parent order:
+   *                                  dc2 row 1's dc3 rows 1,2,3 → dc2 row 2's dc3 rows 4,5,6,7
+   * globalIndex = the row's index in its whole table when known (new rows: omit → appended).
+   */
+  rowPositionVars(docName: string, row: Record<string, any> | null | undefined, globalIndex?: number, tableRows?: any[]): Record<string, number> {
+    const out: Record<string, number> = {}
+    const docs = (this.schema?.documents ?? []) as any[]
+    let doc: any = docs.find(d => d.name === docName)
+    let cur: any = row
+    let gIdx: number | undefined = globalIndex
+    for (let level = 0; doc && level < 5; level++) {
+      // level 0 may be evaluated before its rows are stored (setGridRows) → use those rows
+      const tbl: any[] = (level === 0 && tableRows) ? tableRows : ((this.values as any)[doc.tableName] ?? [])
+      const linkKey = `subno${doc.name}`
+      const link = doc.asPopGrid ? cur?.[linkKey] : undefined
+      const sameGroup = (r: any) => !doc.asPopGrid || String(r?.[linkKey] ?? '') === String(link ?? '')
+      // where is this row in its table?
+      let at = gIdx !== undefined && gIdx >= 0 && gIdx < tbl.length ? gIdx : tbl.indexOf(cur)
+      if (at < 0) {
+        const idF = `${doc.tableName}id`, skF = `subkey${doc.name}`
+        if (cur?.[idF] && Number(cur[idF]) > 0) at = tbl.findIndex(r => String(r?.[idF]) === String(cur[idF]))
+        if (at < 0 && cur?.[skF]) at = tbl.findIndex(r => r?.[skF] === cur[skF])
+      }
+      // position among its siblings (same parent); a row not in the table yet comes last
+      let pos = 0
+      if (at >= 0) { for (let j = 0; j < at; j++) if (sameGroup(tbl[j])) pos++ }
+      else pos = tbl.filter(sameGroup).length
+      if (level === 0) {
+        out.rowIndex = pos; out.rowNo = pos + 1
+        out.runningRowNo = doc.asPopGrid && link !== undefined && link !== null && link !== ''
+          ? this._rowsBeforeParent(doc, tbl, String(link)) + pos + 1
+          : pos + 1
+      }
+      else if (level === 1) { out.parentRowIndex = pos; out.parentRowNo = pos + 1 }
+      out[`row${doc.name}`] = pos + 1
+      if (!doc.asPopGrid || link === null || link === undefined || link === '') break
+      // parent = the grid row whose subkey<parentDc> equals this row's link
+      let found: { d: any; r: any; i: number } | null = null
+      for (const d of docs) {
+        if (d === doc || !(d.asGrid || d.asPopGrid)) continue
+        const rows: any[] = (this.values as any)[d.tableName] ?? []
+        const i = rows.findIndex(r => String(r?.[`subkey${d.name}`] ?? '') === String(link))
+        if (i >= 0) { found = { d, r: rows[i], i }; break }
+      }
+      if (!found) break
+      doc = found.d; cur = found.r; gIdx = found.i
+    }
+    return out
+  }
+
+  /**
+   * Rows of `tbl` (a pop-up grid) whose parent comes BEFORE the parent `link` — i.e. how many
+   * sub-grid rows the earlier parent rows own. Parents are ordered by their own running number,
+   * so it also works for deeper levels (dc7 under dc5 under dc2).
+   */
+  private _rowsBeforeParent(doc: any, tbl: any[], link: string): number {
+    const linkKey = `subno${doc.name}`
+    const orderOf = new Map<string, number>()
+    const parentOrder = (lk: string): number => {
+      if (orderOf.has(lk)) return orderOf.get(lk)!
+      let order = Number.MAX_SAFE_INTEGER                    // parent not found → after the rest
+      for (const d of (this.schema?.documents ?? []) as any[]) {
+        if (d === doc || !(d.asGrid || d.asPopGrid)) continue
+        const rows: any[] = (this.values as any)[d.tableName] ?? []
+        const i = rows.findIndex(r => String(r?.[`subkey${d.name}`] ?? '') === lk)
+        if (i >= 0) { order = d.asPopGrid ? (this.rowPositionVars(d.name, rows[i], i).runningRowNo ?? i + 1) : i + 1; break }
+      }
+      orderOf.set(lk, order)
+      return order
+    }
+    const mine = parentOrder(link)
+    let n = 0
+    for (const r of tbl) {
+      const lk = String(r?.[linkKey] ?? '')
+      if (lk && lk !== link && parentOrder(lk) < mine) n++
+    }
+    return n
+  }
+
+  /** Low-level: ask FormToolbar to print `printName` (design:<name> or an .frx path). */
+  requestPrint(printName: string, silentOrMode: boolean | PrintMode = false) {
+    const mode: PrintMode = typeof silentOrMode === 'string' ? silentOrMode : silentOrMode ? 'silent' : 'preview'
+    this._printRequest = { printName, silent: mode === 'silent', mode, seq: ++this._printSeq }
     this.notify()
+  }
+
+  /**
+   * Print from an action / script: a Visual Designer design or a FastReport .frx.
+   *   type 'auto'   → a design whose name / caption matches, otherwise the .frx
+   *   type 'design' → designs only;  type 'report' → .frx only
+   * `name` may be an option object (uses its label) and may contain {field} tokens.
+   * Returns false (with a message) when nothing can be printed.
+   */
+  printTarget(nameIn: any, type: 'auto' | 'design' | 'report' = 'auto', mode: PrintMode = 'preview'): boolean {
+    let name: any = nameIn
+    if (name && typeof name === 'object' && !Array.isArray(name) && 'value' in name) name = name.label ?? name.value
+    let raw = this._resolvePrintName(name)
+    if (!raw) { toast.error('Print: no print name'); return false }
+    if (type !== 'report') {
+      const design = findPrintDesign(this, raw)
+      if (design) { this.requestPrint(`${DESIGN_PREFIX}${design.name}`, mode); return true }
+      if (type === 'design') { toast.error(`Print design "${raw}" not found in this form`); return false }
+    }
+    return this._printFrx(raw, mode)
+  }
+
+  /** {field} tokens → values (label for list fields); shared by printForm and form.printPdf */
+  _resolvePrintName(name: any): string {
+    let raw = String(name ?? '').trim()
+    return raw.replace(/\{\s*([A-Za-z_][\w.]*)\s*\}/g, (_m, f: string) => {
+      const v: any = (this.values as any)[f] ?? (this.appVars as any)?.[f]
+      return v && typeof v === 'object' && 'value' in v ? String(v.label ?? v.value ?? '') : String(v ?? '')
+    }).trim()
+  }
+
+  private _printFrx(raw: string, mode: PrintMode): boolean {
+    let printPath = raw
+    const hasSlash  = printPath.includes('/') || printPath.includes('\\')
+    const hasFrxExt = printPath.toLowerCase().endsWith('.frx')
+    if (!hasSlash && !hasFrxExt) printPath = `${this.appName}/${(this.schema?.name ?? '').trim()}/${raw}.frx`
+    else if (!hasFrxExt) printPath = `${printPath}.frx`
+    if (!(Number(this.recid) > 0)) toast('FastReport prints the saved record — save it first', { icon: 'ℹ️' })
+    this.requestPrint(printPath, mode)
+    return true
   }
 
   triggerAutoOpen(dcName: string, rowIdx: number) {
@@ -2672,19 +2979,61 @@ export class FormService {
 
     // Build param snapshot using current values + newly resolved field
     const snap: Record<string, any> = {}
+    // Get all grid document table names for array detection
+    const _gridTables = new Set(this.schema.documents.filter((d: any) => d.asGrid).map((d: any) => d.tableName?.toLowerCase()))
+    const _gridFieldMap: Record<string, any[]> = {}
+    // Collect grid field names → all row values (label, comma-joined for IN params)
+    for (const doc of this.schema.documents.filter((d: any) => d.asGrid)) {
+      const rows: any[] = Array.isArray(this.values[doc.tableName]) ? (this.values[doc.tableName] as any[]) : []
+      for (const field of (doc.fields ?? [])) {
+        const fn = field.name?.toLowerCase()
+        if (!fn) continue
+        if (!_gridFieldMap[fn]) _gridFieldMap[fn] = []
+        rows.forEach((row: any) => {
+          const rv = row[field.name] ?? row[fn]
+          const label = (rv && typeof rv === 'object' && 'label' in rv) ? rv.label : (rv ?? null)
+          if (label !== null && label !== undefined && label !== '') _gridFieldMap[fn].push(String(label))
+        })
+      }
+    }
     for (const [k, v] of Object.entries(this.values)) {
+      if (Array.isArray(v) && _gridTables.has(k.toLowerCase())) continue // skip grid arrays
       snap[k] = (v && typeof v === 'object' && 'value' in v) ? (v as any).label ?? (v as any).value : v
+    }
+    // Inject grid field comma-joined values into snap (for IN (:param) SQL)
+    for (const [fn, vals] of Object.entries(_gridFieldMap)) {
+      if (vals.length > 0) {
+        snap[fn] = [...new Set(vals)].join(',')
+        console.debug('[FormService][GridSnap] field:', fn, '→', snap[fn])
+      }
     }
     // Use the label for the just-resolved field (SQL comparison is by name)
     snap[resolvedField] = resolvedOpt.label ?? resolvedOpt.value
+    console.debug('[FormService][SVR snap]', {
+      resolvedField, resolvedOpt,
+      snap_ponos: snap['ponos'],
+      snap__ponos: snap['_ponos'],
+      gridFieldMap: Object.fromEntries(Object.entries(_gridFieldMap).map(([k,v]) => [k, v.join(',')]))
+    })
 
     for (const f of dependents) {
       try {
         const storedEffP: string[] = Array.isArray(f.sql?.params) ? f.sql.params.filter((p: any) => typeof p === 'string' && p.trim()) : []
-        const effectiveP: string[] = storedEffP.length > 0
-          ? storedEffP
-          : (f.sql.sql.match(/:([a-zA-Z_][a-zA-Z0-9_]*)/g) ?? []).map((m: string) => m.slice(1))
-        const allParamsReady = effectiveP.every((p: string) => snap[p] !== null && snap[p] !== undefined && snap[p] !== '')
+        // every :param of the SQL (the stored list can miss some, e.g. :username) — same params as the
+        // field's own options load, so both are one (deduplicated) request
+        const tokenEffP: string[] = (f.sql.sql.match(/:([a-zA-Z_][a-zA-Z0-9_]*)/g) ?? []).map((m: string) => m.slice(1))
+        const effectiveP: string[] = Array.from(new Set([...tokenEffP, ...storedEffP]))
+        // application variables (username, login_company …) for params with no form value
+        for (const p of effectiveP) {
+          if (snap[p] === null || snap[p] === undefined || snap[p] === '') {
+            const avs: any = (this as any).appVars ?? {}
+            const avKey = Object.keys(avs).find(k => k.toLowerCase() === p.toLowerCase())
+            const av = avKey === undefined ? undefined : avs[avKey]
+            if (av !== null && av !== undefined && av !== '') snap[p] = av
+          }
+        }
+        const allParamsReady = effectiveP.every((p: string) => (snap[p] !== null && snap[p] !== undefined && snap[p] !== '') || _isOptP(f.sql.sql, p))
+        for (const p of effectiveP) if (snap[p] === undefined || snap[p] === '') snap[p] = null   // :param* empty → null
         if (!allParamsReady) continue
 
         // If no params and all grid row values for this field are already resolved option objects
@@ -2722,6 +3071,12 @@ export class FormService {
         const boundParams: Record<string, any> = {}
         for (const p of effectiveP) boundParams[p] = snap[p]
 
+        console.debug('[FormService][SVR boundParams]', f.name, {
+          sql: f.sql.sql?.slice(0,120),
+          effectiveP,
+          boundParams
+        })
+
         this._loadDsInFlight.add(f.name)  // mark in-flight (blocks loadDatasource & useFieldOptions too)
         const res = await queryData(this.appName, f.sql.sql, boundParams)
         const rows: any[] = res.data?.rows ?? res.data?.data ?? []
@@ -2731,7 +3086,7 @@ export class FormService {
         const opts = rows.map((row: any) => {
           const cols = Object.keys(row)
           const valueCol = cols.find((c: string) => c.toLowerCase() === srcField) ?? cols[0]
-          const labelCol = cols.length > 1 ? cols[1] : cols[0]
+          const labelCol = optLabelCol(f, cols, valueCol)
           const opt: any = { value: row[valueCol], label: String(row[labelCol] ?? row[valueCol] ?? '') }
           for (const col of cols) opt[col] = row[col]
           return opt
@@ -3352,6 +3707,9 @@ export class FormService {
   // ── Control evaluations ───────────────────────────────────────────────────
   private evalSaveCtrl() { return !this.schema.saveCtrl ? true : !!evalExpr(this.schema.saveCtrl, this.scope) }
   private evalDeleteCtrl() { return !this.schema.delCtrl ? true : !!evalExpr(this.schema.delCtrl, this.scope) }
+  /** Cancel Expression (Form Properties): empty → allowed; otherwise its result (on the saved record) */
+  private evalCancelCtrl() { const e = (this.schema as any).cancelCtrl; return !e || !String(e).trim() ? true : !!evalExpr(String(e), this.scope) }
+  cancelControl = true
   private evalReadonlyCtrl() { return !this.schema.readonlyCtrl ? false : !!evalExpr(this.schema.readonlyCtrl, this.scope) }
 
   get canSave() { return !this.readonly && this.saveControl && this.modified }
@@ -3369,7 +3727,34 @@ export class FormService {
     return this.readonly || (!this.isNew && !this.permCanEdit)
   }
 
-  get canDelete() { return !this.readonly && !(!this.permCanDelete) && this.deleteControl && !this.isNew }
+  get canDelete() { return !this.readonly && !(!this.permCanDelete) && this.deleteControl && !this.isNew && !this.isCancelled }
+  /** Record marked cancelled (cancel = 'T') — shown with a CANCELLED badge and opened read-only */
+  get isCancelled() { const c = (this.values as any).cancel; return !this.isNew && (c === 'T' || c === 't' || c === true) }
+  /** Cancel button: Form Properties → Cancel on, an opened record that is not cancelled / read-only, edit permission */
+  get canCancel() { return !!(this.schema as any).allowCancel && !this.isNew && !this.isCancelled && !this.readonly && this.permCanEdit && this.cancelControl }
+  isCancelling = false
+  /** Cancel the opened record (and what it posted) on the server, then re-open it */
+  async cancelRecord(): Promise<void> {
+    if (!this.canCancel) throw new Error('Cancel not allowed')
+    if (this.isCancelling) throw new Error('Already cancelling')
+    const id = this.recid
+    // OnBeforeCancel (form action event 26): an action returning false stops the cancel
+    const proceed = await this.runSchemeActions(ACTION_EVENT.OnBeforeCancel)
+    if (!proceed) return
+    this.isCancelling = true; this.notify()
+    try {
+      const res = await apiInstance.post(`/api/app-users/${this.appName}/form/${this.schema.name.trim()}/${id}/cancel`, {})
+      if (!res.data?.status) throw new Error(res.data?.error?.errMessage ?? 'Cancel failed')
+      void this._auditPost('cancel', [], id)
+      await this.openForm(id)
+      // OnAfterCancel (form action event 27): runs on the reloaded, cancelled record
+      void this.runSchemeActions(ACTION_EVENT.OnAfterCancel)
+    } catch (e: any) {
+      throw new Error(e?.response?.data?.error?.errMessage ?? e?.message ?? 'Cancel failed')
+    } finally {
+      this.isCancelling = false; this.notify()
+    }
+  }
   get recid() { return Number(this.values.recid ?? 0) }
 
   // ── Status badge helpers ──────────────────────────────────────────────────
@@ -3386,6 +3771,182 @@ export class FormService {
     delete next[name]
     this.status = next
     this.notify()
+  }
+
+  /** This record's attachments: saved on the server + staged (picked, not yet saved). */
+  async _listAttachments(): Promise<{ filename: string; size: number; staged?: boolean }[]> {
+    const out: { filename: string; size: number; staged?: boolean }[] = []
+    const name = String(this.schema?.name ?? '').trim()
+    if (Number(this.recid) > 0) {
+      try {
+        const r: any = await apiInstance.get(`/api/app-users/${this.appName}/forms/${name}/${this.recid}/attachments`)
+        for (const f of r.data?.files ?? []) out.push({ filename: f.filename, size: f.size })
+      } catch (e: any) { console.warn('[getAttachments]', e?.message) }
+    }
+    for (const a of this.attachments ?? []) {
+      if (a?.file && !out.some(o => o.filename === a.filename)) out.push({ filename: a.filename, size: a.file.size, staged: true })
+    }
+    return out
+  }
+
+  /** One attachment's content → { filename, name, base64, size, type } (mail attachments, attachment()). */
+  async _readAttachment(filename: string): Promise<{ filename: string; name: string; base64: string; size: number; type: string } | null> {
+    const fn = String(filename ?? '').trim()
+    if (!fn) return null
+    const toB64 = (buf: ArrayBuffer) => { const b = new Uint8Array(buf); let s = ''; for (let i = 0; i < b.length; i += 0x8000) s += String.fromCharCode(...b.subarray(i, i + 0x8000)); return btoa(s) }
+    const staged = (this.attachments ?? []).find((a: any) => a?.file && a.filename === fn)
+    if (staged) {
+      const f: File = (staged as any).file
+      return { filename: fn, name: fn, base64: toB64(await f.arrayBuffer()), size: f.size, type: f.type || 'application/octet-stream' }
+    }
+    if (!(Number(this.recid) > 0)) return null
+    const name = String(this.schema?.name ?? '').trim()
+    try {
+      const r: any = await apiInstance.get(`/api/app-users/${this.appName}/forms/${name}/${this.recid}/attachments/${encodeURIComponent(fn)}`, { responseType: 'arraybuffer' })
+      const type = String(r.headers?.['content-type'] ?? 'application/octet-stream').split(';')[0]
+      return { filename: fn, name: fn, base64: toB64(r.data), size: (r.data as ArrayBuffer).byteLength, type }
+    } catch (e: any) {
+      console.warn('[getAttachment]', fn, e?.response?.status ?? e?.message)
+      return null
+    }
+  }
+
+  /** Stage a file as an attachment of this record (uploaded on the next Save): optional name
+   *  prefix, and the file name written into a grid row's field (opts.dc / opts.field). */
+  _stageAttachment(file: File, prefix?: any, opts?: { dc?: string; field?: string; name?: any }) {
+    // Unwrap option object → string (lets `attachment(somefield)` work
+    // when somefield is a Select/FK proxy)
+    let prefixStr = ''
+    if (prefix != null) {
+      const raw = (prefix && typeof prefix === 'object' && !Array.isArray(prefix) && 'value' in prefix)
+        ? ((prefix as any).label ?? (prefix as any).value)
+        : prefix
+      prefixStr = String(raw ?? '').trim()
+    }
+
+    const safeOriginal = (file.name ?? '').replace(/ /g, '_')
+    // opts.name: the whole file name (original extension kept) — { name: 'INV' } → INV.pdf
+    const nameRaw = opts?.name != null
+      ? String((opts.name && typeof opts.name === 'object' && 'value' in opts.name) ? (opts.name.label ?? opts.name.value) : opts.name).trim()
+      : ''
+    const ext = (file.name.match(/\.[A-Za-z0-9]{1,8}$/) || [''])[0]
+    const fixedName = nameRaw
+      ? ((ext && nameRaw.toLowerCase().endsWith(ext.toLowerCase())) ? nameRaw : nameRaw + ext).replace(/[\\/:*?"<>|]+/g, '_').replace(/ /g, '_')
+      : ''
+    const newName = fixedName || (prefixStr ? `${prefixStr}_${safeOriginal}` : safeOriginal)
+    const newFile = new File([file], newName, { type: file.type })
+
+    // 1. Push to svc.attachments using AttachmentType shape
+    this.attachments = [
+      ...this.attachments,
+      {
+        uid: Math.random().toString(36).slice(2) + Date.now().toString(36),
+        filename: newFile.name,
+        file: newFile,
+        exists: false,
+        status: 'done',
+      },
+    ]
+
+    // 2. Bind to a grid cell — explicit dc/field, or auto-find any
+    //    grid that has the target field. Active row index is read
+    //    from svc.activeRowIndex (kept in sync by GridDocumentView).
+    const targetField = opts?.field ?? 'filename'
+    let targetDoc: any = null
+    if (opts?.dc) {
+      targetDoc = this.schema.documents.find((d: any) => d.name === opts.dc) ?? null
+    } else {
+      const hasField = (d: any) => (d.fields ?? []).some((f: any) => f.name === targetField)
+      // a grid with the field first (old behaviour); otherwise a header DC that has it
+      targetDoc = this.schema.documents.find((d: any) => (d.asGrid || d.asPopGrid) && hasField(d))
+        ?? (opts?.field ? this.schema.documents.find((d: any) => !d.asGrid && !d.asPopGrid && hasField(d)) : null)
+        ?? null
+    }
+    // Header DC (asGrid false): the field itself takes the file name
+    if (targetDoc && !targetDoc.asGrid && !targetDoc.asPopGrid) {
+      if ((targetDoc.fields ?? []).some((f: any) => f.name === targetField)) this.setFieldValue(targetField, newFile.name)
+      else console.warn(`[attachment] field "${targetField}" is not in ${targetDoc.name}`)
+      targetDoc = null
+    }
+    if (targetDoc) {
+      const idx = this.activeRowIndex[targetDoc.name]
+      const tbl = targetDoc.tableName ?? targetDoc.name
+      const rows = [...((this.values[tbl] as any[]) ?? [])]
+      if (idx != null && rows[idx]) {
+        rows[idx] = { ...rows[idx], [targetField]: newFile.name }
+        this.setGridRows(tbl, rows)
+      }
+    }
+    this.notify()
+  }
+
+  // ── Audit log (Form Properties → Audit Log) ─────────────────────────────────
+  // One save / delete / cancel = one transaction (txnid). Header fields and grid fields
+  // (with the grid and the row position); grid rows matched by their database id.
+  _auditSnap(v: any): any { try { return JSON.parse(JSON.stringify(v ?? {})) } catch { return { ...(v ?? {}) } } }
+  _auditText(v: any): string {
+    if (v === null || v === undefined) return ''
+    if (Array.isArray(v)) return ''
+    if (typeof v === 'object') {
+      const d = v.label ?? v.displayValue ?? v.display ?? v.name ?? v.caption
+      if (d !== undefined && d !== null) return String(d)
+      return 'value' in v ? String(v.value ?? '') : ''
+    }
+    return String(v)
+  }
+  _auditChanges(): { fieldname: string; fieldcaption: string; oldvalue: string; newvalue: string; dcname?: string; rowno?: number; rowstate?: 'added' | 'changed' | 'deleted' }[] {
+    const out: any[] = []
+    const orig: any = this.originalValues ?? {}, cur: any = this.values ?? {}
+    const logged = (f: any) => f?.name && f.saveControl !== false
+    for (const doc of this.schema.documents ?? []) {
+      if (doc.asGrid || (doc as any).asPopGrid) continue
+      for (const f of doc.fields ?? []) {
+        if (!logged(f)) continue
+        const o = this._auditText(orig[f.name]), n = this._auditText(cur[f.name])
+        if (o !== n) out.push({ fieldname: f.name, fieldcaption: f.caption || f.name, oldvalue: o, newvalue: n })
+      }
+    }
+    for (const doc of this.schema.documents ?? []) {
+      if (!doc.asGrid && !(doc as any).asPopGrid) continue
+      const tbl = doc.tableName, dcname = (doc as any).caption || doc.name
+      const fields = (doc.fields ?? []).filter(logged)
+      const oldRows: any[] = Array.isArray(orig[tbl]) ? orig[tbl] : [], newRows: any[] = Array.isArray(cur[tbl]) ? cur[tbl] : []
+      const idOf = (r: any) => { const v = r?.[`${tbl}id`] ?? r?.id; return v === undefined || v === null || v === '' ? null : String(v) }
+      const oldById = new Map<string, { r: any; i: number }>()
+      oldRows.forEach((r, i) => { const id = idOf(r); if (id) oldById.set(id, { r, i }) })
+      const seen = new Set<string>()
+      newRows.forEach((r, i) => {
+        const id = idOf(r), prev = id ? oldById.get(id) : undefined
+        if (id && prev) seen.add(id)
+        for (const f of fields) {
+          const o = prev ? this._auditText(prev.r?.[f.name]) : '', n = this._auditText(r?.[f.name])
+          if (o !== n) out.push({ fieldname: f.name, fieldcaption: f.caption || f.name, oldvalue: o, newvalue: n, dcname, rowno: i + 1, rowstate: prev ? 'changed' : 'added' })
+        }
+      })
+      oldRows.forEach((r, i) => {                       // rows removed
+        const id = idOf(r); if (!id || seen.has(id)) return
+        for (const f of fields) {
+          const o = this._auditText(r?.[f.name])
+          if (o !== '') out.push({ fieldname: f.name, fieldcaption: f.caption || f.name, oldvalue: o, newvalue: '', dcname, rowno: i + 1, rowstate: 'deleted' })   // former position
+        }
+      })
+    }
+    return out
+  }
+  async _auditPost(action: 'insert' | 'update' | 'delete' | 'cancel', changes: any[], recid: any) {
+    if (!(this.schema as any)?.auditLog || !(Number(recid) > 0)) return
+    if ((action === 'update' || action === 'insert') && !changes.length) return
+    const rows = changes.length ? changes : [{ fieldname: '*', fieldcaption: action === 'delete' ? 'Record deleted' : 'Record cancelled', oldvalue: '', newvalue: '' }]
+    try {
+      const r: any = await apiInstance.post(`/api/audit/${this.appName}/log`, {
+        formname: this.schema.name.trim(), recid: String(recid), action,
+        txnid: `${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 8)}`, changes: rows,
+      })
+      if (r.data?.status === false) throw new Error(r.data?.message || 'not saved')
+    } catch (e: any) {
+      console.warn('[audit]', e)
+      toast.error('Audit log not saved: ' + (e?.response?.data?.message || e?.message || e))
+    }
   }
 
   setAttachments(files: AttachmentType[]) {
@@ -3764,9 +4325,9 @@ export class FormService {
           const lk = k.toLowerCase()
           if (v && typeof v === 'object' && !Array.isArray(v) && 'value' in v) {
             // Option object {value, label} — use label for text columns, value for id columns
-            snap[k] = lk.endsWith('id') ? (v as any).value : ((v as any).label ?? (v as any).value)
+            const sfN = (allFieldSchemas.find((f: any) => f.name === k) as any)?.sql?.sourceField?.toLowerCase() ?? ''; snap[k] = (sfN && sfN === lk) ? (v as any).value : ((v as any).label ?? (v as any).value)
           } else if (
-            !lk.endsWith('id') &&
+            (!(allFieldSchemas.find((f:any)=>f.name===k) as any)?.sql?.sourceField || (allFieldSchemas.find((f:any)=>f.name===k) as any)?.sql?.sourceField?.toLowerCase() !== lk) &&
             (fs2?.isReference || fs2?.modeOfEntry === 'Select') &&
             (typeof v === 'number' || (typeof v === 'string' && /^\d{8,}$/.test(String(v))))
           ) {
@@ -3800,7 +4361,7 @@ export class FormService {
           for (const [pk, pv] of Object.entries(rest)) {
             if (pv && typeof pv === 'object' && !Array.isArray(pv) && 'value' in pv) {
               const lk = pk.toLowerCase()
-              rest[pk] = lk.endsWith('id') ? (pv as any).value : ((pv as any).label ?? (pv as any).value)
+              const fsPk = allFieldSchemas.find((f: any) => f.name === pk) as any; const sfPk = fsPk?.sql?.sourceField?.toLowerCase() ?? ''; rest[pk] = (sfPk && sfPk === lk) ? (pv as any).value : ((pv as any).label ?? (pv as any).value)
             }
           }
           Object.assign(snap, rest)
@@ -3828,7 +4389,7 @@ export class FormService {
         const opts = rows.map((row: any) => {
           const cols = Object.keys(row)
           const valueCol = cols.find(c => c.toLowerCase() === srcField) ?? cols[0]
-          const labelCol = cols.length > 1 ? cols[1] : cols[0]
+          const labelCol = optLabelCol(fs, cols, valueCol)
           const opt: any = { value: row[valueCol], label: String(row[labelCol] ?? row[valueCol] ?? '') }
           for (const c of cols) opt[c] = row[c]
           return opt
@@ -3985,7 +4546,8 @@ export class FormService {
                     return params
                   }
                   let params = buildParams(false)
-                  let hasMissing = paramNames.some(p => params[p] == null || params[p] === '')
+                  for (const p of paramNames) if (_isOptP(sql, p) && (params[p] === undefined || params[p] === '')) params[p] = null   // :param*
+                  let hasMissing = paramNames.some(p => !_isOptP(sql, p) && (params[p] == null || params[p] === ''))
                   if (!hasMissing) {
                     let res = await queryData(svc.appName, sql, params)
                     let fetchedRows: any[] = res?.data?.rows ?? []
@@ -4004,7 +4566,7 @@ export class FormService {
                     if (fetchedRows.length) {
                       const cols = Object.keys(fetchedRows[0])
                       const srcField = f.sql.sourceField?.toLowerCase() ?? cols[0]
-                      const labelCol = cols.length > 1 ? cols[1] : cols[0]
+                      const labelCol = optLabelCol(f, cols, (cols.find(c => c.toLowerCase() === String(srcField)) ?? cols[0]))
                       const opts = fetchedRows.map((o: any) => ({
                         value: o[srcField] ?? o[cols[0]],
                         label: String(o[labelCol] ?? ''),
@@ -4490,7 +5052,10 @@ export class FormService {
               for (const p of sqlParams) {
                 const raw = rowSnap[p] ?? rowSnap[p.toUpperCase()] ??
                   (svc.values as any)[p] ?? (svc as any).appVars?.[p]
-                if (raw === null || raw === undefined || raw === '') { hasMissing = true; break }
+                if (raw === null || raw === undefined || raw === '') {
+                  if (_isOptP(sf.sql.sql, p)) { bindParams[p] = null; continue }   // :param* — empty allowed
+                  hasMissing = true; break
+                }
                 bindParams[p] = raw && typeof raw === 'object' && 'value' in raw ? raw.value : raw
               }
               if (hasMissing) continue
@@ -4650,7 +5215,14 @@ export class FormService {
             // Select/Reference fields store {value: id, label: displayText}.
             // unwrappedHeader exposes them as label ?? value so grid expressions like
             //   staxcode === dc1.ogtaxcode1  compare the label string on both sides.
-            // dc1._fieldName returns the raw object if deeper access is needed.
+            // dc1._fieldName returns the raw FK value (id) for FK reference fields.
+            if (typeof prop === 'string' && prop.startsWith('_')) {
+              const realProp = prop.slice(1)
+              const vv = svc.values[realProp]
+              if (vv && typeof vv === 'object' && !Array.isArray(vv) && 'value' in vv)
+                return (vv as any).value
+              return vv
+            }
             const v = svc.values[prop]
             if (v && typeof v === 'object' && !Array.isArray(v) && 'value' in v)
               return (v as any).label ?? (v as any).value
@@ -4712,8 +5284,43 @@ export class FormService {
       alert(msg: string) { alert(msg) },
       confirm(msg: string) { return window.confirm(msg) },
       navigate(page: string, params?: Record<string, any>) { svc.onOpenPage?.('screen', page, params ?? {}) },
-      openScreen(name: string, params?: Record<string, any>, popUp?: boolean) { svc.onOpenPage?.('screen', name, params ?? {}, popUp) },
-      openReport(name: string, params?: Record<string, any>, popUp?: boolean) { svc.onOpenPage?.('report', name, params ?? {}, popUp) },
+      openScreen(name: string, params?: Record<string, any>, popUp?: boolean, popupSize?: { width?: number; height?: number }) { svc.onOpenPage?.('screen', name, params ?? {}, popUp, popupSize) },
+      openReport(name: string, params?: Record<string, any>, popUp?: boolean, popupSize?: { width?: number; height?: number }) { svc.onOpenPage?.('report', name, params ?? {}, popUp, popupSize) },
+      // ── uploadFile(accept?) ── open file picker → base64 + metadata ─────────
+      // Returns Promise<{ base64, name, size, type } | null> (null = cancelled).
+      // Usage: const f = await form.uploadFile('.pdf')
+      //        if (!f) return
+      //        const result = await plugin('com.css.ebpdf', 'EBPDF.EXTRACT', { pdf_base64: f.base64, filename: f.name })
+      /** this record's attachments [{ filename, size, staged? }] */
+      getAttachments() { return svc._listAttachments() },
+      /** one attachment's content { filename, base64, size, type } — e.g. for a mail attachment */
+      getAttachment(filename: string) { return svc._readAttachment(filename) },
+      /** a print (Visual design or FastReport .frx) as a PDF file — see printPdf in the action scope */
+      async printPdf(name: any, type: 'auto' | 'design' | 'report' = 'auto') {
+        const { printToPdf } = await import('../print/printPdf')
+        return printToPdf(svc, name, type)
+      },
+      uploadFile(accept = '*/*'): Promise<{ base64: string; name: string; size: number; type: string } | null> {
+        return new Promise(resolve => {
+          const inp = document.createElement('input')
+          inp.type = 'file'
+          inp.accept = accept
+          inp.style.cssText = 'position:fixed;opacity:0;pointer-events:none'
+          document.body.appendChild(inp)
+          const cleanup = () => { try { document.body.removeChild(inp) } catch {} }
+          inp.addEventListener('cancel', () => { cleanup(); resolve(null) })
+          inp.addEventListener('change', () => {
+            const file = inp.files?.[0]
+            cleanup()
+            if (!file) { resolve(null); return }
+            const reader = new FileReader()
+            reader.onload = () => resolve({ base64: reader.result as string, name: file.name, size: file.size, type: file.type })
+            reader.onerror = () => resolve(null)
+            reader.readAsDataURL(file)
+          })
+          inp.click()
+        })
+      },
     }
     Object.defineProperty(formProxy, 'readonly', {
       get() { return svc.readonly },
@@ -4938,8 +5545,8 @@ export class FormService {
       //   openReport('SalesRegister', { ... }, true)         → opens as a popup
       // Params become the page's link params (loaded into report params / form).
       // No-ops until the host (Home) registers svc.onOpenPage.
-      openReport: (name: string, params: Record<string, any> = {}, popUp?: boolean) => this.onOpenPage?.('report', name, params, popUp),
-      openScreen: (name: string, params: Record<string, any> = {}, popUp?: boolean) => this.onOpenPage?.('screen', name, params, popUp),
+      openReport: (name: string, params: Record<string, any> = {}, popUp?: boolean, popupSize?: { width?: number; height?: number }) => this.onOpenPage?.('report', name, params, popUp, popupSize),
+      openScreen: (name: string, params: Record<string, any> = {}, popUp?: boolean, popupSize?: { width?: number; height?: number }) => this.onOpenPage?.('screen', name, params, popUp, popupSize),
       navigate:   (name: string, params: Record<string, any> = {}) => this.onOpenPage?.('screen', name, params),
       // activateTab(dcName) — switch the visible tab to a DC (header-tabbed/tabbed).
       activateTab: (dcName: string) => window.dispatchEvent(new CustomEvent('css:activateDC', { detail: { docName: dcName } })),
@@ -5034,31 +5641,16 @@ export class FormService {
       //   • full path                      → passed through unchanged
       // So `print('company', true)` yields the same payload as clicking the
       // toolbar dropdown's "company" entry: report = "Finance/comp/company.frx".
-      print: (name: any, silent: boolean = false) => {
-        // Unwrap option objects (a field proxy like `printname` may resolve to
-        // an option object {value, label, …}). Prefer `label`, fall back to `value`.
-        let resolved: any = name
-        if (resolved && typeof resolved === 'object' && !Array.isArray(resolved) && 'value' in resolved) {
-          resolved = (resolved as any).label ?? (resolved as any).value
-        }
-        const raw = String(resolved ?? '').trim()
-        if (!raw) {
-          console.warn('[print] empty printName')
-          return
-        }
-        let printPath = raw
-        const hasSlash    = printPath.includes('/') || printPath.includes('\\')
-        const hasFrxExt   = printPath.toLowerCase().endsWith('.frx')
-        if (!hasSlash && !hasFrxExt) {
-          // bare name → build full path
-          const screen = (this.schema?.name ?? '').trim()
-          printPath = `${this.appName}/${screen}/${raw}.frx`
-        } else if (!hasFrxExt) {
-          // partial path → append extension
-          printPath = `${printPath}.frx`
-        }
-        this.requestPrint(printPath, !!silent)
+      print: (name: any, modeOrSilent: boolean | PrintMode = false) => {
+        // A Visual Designer design with that name / caption wins; otherwise the .frx
+        // (bare name → "{app}/{form}/{name}.frx", same as the toolbar's Print menu).
+        const mode: PrintMode = typeof modeOrSilent === 'string' ? modeOrSilent : modeOrSilent ? 'silent' : 'preview'
+        this.printTarget(name, 'auto', mode)
       },
+      /** printDesign(name, mode?) — a Visual Designer design of this form */
+      printDesign: (name: any, mode: PrintMode = 'preview') => { this.printTarget(name, 'design', mode) },
+      /** printReport(name, mode?) — a FastReport .frx of this form */
+      printReport: (name: any, mode: PrintMode = 'preview') => { this.printTarget(name, 'report', mode) },
       // ── attachment(prefix?, opts?) — programmatic file picker ─────────────
       // Mirrors the BSS attachment(prefix) helper from the old project:
       //   • Opens a native file picker (no UI dialog)
@@ -5072,7 +5664,23 @@ export class FormService {
       //   attachment('po', { dc: 'dc2' })             // explicit DC for grid binding
       //   attachment('po', { dc: 'dc2', field: 'docfile' })  // explicit DC + field
       //   attachment()                                // no prefix → use original name
-      attachment: (prefix?: any, opts?: { dc?: string; field?: string }) => {
+      //   attachment(f)  /  attachment(f, { prefix: 'bill', dc: 'dc2' })
+      //   attachment(f, { name: 'INV' })  → INV.pdf (whole name, original extension kept)
+      //     f = result of `await form.uploadFile('.pdf')` → that file is staged directly
+      //     (no second file picker)
+      attachment: (prefix?: any, opts?: { dc?: string; field?: string; prefix?: any; name?: any }) => {
+        // a file already picked with form.uploadFile() → stage it as is
+        if (prefix && typeof prefix === 'object' && typeof prefix.base64 === 'string' && typeof prefix.name === 'string') {
+          const picked = prefix as { base64: string; name: string; type?: string }
+          try {
+            const data = picked.base64.includes(',') ? picked.base64.split(',')[1] : picked.base64
+            const bin = atob(data); const bytes = new Uint8Array(bin.length)
+            for (let i = 0; i < bin.length; i++) bytes[i] = bin.charCodeAt(i)
+            const file = new File([bytes], picked.name, { type: picked.type || 'application/octet-stream' })
+            this._stageAttachment(file, opts?.prefix, opts)
+          } catch (e) { console.warn('[attachment]', e) }
+          return
+        }
         const elem = document.createElement('input')
         elem.type = 'file'
         elem.style.position = 'fixed'
@@ -5086,58 +5694,7 @@ export class FormService {
           try {
             const files = elem.files
             if (!files || files.length === 0) return
-            const file = files[0]
-
-            // Unwrap option object → string (lets `attachment(somefield)` work
-            // when somefield is a Select/FK proxy)
-            let prefixStr = ''
-            if (prefix != null) {
-              const raw = (prefix && typeof prefix === 'object' && !Array.isArray(prefix) && 'value' in prefix)
-                ? ((prefix as any).label ?? (prefix as any).value)
-                : prefix
-              prefixStr = String(raw ?? '').trim()
-            }
-
-            const safeOriginal = (file.name ?? '').replace(/ /g, '_')
-            const newName = prefixStr ? `${prefixStr}_${safeOriginal}` : safeOriginal
-            const newFile = new File([file], newName, { type: file.type })
-
-            // 1. Push to svc.attachments using AttachmentType shape
-            this.attachments = [
-              ...this.attachments,
-              {
-                uid: Math.random().toString(36).slice(2) + Date.now().toString(36),
-                filename: newFile.name,
-                file: newFile,
-                exists: false,
-                status: 'done',
-              },
-            ]
-
-            // 2. Bind to a grid cell — explicit dc/field, or auto-find any
-            //    grid that has the target field. Active row index is read
-            //    from svc.activeRowIndex (kept in sync by GridDocumentView).
-            const targetField = opts?.field ?? 'filename'
-            let targetDoc: any = null
-            if (opts?.dc) {
-              targetDoc = this.schema.documents.find((d: any) => d.name === opts.dc) ?? null
-            } else {
-              targetDoc = this.schema.documents.find((d: any) =>
-                (d.asGrid || d.asPopGrid) &&
-                ((d.fields ?? []).some((f: any) => f.name === targetField))
-              ) ?? null
-            }
-            if (targetDoc) {
-              const idx = this.activeRowIndex[targetDoc.name]
-              const tbl = targetDoc.tableName ?? targetDoc.name
-              const rows = [...((this.values[tbl] as any[]) ?? [])]
-              if (idx != null && rows[idx]) {
-                rows[idx] = { ...rows[idx], [targetField]: newFile.name }
-                this.setGridRows(tbl, rows)
-              }
-            }
-
-            this.notify()
+            this._stageAttachment(files[0], prefix, opts)
           } catch (e) {
             console.warn('[attachment]', e)
           } finally {
@@ -5147,6 +5704,53 @@ export class FormService {
 
         elem.click()
       },
+      // ── uploadFile(accept?) — open file dialog, return { base64, name, size, type } ──
+      // Opens a native file picker and resolves with the selected file as base64.
+      // Usage in scripts:
+      //   const f = await form.uploadFile('.pdf')
+      //   if (!f) return   // user cancelled
+      //   const result = await plugin('com.css.ebpdf', 'EBPDF.EXTRACT_AND_SAVE', {
+      //     pdf_base64: f.base64, filename: f.name
+      //   })
+      // ── getAttachments() / getAttachment(filename) — this record's files (saved + staged) ──
+      //   const files = await form.getAttachments()                 // [{ filename, size, staged? }]
+      //   const f = await form.getAttachment('bill.pdf')            // { filename, base64, size, type }
+      //   attachments: [{ filename: f.filename, content: f.base64, encoding: 'base64' }]
+      getAttachments: () => this._listAttachments(),
+      getAttachment: (filename: string) => this._readAttachment(filename),
+      // ── printPdf(name, type?) — a print (Visual design or FastReport .frx) as a PDF file ──
+      //   const pdf = await form.printPdf('Invoice')
+      //   plugin('com.css.mail', 'MAIL.SEND', { …, attachments: [{ filename: pdf.filename, content: pdf.base64, encoding: 'base64' }] })
+      //   attachment(pdf)   // or keep it with the record
+      printPdf: async (name: any, type: 'auto' | 'design' | 'report' = 'auto') => {
+        const { printToPdf } = await import('../print/printPdf')
+        return printToPdf(this, name, type)
+      },
+      uploadFile: (accept = '*/*'): Promise<{ base64: string; name: string; size: number; type: string } | null> => {
+        return new Promise(resolve => {
+          const inp = document.createElement('input')
+          inp.type = 'file'
+          inp.accept = accept
+          inp.style.cssText = 'position:fixed;opacity:0;pointer-events:none'
+          document.body.appendChild(inp)
+          const cleanup = () => { try { document.body.removeChild(inp) } catch {} }
+          inp.addEventListener('cancel', () => { cleanup(); resolve(null) })
+          inp.addEventListener('change', () => {
+            const file = inp.files?.[0]
+            cleanup()
+            if (!file) { resolve(null); return }
+            const reader = new FileReader()
+            reader.onload = () => {
+              const base64 = (reader.result as string)
+              resolve({ base64, name: file.name, size: file.size, type: file.type })
+            }
+            reader.onerror = () => resolve(null)
+            reader.readAsDataURL(file)
+          })
+          inp.click()
+        })
+      },
+
       // ── message(text, type?) ─────────────────────────────────────────────────
       // Show a toast notification from action scripts.
       // type: 'success' | 'info' | 'warning' | 'error' | 'confirm'
@@ -5368,9 +5972,10 @@ export class FormService {
     const fieldSchema = this.schema.documents
       .flatMap(d => d.fields)
       .find(f => f.name === fieldName)
-    if (!fieldSchema) return
+    if (!fieldSchema) { console.warn('[firePopEvent] field not found:', fieldName); return }
     const fn = (fieldSchema.popevents as any)?.[eventKey]
-    if (!fn?.trim()) return
+    if (!fn?.trim()) { console.warn('[firePopEvent] no event:', fieldName, eventKey); return }
+    console.log('[firePopEvent]', fieldName, eventKey, 'fn:', fn)
 
     // Build row-aware scope — use makeRowProxy so grid field .value reads from the
     // current row, not from the header flat values store (svc.values[fieldName]).
@@ -5388,8 +5993,22 @@ export class FormService {
         // Store parent row for dc.fillData() calls inside autoFill scripts
         const _parentRowForFill: Record<string, any> = {}
         for (const [k, v] of Object.entries(currentRow)) {
-          _parentRowForFill[k] = (v && typeof v === 'object' && !Array.isArray(v) && 'value' in v)
-            ? (v as any).value : v
+          if (v && typeof v === 'object' && !Array.isArray(v) && 'value' in v) {
+            _parentRowForFill[k]       = (v as any).label ?? (v as any).value
+            _parentRowForFill[`_${k}`] = (v as any).value
+          } else if (v !== null && v !== undefined && v !== '') {
+            // Plain FK id — try to resolve label from fieldOptions
+            const opts: any[] = this.fieldOptions[k] ?? []
+            const match = opts.find((o: any) => String(o.value ?? '') === String(v))
+            if (match) {
+              _parentRowForFill[k]       = match.label ?? match.value ?? v
+              _parentRowForFill[`_${k}`] = match.value ?? v
+            } else {
+              _parentRowForFill[k] = v
+            }
+          } else {
+            _parentRowForFill[k] = v
+          }
         }
         this._popEventParentRow = _parentRowForFill
 
@@ -5551,6 +6170,11 @@ export class FormService {
         const isEmptyObj = value && typeof value === 'object' && !Array.isArray(value) &&
           (value.value === null || value.value === undefined || value.value === '')
         if (isEmpty || isEmptyObj) {
+          if ((window as any).__CSS_DEBUG_POP__) {
+            let _raw: any = value
+            try { _raw = JSON.parse(JSON.stringify(value ?? null)) } catch { /* keep */ }
+            console.warn('[save required]', errorKey, 'value =', _raw, 'type =', typeof value)
+          }
           const msg = `${label} is required`
           validationErrors.push(msg)
           this.fieldValidationErrors[errorKey] = msg
@@ -6110,54 +6734,35 @@ export class FormService {
         if (f.agSourceType === 'Expression' || f.agSourceType === 'SQL') {
           const sep    = f.agSeparator ?? ''
           const numLen = f.agNumLength ?? 0
-          // colPrefix = Source Parts joined value (val minus trailing sep+number)
+          // colPrefix = val minus the trailing sep+sequence-number
+          // e.g. val='U2/SM/SM/SI/26-27/00001', numLen=5, sep='/' → 'U2/SM/SM/SI/26-27'
           const colPrefix = numLen > 0
             ? val.slice(0, val.length - numLen - sep.length)
             : val
 
-          // seqValue = Sequence Column expression evaluated value
-          // agSeqExpr = "compcode,finyear,etype" → resolve each field → join with sep
-          const seqRaw = (f.agSeqExpr || '').trim()
-          const unwrapVal = (v: any): string => {
-            if (v === null || v === undefined) return ''
-            if (typeof v === 'object' && !Array.isArray(v)) return String(v.label ?? v.value ?? '')
-            return String(v)
-          }
-          let seqValue = colPrefix  // default = same as prefix
-
-          if (f.agSourceType === 'SQL') {
-            // SQL mode: read cached seqValue from last getAutoGenerateValue call
-            seqValue = (getAutoGenerateValue as any)._lastSeqValue ?? colPrefix
-          } else if (seqRaw && !seqRaw.includes(',') && !seqRaw.includes("'")) {
-            // Single column name — use its value directly
-            seqValue = unwrapVal(currentValues[seqRaw])
-          } else if (seqRaw) {
-            // Multiple parts — resolve and join with separator
-            const seqParts = seqRaw.split(',').map((p: string) => p.trim()).filter(Boolean)
-            const resolved: string[] = []
-            for (const part of seqParts) {
-              if (part.startsWith("'") && part.endsWith("'")) {
-                resolved.push(part.slice(1, -1))
-              } else {
-                resolved.push(unwrapVal(currentValues[part]))
-              }
-            }
-            seqValue = resolved.join(sep)
-          }
+          // seqValue = WHERE clause value for next DB sequence MAX() query.
+          // For Expression mode: colPrefix already equals the joined agSeqExpr parts
+          // (same value getAutoGenerateValue used to run the SELECT).
+          // For SQL mode: read from _lastSeqValue cached by getAutoGenerateValue.
+          const seqValue = f.agSourceType === 'SQL'
+            ? ((getAutoGenerateValue as any)._lastSeqValue ?? colPrefix)
+            : colPrefix
 
           const pfxFieldName = f.name + 'prefix'
           const seqFieldName = f.name + 'sequence'
           const allSchemaFields = this.schema.documents.flatMap(d => d.fields)
-          // docidprefix = colPrefix + sep (trailing sep included so LENGTH gives correct SUBSTR offset)
-          // e.g. 'CSS/26-27/E/A/' → LENGTH=14 → SUBSTR(docid,15) = '08' ✓
+
+          // {name}prefix = colPrefix + sep  (LENGTH used for SUBSTR offset in next query)
           if (allSchemaFields.find(sf => sf.name === pfxFieldName)) {
             const pfxWithSep = f.agSourceType === 'SQL'
               ? ((getAutoGenerateValue as any)._lastColPrefixWithSep ?? colPrefix + sep)
               : colPrefix + sep
             updates[pfxFieldName] = pfxWithSep
-          } + sep
-          // docidsequence = WHERE clause value (Sequence SQL/Expression result)
-          if (allSchemaFields.find(sf => sf.name === seqFieldName)) updates[seqFieldName] = seqValue
+          }
+          // {name}sequence = seqValue  (saved to DB so next MAX() WHERE can find it)
+          if (allSchemaFields.find(sf => sf.name === seqFieldName)) {
+            updates[seqFieldName] = seqValue
+          }
         }
       }
     }
@@ -6198,6 +6803,62 @@ export class FormService {
         if (!('noofrecords' in this._svrValues)) this._svrValues['noofrecords'] = cnt
       } catch { /* ignore — falls back to 0 */ }
     }))
+  }
+
+  // ── _onGridCrossDCSvr — called by GridDocumentView when grid Select field changes ──
+  // Collects comma-joined values and reloads SVR-dependent Select fields in other DCs
+  async _onGridCrossDCSvr(changedField: string, commaJoined: string, dependentFields: any[]) {
+    console.debug('[FormService][CrossDC SVR]', changedField, '=', commaJoined)
+    for (const f of dependentFields) {
+      if (!f.sql?.sql?.trim()) continue
+      const storedP: string[] = Array.isArray(f.sql?.params)
+        ? f.sql.params.filter((p: any) => typeof p === 'string' && p.trim())
+        : []
+      // every :param of the SQL (the stored list can miss some, e.g. :username)
+      const effectiveP: string[] = Array.from(new Set([...(f.sql.sql.match(/:([a-zA-Z_][a-zA-Z0-9_]*)/g) ?? []).map((m: string) => m.slice(1)), ...storedP]))
+      // the SQL does not use the changed field → same options as before: no reload
+      if (!effectiveP.some(p => p.toLowerCase() === changedField || p.toLowerCase() === '_' + changedField)) continue
+
+      // Build params — use commaJoined for the changed field, other params from values
+      const boundParams: Record<string, any> = {}
+      for (const p of effectiveP) {
+        if (p.toLowerCase() === changedField || p.toLowerCase() === '_' + changedField) {
+          boundParams[p] = commaJoined
+        } else {
+          const sv = (this.values as any)[p] ?? (this.values as any)[p.toLowerCase()]
+          boundParams[p] = (sv && typeof sv === 'object' && 'label' in sv) ? sv.label
+            : (sv && typeof sv === 'object' && 'value' in sv) ? sv.value : sv
+          // application variables (username …) for params with no form value; else null (not dropped)
+          if (boundParams[p] === undefined || boundParams[p] === '') {
+            const avs: any = (this as any).appVars ?? {}
+            const avKey = Object.keys(avs).find(k => k.toLowerCase() === p.toLowerCase())
+            boundParams[p] = avKey !== undefined ? avs[avKey] : null
+          }
+        }
+      }
+      console.debug('[FormService][CrossDC SVR] field:', f.name, 'boundParams:', boundParams)
+      try {
+        const res = await queryData(this.appName, f.sql.sql, boundParams)
+        const rows: any[] = (res as any)?.data?.rows ?? (res as any)?.data?.data ?? []
+        console.debug('[FormService][CrossDC SVR] rows:', rows.length, 'for', f.name)
+        if (rows.length > 0) {
+          const srcField = (f.sql.sourceField ?? '').toLowerCase()
+          const opts = rows.map((row: any) => {
+            const cols = Object.keys(row)
+            const valueCol = cols.find((c: string) => c.toLowerCase() === srcField) ?? cols[0]
+            const labelCol = optLabelCol(f, cols, valueCol)
+            const opt: any = { value: row[valueCol], label: String(row[labelCol] ?? row[valueCol] ?? '') }
+            for (const col of cols) opt[col] = row[col]
+            return opt
+          })
+          this.storeFieldOptions(f.name, opts, '')
+        } else {
+          this.storeFieldOptions(f.name, [], '')
+        }
+      } catch(e: any) {
+        console.warn('[FormService][CrossDC SVR] error:', f.name, e?.message)
+      }
+    }
   }
 
   // ── resolveSQLExprFields ──────────────────────────────────────────────────
@@ -6419,6 +7080,7 @@ export class FormService {
         // (SVR params are now resolved above, so exclude them from missing check)
         const missingParams = params.filter(p => {
           if (resolvedSvr[p] !== undefined) return false
+          if (_isOptP(f.sql?.sql, p)) return false            // :param* — empty allowed
           const v = snapshot[p]
           return v === undefined || v === null || v === ''
         })
@@ -6609,6 +7271,7 @@ export class FormService {
 
   private _initNew(extra: FormValues = {}) {
     this.originalValues = {}  // clear on new record
+    this._linkKeys = {}
     const values: FormValues = { recid: 0 }
     for (const doc of this.schema.documents) {
       if (doc.asPopGrid) {
@@ -6753,7 +7416,10 @@ export class FormService {
       for (const p of sqlParamNames) {
         let v = merged[p]
         if (v && typeof v === 'object' && 'value' in v) v = (v as any).value
-        if (v === null || v === undefined || v === '') { missingParam = true; break }
+        if (v === null || v === undefined || v === '') {
+          if (_isOptP(f.sql.sql, p)) { boundParams[p] = null; continue }   // :param* — empty allowed
+          missingParam = true; break
+        }
         boundParams[p] = v
         const srcField = allFields.find(f2 => f2.name === p)
         if (srcField?.fieldType) boundParamTypes[p] = srcField.fieldType
@@ -6769,7 +7435,7 @@ export class FormService {
         const cols = Object.keys(firstRow)
         const srcFieldName = f.sql?.sourceField?.toLowerCase() ?? ''
         const valueCol = cols.find(c => c.toLowerCase() === srcFieldName) ?? cols[0]
-        const labelCol = cols.length > 1 ? cols[1] : cols[0]
+        const labelCol = optLabelCol(f, cols, valueCol)
         const option: any = {
           value: firstRow[valueCol],
           label: String(firstRow[labelCol] ?? firstRow[valueCol] ?? ''),
@@ -6900,7 +7566,7 @@ export class FormService {
           const cols = Object.keys(rows[0])
           const srcField = hf.sql?.sourceField?.toLowerCase() ?? ''
           const valueCol = cols.find(c => c.toLowerCase() === srcField) ?? cols[0]
-          const labelCol = cols.length > 1 ? cols[1] : cols[0]
+          const labelCol = optLabelCol(hf, cols, valueCol)
           const curStr = String(curVal).trim()
           const match = rows.find((r: any) =>
             Object.values(r).some((v: any) => String(v ?? '').trim() === curStr)
@@ -7041,7 +7707,7 @@ export class FormService {
             const cols = Object.keys(opts[0])
             const srcField = field.sql?.sourceField?.toLowerCase() ?? ''
             const valueCol = cols.find(c => c.toLowerCase() === srcField) ?? cols[0]
-            const labelCol = cols.length > 1 ? cols[1] : cols[0]
+            const labelCol = optLabelCol(field, cols, valueCol)
 
             const optionObjects = opts.map((o: any) => {
               const opt: any = {
@@ -7145,6 +7811,11 @@ export class FormService {
           for (let pass = 0; pass < 4; pass++) {
             let passChanged = false
             for (const f of exprFields) {
+              // randomNo / uuid / now / today: only for a new, empty cell — never on load
+              if (f.expression && /\b(randomNo|uuid|now|today)\s*\(/.test(f.expression)) {
+                const c0 = updated[f.name]
+                if (c0 !== null && c0 !== undefined && c0 !== '') continue
+              }
               // isCalculated=false: skip if user has modified this specific grid cell
               if (f.isCalculated === false) {
                 const rowKey = `${doc.tableName}.${rowIdx}.${f.name}`
@@ -7298,6 +7969,7 @@ export class FormService {
         const sqlParamNames = (f.sql.sql.match(/:([a-zA-Z_][a-zA-Z0-9_]*)/g) ?? []).map((m: string) => m.slice(1))
         // If any required param is missing in snapshot, defer to next pass
         const missingParam = sqlParamNames.some((p: string) => {
+          if (_isOptP(f.sql.sql, p)) return false             // :param* — empty allowed
           const v = snapshot[p]
           return v === null || v === undefined || v === ''
         })
@@ -7345,12 +8017,20 @@ export class FormService {
             // Visible field that is autoSelect OR a param of any SQL-expr field.
             // If it has exprMode:'expr' it already has a value from _initNew (e.g. login_company).
             // Match against that value; only fall back to first row if no match found.
+            const findCur = () => rows.find((r: any) =>
+              Object.values(r).some((v: any) => String(v ?? '').toLowerCase().trim() === curStr))
             if (f.exprMode === 'expr' && curStr) {
-              matchRow = rows.find((r: any) =>
-                Object.values(r).some((v: any) => String(v ?? '').toLowerCase().trim() === curStr)
-              ) ?? rows[0]
-            } else {
+              matchRow = findCur() ?? rows[0]
+            } else if (curStr) {
+              matchRow = findCur() ?? null
+            } else if (rows.length === 1) {
+              // Same rule as useAutoSelect: pick automatically only when there is ONE option.
               matchRow = rows[0]
+            } else {
+              // Several options and no value: the user must choose. (Previously rows[0] was
+              // taken, so e.g. fprmd Process / Party showed the first option on a new form
+              // just because they are parameters of SQL-expression fields.)
+              matchRow = null
             }
           } else if (f.autoSelect && rows.length === 1) {
             // Hidden autoSelect: only auto-pick when exactly 1 option
@@ -7369,7 +8049,7 @@ export class FormService {
             const cols = Object.keys(row)
             const srcField = f.sql?.sourceField?.toLowerCase() ?? ''
             const valueCol = cols.find(c => c.toLowerCase() === srcField) ?? cols[0]
-            const labelCol = cols.length > 1 ? cols[1] : cols[0]
+            const labelCol = optLabelCol(f, cols, valueCol)
             const option: any = {
               value: row[valueCol],
               label: String(row[labelCol] ?? row[valueCol] ?? ''),
@@ -7510,7 +8190,10 @@ export class FormService {
           let missingParam = false
           for (const p of sqlParamNames) {
             const v = merged[p]
-            if (v === null || v === undefined || v === '') { missingParam = true; break }
+            if (v === null || v === undefined || v === '') {
+              if (_isOptP(f.sql.sql, p)) { boundParams[p] = null; continue }   // :param* — empty allowed
+              missingParam = true; break
+            }
             boundParams[p] = typeof v === 'object' && 'value' in v ? v.value : v
             const srcField = allFields.find(f2 => f2.name === p)
             if (srcField?.fieldType) boundParamTypes[p] = srcField.fieldType
@@ -7526,7 +8209,7 @@ export class FormService {
             const cols = Object.keys(matchRow)
             const srcField = f.sql?.sourceField?.toLowerCase() ?? ''
             const valueCol = cols.find(c => c.toLowerCase() === srcField) ?? cols[0]
-            const labelCol = cols.length > 1 ? cols[1] : cols[0]
+            const labelCol = optLabelCol(f, cols, valueCol)
             const option: any = { value: matchRow[valueCol], label: String(matchRow[labelCol] ?? matchRow[valueCol] ?? '') }
             for (const c of cols) option[c] = matchRow[c]
             rowUpdates[f.name] = option
@@ -7807,7 +8490,9 @@ export class FormService {
     }
 
     this.values = evaluated
-    this.modified = true
+    // Same rule as setGridRows: changes made while a record is opening, or on a read-only
+    // form (form.setReadonly / OnDataLoad scripts, SQL/option resolution) are not user edits
+    if (!this._isOpenForm && !this.readonly) this.modified = true
 
     // Notify field change subscribers (e.g. GridDocumentView for param-dependent options).
     // Only fire when NOT in openForm — subscribers should only react to user-initiated changes.
@@ -7943,7 +8628,27 @@ export class FormService {
         let updated = { ...row }
         for (const f of crossDcFields) {
           try {
-            const scope = { ...EXPR_BUILTINS, ...dcProxies, ...this.values, ...updated }
+            // Unwrap header Select fields {value,label} → label for expressions
+            const _unwrappedValues: Record<string, any> = {}
+            for (const [k, v] of Object.entries(this.values)) {
+              if (v && typeof v === 'object' && !Array.isArray(v) && ('label' in v || 'value' in v)) {
+                _unwrappedValues[k]       = (v as any).label ?? (v as any).value ?? v
+                _unwrappedValues[`_${k}`] = (v as any).value ?? v
+              } else {
+                _unwrappedValues[k] = v
+              }
+            }
+            // Unwrap updated row values too
+            const _unwrappedRow: Record<string, any> = {}
+            for (const [k, v] of Object.entries(updated)) {
+              if (v && typeof v === 'object' && !Array.isArray(v) && ('label' in v || 'value' in v)) {
+                _unwrappedRow[k]       = (v as any).label ?? (v as any).value ?? v
+                _unwrappedRow[`_${k}`] = (v as any).value ?? v
+              } else {
+                _unwrappedRow[k] = v
+              }
+            }
+            const scope = { ...EXPR_BUILTINS, ...dcProxies, ..._unwrappedValues, ..._unwrappedRow }
             const keys = Object.keys(scope).filter(k => /^[a-zA-Z_$][a-zA-Z0-9_$]*$/.test(k))
             const vals = keys.map(k => scope[k])
             // eslint-disable-next-line no-new-func
@@ -7962,11 +8667,28 @@ export class FormService {
       })
       // After cross-dc fields (e.g. qty=hqty) are updated, re-run ALL expr fields
       // in each row so chained expressions (e.g. amount=qty*rate) also recalculate.
+      // SKIP sumWhere/sumWhereTill expressions — these need sibling-row context and
+      // are already evaluated correctly by FieldComponents (sgApplyRowExpressions).
       const fullyUpdatedRows = updatedRows.map(row => {
         let r = { ...row }
-        for (const f of doc.fields.filter(x => x.exprMode === 'expr' && x.expression && x.readonly)) {
+        for (const f of doc.fields.filter(x => x.exprMode === 'expr' && x.expression && x.readonly && !/sumWhere/i.test(x.expression))) {
           try {
-            const scope = { ...EXPR_BUILTINS, ...dcProxies, ...this.values, ...r }
+            // Unwrap header Select fields for expression scope
+            const _fuvHeader: Record<string, any> = {}
+            for (const [k, v] of Object.entries(this.values)) {
+              if (v && typeof v === 'object' && !Array.isArray(v) && ('label' in v || 'value' in v)) {
+                _fuvHeader[k]       = (v as any).label ?? (v as any).value ?? v
+                _fuvHeader[`_${k}`] = (v as any).value ?? v
+              } else { _fuvHeader[k] = v }
+            }
+            const _fuvRow: Record<string, any> = {}
+            for (const [k, v] of Object.entries(r)) {
+              if (v && typeof v === 'object' && !Array.isArray(v) && ('label' in v || 'value' in v)) {
+                _fuvRow[k]       = (v as any).label ?? (v as any).value ?? v
+                _fuvRow[`_${k}`] = (v as any).value ?? v
+              } else { _fuvRow[k] = v }
+            }
+            const scope = { ...EXPR_BUILTINS, ...dcProxies, ..._fuvHeader, ..._fuvRow }
             const keys = Object.keys(scope).filter(k => /^[a-zA-Z_$][a-zA-Z0-9_$]*$/.test(k))
             const vals = keys.map(k => scope[k])
             // eslint-disable-next-line no-new-func
@@ -8044,6 +8766,10 @@ export class FormService {
     // within ~80ms) coalesce into a single getprefix() call.
     // Skip during openForm — server values are authoritative; no re-resolution needed.
     if (!this._isOpenForm) this._debouncedResolveSQLExpr()
+    // Grid SQL-calculated fields that also use this HEADER field as a :param (e.g. dc4 lycraper
+    // ← :parlycra + row params) — resolveSQLExprFields skips them (no row context), and the grid
+    // only re-runs them when a cell of that row changes. Re-run them per row now.
+    if (!this._isOpenForm) this._debouncedGridSqlForHeader(name)
 
     // AutoGenerate whose sourceColumn/seqColumn is an exprMode:'expr' field won't be
     // caught by resolveSQLExprFields (sql-expr only). Detect when such a column's
@@ -8370,9 +9096,39 @@ export class FormService {
 
   // ── setGridRows ───────────────────────────────────────────────────────────
 
-  setGridRows(tableName: string, rows: any[], changedFieldName?: string, changedRowIdx?: number) {
+  setGridRows(tableName: string, rows: any[], changedFieldName?: string, changedRowIdx?: number, skipExprEval = false) {
     const gridDoc = this.schema.documents.find(d => (d.asGrid || d.asPopGrid) && d.tableName === tableName)
     if (!gridDoc) return
+    // Saved rows keep their link key (subkey<dc>) — see _savedLinkKey
+    {
+      const keyF = `subkey${gridDoc.name}`
+      if (gridDoc.fields.some(f => f.name === keyF)) {
+        rows = rows.map(r => {
+          const k = this._savedLinkKey(tableName, keyF, r)
+          if (k === undefined || r?.[keyF] === k) return r
+          if ((window as any).__CSS_DEBUG_POP__) {
+            console.warn(`[setGridRows] blocked ${tableName}.${keyF} change on saved row: ${k} → ${r?.[keyF]}`)
+            console.trace('[setGridRows] who tried')
+          }
+          return { ...r, [keyF]: k }
+        })
+      }
+    }
+    // ── DEBUG (window.__CSS_DEBUG_POP__ = true): track pop-grid row loss / relinks ──
+    if ((window as any).__CSS_DEBUG_POP__) {
+      try {
+        const _prev: any[] = ((this.values as any)[tableName] ?? []) as any[]
+        const _lnk = (gridDoc as any).asPopGrid ? `subno${gridDoc.name}` : `subkey${gridDoc.name}`
+        const _ids = (arr: any[]) => arr.map((x: any) => x?.[_lnk] ?? '∅')
+        const _lost = _prev.length > rows.length
+        const _prevIds = _ids(_prev).join('|'), _nextIds = _ids(rows).join('|')
+        if (_lost || _prevIds !== _nextIds) {
+          console.warn('[setGridRows]', gridDoc.name, tableName, _lnk,
+            { before: _prev.length, after: rows.length, prevLinks: _ids(_prev), nextLinks: _ids(rows), changedFieldName, skipExprEval })
+          console.trace('[setGridRows] caller')
+        }
+      } catch { /* debug only */ }
+    }
     // Capture the OLD value of the changed field before any mutation below —
     // this.values[tableName] is still the pre-change row array at this point.
     // Threaded through to fireFieldEvent → buildEventScope so action scripts
@@ -8399,7 +9155,7 @@ export class FormService {
 
 
     const rowExprFields = (gridDoc?.fields ?? []).filter(
-      f => f.exprMode === 'expr' && f.expression && !f.isReference
+      f => f.exprMode === 'expr' && f.expression
     )
     const refExprFields = (gridDoc?.fields ?? []).filter(
       f => f.exprMode === 'expr' && f.expression && f.isReference
@@ -8414,8 +9170,96 @@ export class FormService {
       dcProxiesForRows[d.name] = this.buildDCProxy(d.name)
     }
 
+    // Fields used directly in a comparison (staxcode === x, x !== staxcode) must be
+    // unwrapped to their label — an option object never === a header label string.
+    // Only bare comparisons are unwrapped; staxcode.value / sumWhere(.., staxcode, ..)
+    // keep receiving the full object as before.
+    // ── Pop-grid parent resolution (per row) ─────────────────────────────────
+    // A pop-grid table (e.g. dc7 ydplandet) holds rows for EVERY parent row
+    // (every dc5 row under every dc2 row). _popEventParentRow is a single global
+    // (last opened dialog), so re-evaluating all dc7 rows against it gave rows of
+    // other parents the wrong kgs. Resolve each row's own parent via
+    // subno<popDC> ↔ subkey<parentDC>, walking up (dc7 → dc5 → dc2).
+    const _findPopParentDoc = (dname: string): any =>
+      this.schema.documents.find((d: any) => (d.fields ?? []).some((f: any) => f.popDCName === dname))
+    const _parentKeyMaps = new Map<string, Map<string, any>>()
+    const _getParentKeyMap = (pDoc: any): Map<string, any> => {
+      let m = _parentKeyMaps.get(pDoc.name)
+      if (m) return m
+      m = new Map<string, any>()
+      const skF = `subkey${pDoc.name}`
+      for (const pr of ((this.values as any)[pDoc.tableName] ?? []) as any[]) {
+        const kv = pr?.[skF]
+        if (kv !== null && kv !== undefined && kv !== '') m.set(String(kv), pr)
+      }
+      _parentKeyMaps.set(pDoc.name, m)
+      return m
+    }
+    // Returns merged ancestor values: nearest parent wins over grandparent.
+    const _resolvePopParentChain = (row: Record<string, any>): Record<string, any> | null => {
+      if (!(gridDoc as any).asPopGrid) return null
+      const chain: Record<string, any>[] = []
+      let curDocName = gridDoc.name
+      let curRow: any = row
+      for (let depth = 0; depth < 4; depth++) {
+        const pDoc = _findPopParentDoc(curDocName)
+        if (!pDoc) break
+        const link = curRow?.[`subno${curDocName}`]
+        if (link === null || link === undefined || link === '') break
+        const pRow = _getParentKeyMap(pDoc).get(String(link))
+        if (!pRow) break
+        chain.push(pRow)
+        if (!pDoc.asPopGrid) break
+        curDocName = pDoc.name
+        curRow = pRow
+      }
+      if (!chain.length) return null
+      const merged: Record<string, any> = {}
+      for (let i = chain.length - 1; i >= 0; i--) Object.assign(merged, chain[i])
+      return merged
+    }
+    // Grid-only field names: must come from the row / parent row, never from a
+    // stale flat copy in this.values (e.g. this.values.kgs = 55.755 left behind by
+    // setValue on another dc5 row, which beat the real parent kgs = 12.677).
+    const _headerFieldNames = new Set<string>()
+    const _gridOnlyFieldNames = new Set<string>()
+    for (const d of this.schema.documents as any[]) {
+      for (const fd of (d.fields ?? []) as any[]) {
+        if (!fd?.name) continue
+        if (d.asGrid || d.asPopGrid) _gridOnlyFieldNames.add(fd.name)
+        else _headerFieldNames.add(fd.name)
+      }
+    }
+    for (const n of _headerFieldNames) _gridOnlyFieldNames.delete(n)
+
+    // All field names across the schema (used to seed expression scope with null)
+    const _allSchemaFieldNames: string[] = []
+    for (const d of this.schema.documents) {
+      for (const fd of (d.fields ?? []) as any[]) {
+        if (fd?.name && /^[A-Za-z_$][A-Za-z0-9_$]*$/.test(fd.name) && !GRID_RESERVED.has(fd.name)) {
+          _allSchemaFieldNames.push(fd.name)
+        }
+      }
+    }
+    const _cmpFieldCache = new Map<string, Set<string>>()
+    const _cmpFieldsOf = (expr: string): Set<string> => {
+      const cached = _cmpFieldCache.get(expr)
+      if (cached) return cached
+      const set = new Set<string>()
+      const ID = '[A-Za-z_$][A-Za-z0-9_$]*'
+      const OP = '(?:===|!==|==|!=)'
+      // left operand:  staxcode === …   (not obj.staxcode === …)
+      for (const m of expr.matchAll(new RegExp(`(^|[^.\\w$])(${ID})\\s*${OP}`, 'g'))) set.add(m[2])
+      // right operand: … === staxcode   (not … === staxcode.value / staxcode(…) / staxcode[…])
+      for (const m of expr.matchAll(new RegExp(`${OP}\\s*(${ID})(?![\\w$]|\\s*[.(\\[])`, 'g'))) set.add(m[1])
+      _cmpFieldCache.set(expr, set)
+      return set
+    }
+
+    const _posRows = rows   // rows being set — for rowNo / parentRowNo of rows not stored yet
     const evalRowExprField = (f: any, r: Record<string, any>, rowIndex: number = 0) => {
       try {
+        const _cmpFields = _cmpFieldsOf(String(f.expression ?? ''))
         // Build row scope:
         //   fieldname        → full ref object {value, label, ...} OR primitive
         //   _fieldname       → label string (display text) for ref fields
@@ -8435,16 +9279,29 @@ export class FormService {
               unwrappedRow[k]       = primitive                            // 'Supply' → cate === 'Supply' ✓
               unwrappedRow[`_${k}`] = String(primitive ?? '')
             } else {
-              unwrappedRow[k]       = v                                   // full object → isReference FK fields
+              // full object → isReference FK fields, EXCEPT when compared with ===/!==
+              unwrappedRow[k]       = _cmpFields.has(k) ? ((v as any).label ?? (v as any).value) : v
               unwrappedRow[`_${k}`] = (v as any).label ?? (v as any).value
             }
           } else {
-            // For plain string values in Select fields (e.g. defaultValue: 'Credit'),
-            // expose as synthetic {value, label} object so drcr.value works consistently.
+            // For plain string/number values in Select fields (e.g. FK id stored as number),
+            // try to resolve label from fieldOptions so expressions get display text not ID
             if (fieldDef && fieldDef.modeOfEntry === 'Select' && !isListSelect && v !== null && v !== undefined && v !== '') {
-              const syntheticObj = { value: v, label: v }
-              unwrappedRow[k]       = syntheticObj
-              unwrappedRow[`_${k}`] = String(v)
+              const opts: any[] = this.fieldOptions[k] ?? []
+              const match = opts.find((o: any) =>
+                String(o.value ?? '').toLowerCase() === String(v).toLowerCase() ||
+                String(o.label ?? '').toLowerCase() === String(v).toLowerCase()
+              )
+              if (match) {
+                // Resolved: expose label for text expressions, full obj for .value/.label access
+                unwrappedRow[k]       = match.label ?? match.value ?? v
+                unwrappedRow[`_${k}`] = match.value ?? v
+              } else {
+                // Not resolved yet — expose as synthetic so .value works
+                const syntheticObj = { value: v, label: v }
+                unwrappedRow[k]       = syntheticObj
+                unwrappedRow[`_${k}`] = String(v)
+              }
             } else {
               unwrappedRow[k]       = v
               unwrappedRow[`_${k}`] = v
@@ -8464,7 +9321,7 @@ export class FormService {
         for (const [k, v] of Object.entries(this.values)) {
           if (v && typeof v === 'object' && !Array.isArray(v) && 'value' in v) {
             unwrappedHeader[k]       = (v as any).label ?? (v as any).value ?? v
-            unwrappedHeader[`_${k}`] = (v as any).label ?? (v as any).value
+            unwrappedHeader[`_${k}`] = (v as any).value ?? (v as any).label
           } else if (v === 'T' || v === 'Y') {
             // Oracle boolean flag 'T'/'Y' -> JS true so expressions like withtax1 === true work
             unwrappedHeader[k] = true
@@ -8475,8 +9332,109 @@ export class FormService {
             unwrappedHeader[k] = v
           }
         }
-        const scope: Record<string, any> = { ...EXPR_BUILTINS, ...dcProxiesForRows, ...unwrappedHeader, ...unwrappedRow,
-          getRowValue, $rowIndex: rowIndex, $dcName: gridDoc.name }
+        // Inject parent pop-grid row values so nested pop-grid expressions
+        // like kgs*(dyper/100) can reference parent dc5 field 'kgs'
+        const unwrappedParent: Record<string, any> = {}
+        // Global _popEventParentRow is only a fallback for a pop-grid row that has
+        // no subno link yet. Rows linked to a parent always use their own parent;
+        // normal grids (dc2) never get another row's values injected.
+        const _rowLink = r?.[`subno${gridDoc.name}`]
+        const _hasLink = _rowLink !== null && _rowLink !== undefined && _rowLink !== ''
+        const _parentSrc: Record<string, any> | null =
+          _resolvePopParentChain(r) ??
+          (((gridDoc as any).asPopGrid && !_hasLink &&
+            this._popEventParentRow && Object.keys(this._popEventParentRow).length > 0)
+            ? this._popEventParentRow : null)
+        if ((window as any).__CSS_DEBUG_POP__ && (gridDoc as any).asPopGrid) {
+          console.log('[evalRowExprField] parent', gridDoc.name, f.name, 'row', rowIndex,
+            'link', _rowLink, 'parentFound', !!_resolvePopParentChain(r), 'parent', _parentSrc)
+        }
+        if (_parentSrc) {
+          for (const [k, v] of Object.entries(_parentSrc)) {
+            if (v && typeof v === 'object' && !Array.isArray(v) && 'value' in v) {
+              unwrappedParent[k]       = (v as any).label ?? (v as any).value
+              unwrappedParent[`_${k}`] = (v as any).value
+            } else {
+              // Always inject parent values — including _fieldname keys for FK id access
+              // Skip only if unwrappedRow already has a real (non-null) value for this key
+              const existing = unwrappedRow[k]
+              if (existing === null || existing === undefined || existing === 0 || existing === '') {
+                unwrappedParent[k] = v
+              }
+            }
+          }
+        }
+        // Build scope: row fields override header, but header label values override
+        // raw FK ids from row (prevents [object Object] for header-only Select fields)
+        // Build scope carefully: header labels should not be overridden by null/obj from row
+        const scope: Record<string, any> = { ...EXPR_BUILTINS, ...dcProxiesForRows, ...(this.appVars ?? {}) }
+        // rowNo / rowIndex / parentRowNo / parentRowIndex / row<dc> (fields of the same name win)
+        Object.assign(scope, this.rowPositionVars(gridDoc.name, r, rowIndex, _posRows))
+        // 0. Seed every schema field name as null. Header fields with an empty default
+        //    (e.g. ogtaxcode2 / ogpuracc2 / withtax2 when Other Gross 2 isn't selected)
+        //    are never written to this.values on a NEW form. Referencing them threw a
+        //    ReferenceError → caught → whole expression returned undefined → field not updated.
+        for (const fname of _allSchemaFieldNames) {
+          if (!(fname in scope)) scope[fname] = null
+        }
+        // 1. Header fields (label-unwrapped)
+        for (const [k, hv] of Object.entries(unwrappedHeader)) {
+          const _baseK = k.startsWith('_') ? k.slice(1) : k
+          if (_gridOnlyFieldNames.has(_baseK)) continue   // row / parent row supplies these
+          scope[k] = hv
+          // Inject _fieldname = raw FK value
+          const rawHdr = (this.values as any)[k]
+          if (rawHdr && typeof rawHdr === 'object' && !Array.isArray(rawHdr) && 'value' in rawHdr) {
+            scope[`_${k}`] = (rawHdr as any).value
+          }
+        }
+        // 2. Parent row fields (only if non-null/non-empty and not already set by header)
+        for (const [k, pv] of Object.entries(unwrappedParent)) {
+          if (pv !== null && pv !== undefined && pv !== '') {
+            if (!(k in scope) || scope[k] === null || scope[k] === undefined || scope[k] === '') {
+              scope[k] = pv
+            }
+          }
+        }
+        // 3. Current row fields (only if non-null/non-empty, don't override header labels)
+        for (const [k, rv] of Object.entries(unwrappedRow)) {
+          if (rv !== null && rv !== undefined && rv !== '' && rv !== 0) {
+            if (!(k in scope) || scope[k] === null || scope[k] === undefined || scope[k] === '') {
+              scope[k] = rv
+            }
+          } else if (rv === 0 && !k.startsWith('_') && (!(k in scope) || scope[k] === null || scope[k] === undefined || scope[k] === '')) {
+            // Row value 0 (e.g. dc4 exper / exqty / sprice) was skipped above, so the
+            // name was missing from scope → ReferenceError → whole expression (sprodqty,
+            // sizecomboprice) silently returned undefined. Header / parent-row values
+            // that are already set still win; only fill an empty slot with the real 0.
+            scope[k] = 0
+          } else if (k.startsWith('_') && rv !== null && rv !== undefined) {
+            // _fieldname keys always inject (FK ids)
+            scope[k] = rv
+          }
+        }
+        // <field>_value → FK id of a Select/option field (header < parent < row).
+        // Used by pop-grid expressions such as dc3.stylecatid = stylecat_value,
+        // where stylecat lives on the parent dc2 row. Without it the name was
+        // undefined → ReferenceError → stylecatid stayed empty → save failed
+        // with "Row 1 Style Description is required".
+        const _addValueKeys = (src: Record<string, any> | null | undefined) => {
+          if (!src) return
+          for (const [k, v] of Object.entries(src)) {
+            if (k.startsWith('_')) continue
+            let id: any = undefined
+            if (v && typeof v === 'object' && !Array.isArray(v) && 'value' in v) id = (v as any).value
+            else if (`_${k}` in src && src[`_${k}`] !== v) id = src[`_${k}`]   // pre-flattened parent row
+            if (id === undefined) continue
+            scope[`${k}_value`] = (id === null || id === '') ? 0 : (isNaN(Number(id)) ? id : Number(id))
+          }
+        }
+        _addValueKeys(this.values as any)
+        _addValueKeys(_parentSrc)
+        _addValueKeys(r)
+        scope['getRowValue'] = getRowValue
+        scope['$rowIndex'] = rowIndex
+        scope['$dcName'] = gridDoc.name
         // Patch express._scope so express(formulae) inside this row expression
         // sees the current row field values (agross, taxper, etc.)
         ;(EXPR_BUILTINS as any).express._scope = { ...unwrappedHeader, ...unwrappedRow }
@@ -8487,6 +9445,24 @@ export class FormService {
         const result = new Function(...safeKeys, `"use strict"; try { return (${f.expression}) } catch(e) { return undefined }`)(...vals)
         if (result === undefined || result === null) return r
         let coerced: any = result
+        // If result is a {value, label} object (ref field returned directly), unwrap to label
+        if (coerced && typeof coerced === 'object' && !Array.isArray(coerced) && 'label' in coerced) {
+          const _lbl = (coerced as any).label ?? (coerced as any).value ?? coerced
+          if (f.isReference) {
+            // Reference field: wrap as {value, label} so SmartField can display label
+            coerced = { value: (coerced as any).value, label: _lbl }
+          } else {
+            coerced = _lbl
+          }
+        } else if (typeof coerced === 'string' && f.isReference && (f.modeOfEntry === 'Select' || f.selectMode === 'sql')) {
+          // String result in reference Select field → try to match from fieldOptions by label
+          const _selOpts: any[] = this.fieldOptions[f.name] ?? []
+          const _match = _selOpts.find((o: any) =>
+            String(o.label ?? '').toLowerCase() === String(coerced).toLowerCase() ||
+            String(o.value ?? '') === String(coerced)
+          )
+          coerced = _match ? _match : { value: coerced, label: coerced }
+        }
         if (f.fieldType === 'numeric' && typeof result === 'number')
           coerced = roundHalf(result, f.fieldDecimal ?? 2)
         else if (f.fieldType === 'binary') {
@@ -8507,7 +9483,7 @@ export class FormService {
     // e.g. lbalqty = lgrnqty - sumWhereTill('gqty',...) needs each row's gqty
     // to be committed to this.values before the next row's lbalqty is computed.
     let updatedRows: any[] = rows
-    if (rowExprFields.length) {
+    if (rowExprFields.length && !skipExprEval) {
       // Check if any expr uses sumWhere/sumWhereTill (needs sequential evaluation)
       const needsSequential = rowExprFields.some(f =>
         f.expression && /sumWhere/i.test(f.expression)
@@ -8549,8 +9525,19 @@ export class FormService {
           updatedRows[i] = r
         }
       } else {
+        // One cell edited (changedFieldName + changedRowIdx) and no row expression reads OTHER rows
+        // (sumWhere / getRowValue / getRow / total / express / a DC proxy like dc2.qty) → only that
+        // row's expressions can change. Re-evaluating every row on each keystroke made big grids
+        // (200+ rows) lag ~0.5–1s per key.
+        const _dcNames = (this.schema.documents ?? []).map((d: any) => String(d.name ?? '')).filter(Boolean)
+          .map((n: string) => n.replace(/[.*+?^${}()|[\]\\]/g, '\\$&'))
+        const _crossRowRe = new RegExp(`\\b(sumWhere\\w*|getRowValue|getRow|total|express)\\s*\\(${_dcNames.length ? `|\\b(${_dcNames.join('|')})\\s*\\.` : ''}`)
+        const _onlyRow = !!changedFieldName && changedRowIdx !== undefined && changedRowIdx !== null &&
+          changedRowIdx >= 0 && changedRowIdx < rows.length &&
+          !rowExprFields.some(f => _crossRowRe.test(String(f.expression ?? '')))
         // Parallel (original): safe for non-sumWhere expressions
         updatedRows = rows.map((row, i) => {
+          if (_onlyRow && i !== changedRowIdx) return row
           let r = { ...row }
           for (let pass = 0; pass < 3; pass++) {
             let changed = false
@@ -8637,7 +9624,17 @@ export class FormService {
           // Already a full option object — skip
           if (cur && typeof cur === 'object' && 'value' in cur) continue
           // Evaluate the expression to get the default string
-          const scope = { ...EXPR_BUILTINS, ...this.values, ...row }
+          // Unwrap {value, label} objects → label string so expr fields get display value
+          const _unwrappedRow: Record<string, any> = {}
+          for (const [k, v] of Object.entries({ ...this.values, ...row })) {
+            if (v && typeof v === 'object' && !Array.isArray(v) && ('label' in v || 'value' in v)) {
+              _unwrappedRow[k] = (v as any).label ?? (v as any).value ?? ''
+              _unwrappedRow['_' + k] = (v as any).value ?? ''
+            } else {
+              _unwrappedRow[k] = v
+            }
+          }
+          const scope = { ...EXPR_BUILTINS, ..._unwrappedRow }
           const defaultVal = cur ?? evalExpr(f.expression!, scope)
           if (defaultVal == null || defaultVal === '') continue
           // Try to match against loaded fieldOptions
@@ -8744,7 +9741,7 @@ export class FormService {
 
 
     this._applyGridAggregates(tableName, this.values[tableName] as any[])
-    if (!this._isOpenForm) this.modified = true
+    if (!this._isOpenForm && !this.readonly) this.modified = true
     this.setSaveControl(this.evalSaveCtrl())
     // Notify grid row change subscribers — other DCs may need to re-check autoShow
     if (!this._isOpenForm && this._gridRowCallbacks.length > 0) {
@@ -9031,6 +10028,12 @@ export class FormService {
     // don't autoSelect using stale options before fresh ones load.
     this.fieldOptions = {}
     this.fieldOptionSnapshots = {}
+    // Drop pending Select values left over from the constructor's _initNew()/newForm():
+    // e.g. ename = login_company (isReference expr) queued as a raw id. If kept, it looked like
+    // an unresolved isReference field → OnDataLoad was re-fired → OnDataLoad ran twice.
+    // openForm re-queues pendings for the loaded record's raw (non-object) values below.
+    this.pendingSelectValues = {}
+    this._pendingOnDataLoadRefire = false
     const res = await apiInstance.get(`/api/app-users/${this.appName}/form/${this.schema.name.trim()}/${id}`)
     const data = res.data?.data ?? res.data
     if (!data) throw new Error('Record not found')
@@ -9093,7 +10096,8 @@ export class FormService {
     // Without this, tot* variables are 0 when _evaluateExprFields runs, causing
     // aggregate-dependent header fields (totdebit = tottotdebit) to evaluate to 0.
     this.values = { ...values }
-    this.originalValues = { ...values }  // snapshot for audit log diff
+    this.originalValues = this._auditSnap(values)  // deep snapshot for the audit log diff (grids included)
+    this._snapshotLinkKeys()
 
     // ── Populate pendingSelectValues for all header Select/FK fields ──────────
     // openForm sets this.values directly (bypassing setFieldValue), so
@@ -9149,9 +10153,12 @@ export class FormService {
     this.batchNotify(() => {
       this.setSaveControl(this.evalSaveCtrl())
       this.setDeleteControl(this.evalDeleteCtrl())
+      this.cancelControl = this.evalCancelCtrl()
       this.setReadOnly(this.evalReadonlyCtrl())
       // Permission override: canEdit=false forces readonly even if schema says editable
       if (!this.permCanEdit) this.readonly = true
+      // Cancelled record: view only
+      if (this.isCancelled) this.setReadOnly(true)
     })
     void this.runSchemeActions(ACTION_EVENT.OnBeforeDataLoad)
     // If there are isReference fields still pending (options not yet loaded),
@@ -9211,11 +10218,29 @@ export class FormService {
     }, 800)
   }
 
+  // ── partitionFilter ───────────────────────────────────────────────────────
+  /**
+   * Form Properties → Table Partition → "ListView / Search filter": when set (e.g. login_finyear),
+   * ListView and Search show only rows whose partition field equals that application
+   * parameter / variable — PostgreSQL then reads just that partition. null = no filter.
+   */
+  partitionFilter(): { field: string; value: any } | null {
+    const p: any = (this.schema as any).partition
+    if (!p?.enabled || !p.field || !p.filterVar) return null
+    // live variables first (the financial year may be changed in the Parameter window while the form is open)
+    const vars: Record<string, any> = { ...(this.appVars ?? {}), ...(this._appVarsRef?.current ?? {}) }
+    const key = Object.keys(vars).find(k => k.toLowerCase() === String(p.filterVar).toLowerCase())
+    let v = key !== undefined ? vars[key] : undefined
+    if (v && typeof v === 'object' && 'value' in v) v = v.value
+    if (v === undefined || v === null || v === '') return null
+    return { field: String(p.field), value: v }
+  }
+
   // ── searchRecords ─────────────────────────────────────────────────────────
   async searchRecords(params: Record<string, any>): Promise<any[]> {
     const res = await apiInstance.post(
       `/api/app-users/${this.appName}/form/${this.schema.name.trim()}/find`,
-      { param: params }
+      { param: params, partition: this.partitionFilter() }
     )
     return res.data?.data ?? []
   }
@@ -9224,12 +10249,65 @@ export class FormService {
   async listRecords(params: Record<string, any> = {}): Promise<any[]> {
     const res = await apiInstance.post(
       `/api/app-users/${this.appName}/form/${this.schema.name.trim()}/find`,
-      { param: params }
+      { param: params, partition: this.partitionFilter() }
     )
     return res.data?.data ?? []
   }
 
   // ── _buildSavePayload ─────────────────────────────────────────────────────
+  /** table → row id → subkey<dc>, copied (not referenced) when a record is loaded/saved. */
+  private _linkKeys: Record<string, Record<string, any>> = {}
+  private _snapshotLinkKeys() {
+    const snap: Record<string, Record<string, any>> = {}
+    for (const d of this.schema.documents.filter(x => x.asGrid || x.asPopGrid)) {
+      const keyF = `subkey${d.name}`, idF = `${d.tableName}id`
+      if (!d.fields.some(f => f.name === keyF)) continue
+      const m: Record<string, any> = {}
+      for (const r of ((this.values[d.tableName] as any[]) ?? [])) {
+        const id = r?.[idF], k = r?.[keyF]
+        if (id !== null && id !== undefined && Number(id) > 0 && k !== null && k !== undefined && k !== '') m[String(id)] = k
+      }
+      snap[d.tableName] = m
+    }
+    this._linkKeys = snap
+  }
+  /**
+   * Put back the loaded subkey<dc> of every SAVED row, whatever path changed it
+   * (several code paths assign this.values directly, bypassing setGridRows).
+   * Runs before every notify(), so the UI and the save never see a changed key.
+   */
+  private _restoreLinkKeys() {
+    const tables = Object.keys(this._linkKeys)
+    if (!tables.length) return
+    for (const tbl of tables) {
+      const map = this._linkKeys[tbl]
+      if (!map || !Object.keys(map).length) continue
+      const d = this.schema.documents.find(x => x.tableName === tbl)
+      if (!d) continue
+      const keyF = `subkey${d.name}`, idF = `${tbl}id`
+      const rows = this.values[tbl] as any[]
+      if (!Array.isArray(rows)) continue
+      let fixed: any[] | null = null
+      rows.forEach((r, i) => {
+        const id = r?.[idF]
+        const k = id !== null && id !== undefined ? map[String(id)] : undefined
+        if (k !== undefined && r[keyF] !== k) {
+          if (!fixed) fixed = [...rows]
+          fixed[i] = { ...r, [keyF]: k }
+          if ((window as any).__CSS_DEBUG_POP__) console.warn(`[linkKey] restored ${tbl}.${keyF} ${r[keyF]} → ${k}`)
+        }
+      })
+      if (fixed) this.values = { ...this.values, [tbl]: fixed }
+    }
+  }
+
+  /** subkey<dc> of a row as loaded from the server, or undefined for new rows. */
+  private _savedLinkKey(tableName: string, _keyF: string, row: any): any {
+    const id = row?.[`${tableName}id`]
+    if (id === null || id === undefined || id === '' || Number(id) <= 0) return undefined
+    return this._linkKeys[tableName]?.[String(id)]
+  }
+
   private _buildSavePayload() {
     // Helper: unwrap option object → FK primitive, and coerce empty strings to null
     // for numeric/date fields so PostgreSQL never receives "" for a typed column.
@@ -9313,6 +10391,14 @@ export class FormService {
         }
         // Always include the grid row PK (0 for new rows)
         r[`${doc.tableName}id`] = row[`${doc.tableName}id`] ?? 0
+        // A SAVED row's link key (subkey<dc>) must never change — its pop-grid rows
+        // point to it (subno<popdc>). Whatever changed it in the UI, save the loaded one.
+        const keyF = `subkey${doc.name}`
+        const savedKey = this._savedLinkKey(doc.tableName, keyF, row)
+        if (savedKey !== undefined && r[keyF] !== savedKey) {
+          console.warn(`[save] ${doc.tableName}.${keyF} changed on a saved row (${r[keyF]} → kept ${savedKey})`)
+          r[keyF] = savedKey
+        }
         // Include FK back to master table (filled in server after INSERT)
         r[`${masterTableName}id`] = row[`${masterTableName}id`] ?? this.recid
         return r
@@ -9338,26 +10424,22 @@ export class FormService {
     const maps: any[] = this.schema.sdMap ?? []
     if (!maps.length) return { sdMaps: [], sdRows: [], sdOldRows: [] }
 
-    const rows: any[] = []
-    const oldRows: any[] = []
-    let headerAdded = false
-    let headerOldAdded = false
-
+    // PER MAP: rows[i] = the rows of map i's own source DC — all its grid rows, or [header].
+    // (A flat list made every map see every row: header maps counted grid rows with the same
+    //  field name, and two maps on one grid DC counted its rows twice.)
+    const hasOld = !!oldOriginal && Object.keys(oldOriginal).length > 0
+    const rows: any[][] = []
+    const oldRows: any[][] = []
     for (const map of maps) {
-      const dcName = map.sourceDcName
-      const doc = this.schema.documents.find((d: any) => d.name === dcName)
-      if (!doc) continue
+      const doc = this.schema.documents.find((d: any) => d.name === map.sourceDcName)
+      if (!doc) { rows.push([]); oldRows.push([]); continue }
       if (doc.asGrid) {
         const tbl = doc.tableName
-        const srcRows: any[] = Array.isArray(savedData[tbl]) ? savedData[tbl] : []
-        rows.push(...srcRows)
-        const origRows: any[] = Array.isArray(oldOriginal[tbl]) ? oldOriginal[tbl] : []
-        oldRows.push(...origRows)
+        rows.push(Array.isArray(savedData[tbl]) ? [...savedData[tbl]] : [])
+        oldRows.push(Array.isArray(oldOriginal[tbl]) ? [...oldOriginal[tbl]] : [])
       } else {
-        if (!headerAdded) { rows.push(savedData); headerAdded = true }
-        if (!headerOldAdded && oldOriginal && Object.keys(oldOriginal).length) {
-          oldRows.push(oldOriginal); headerOldAdded = true
-        }
+        rows.push([savedData])
+        oldRows.push(hasOld ? [oldOriginal] : [])
       }
     }
 
@@ -9412,6 +10494,20 @@ export class FormService {
     if (!this.canSave) throw new Error('Save not allowed')
     if (this.isSaving) throw new Error('Already saving')
 
+
+    // ── DC allowEmpty validation ──────────────────────────────────────────
+    // If any asGrid DC has allowEmpty:false and has 0 rows → block save
+    for (const doc of this.schema.documents) {
+      if (!doc.asGrid) continue
+      if (doc.allowEmpty !== false) continue
+      const rows: any[] = this.values[doc.tableName] ?? []
+      console.debug('[save:dcValidate]', { docName: doc.name, tableName: doc.tableName, allowEmpty: doc.allowEmpty, rows: rows.length })
+      if (rows.length === 0) {
+        const dcLabel = (doc as any).caption || (doc as any).label || doc.name
+        throw new Error(`"${dcLabel}" cannot be empty. Please add at least one row.`)
+      }
+    }
+
     await this.onBeforeSave()
 
     this.isSaving = true
@@ -9421,6 +10517,7 @@ export class FormService {
       // Capture before save — isNew and dbOriginal change after the POST/PUT
       const wasNew     = this.isNew
       const oldOriginal = { ...this.dbOriginal }
+      const auditChanges = (this.schema as any).auditLog ? this._auditChanges() : []
       const saveData = { ...this.dbOriginal, ...this._buildSavePayload() }
       // Build sdMap payload and include it in the save request so the server
       // runs it inside the same transaction — errors roll back the whole save.
@@ -9437,16 +10534,20 @@ export class FormService {
       const { id, recid } = res.data.data ?? {}
       const newRecid = this.isNew ? id : recid
       this.values = { ...this.values, recid: newRecid }
+      void this._auditPost(wasNew ? 'insert' : 'update', auditChanges, newRecid)
       const wasNew1 = this.isNew  // capture before reset
       this.dbOriginal = { ...this.values }
-      this.originalValues = { ...this.values }  // reset audit baseline after save
+      this.originalValues = this._auditSnap(this.values)  // reset audit baseline after save
+      this._snapshotLinkKeys()
       this.isNew = false
       this.modified = false
       this.fieldValidationErrors = {}  // clear save-validation errors on success
       this.setSaveControl(this.evalSaveCtrl())
       this.setDeleteControl(this.evalDeleteCtrl())
+      this.cancelControl = this.evalCancelCtrl()
       this.setReadOnly(this.evalReadonlyCtrl())
       if (!this.permCanEdit) this.readonly = true
+      if (this.isCancelled) this.setReadOnly(true)   // cancelled record: view only
       this.notify()
       await this.runSchemeActions(ACTION_EVENT.OnAfterSave, undefined, undefined, { recid: Number(newRecid), isNew: wasNew1 })
       await this.fireEvent('onUserFormSaveRecord')
@@ -9591,6 +10692,19 @@ export class FormService {
     if (!this.canSave) throw new Error('Save not allowed')
     if (this.isSaving) throw new Error('Already saving')
 
+    // ── DC allowEmpty validation ──────────────────────────────────────────
+    // If any asGrid DC has allowEmpty:false and has 0 rows → block save
+    for (const doc of this.schema.documents) {
+      if (!doc.asGrid) continue
+      if (doc.allowEmpty !== false) continue
+      const rows: any[] = this.values[doc.tableName] ?? []
+      console.debug('[save:dcValidate]', { docName: doc.name, tableName: doc.tableName, allowEmpty: doc.allowEmpty, rows: rows.length })
+      if (rows.length === 0) {
+        const dcLabel = (doc as any).caption || (doc as any).label || doc.name
+        throw new Error(`"${dcLabel}" cannot be empty. Please add at least one row.`)
+      }
+    }
+
     await this.onBeforeSave()
 
     this.isSaving = true
@@ -9600,6 +10714,7 @@ export class FormService {
     try {
       const wasNew      = this.isNew
       const oldOriginal = { ...this.dbOriginal }
+      const auditChangesClear = (this.schema as any).auditLog ? this._auditChanges() : []
       const saveDataClear = { ...this.dbOriginal, ...this._buildSavePayload() }
       savedData = saveDataClear
       const sdMapPayloadClear = this._buildSDMapPayload(saveDataClear, wasNew ? 'insert' : 'update', oldOriginal)
@@ -9617,6 +10732,7 @@ export class FormService {
       const newRecid = this.isNew ? savedId : savedRecid
       // Update values.recid so OnAfterSave scope has the real recid
       this.values = { ...this.values, recid: newRecid }
+      void this._auditPost(wasNew ? 'insert' : 'update', auditChangesClear, newRecid)
 
       await this.runSchemeActions(ACTION_EVENT.OnAfterSave, undefined, undefined, { recid: Number(newRecid ?? 0), isNew: wasNew2 })
       await this.fireEvent('onUserFormSaveRecord')
@@ -9652,6 +10768,7 @@ export class FormService {
         { data: [] }
       )
       if (!res.data?.status) throw new Error(res.data?.error?.errMessage ?? 'Delete failed')
+      void this._auditPost('delete', [], this.recid)
 
       // Delete attachment folder for this record from the server
       try {
@@ -9660,9 +10777,8 @@ export class FormService {
         )
       } catch { /* ignore — attachments folder may not exist */ }
 
-      // Execute sdMap cross-app mappings for delete
-      const deletePayload: any = { ...this.dbOriginal }
-      await this._executeSDMapDelete(deletePayload)
+      // sdMap: the SERVER takes back what this record's maps added, inside the delete
+      // transaction — no second reversal from here (it would subtract twice)
       void this.runSchemeActions(ACTION_EVENT.OnAfterDelete)
       await this.fireEvent('onUserFormDeleteRecord')
       // Fire API calls triggered after delete
@@ -9679,18 +10795,31 @@ export class FormService {
   // ReportServer expects: { report, appname, screen, recordid, param (JSON string) }
   async print(printName: string, _silent = false) {
     const payload = this._buildSavePayload()
-    const res = await apiInstance.post(
-      `/api/app-users/${this.appName}/report/print`,
-      {
-        report:    printName,
-        appname:   this.appName,
-        screen:    this.schema.name.trim(),
-        recordid:  String(this.recid ?? ''),
-        param:     JSON.stringify(payload),   // ReportServer expects JSON string
-      },
-      { responseType: 'arraybuffer' }         // Node proxy sends raw PDF buffer
-    )
-    const blob = new Blob([res.data], { type: 'application/pdf' })
+    let res
+    try {
+      res = await apiInstance.post(
+        `/api/app-users/${this.appName}/report/print`,
+        {
+          report:    printName,
+          appname:   this.appName,
+          screen:    this.schema.name.trim(),
+          recordid:  String(this.recid ?? ''),
+          param:     JSON.stringify(payload),   // ReportServer expects JSON string
+        },
+        { responseType: 'arraybuffer' }         // Node proxy sends raw PDF buffer
+      )
+    } catch (e: any) {
+      // Error bodies arrive as ArrayBuffer too — decode the server's JSON message
+      let msg = e?.message || 'Print failed'
+      try {
+        const txt = new TextDecoder().decode(e?.response?.data)
+        msg = JSON.parse(txt)?.message || msg
+      } catch { /* keep generic message */ }
+      throw new Error(msg)
+    }
+    // FastReport renderer sends a PDF, or HTML when FRX_OUTPUT=html (real text, own Print bar)
+    const ct = String(res.headers?.['content-type'] ?? 'application/pdf').split(';')[0].trim() || 'application/pdf'
+    const blob = new Blob([res.data], { type: ct === 'text/html' ? 'text/html;charset=utf-8' : ct })
     return URL.createObjectURL(blob)
   }
 

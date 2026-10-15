@@ -214,6 +214,8 @@ router.put('/dashboards/:app', async (req, res) => {
     const app        = req.params.app
     const dt         = resolveDbType(app)
     const dashboards = req.body?.dashboards || req.body || []
+    // the Dashboards screen is locked as a whole (saved all together)
+    if (require('../services/editLocks').blockIfLocked(req, res, app, 'dashboard', 'all')) return
 
     await ensureDashTable(app, dt)
 
@@ -539,6 +541,7 @@ router.put('/cviews/:app', async (req, res) => {
     const { viewid, viewname, viewcaption, viewconfig } = req.body
     const user = req.user?.username || req.user?.email || 'admin'
     if (!viewid || !viewname) return res.json({ status: false, message: 'viewid and viewname required' })
+    if (require('../services/editLocks').blockIfLocked(req, res, app, 'cview', String(viewid))) return
     await ensureCViewTable(app)
     const cfg = JSON.stringify(viewconfig || {})
     const dt  = resolveDbType(app)

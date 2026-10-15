@@ -227,6 +227,38 @@ export default function FillGridPanel({ form, onFormChange, docs }: Props) {
             </span>
           </div>
 
+          {/* Multi Select extras — Row Disable Expression / On Row Select */}
+          {selected.mSelect && (
+            <div style={{ display: 'grid', gap: 12, border: '1px dashed #cbd5e1', borderRadius: 8, padding: 12 }}>
+              <div>
+                <Lbl>Row Disable Expression</Lbl>
+                <textarea
+                  value={(selected as any).rowDisableExpr ?? ''}
+                  rows={2}
+                  onChange={e => patch({ rowDisableExpr: e.target.value } as any)}
+                  placeholder="e.g.  outstanding < 0"
+                  title="True → that row's checkbox is disabled in the picker. Variables: the row's SQL columns and application variables."
+                  style={{ width: '100%', boxSizing: 'border-box', fontFamily: "'JetBrains Mono', monospace", fontSize: 12, padding: 8, border: '1px solid #d1d5db', borderRadius: 6, resize: 'vertical' }}
+                />
+              </div>
+              <div>
+                <Lbl>On Row Select (script)</Lbl>
+                <textarea
+                  value={(selected as any).onRowSelect ?? ''}
+                  rows={5}
+                  onChange={e => patch({ onRowSelect: e.target.value } as any)}
+                  placeholder={"// runs when a row is ticked — return false or 'message' to refuse it\n// available: row, api, appname, username, vars\nconst r = await api.get('/api/app-users/' + appname + '/form/accpur/' + row.accpurid + '/lock')\nif (r.data.locked && r.data.lockedBy !== username)\n  return 'This record is currently open by ' + r.data.lockedBy"}
+                  title="Runs when a row is selected (also for Select All). Return false or a message to refuse the row."
+                  style={{ width: '100%', boxSizing: 'border-box', fontFamily: "'JetBrains Mono', monospace", fontSize: 12, padding: 8, border: '1px solid #d1d5db', borderRadius: 6, resize: 'vertical' }}
+                />
+                <div style={{ fontSize: 11, color: '#6b7280', marginTop: 4, lineHeight: 1.5 }}>
+                  Lock check: use <code>api.get(…/lock)</code> — <b>not</b> <code>api.post</code>, which would lock the record in your name.
+                  The row needs the record's id column (e.g. <code>accpurid</code>) in the fill SQL.
+                </div>
+              </div>
+            </div>
+          )}
+
           {/* SQL */}
           <div>
             <Lbl>SQL Query</Lbl>
@@ -320,7 +352,32 @@ function FillDataMap({ selected, targetDoc, onChange }: {
             {running ? 'Running...' : '▶ Run SQL'}
           </button>
           <button onClick={() => {
-            setMap([...dataMap, { tScreen: '', fdName: '', srcField: '', tarField: '', caption: '', footer: 'none', hidden: false, dataFor: 'label' }])
+            // Auto Map: match sqlFields to targetDoc fields by name (case-insensitive)
+            const tarFields = (targetDoc?.fields || []).filter(f => f.name !== 'recid')
+            const existingSrc = new Set(dataMap.map(m => m.srcField?.toLowerCase()))
+            const newMappings: IFillMap[] = []
+            for (const srcField of sqlFields) {
+              if (existingSrc.has(srcField.toLowerCase())) continue  // already mapped
+              const match = tarFields.find(tf => tf.name.toLowerCase() === srcField.toLowerCase())
+              if (match) {
+                newMappings.push({
+                  tScreen: '', fdName: '', srcField, tarField: match.name,
+                  caption: match.caption || '', footer: 'none',
+                  hidden: match.hidden === true, dataFor: 'label', fieldType: (match.fieldType ?? '') as any, defaultValue: ''
+                })
+              }
+            }
+            if (newMappings.length) setMap([...dataMap, ...newMappings])
+            else alert('No matching fields found between SQL columns and target DC fields')
+          }}
+            disabled={!sqlFields.length || !(targetDoc?.fields?.length)}
+            style={{ padding: '5px 14px', borderRadius: 6, border: '1px solid #0747bd', cursor: 'pointer', fontSize: 12,
+              background: '#eff6ff', color: '#0747bd', fontWeight: 600,
+              opacity: (!sqlFields.length || !(targetDoc?.fields?.length)) ? 0.4 : 1 }}>
+            ⚡ Auto Map
+          </button>
+          <button onClick={() => {
+            setMap([...dataMap, { tScreen: '', fdName: '', srcField: '', tarField: '', caption: '', footer: 'none', hidden: false, dataFor: 'label', fieldType: '', defaultValue: '' }])
           }}
             style={{ padding: '5px 14px', borderRadius: 6, border: '1px solid #d1d5db', cursor: 'pointer', fontSize: 12, background: '#fff', color: '#374151' }}>
             + Add Row
@@ -340,7 +397,7 @@ function FillDataMap({ selected, targetDoc, onChange }: {
       <table style={{ width: '100%', borderCollapse: 'collapse', fontSize: 12 }}>
         <thead>
           <tr style={{ background: '#f3f4f6', borderBottom: '1px solid #e5e7eb' }}>
-            {['', 'Source Field', 'Target Field', 'Caption', 'Footer', 'Data For', 'Hidden', ''].map(h => (
+            {['', 'Source Field', 'Target Field', 'Caption', 'Field Type', 'Default Value', 'Footer', 'Data For', 'Hidden', ''].map(h => (
               <th key={h} style={{ padding: '6px 10px', textAlign: 'left', fontSize: 11, fontWeight: 700,
                 color: '#6b7280', textTransform: 'uppercase', letterSpacing: '0.04em' }}>{h}</th>
             ))}
@@ -409,6 +466,27 @@ function FillDataMap({ selected, targetDoc, onChange }: {
               <td style={{ padding: '4px 6px' }}>
                 <input style={{ ...inp, fontSize: 12 }} value={row.caption}
                   onChange={e => { const n = [...dataMap]; n[i] = { ...n[i], caption: e.target.value }; setMap(n) }}
+                  onFocus={e => e.currentTarget.style.borderColor = '#0747bd'}
+                  onBlur={e => e.currentTarget.style.borderColor = '#d1d5db'} />
+              </td>
+              {/* Field Type */}
+              <td style={{ padding: '4px 6px' }}>
+                <div style={{ position: 'relative' }}>
+                  <select style={{ ...sel, fontSize: 12 }} value={row.fieldType ?? ''}
+                    onChange={e => { const n = [...dataMap]; n[i] = { ...n[i], fieldType: e.target.value as any }; setMap(n) }}>
+                    <option value="">—</option>
+                    <option value="character">Character</option>
+                    <option value="numeric">Numeric</option>
+                    <option value="date">Date</option>
+                  </select>
+                  <span style={{ position:'absolute',right:4,top:'50%',transform:'translateY(-50%)',pointerEvents:'none',fontSize:8,color:'#9ca3af' }}>▼</span>
+                </div>
+              </td>
+              {/* Default Value */}
+              <td style={{ padding: '4px 6px' }}>
+                <input style={{ ...inp, fontSize: 12 }} value={row.defaultValue ?? ''}
+                  onChange={e => { const n = [...dataMap]; n[i] = { ...n[i], defaultValue: e.target.value }; setMap(n) }}
+                  placeholder="literal or expr"
                   onFocus={e => e.currentTarget.style.borderColor = '#0747bd'}
                   onBlur={e => e.currentTarget.style.borderColor = '#d1d5db'} />
               </td>

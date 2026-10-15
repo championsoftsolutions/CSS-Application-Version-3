@@ -1,4 +1,5 @@
 import React, { useState, useEffect, useMemo, useRef, useCallback } from 'react'
+import { withPartitionFilter } from './partitionFilter'
 import { createPortal } from 'react-dom'
 import { useFormState } from '../service/FormContext'
 import { queryData } from '../../api'
@@ -134,7 +135,8 @@ function modeValue(val: string, mode: SearchMode): string {
 
 // Build final SQL with all search conditions + visible grid columns in SELECT
 function buildMultiSearchSql(
-  baseSql: string, rows: SearchRow[], cols: ColDef[], visibleGridCols: ColDef[] = []
+  baseSql: string, rows: SearchRow[], cols: ColDef[], visibleGridCols: ColDef[] = [],
+  partitionActive?: { field: string; cols: Record<string, string> }
 ): { sql: string; extraParams: Record<string, string> } {
   const extraParams: Record<string, string> = {}
 
@@ -157,7 +159,12 @@ function buildMultiSearchSql(
     if (!gridTableAlias.has(gridTable)) {
       const alias = `g${aliasIdx++}`
       gridTableAlias.set(gridTable, alias)
-      gridJoinParts.push(`LEFT JOIN "${gridTable}" ${alias} ON t1."${masterFk}" = ${alias}."${masterFk}"`)
+      // partitioned form: also match the grid's partition column (finyeardc2 = t1.finyear) —
+      // always true for real rows, and lets PostgreSQL read only that year's grid partition
+      const pcol = partitionActive?.cols?.[gridTable]
+      const pJoin = pcol && /^[A-Za-z_][A-Za-z0-9_]*$/.test(pcol) && /^[A-Za-z_][A-Za-z0-9_]*$/.test(partitionActive!.field)
+        ? ` AND ${alias}."${pcol}" = t1."${partitionActive!.field}"` : ''
+      gridJoinParts.push(`LEFT JOIN "${gridTable}" ${alias} ON t1."${masterFk}" = ${alias}."${masterFk}"${pJoin}`)
     }
     return gridTableAlias.get(gridTable)!
   }
@@ -414,7 +421,7 @@ export default function SearchDialog({ onClose }: Props) {
       const visibleGridCols = cols.filter(c =>
         c.isGrid && c.hidden === false && visibleCols.includes(c.name)
       )
-      const { sql: finalSql, extraParams } = buildMultiSearchSql(sql, activeRows, cols, visibleGridCols)
+      const { sql: finalSql, extraParams } = buildMultiSearchSql(sql, activeRows, cols, visibleGridCols, (schema as any).partitionActive)
 
       // Option A: Server-side search — when user has typed search values, remove LIMIT
       // so ALL matching records are returned (not just first 1000).
@@ -445,6 +452,8 @@ export default function SearchDialog({ onClose }: Props) {
           searchSql = beforeInsert + userClause + afterInsert
         }
       }
+      // Table Partition filter (Form Properties): only the current partition value (e.g. login_finyear)
+      ;({ sql: searchSql, params: searchParams } = withPartitionFilter(searchSql, searchParams, svc))
       const res = await queryData(svc.appName, searchSql, searchParams)
       const raw: any[] = res?.data?.rows ?? res?.data?.data ?? []
       setIsServerSearch(activeRows.length > 0)
@@ -531,7 +540,7 @@ export default function SearchDialog({ onClose }: Props) {
         const appVars: Record<string, any> = (svc as any).appVars ?? {}
         const baseParams: Record<string, any> = { tsid: schema.name.trim() }
         for (const p of filterParams) baseParams[p] = appVars[p] ?? appVars[p.toLowerCase()] ?? (p.toLowerCase() === "username" ? appVars["user_name"] ?? appVars["login_user"] : undefined) ?? null
-        const { sql: finalSql, extraParams } = buildMultiSearchSql(sql, activeRows, cols, visibleGridCols)
+        const { sql: finalSql, extraParams } = buildMultiSearchSql(sql, activeRows, cols, visibleGridCols, (schema as any).partitionActive)
         const colToggleSql = activeRows.length > 0
           ? finalSql.replace(/\s+LIMIT\s+\d+\s*$/i, '')
           : finalSql
@@ -554,6 +563,7 @@ export default function SearchDialog({ onClose }: Props) {
               tSql = tSql.slice(0, ii).trimEnd() + uc + tSql.slice(ii)
             }
           }
+          ;({ sql: tSql, params: tParams } = withPartitionFilter(tSql, tParams, svc))
           queryData(svc.appName, tSql, tParams)
             .then(res => {
               const raw: any[] = res?.data?.rows ?? res?.data?.data ?? []

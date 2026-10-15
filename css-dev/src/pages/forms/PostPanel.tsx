@@ -330,7 +330,7 @@ function FieldMappingTable({ fields, targetFields, sourceFields, onChange }: {
                 <select style={{ ...sel, fontSize: 12 }} value={row.targetField ?? ''}
                   onChange={e => { const n = [...fields]; n[i] = { ...n[i], targetField: e.target.value }; onChange(n) }}>
                   <option value="">—</option>
-                  {targetFields.map(f => <option key={f.name} value={f.name}>{f.caption || f.name}</option>)}
+                  {targetFields.map(f => <option key={f.name} value={f.name}>{f.caption ? `${f.caption} (${f.name})` : f.name}</option>)}
                 </select>
                 <span style={{ position:'absolute',right:4,top:'50%',transform:'translateY(-50%)',pointerEvents:'none',fontSize:8,color:'#9ca3af' }}>▼</span>
               </div>
@@ -340,7 +340,7 @@ function FieldMappingTable({ fields, targetFields, sourceFields, onChange }: {
                 <select style={{ ...sel, fontSize: 12 }} value={row.sourceField ?? ''}
                   onChange={e => { const n = [...fields]; n[i] = { ...n[i], sourceField: e.target.value || '' }; onChange(n) }}>
                   <option value="">— (use default) —</option>
-                  {sourceFields.map(f => <option key={f.name} value={f.name}>{f.hidden ? `[H] ${f.caption || f.name}` : (f.caption || f.name)}</option>)}
+                  {sourceFields.map(f => <option key={f.name} value={f.name}>{f.hidden ? `[H] ` : ''}{f.caption ? `${f.caption} (${f.name})` : f.name}</option>)}
                 </select>
                 <span style={{ position:'absolute',right:4,top:'50%',transform:'translateY(-50%)',pointerEvents:'none',fontSize:8,color:'#9ca3af' }}>▼</span>
               </div>

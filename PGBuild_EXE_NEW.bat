@@ -60,7 +60,7 @@ robocopy "%ROOT%\Server\dist\admin"   "%HOST%\admin"   /MIR /NFL /NDL /NJH /NJS
 if errorlevel 8 ( echo [FAIL] Deploy admin failed & exit /b 1 )
 
 rem Plugins
-for %%P in (com.css.chat mail webtel) do (
+for %%P in (com.css.chat mail webtel com.css.essl com.css.ebpdf ) do (
     if exist "%ROOT%\Server\plugins\%%P" (
         robocopy "%ROOT%\Server\plugins\%%P" "%HOST%\plugins\%%P" /MIR /NFL /NDL /NJH /NJS
         if errorlevel 8 ( echo [FAIL] Deploy plugin %%P failed & exit /b 1 )

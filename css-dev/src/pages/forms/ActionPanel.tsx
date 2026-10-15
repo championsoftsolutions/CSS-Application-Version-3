@@ -1,14 +1,20 @@
 import React, { useState, useEffect, useCallback, useRef } from 'react'
 import { IDocumentData, IFormAction, IFormBase, uid } from '../../types/form'
-import { getPlugins } from '../../api'
+import { getPlugins, frxList } from '../../api'
+import { useAuthStore } from '../../store/auth'
 import MonacoEditor from '@monaco-editor/react'
+
+/** Keys for actions / commands. The shared uid() counter restarts at 1 on every page load, so its
+ *  keys could repeat ones already saved in the form (two actions sharing a key are selected, edited
+ *  and deleted together). Time + random keys never collide. */
+const freshKey = (prefix: string) => `${prefix}_${Date.now().toString(36)}${Math.random().toString(36).slice(2, 8)}`
  
 // ── Types ─────────────────────────────────────────────────────────────────────
 
 export type CommandType =
   | 'expression' | 'if' | 'elseif' | 'else'
   | 'field' | 'form' | 'value' | 'sql'
-  | 'message' | 'var' | 'api' | 'post' | 'plugin' | 'none' | 'import' | 'closePopup'
+  | 'message' | 'var' | 'api' | 'post' | 'plugin' | 'none' | 'import' | 'closePopup' | 'print'
 
 export interface ActionCommand {
   key: string
@@ -40,6 +46,7 @@ export interface ActionCommand {
   varValue?: string
   // import
   importFileType?: 'excel' | 'csv'
+  importSkipHeader?: boolean
   importGroupField?: string
   importFields?: ImportFieldMap[]
   // api (HTTP call — mirrors the Report API command)
@@ -60,6 +67,10 @@ export interface ActionCommand {
   pluginParam?: string       // JSON template ({field}/${expr} resolved)
   pluginResultVar?: string   // variable to store the result in
   pluginApp?: string         // optional target app (defaults to current)
+  // print (Visual Designer design or FastReport .frx)
+  printType?: 'auto' | 'design' | 'report'   // auto: a design with that name, else a .frx
+  printName?: string                         // design name / caption, or .frx name; {field} allowed
+  printMode?: 'preview' | 'tab' | 'silent'   // preview window · new browser tab · straight to the print dialog
   // nested commands (for if/elseif/else/each)
   commands: ActionCommand[]
 }
@@ -92,6 +103,8 @@ const ACTION_EVENTS = [
   { label: 'OnAfterSave',             value: 7  },
   { label: 'OnBeforeDelete',          value: 4  },
   { label: 'OnAfterDelete',           value: 5  },
+  { label: 'OnBeforeCancel',          value: 26 },
+  { label: 'OnAfterCancel',           value: 27 },
   { label: 'OnFormClose',             value: 8  },
   { label: 'OnParameterChange',       value: 13 },
   // ── Field events ────────────────────────────────────────────────────────
@@ -128,6 +141,7 @@ const COMMAND_MENU: { label: string; type: CommandType }[] = [
   { label: 'Form',      type: 'form'       },
   { label: 'Message',   type: 'message'    },
   { label: 'Close Popup', type: 'closePopup' },
+  { label: 'Print',     type: 'print'      },
   { label: 'Variable',  type: 'var'        },
   { label: 'Import',    type: 'import'     },
 ]
@@ -146,20 +160,21 @@ const commandColor = (type: CommandType): string => {
   if (type === 'value')      return '#16a34a'
   if (type === 'var')        return '#ca0c45'
   if (type === 'closePopup') return '#6b7280'
+  if (type === 'print')      return '#be185d'
   if (type === 'import')     return '#0e7490'
   return '#6b7280'
 }
 
 function makeCommand(type: CommandType): ActionCommand {
   return {
-    key: `cmd_${uid()}`,
+    key: freshKey('cmd'),
     type,
     title: type.toUpperCase(),
     name: type,
     commands: [],
     ...(type === 'message' ? { messageType: 'info', actionText: 'OK' } : {}),
     ...(type === 'var'     ? { valueType: 'value' } : {}),
-    ...(type === 'import'  ? { importFileType: 'excel', importDcname: '', importGroupField: '', importFields: [] } : {}),
+    ...(type === 'import'  ? { importFileType: 'excel', importSkipHeader: true, importDcname: '', importGroupField: '', importFields: [] } : {}),
     ...(type === 'api'     ? { apiMethod: 'GET' as const, apiUrl: '', apiBody: '', apiResultVar: '' } : {}),
     ...(type === 'post'    ? { postScreen: '', postSourceVar: '', postMapFields: [], postResultVar: '', postErrorVar: '', postBatchSize: 10 } : {}),
     ...(type === 'plugin'  ? { pluginId: '', pluginAction: '', pluginParam: '', pluginResultVar: '', pluginApp: '' } : {}),
@@ -230,8 +245,8 @@ function ImportEditor({ cmd, docs, onChange }: {
 
   return (
     <div>
-      {/* File Type + Group Field */}
-      <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: 14, marginBottom: 18 }}>
+      {/* File Type + Skip Header + Group Field */}
+      <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: 14, marginBottom: 12 }}>
         <div>
           <Lbl>File Type</Lbl>
           <div style={{ position: 'relative' }}>
@@ -256,6 +271,26 @@ function ImportEditor({ cmd, docs, onChange }: {
             <span style={{ position:'absolute', right:10, top:'50%', transform:'translateY(-50%)', pointerEvents:'none', fontSize:11, color:'#6b7280' }}>▾</span>
           </div>
         </div>
+      </div>
+
+      {/* Skip Header checkbox — full width row */}
+      <div style={{ display: 'flex', alignItems: 'center', gap: 8, marginBottom: 16,
+        padding: '8px 12px', background: '#f0f9ff', borderRadius: 8, border: '1px solid #bae6fd' }}>
+        <input
+          type="checkbox"
+          id="importSkipHeader"
+          checked={cmd.importSkipHeader !== false}
+          onChange={e => patch({ importSkipHeader: e.target.checked })}
+          style={{ width: 14, height: 14, cursor: 'pointer', accentColor: color, flexShrink: 0,
+            appearance: 'checkbox', WebkitAppearance: 'checkbox' }}
+        />
+        <label htmlFor="importSkipHeader" style={{ fontSize: 12, color: '#0c4a6e', cursor: 'pointer',
+          fontFamily: "'Outfit',sans-serif", fontWeight: 500 }}>
+          First row is header (skip it)
+        </label>
+        <span style={{ fontSize: 11, color: '#64748b', marginLeft: 4 }}>
+          — Uncheck if your Excel has no header row (data starts from row 1)
+        </span>
       </div>
 
       {/* Fields — column order in file */}
@@ -600,6 +635,16 @@ declare function dateDiff(date1: string | null | undefined, date2: string | null
 
 /** Close the currently open SubGridDialog popup. */
 declare function closePopup(): void
+/**
+ * Print a Visual Designer design (by name or caption) or a FastReport .frx of this form.
+ * A design with that name wins; otherwise the .frx. Mode: 'preview' (default) | 'tab' | 'silent'.
+ * Old form: print(name, true) = silent.
+ */
+declare function print(name: string, modeOrSilent?: 'preview' | 'tab' | 'silent' | boolean): void
+/** Print a Visual Designer design of this form. */
+declare function printDesign(name: string, mode?: 'preview' | 'tab' | 'silent'): void
+/** Print a FastReport .frx of this form (bare name, 'App/form/name' or full path). */
+declare function printReport(name: string, mode?: 'preview' | 'tab' | 'silent'): void
 /** Set form status bar */
 declare function setStatus(message: string): void
 /** Set form title */
@@ -766,6 +811,14 @@ function ActionHelperSidebar({ docs, onInsert }: { docs: IDocumentData[]; onInse
         <ActHelperSnippet label="refresh" code={`refresh()`} onInsert={onInsert} />
         <ActHelperSnippet label="setReadonly" code={`setReadonly(true)`} onInsert={onInsert} />
         <ActHelperSnippet label="closePopup" code={`closePopup()`} onInsert={onInsert} />
+      </ActHelperSection>
+
+      <ActHelperSection title="Print" color="#be185d">
+        <ActHelperSnippet label="print (design or .frx)" code={`print('print1')`} onInsert={onInsert} />
+        <ActHelperSnippet label="printDesign (preview)" code={`printDesign('Order Entry', 'preview')`} onInsert={onInsert} />
+        <ActHelperSnippet label="printDesign (new tab)" code={`printDesign('Order Entry', 'tab')`} onInsert={onInsert} />
+        <ActHelperSnippet label="printReport (direct)" code={`printReport('Test_FReport', 'silent')`} onInsert={onInsert} />
+        <ActHelperSnippet label="print after save" code={`if (!isNew) {\n  printDesign('Order Entry')\n}`} onInsert={onInsert} />
       </ActHelperSection>
 
       <ActHelperSection title="Variables" color="#0747bd">
@@ -1507,6 +1560,7 @@ function CommandEditor({ cmd, docs, form, onChange }: {
       {cmd.type === 'var'     && <VariableEditor cmd={cmd} onChange={onChange} />}
       {cmd.type === 'value'   && <ValueEditor   cmd={cmd} docs={docs} onChange={onChange} />}
       {cmd.type === 'field'   && <FieldEditor   cmd={cmd} docs={docs} onChange={onChange} />}
+      {cmd.type === 'print'   && <PrintCommandEditor cmd={cmd} form={form} onChange={onChange} />}
       {cmd.type === 'closePopup' && (
         <div style={{ padding: '8px 12px', fontSize: 12, color: '#6b7280', background: '#f9fafb', borderRadius: 6, border: '1px solid #e5e7eb' }}>
           Closes the currently open popup dialog. No configuration required.
@@ -1562,6 +1616,25 @@ export default function ActionPanel({ form, onFormChange, docs }: Props) {
 
   const setCmds = (next: ActionCommand[]) => patchAction({ commands: next as any })
 
+  /** Duplicate an action with all its commands — nested ones too (If / ElseIf / Else / Each) — giving
+   *  every command a fresh key; unique name (…_copy, …_copy2), caption "(Copy)"; inserted below the
+   *  original and selected. */
+  const copyAction = (src: IFormAction) => {
+    const clone: IFormAction = JSON.parse(JSON.stringify(src))
+    const rekey = (list: any[]): any[] => (list ?? []).map(c => ({ ...c, key: freshKey('cmd'), commands: rekey(c.commands ?? []) }))
+    const taken = new Set(actions.map(a => String(a.name ?? '').toLowerCase()))
+    const base = src.name || 'action'
+    let name = `${base}_copy`
+    for (let k = 2; taken.has(name.toLowerCase()); k++) name = `${base}_copy${k}`
+    clone.key = freshKey('act')
+    clone.name = name
+    clone.caption = src.caption ? `${src.caption} (Copy)` : name
+    clone.commands = rekey(clone.commands as any[])
+    const i = actions.findIndex(a => a.key === src.key)
+    setActions([...actions.slice(0, i + 1), clone, ...actions.slice(i + 1)])
+    setSelectedActionKey(clone.key); setSelectedCmdKey(null)
+  }
+
   // find + replace a command anywhere in the tree
   const replaceCmd = useCallback((key: string, next: ActionCommand, list: ActionCommand[]): ActionCommand[] =>
     list.map(c => c.key === key ? next : { ...c, commands: replaceCmd(key, next, c.commands) })
@@ -1602,7 +1675,7 @@ export default function ActionPanel({ form, onFormChange, docs }: Props) {
           <span style={{ fontSize: 12, fontWeight: 600, color: '#374151' }}>Actions</span>
           <button
             onClick={() => {
-              const a: IFormAction = { key: `act_${uid()}`, name: 'newAction', caption: 'New Action', type: 'none', event: 0, targetField: null, commands: [] }
+              const a: IFormAction = { key: freshKey('act'), name: 'newAction', caption: 'New Action', type: 'none', event: 0, targetField: null, commands: [] }
               setActions([...actions, a])
               setSelectedActionKey(a.key)
               setSelectedCmdKey(null)
@@ -1632,14 +1705,15 @@ export default function ActionPanel({ form, onFormChange, docs }: Props) {
                 display: 'flex', justifyContent: 'space-between', alignItems: 'center',
               }}
             >
-              <div style={{ overflow: 'hidden', flex: 1 }}>
+              <div style={{ overflow: 'hidden', flex: 1, minWidth: 0 }}>
                 {/* name · caption */}
-                <div style={{ display: 'flex', alignItems: 'center', gap: 4, marginBottom: 2 }}>
-                  <span style={{ fontWeight: 700, fontSize: 11, color: '#0747bd',
-                    fontFamily: "'JetBrains Mono', monospace", flexShrink: 0 }}>{a.name}</span>
+                <div style={{ display: 'flex', alignItems: 'center', gap: 4, marginBottom: 2, minWidth: 0 }}>
+                  <span title={a.name ?? ''} style={{ fontWeight: 700, fontSize: 11, color: '#0747bd',
+                    fontFamily: "'JetBrains Mono', monospace", flexShrink: 1, minWidth: 0,
+                    overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>{a.name}</span>
                   {a.caption && a.caption !== a.name && <>
                     <span style={{ fontSize: 10, color: '#d1d5db' }}>·</span>
-                    <span style={{ fontSize: 11, color: '#374151',
+                    <span title={a.caption} style={{ fontSize: 11, color: '#374151', minWidth: 0, flexShrink: 2,
                       overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>{a.caption}</span>
                   </>}
                 </div>
@@ -1652,10 +1726,17 @@ export default function ActionPanel({ form, onFormChange, docs }: Props) {
                   ) : null}
                 </div>
               </div>
-              <button onClick={e => { e.stopPropagation(); setActions(actions.filter(x => x.key !== a.key)); if (selectedActionKey === a.key) { setSelectedActionKey(null); setSelectedCmdKey(null) } }}
-                style={{ background: 'none', border: 'none', cursor: 'pointer', color: '#d1d5db', fontSize: 13 }}
-                onMouseEnter={e => e.currentTarget.style.color = '#ca0c45'}
-                onMouseLeave={e => e.currentTarget.style.color = '#d1d5db'}>✕</button>
+              {/* copy / delete — a fixed group that never shrinks or overlaps the text */}
+              <span style={{ display: 'flex', gap: 2, flexShrink: 0, marginLeft: 6 }}>
+                {([['⧉', 'Copy action', '#0747bd', 'rgba(7,71,189,.08)', () => copyAction(a)],
+                   ['✕', 'Delete action', '#ca0c45', 'rgba(202,12,69,.08)', () => { setActions(actions.filter(x => x.key !== a.key)); if (selectedActionKey === a.key) { setSelectedActionKey(null); setSelectedCmdKey(null) } }]] as const).map(([icon, title, hc, hb, fn]) => (
+                  <button key={title} title={title} aria-label={title} onClick={e => { e.stopPropagation(); fn() }}
+                    style={{ width: 22, height: 22, display: 'flex', alignItems: 'center', justifyContent: 'center', padding: 0,
+                      background: 'none', border: 'none', borderRadius: 5, cursor: 'pointer', color: '#c4c9d1', fontSize: 13, lineHeight: 1 }}
+                    onMouseEnter={e => { e.currentTarget.style.color = hc; e.currentTarget.style.background = hb }}
+                    onMouseLeave={e => { e.currentTarget.style.color = '#c4c9d1'; e.currentTarget.style.background = 'none' }}>{icon}</button>
+                ))}
+              </span>
             </div>
           ))}
         </div>
@@ -1790,6 +1871,75 @@ function AddCommandDropdown({ onAdd }: { onAdd: (t: CommandType) => void }) {
           ))}
         </div>
       )}
+    </div>
+  )
+}
+
+// ── Print command editor ────────────────────────────────────────────────────
+function PrintCommandEditor({ cmd, form, onChange }: { cmd: ActionCommand; form: IFormBase; onChange: (c: ActionCommand) => void }) {
+  const app = useAuthStore(st => st.app) || ''
+  const formName = String((form as any)?.name ?? '').trim()
+  const designs: any[] = ((form as any)?.printDesigns ?? []) as any[]
+  const [reports, setReports] = useState<string[]>([])
+  const [loadErr, setLoadErr] = useState('')
+  const type = cmd.printType ?? 'auto'
+  const mode = cmd.printMode ?? 'preview'
+  const set = (p: Partial<ActionCommand>) => onChange({ ...cmd, ...p, title: p.printName !== undefined || p.printType !== undefined ? `PRINT ${p.printName ?? cmd.printName ?? ''}`.trim() : cmd.title })
+  useEffect(() => {
+    if (!app || !formName) return
+    frxList(app, formName)
+      .then(({ data }) => setReports((data?.files ?? []).map((f: any) => String(f.name ?? f).replace(/\.frx$/i, ''))))
+      .catch(() => setLoadErr('Could not list FastReport files'))
+  }, [app, formName])
+  const lbl: React.CSSProperties = { fontSize: 11, color: '#6b7280', fontWeight: 600, marginBottom: 4, display: 'block' }
+  const input: React.CSSProperties = { width: '100%', padding: '6px 8px', border: '1px solid #d1d5db', borderRadius: 6, fontSize: 13, boxSizing: 'border-box' }
+  const opt = (on: boolean): React.CSSProperties => ({ padding: '5px 10px', borderRadius: 6, fontSize: 12, cursor: 'pointer',
+    border: `1px solid ${on ? '#be185d' : '#d1d5db'}`, background: on ? '#fdf2f8' : '#fff', color: on ? '#be185d' : '#374151', fontWeight: on ? 600 : 400 })
+  const listId = `print-names-${cmd.key}`
+  const names = type === 'design' ? designs.map(d => d.caption || d.name)
+    : type === 'report' ? reports
+    : [...designs.map(d => d.caption || d.name), ...reports]
+  return (
+    <div style={{ display: 'flex', flexDirection: 'column', gap: 12 }}>
+      <div>
+        <span style={lbl}>What to print</span>
+        <div style={{ display: 'flex', gap: 6 }}>
+          <button style={opt(type === 'auto')} onClick={() => set({ printType: 'auto' })}>Auto</button>
+          <button style={opt(type === 'design')} onClick={() => set({ printType: 'design' })}>Visual Designer</button>
+          <button style={opt(type === 'report')} onClick={() => set({ printType: 'report' })}>FastReport (.frx)</button>
+        </div>
+        <div style={{ fontSize: 11, color: '#9ca3af', marginTop: 4 }}>Auto: a Visual design with this name or caption; otherwise the .frx of that name.</div>
+      </div>
+      <div>
+        <span style={lbl}>Name</span>
+        <input list={listId} value={cmd.printName ?? ''} onChange={e => set({ printName: e.target.value })} style={input}
+          placeholder={type === 'report' ? 'e.g. Test_FReport' : 'e.g. Order Entry'} />
+        <datalist id={listId}>{names.map(n => <option key={n} value={n} />)}</datalist>
+        <div style={{ display: 'flex', flexWrap: 'wrap', gap: 4, marginTop: 6 }}>
+          {type !== 'report' && designs.map(d => (
+            <button key={'d' + d.id} style={{ ...opt(cmd.printName === (d.caption || d.name)), fontSize: 11 }} title={`Visual design ${d.name}`}
+              onClick={() => set({ printName: d.caption || d.name })}>🎨 {d.caption || d.name}</button>
+          ))}
+          {type !== 'design' && reports.map(r => (
+            <button key={'r' + r} style={{ ...opt(cmd.printName === r), fontSize: 11 }} title={`FastReport ${r}.frx`}
+              onClick={() => set({ printName: r })}>📄 {r}</button>
+          ))}
+        </div>
+        {!designs.length && type !== 'report' && <div style={{ fontSize: 11, color: '#9ca3af', marginTop: 4 }}>No Visual designs yet (Print tab → Visual Designer).</div>}
+        {loadErr && type !== 'design' && <div style={{ fontSize: 11, color: '#b45309', marginTop: 4 }}>{loadErr} — type the name.</div>}
+        <div style={{ fontSize: 11, color: '#9ca3af', marginTop: 4 }}>{'{field}'} is replaced by that field's value, e.g. {'{printname}'}.</div>
+      </div>
+      <div>
+        <span style={lbl}>How</span>
+        <div style={{ display: 'flex', gap: 6 }}>
+          <button style={opt(mode === 'preview')} onClick={() => set({ printMode: 'preview' })}>Preview</button>
+          <button style={opt(mode === 'tab')} onClick={() => set({ printMode: 'tab' })}>New tab</button>
+          <button style={opt(mode === 'silent')} onClick={() => set({ printMode: 'silent' })}>Direct print</button>
+        </div>
+        <div style={{ fontSize: 11, color: '#9ca3af', marginTop: 4 }}>
+          Direct print opens the browser's print dialog at once. FastReport prints need a saved record.
+        </div>
+      </div>
     </div>
   )
 }

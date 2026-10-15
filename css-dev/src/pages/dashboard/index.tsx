@@ -2,11 +2,13 @@ import { useState, useEffect, useRef, useCallback } from 'react'
 import { createPortal } from 'react-dom'
 import { useAuthStore } from '../../store/auth'
 import { getDashboards, saveDashboards, runDashboardQuery, getForms, getReports } from '../../api'
+import { downloadPacked, unpackText, pickFileText } from '../../utils/cssPack'
 import GridLayout from 'react-grid-layout'
 import type { LayoutItem } from 'react-grid-layout'
 // @ts-ignore
 import 'react-grid-layout/css/styles.css'
 import toast from 'react-hot-toast'
+import { useEditLock, EditLockBanner } from '../../hooks/useEditLock'
 
 // ── Types ─────────────────────────────────────────────────────────────────────
 type ParamType = 'date' | 'select' | 'text' | 'number' | 'expression'
@@ -112,6 +114,7 @@ interface DashContainer {
 interface Dashboard {
   id: string; name: string; color: string
   params: DashParam[]
+  useCache?: boolean        // if true: cache component data; if false: always re-query
   rows?: DashRow[]          // legacy row-based layout
   containers?: DashContainer[]  // NEW: grid-layout containers
   components?: Component[]  // flat list — derived from rows, kept for backward compat
@@ -271,6 +274,9 @@ const DEFAULT_DASHBOARDS: Dashboard[] = [{
 // ── Main Component ────────────────────────────────────────────────────────────
 export function DashboardPage() {
   const { app } = useAuthStore()
+  // Dashboards are saved all together, so the whole Dashboards screen is locked for one editor
+  const editLock = useEditLock('dashboard', 'all')
+  const editLockRef = useRef(editLock); editLockRef.current = editLock
   const [dashboards, setDashboards] = useState<Dashboard[]>(DEFAULT_DASHBOARDS.map(normaliseDash))
   const [activeId, setActiveId]     = useState<string>('d1')
   const [modal, setModal]           = useState<null|'addDash'|'dashSettings'|'addComp'|'editComp'|'sqlView'|'addContainer'|'editContainer'>(null)
@@ -305,12 +311,45 @@ export function DashboardPage() {
 
   const persist = useCallback((dbs: Dashboard[]) => {
     if (!app) return
+    if (editLockRef.current.readOnly) { toast.error(`${editLockRef.current.message} — not saved`); return }
     // Never save the Overview dashboard — it's always built-in
     const toSave = dbs.filter(d => d.id !== OVERVIEW_ID)
     saveDashboards(app, toSave).then(() => { setDirty(false); toast.success('Saved') }).catch(() => toast.error('Save failed'))
   }, [app])
 
   const update = (dbs: Dashboard[]) => { setDashboards(dbs); setDirty(true) }
+
+  // ── Export / Import (.cssdash — encoded, an edited file is refused) ─────────
+  const stripRuntime = (d: Dashboard) => JSON.parse(JSON.stringify({
+    ...d,
+    components: (d.components ?? []).map(({ data, loading, error, ...c }: any) => c),
+    rows: (d.rows ?? []).map(r => ({ ...r, components: ((r as any).components ?? []).map(({ data, loading, error, ...c }: any) => c) })),
+  }))
+  const exportDashboards = (list: Dashboard[], file: string) => {
+    const items = list.filter(d => d.id !== OVERVIEW_ID)
+    if (!items.length) { toast.error('Nothing to export (Overview is built-in)'); return }
+    downloadPacked('CSSDASH1', { type: 'css-dashboards', version: 1, exportedAt: new Date().toISOString(), dashboards: items.map(stripRuntime) }, file)
+  }
+  const importDashboards = async () => {
+    if (editLockRef.current.readOnly) { toast.error(editLockRef.current.message); return }
+    const text = await pickFileText('.cssdash'); if (!text) return
+    let json: any
+    try { json = await unpackText(text, 'CSSDASH1', 'dashboard export (.cssdash)') } catch (e: any) { toast.error(e?.message || 'Not a dashboard export'); return }
+    const items: any[] = (Array.isArray(json?.dashboards) ? json.dashboards : []).filter((d: any) => d && d.name && d.id !== OVERVIEW_ID)
+    if (!items.length) { toast.error('No dashboard found in the file'); return }
+    // same NAME → replaced (keeps its id); otherwise added as a new dashboard
+    const byName = new Map(dashboards.filter(d => d.id !== OVERVIEW_ID).map(d => [String(d.name).trim().toLowerCase(), d]))
+    const clash = items.filter(it => byName.has(String(it.name).trim().toLowerCase())).map(it => it.name)
+    if (clash.length && !window.confirm(`These dashboards already exist and will be REPLACED:\n\n${clash.join(', ')}\n\nContinue?`)) return
+    let next = [...dashboards]; let lastId = ''
+    items.forEach(it => {
+      const ex = byName.get(String(it.name).trim().toLowerCase())
+      if (ex) { next = next.map(d => d.id === ex.id ? normaliseDash({ ...it, id: ex.id }) : d); lastId = ex.id }
+      else { const nd = normaliseDash({ ...it, id: uid() }); next.push(nd); lastId = nd.id }
+    })
+    setDashboards(next); persist(next); if (lastId) setActiveId(lastId)
+    toast.success(`Imported ${items.length} dashboard${items.length === 1 ? '' : 's'}`)
+  }
 
   // ── Run a single component ───────────────────────────────────────────────────
   const runComp = useCallback(async (dash: Dashboard, compId: string) => {
@@ -646,12 +685,17 @@ export function DashboardPage() {
   return (
     <div style={{ display: 'flex', gap: 0, height: 'calc(100vh - 108px)', overflow: 'hidden', border: '1px solid #e5e8f0', borderRadius: 12, background: '#fff' }}>
       <Sidebar dashboards={dashboards} activeId={activeId} onSelect={(id: string) => setActiveId(id)}
+        onImport={importDashboards} onExportAll={() => exportDashboards(dashboards, 'dashboards_all.cssdash')}
+        onExport={(id: string) => { const d = dashboards.find(x => x.id === id); if (d) exportDashboards([d], `dashboard_${String(d.name).replace(/[^A-Za-z0-9_-]+/g, '_')}.cssdash`) }}
         onNew={() => setModal('addDash')} onDelete={(id: string) => {
+          if (editLockRef.current.readOnly) { toast.error(editLockRef.current.message); return }
           const nd = dashboards.filter(d => d.id !== id)
-          update(nd); if (activeId === id) setActiveId(nd[0]?.id ?? '')
+          setDashboards(nd); persist(nd)   // delete is saved immediately
+          if (activeId === id) setActiveId(nd.find(d => d.id !== OVERVIEW_ID)?.id ?? OVERVIEW_ID)
         }} />
       <div style={{ flex: 1, display: 'flex', flexDirection: 'column', overflow: 'hidden', position: 'relative' }}>
-        <Topbar dash={activeDash} dirty={dirty} isOverview={isOverview}
+        <EditLockBanner lock={editLock} />
+        <Topbar dash={activeDash} dirty={dirty} isOverview={isOverview} lockedMsg={editLock.readOnly ? editLock.message : ''}
           onParamChange={(key: string, val: string) => {
             const next = dashboards.map(d => d.id === activeId
               ? { ...d, params: d.params.map(p => p.key === key ? { ...p, value: val } : p) }
@@ -899,11 +943,14 @@ export function DashboardPage() {
 }
 
 // ── Sidebar ───────────────────────────────────────────────────────────────────
-function Sidebar({ dashboards, activeId, onSelect, onNew, onDelete }: any) {
+function Sidebar({ dashboards, activeId, onSelect, onNew, onDelete, onImport, onExport, onExportAll }: any) {
+  const ieBtn: React.CSSProperties = { background: '#fff', border: '1px solid #d1d5db', borderRadius: 5, color: '#0747bd', fontSize: 11, padding: '1px 6px', cursor: 'pointer', textTransform: 'none', letterSpacing: 0 }
   return (
     <div style={{ width: 200, background: '#f8f9fc', borderRight: '1px solid #e5e8f0', display: 'flex', flexDirection: 'column', flexShrink: 0 }}>
-      <div style={{ padding: '14px 16px 10px', borderBottom: '1px solid #e5e8f0', fontSize: 11, fontWeight: 700, color: '#9ca3af', textTransform: 'uppercase', letterSpacing: '0.08em' }}>
-        Dashboards
+      <div style={{ padding: '14px 16px 10px', borderBottom: '1px solid #e5e8f0', fontSize: 11, fontWeight: 700, color: '#9ca3af', textTransform: 'uppercase', letterSpacing: '0.08em', display: 'flex', alignItems: 'center', gap: 4 }}>
+        <span style={{ flex: 1 }}>Dashboards</span>
+        {onImport && <button onClick={onImport} title="Import dashboard(s) from a .cssdash file" style={ieBtn}>⤒</button>}
+        {onExportAll && <button onClick={onExportAll} title="Export all dashboards to one .cssdash file" style={ieBtn}>⤓</button>}
       </div>
       <div style={{ flex: 1, overflow: 'auto', padding: '8px 8px' }}>
         {dashboards.map((d: Dashboard) => (
@@ -918,11 +965,16 @@ function Sidebar({ dashboards, activeId, onSelect, onNew, onDelete }: any) {
             <span style={{ width: 8, height: 8, borderRadius: '50%', background: d.color, flexShrink: 0 }} />
             <span style={{ flex: 1, overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>{d.name}</span>
             {d.id === 'd1' && <span style={{ fontSize: 9, background: '#eff6ff', color: '#0747bd', padding: '1px 4px', borderRadius: 3, fontWeight: 700, flexShrink: 0 }}>●</span>}
-            {dashboards.length > 1 && d.id !== 'd1' && (
-              <span onClick={e => { e.stopPropagation(); if (confirm('Delete this dashboard?')) onDelete(d.id) }}
-                style={{ fontSize: 11, color: '#ca0c45', opacity: 0, cursor: 'pointer', padding: '0 2px' }}
+            {d.id !== 'd1' && onExport && (
+              <span onClick={e => { e.stopPropagation(); onExport(d.id) }} title={`Export "${d.name}" to a .cssdash file`}
+                style={{ fontSize: 11, color: '#6b7280', cursor: 'pointer', padding: '0 2px' }}>⤓</span>
+            )}
+            {d.id !== 'd1' && onDelete && (
+              <span onClick={e => { e.stopPropagation(); if (confirm(`Delete dashboard "${d.name}"?`)) onDelete(d.id) }}
+                title={`Delete "${d.name}"`}
+                style={{ fontSize: 11, color: '#ca0c45', opacity: 0.55, cursor: 'pointer', padding: '0 2px' }}
                 onMouseEnter={e => (e.currentTarget.style.opacity = '1')}
-                onMouseLeave={e => (e.currentTarget.style.opacity = '0')}>✕</span>
+                onMouseLeave={e => (e.currentTarget.style.opacity = '0.55')}>🗑</span>
             )}
           </div>
         ))}
@@ -935,7 +987,7 @@ function Sidebar({ dashboards, activeId, onSelect, onNew, onDelete }: any) {
 }
 
 // ── Topbar ────────────────────────────────────────────────────────────────────
-function Topbar({ dash, dirty, isOverview, onParamChange, onRefresh, onSave, onAddComp, onSettings, onAddContainer, layoutEdit, onToggleLayout }: any) {
+function Topbar({ dash, dirty, isOverview, onParamChange, onRefresh, onSave, onAddComp, onSettings, onAddContainer, layoutEdit, onToggleLayout, lockedMsg }: any) {
   if (!dash) return null
   return (
     <div style={{ padding: '10px 16px', borderBottom: '1px solid #e5e8f0', display: 'flex', alignItems: 'center', gap: 8, flexWrap: 'wrap', background: '#fff', flexShrink: 0 }}>
@@ -949,7 +1001,9 @@ function Topbar({ dash, dirty, isOverview, onParamChange, onRefresh, onSave, onA
         {onAddContainer && <IBtn icon="▣" title="Add container" label="+ Container" onClick={onAddContainer} />}
         {onToggleLayout && <IBtn icon="⤢" title="Toggle layout edit" label={layoutEdit ? 'Lock Layout' : 'Edit Layout'} onClick={onToggleLayout} style={{ background: layoutEdit ? '#f59e0b' : undefined, color: layoutEdit ? '#fff' : undefined }} />}
         {onSettings && <IBtn icon="⚙" title="Settings" onClick={onSettings} />}
-        {dirty && !isOverview && <IBtn icon="💾" title="Save dashboards" label="Save" onClick={onSave} accent />}
+        {dirty && !isOverview && (lockedMsg
+          ? <IBtn icon="🔒" title={lockedMsg} label="Save" onClick={() => toast.error(lockedMsg)} style={{ opacity: .5, cursor: 'not-allowed' }} />
+          : <IBtn icon="💾" title="Save dashboards" label="Save" onClick={onSave} accent />)}
       </div>
     </div>
   )
@@ -1056,9 +1110,36 @@ function IBtn({ icon, title, label, onClick, accent }: any) {
   )
 }
 
+// Default grid position when a component has no saved x/y: pack by `span`, row height = tallest type in the row
+const TYPE_H: Record<string, number> = { kpi: 3, number: 3, gauge: 3, text: 3 }
+function autoLayout(comps: Component[], cols: number): Record<string, { x: number; y: number; w: number; h: number }> {
+  const out: Record<string, { x: number; y: number; w: number; h: number }> = {}
+  let x = 0, y = 0, rowH = 0, row: string[] = []
+  const closeRow = () => { row.forEach(id => { out[id].h = out[id].h || rowH }); y += rowH; x = 0; rowH = 0; row = [] }
+  comps.forEach(c => {
+    const w = Math.max(1, Math.min(cols, c.w ?? (c.span ? Math.round(c.span * cols / 12) : Math.round(cols * 2 / 3))))
+    const h = c.h ?? TYPE_H[c.type as string] ?? 5
+    if (x + w > cols && row.length) closeRow()
+    out[c.id] = { x, y, w, h: 0 }
+    row.push(c.id); x += w; rowH = Math.max(rowH, h)
+  })
+  if (row.length) closeRow()
+  return out
+}
+
 // ── Canvas ─────────────────────────────────────────────────────────────────────
 function Canvas({ dash, onEdit, onDelete, onCopy, onSqlView, onRefreshComp, onNavigate, onAddComp, onRelationClick, onDrilldown, chartRefs, isReadonly, layoutEdit, onAddCompToContainer, onEditContainer, onDeleteContainer, onDeleteCompFromContainer, onUpdateContainerLayout, onUpdateCompLayout }: any) {
-  const containerWidth = typeof window !== 'undefined' ? window.innerWidth - 64 : 1200
+  // Measure the real canvas width (sidebar + app menu take space — window width overflowed)
+  const wrapRef = useRef<HTMLDivElement>(null)
+  const [containerWidth, setContainerWidth] = useState(1200)
+  useEffect(() => {
+    const el = wrapRef.current
+    if (!el) return
+    const measure = () => { const w = el.clientWidth - 32; if (w > 100) setContainerWidth(w) }   // minus padding 16+16
+    measure()
+    const ro = new ResizeObserver(measure); ro.observe(el)
+    return () => ro.disconnect()
+  }, [dash?.id])
 
   if (!dash) return null
   const allComps: Component[] = dash.components ?? []
@@ -1071,17 +1152,21 @@ function Canvas({ dash, onEdit, onDelete, onCopy, onSqlView, onRefreshComp, onNa
     </div>
   )
 
-  const compLayout = allComps.map((c, i) => ({
-    i: c.id, x: c.x ?? (i * 8) % (dash.gridCols ?? 12), y: c.y ?? Math.floor(i * 8 / (dash.gridCols ?? 12)) * 5, w: c.w ?? 8, h: c.h ?? 5,
-    minW: 2, minH: 3,
-  }))
+  // Components without a saved position (e.g. built-in Overview) are packed left→right using `span`
+  const gCols = dash.gridCols ?? 12
+  const autoPos = autoLayout(allComps, gCols)
+  const compLayout = allComps.map((c) => {
+    const a = autoPos[c.id]
+    const placed = c.x != null && c.y != null
+    return { i: c.id, x: placed ? c.x! : a.x, y: placed ? c.y! : a.y, w: c.w ?? a.w, h: c.h ?? a.h, minW: 2, minH: 3 }
+  })
   const ctLayout = (dash.containers ?? []).map((ct: any) => ({
     i: ct.id, x: ct.x ?? 0, y: ct.y ?? 0, w: ct.w ?? 4, h: ct.h ?? 6,
     minW: 2, minH: 3,
   }))
 
   return (
-    <div style={{ flex: 1, overflow: 'auto', padding: 16, background: '#f0f2f7', position: 'relative' }}>
+    <div ref={wrapRef} style={{ flex: 1, overflow: 'auto', padding: 16, background: '#f0f2f7', position: 'relative' }}>
       <style>{`.react-grid-layout{background:transparent!important}.react-grid-item.react-grid-placeholder{background:#0747bd!important;opacity:.15;border-radius:8px}.react-grid-item>.react-resizable-handle{width:16px!important;height:16px!important;bottom:4px!important;right:4px!important;background:rgba(7,71,189,.25);border-radius:3px;border:none;opacity:0}.react-grid-item:hover>.react-resizable-handle{opacity:1}.react-grid-item>.react-resizable-handle::after{border-right:2px solid rgba(7,71,189,.8)!important;border-bottom:2px solid rgba(7,71,189,.8)!important;width:8px!important;height:8px!important;right:2px!important;bottom:2px!important}`}</style>
       {layoutEdit && <div style={{ position: 'absolute', inset: 16, pointerEvents: 'none', zIndex: 0, background: 'repeating-linear-gradient(90deg,rgba(7,71,189,.03) 0,rgba(7,71,189,.03) calc(8.333% - 6px),transparent calc(8.333% - 6px),transparent 8.333%)', borderRadius: 8 }} />}
       <GridLayout
@@ -1394,38 +1479,8 @@ function ChartCanvas({ comp, onRowClick }: { comp: Component; onRowClick?: (rowD
     const chartLayout = { padding: { left: 0, right: 0, top: 24, bottom: 16 } }
     const tickFmt = (v: any) => fmtNum(v, config)
     const yAxis = { min: 0, grid: { display: showGrid, color: gridColor }, ticks: { font: { size: 10 }, color: '#0d1a3a', callback: tickFmt } }
-    const xAxis = { grid: { display: false }, ticks: { font: { size: 10 }, color: '#0d1a3a', maxRotation: 0, minRotation: 0, autoSkip: true, autoSkipPadding: 20,
-      callback: function(this: any, val: any, i: number, ticks: any[]) {
-        if (i === 0 || i === ticks.length - 1) return ''
-        return this.getLabelForValue ? this.getLabelForValue(val) : String(val)
-      }
-    } }
-    const xLabelPlugin = {
-      id: 'cssXLabels',
-      afterDraw: (ch: any) => {
-        const ctx = ch.ctx
-        const scale = ch.scales?.x
-        if (!scale?.ticks?.length) return
-        const ticks = scale.ticks
-        ctx.save()
-        ctx.font = '10px Outfit, sans-serif'
-        ctx.fillStyle = '#0d1a3a'
-        ctx.textBaseline = 'top' as const
-        const y = scale.bottom + 4
-        const last = ticks.length - 1
-        ticks.forEach((tick: any, i: number) => {
-          const lbl = tick.label != null ? String(tick.label) : ''
-          if (!lbl) return
-          const x = scale.getPixelForTick(i)
-          const tw = ctx.measureText(lbl).width
-          ctx.clearRect(x - tw - 4, y - 1, tw * 2 + 8, 15)
-          if (i === 0) { ctx.textAlign = 'left' as const; ctx.fillText(lbl, scale.left, y) }
-          else if (i === last) { ctx.textAlign = 'right' as const; ctx.fillText(lbl, scale.right, y) }
-          else { ctx.textAlign = 'center' as const; ctx.fillText(lbl, x, y) }
-        })
-        ctx.restore()
-      }
-    }
+    const xAxis = { grid: { display: false }, offset: true, ticks: { font: { size: 10 }, color: '#0d1a3a', maxRotation: 0, minRotation: 0, autoSkip: true, autoSkipPadding: 20 } }
+    const xLabelPlugin = { id: 'cssXLabelsNoop' }   // native x labels (old custom plugin hid first/last and drew labels twice)
     const tooltipFmt = { callbacks: { label: (ctx: any) => `${ctx.dataset.label || ''} ${tickFmt(ctx.raw)}`.trim() } }
     const labelPlugin = showLabels ? {
       id: 'cssDataLabels',
@@ -1568,38 +1623,8 @@ function CompBody({ comp, chartRefs, onRowClick }: { comp: Component; chartRefs:
     const _chartLayout = { padding: { left: 0, right: 0, top: 24, bottom: 16 } }
     const _tickFmt     = (v: any) => fmtNum(v, config)
     const _yAxis       = { min: 0, grid: { display: _showGrid, color: _gridColor }, ticks: { font: { size: 10 }, color: '#0d1a3a', callback: _tickFmt } }
-    const _xAxis       = { grid: { display: false }, ticks: { font: { size: 10 }, color: '#0d1a3a', maxRotation: 0, minRotation: 0, autoSkip: true, autoSkipPadding: 20,
-      callback: function(this: any, val: any, i: number, ticks: any[]) {
-        if (i === 0 || i === ticks.length - 1) return ''
-        return this.getLabelForValue ? this.getLabelForValue(val) : String(val)
-      }
-    } }
-    const _xLabelPlugin = {
-      id: 'cssXLabels2',
-      afterDraw: (ch: any) => {
-        const ctx = ch.ctx
-        const scale = ch.scales?.x
-        if (!scale?.ticks?.length) return
-        const ticks = scale.ticks
-        ctx.save()
-        ctx.font = '10px Outfit, sans-serif'
-        ctx.fillStyle = '#0d1a3a'
-        ctx.textBaseline = 'top' as const
-        const y = scale.bottom + 4
-        const last = ticks.length - 1
-        ticks.forEach((tick: any, i: number) => {
-          const lbl = tick.label != null ? String(tick.label) : ''
-          if (!lbl) return
-          const x = scale.getPixelForTick(i)
-          const tw = ctx.measureText(lbl).width
-          ctx.clearRect(x - tw - 4, y - 1, tw * 2 + 8, 15)
-          if (i === 0) { ctx.textAlign = 'left' as const; ctx.fillText(lbl, scale.left, y) }
-          else if (i === last) { ctx.textAlign = 'right' as const; ctx.fillText(lbl, scale.right, y) }
-          else { ctx.textAlign = 'center' as const; ctx.fillText(lbl, x, y) }
-        })
-        ctx.restore()
-      }
-    }
+    const _xAxis        = { grid: { display: false }, offset: true, ticks: { font: { size: 10 }, color: '#0d1a3a', maxRotation: 0, minRotation: 0, autoSkip: true, autoSkipPadding: 20 } }
+    const _xLabelPlugin = { id: 'cssXLabels2Noop' }   // native x labels (old custom plugin hid first/last and drew labels twice)
     const _ttPlugin    = _showTooltip ? {} : { tooltip: { enabled: false } }
     const _ttFmt       = { callbacks: { label: (ctx: any) => `${ctx.dataset.label || ''} ${_tickFmt(ctx.raw)}`.trim() } }
     const _labelPlugin = _showLabels ? {
@@ -1891,7 +1916,7 @@ function CompBody({ comp, chartRefs, onRowClick }: { comp: Component; chartRefs:
           <div key={i} onClick={e => { e.stopPropagation(); onRowClick?.(r) }} style={{ display: 'flex', alignItems: 'center', padding: '6px 0', borderBottom: i < rows.length-1 ? '1px solid #f3f4f6' : 'none', gap: 8, cursor: onRowClick ? 'pointer' : 'default' }}>
             <span style={{ width: 18, color: '#d1d5db', textAlign: 'right', flexShrink: 0, fontSize: 11 }}>{i+1}</span>
             <span style={{ flex: 1, color: lblColor, fontWeight: lblBold, fontSize: lblSize }}>{r.name}</span>
-            <span style={{ color: valColor, fontWeight: valBold, fontSize: valSize, fontVariantNumeric: 'tabular-nums' }}>{fmtNum(r.value, config)}</span>
+            <span style={{ color: valColor, fontWeight: valBold, fontSize: valSize, fontVariantNumeric: 'tabular-nums' }}>{/^-?[\d.,]+$/.test(String(r.value ?? "").trim()) ? fmtNum(r.value, config) : String(r.value ?? "")}</span>
             {r.badge && <span style={{ padding: '2px 7px', borderRadius: 10, fontSize: 11, fontWeight: 500, background: r.btype==='green'?'#dcfce7':r.btype==='amber'?'#fef3c7':r.btype==='red'?'#fee2e2':'#dbeafe', color: r.btype==='green'?'#16a34a':r.btype==='amber'?'#b45309':r.btype==='red'?'#dc2626':'#1d4ed8' }}>{r.badge}</span>}
           </div>
         ))}
@@ -1972,6 +1997,81 @@ function CompBody({ comp, chartRefs, onRowClick }: { comp: Component; chartRefs:
         ))}
       </div>
     )
+  }
+  if (type === 'gauge') {
+    const d: any = data || { value: 0, max: 100 }
+    const pct = Math.min(100, Math.max(0, (d.value / (d.max || 100)) * 100))
+    const color2 = config.color || '#0747bd'
+    const r = 60; const cx = 80; const cy = 80
+    const toXY = (deg: number, radius: number) => {
+      const rad = (deg - 90) * Math.PI / 180
+      return { x: cx + radius * Math.cos(rad), y: cy + radius * Math.sin(rad) }
+    }
+    const startAngle = -135; const endAngle = startAngle + (pct / 100) * 270
+    const largeArc = (pct / 100) * 270 > 180 ? 1 : 0
+    const s = toXY(startAngle, r); const e = toXY(endAngle, r)
+    const sAll = toXY(-135, r); const eAll = toXY(135, r)
+    return (
+      <div style={{ display: 'flex', flexDirection: 'column', alignItems: 'center' }}>
+        <svg width="160" height="118" viewBox="0 0 160 128">
+          <path d={`M ${sAll.x} ${sAll.y} A ${r} ${r} 0 1 1 ${eAll.x} ${eAll.y}`} fill="none" stroke="#f3f4f6" strokeWidth="12" strokeLinecap="round" />
+          {pct > 0 && <path d={`M ${s.x} ${s.y} A ${r} ${r} 0 ${largeArc} 1 ${e.x} ${e.y}`} fill="none" stroke={color2} strokeWidth="12" strokeLinecap="round" />}
+          <text x="80" y="85" textAnchor="middle" fontSize="18" fontWeight="800" fill={color2}>{Math.round(d.value)}</text>
+          <text x="80" y="100" textAnchor="middle" fontSize="10" fill="#9ca3af">{d.label || ''}</text>
+        </svg>
+      </div>
+    )
+  }
+  if (type === 'heatmap') {
+    const rows2: any[] = Array.isArray(data) ? data : []
+    const rowKeys = [...new Set(rows2.map(r => r.row))]
+    const colKeys = [...new Set(rows2.map(r => r.col))]
+    const maxV = Math.max(...rows2.map(r => r.val), 1)
+    const color2 = config.color || '#0747bd'
+    const lookup = (row: string, col: string) => rows2.find(r => r.row === row && r.col === col)?.val ?? 0
+    const hex2rgb = (hex: string) => { const r2 = parseInt(hex.slice(1,3),16); const g = parseInt(hex.slice(3,5),16); const b = parseInt(hex.slice(5,7),16); return [r2,g,b] }
+    const [r2,g,b] = hex2rgb(color2.startsWith('#') ? color2 : '#0747bd')
+    return (
+      <div style={{ overflowX: 'auto' }}>
+        <table style={{ borderCollapse: 'collapse', fontSize: 10 }}>
+          <thead><tr>
+            <th style={{ padding: '2px 6px' }} />
+            {colKeys.map(col => <th key={col} style={{ padding: '2px 6px', color: '#6b7280', fontWeight: 500, whiteSpace: 'nowrap' }}>{col}</th>)}
+          </tr></thead>
+          <tbody>{rowKeys.map(row => (
+            <tr key={row}>
+              <td style={{ padding: '2px 6px', color: '#6b7280', fontWeight: 500, whiteSpace: 'nowrap' }}>{row}</td>
+              {colKeys.map(col => {
+                const v = lookup(row, col); const alpha = v / maxV
+                return <td key={col} title={`${row} / ${col}: ${v}`}
+                  style={{ padding: '4px 8px', textAlign: 'center', background: `rgba(${r2},${g},${b},${alpha.toFixed(2)})`, color: alpha > 0.5 ? '#fff' : '#374151', fontSize: 10 }}>
+                  {v || ''}
+                </td>
+              })}
+            </tr>
+          ))}</tbody>
+        </table>
+      </div>
+    )
+  }
+  if (type === 'text') {
+    const d: any = data || { content: '' }
+    // config.staticHtml takes priority over SQL data (for large static HTML stored in config)
+    const cfg: any = comp.config || {}
+    const html: string = cfg.staticHtml || d.content || ''
+    // Full HTML page (has <html> or <!DOCTYPE or <script>) → iframe so scripts execute
+    const isFullHtml = /<(!DOCTYPE|html|script)/i.test(html)
+    if (isFullHtml) {
+      return (
+        <iframe
+          srcDoc={html}
+          style={{ width: '100%', height: '100%', minHeight: 0, border: 'none', display: 'block', flex: 1 }}
+          sandbox="allow-scripts allow-same-origin allow-popups allow-forms"
+          title="html-content"
+        />
+      )
+    }
+    return <div style={{ fontSize: 13, color: '#374151', lineHeight: 1.6 }} dangerouslySetInnerHTML={{ __html: html }} />
   }
   if (type === 'tabs') {
     return <TabsPreview config={config} />
@@ -2141,6 +2241,22 @@ function DashSettingsModal({ dash, onClose, onSave }: any) {
         <FL label="Dashboard name"><input value={d.name} onChange={e => set('name', e.target.value)} style={inp} /></FL>
         <FL label="Accent color"><input type="color" value={d.color} onChange={e => set('color', e.target.value)} style={{ ...inp, height: 36, padding: 2, cursor: 'pointer' }} /></FL>
       </FRow>
+      <div style={{ display: 'flex', alignItems: 'center', gap: 10, padding: '8px 0', borderBottom: '1px solid #f3f4f6', marginBottom: 8 }}>
+        <span style={{ fontSize: 12, fontWeight: 600, color: '#374151' }}>Cache</span>
+        <label style={{ display: 'flex', alignItems: 'center', gap: 6, cursor: 'pointer' }}>
+          <input
+            type="checkbox"
+            checked={d.useCache !== false}
+            onChange={e => set('useCache', e.target.checked)}
+            style={{ width: 14, height: 14, accentColor: '#0747bd', cursor: 'pointer' }}
+          />
+          <span style={{ fontSize: 12, color: '#6b7280' }}>
+            {d.useCache !== false
+              ? 'Enabled — component data cached for faster load'
+              : 'Disabled — always re-query from DB on open'}
+          </span>
+        </label>
+      </div>
       <FL label="Parameters (used as {{key}} in SQL)">
         <div style={{ display: 'flex', flexDirection: 'column', gap: 8 }}>
           <div style={{ display: 'grid', gridTemplateColumns: '110px 1fr 100px 28px', gap: 6 }}>

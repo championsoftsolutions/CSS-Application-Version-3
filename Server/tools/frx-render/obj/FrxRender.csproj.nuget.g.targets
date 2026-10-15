@@ -1,0 +1,9 @@
+﻿<?xml version="1.0" encoding="utf-8" standalone="no"?>
+<Project ToolsVersion="14.0" xmlns="http://schemas.microsoft.com/developer/msbuild/2003">
+  <ImportGroup Condition=" '$(ExcludeRestorePackageImports)' != 'true' ">
+    <Import Project="$(NuGetPackageRoot)microsoft.extensions.logging.abstractions\8.0.0\buildTransitive\net6.0\Microsoft.Extensions.Logging.Abstractions.targets" Condition="Exists('$(NuGetPackageRoot)microsoft.extensions.logging.abstractions\8.0.0\buildTransitive\net6.0\Microsoft.Extensions.Logging.Abstractions.targets')" />
+    <Import Project="$(NuGetPackageRoot)fastreport.data.postgres\2026.2.8\buildTransitive\net6.0\FastReport.Data.Postgres.targets" Condition="Exists('$(NuGetPackageRoot)fastreport.data.postgres\2026.2.8\buildTransitive\net6.0\FastReport.Data.Postgres.targets')" />
+    <Import Project="$(NuGetPackageRoot)fastreport.data.oracleodpcore\2026.2.8\buildTransitive\net6.0\FastReport.Data.OracleODPCore.targets" Condition="Exists('$(NuGetPackageRoot)fastreport.data.oracleodpcore\2026.2.8\buildTransitive\net6.0\FastReport.Data.OracleODPCore.targets')" />
+    <Import Project="$(NuGetPackageRoot)fastreport.data.mssql\2026.2.3\buildTransitive\net6.0\FastReport.Data.MsSql.targets" Condition="Exists('$(NuGetPackageRoot)fastreport.data.mssql\2026.2.3\buildTransitive\net6.0\FastReport.Data.MsSql.targets')" />
+  </ImportGroup>
+</Project>

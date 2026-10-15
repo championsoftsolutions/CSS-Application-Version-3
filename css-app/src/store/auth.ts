@@ -6,6 +6,7 @@ interface AuthState {
   user:    any    | null
   app:     string | null
   isQRLogin: boolean
+  loginAt:  string | null     // ISO time of this login (kept across page refreshes)
   setAuth: (token: string, user: any, app: string, qrLogin?: boolean) => void
   logout:  () => void
 }
@@ -27,13 +28,14 @@ export const useAuthStore = create<AuthState>()(
       user:    null,
       app:     null,
       isQRLogin: false,
+      loginAt: null,
       setAuth: (token, user, app, qrLogin = false) => {
-        set({ token, user, app, isQRLogin: qrLogin })
+        set({ token, user, app, isQRLogin: qrLogin, loginAt: new Date().toISOString() })
         syncWindowCss(user, app)
         window.dispatchEvent(new Event('css:login'))
       },
       logout: () => {
-        set({ token: null, user: null, app: null })
+        set({ token: null, user: null, app: null, loginAt: null })
         if (typeof window !== 'undefined') {
           ;(window as any).__css = {}
           window.dispatchEvent(new Event('css:logout'))
@@ -53,3 +55,20 @@ export const useAuthStore = create<AuthState>()(
     }
   )
 )
+
+/**
+ * When this session logged in: the stored login time, or — for sessions that logged in
+ * before loginAt existed — the token's issued-at time (JWT "iat"). null if unknown.
+ */
+export function getLoginTime(): Date | null {
+  const st = useAuthStore.getState() as any
+  if (st.loginAt) { const d = new Date(st.loginAt); if (!isNaN(d.getTime())) return d }
+  try {
+    const part = String(st.token || '').split('.')[1]
+    if (part) {
+      const json = JSON.parse(atob(part.replace(/-/g, '+').replace(/_/g, '/')))
+      if (json?.iat) return new Date(Number(json.iat) * 1000)
+    }
+  } catch { /* not a JWT */ }
+  return null
+}

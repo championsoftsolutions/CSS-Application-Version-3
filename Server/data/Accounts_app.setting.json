@@ -6,7 +6,8 @@
     "allowDesktop": true,
     "allowTablet": true,
     "messages": [
-        "Welcome To CSS Accounts Application"
+        "Welcome To CSS Accounts Application",
+        "Hi Vivek Happy Birth Day"
     ],
     "theme": {
         "light": {
@@ -15,18 +16,21 @@
         },
         "dark": {},
         "form": {
-            "font": "Calibri",
-            "fontSize": "14px",
+            "font": "Verdana",
+            "fontSize": "15px",
             "background": "#E5097F",
             "color": "white"
         },
         "report": {
-            "font": "Calibri",
+            "font": "Verdana",
             "fontSize": "14px",
-            "background": "#0070F2",
+            "background": "#ffffff",
             "color": "white"
         }
     },
     "notifications": false,
-    "notificationsConfig": {}
+    "notificationsConfig": {},
+    "loginDesign": 4,
+    "backgroundPath": "",
+    "loginBackgroundPath": "/app/bg-accounts.jpg"
 }

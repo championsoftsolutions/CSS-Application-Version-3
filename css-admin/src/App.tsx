@@ -24,6 +24,7 @@ import LicenceSettings from './pages/LicMgr'
 import AppSettingPage  from './pages/AppSetting'
 import SchedulerPage  from './pages/Scheduler'
 import ChatbotPage    from './pages/Chatbot'
+import AIAgentAdmin   from './pages/AIAgentAdmin'
 import DPDPReport        from './pages/DPDPReport'
 import PunchingMachine  from './pages/PunchingMachine'
 import QRGenerator      from './pages/QRGenerator'
@@ -148,6 +149,7 @@ export default function App() {
           <Route path="/oldapp"        element={<OldApp />} />
           <Route path="/scheduler"      element={<SuperAdminOnly><SchedulerPage /></SuperAdminOnly>} />
           <Route path="/chatbot"         element={<SuperAdminOnly><ChatbotPage /></SuperAdminOnly>} />
+          <Route path="/ai-agent"        element={<SuperAdminOnly><AIAgentAdmin /></SuperAdminOnly>} />
           <Route path="/dpdp-report"       element={<DPDPReport />} />
           <Route path="/punching-machine"  element={<PunchingMachine />} />
           <Route path="/qr-generator"       element={<QRGenerator />} />

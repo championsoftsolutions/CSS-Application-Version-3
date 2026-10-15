@@ -1,4 +1,6 @@
 import { Subject }    from './Subject'
+import { textFormat } from '../utils/textFormat'
+import toast from 'react-hot-toast'
 import { emit, on }   from './eventBus'
 import {
   apiInstance, getApps, loginApp,
@@ -35,6 +37,8 @@ export type ApplicationProperties = {
     passwordResetDays: string
     notifications:     boolean
   }
+  startupSql?:        string    // run on the server after login, before parameters / variables
+  startupSqlEnabled?: boolean
 }
 
 // ── fetchMenu — mirrors Oracle fetchMenu (reads csspages via /menu) ──────────
@@ -77,8 +81,11 @@ async function fetchApplication(appName: string): Promise<ApplicationProperties>
     }
     const props = res.data.appprops ?? res.data
 
+    // Startup SQL (css-dev → Application Parameters → Startup SQL) — kept through both shapes
+    const startup = { startupSql: props?.startupSql ?? '', startupSqlEnabled: props?.startupSqlEnabled !== false }
+
     if (props?.version === '2.0.0') {
-      return { general: props.general, parameters: props.parameters ?? [], others: props.others }
+      return { general: props.general, parameters: props.parameters ?? [], others: props.others, themes: props.theme, ...startup }
     }
 
     const Company  = props.Company  ?? props.general  ?? {}
@@ -101,8 +108,10 @@ async function fetchApplication(appName: string): Promise<ApplicationProperties>
             hidden:    x.hidden ?? false,
           }))
         : [],
+      themes: props.theme ?? props.themes,
+      ...startup,
     }
-  } catch {
+  } catch (e: any) {
     // Not critical — return empty defaults
     return {
       general: {
@@ -281,7 +290,7 @@ export class AppService {
 
   // Registered by the host (Home) so form action scripts can open a screen/report
   // as a tab via form.openReport(...) / form.openScreen(...) / form.navigate(...).
-  onOpenPage?: (ltype: 'screen' | 'report', name: string, params?: Record<string, any>, popUp?: boolean) => void
+  onOpenPage?: (ltype: 'screen' | 'report', name: string, params?: Record<string, any>, popUp?: boolean, popupSize?: { width?: number; height?: number }) => void
 
   private _eventDispose: (() => void)[] = []
 
@@ -354,10 +363,24 @@ export class AppService {
     username: string,
     password: string,
     _type?:   number,       // kept for API compatibility — not used with PG backend
-  ): Promise<boolean | string> => {
+  ): Promise<boolean | string | { mfa: { app: string; username: string; stage: 'setup' | 'verify'; mfaToken: string } }> => {
     try {
       const { data } = await loginApp(appname, username, password)
 
+      // 2FA ("2FA for css-app" in css-admin → Users): password OK, the authenticator code
+      // is still needed — the Login page shows the code step, then calls completeLogin()
+      if (data.mfaRequired) {
+        return { mfa: { app: appname, username: data.user?.username ?? username, stage: data.mfaStage, mfaToken: data.mfaToken } }
+      }
+      return await this.completeLogin(appname, data)
+    } catch (err: any) {
+      return err?.response?.data?.message || err?.message || 'Login failed'
+    }
+  }
+
+  /** Everything after a verified login ({ token, user } from /login or /mfa/verify). */
+  completeLogin = async (appname: string, data: any): Promise<boolean | string> => {
+    try {
       // PG backend returns { token, user } on success; no data.data wrapper
       if (data.token) {
         this.appName     = appname
@@ -394,6 +417,8 @@ export class AppService {
           chatbot:      data.user.chatbot,
           build:        data.user.build,    // 'T'/'F' — build access (designer)
           debug:        data.user.debug,    // 'T'/'F' — debug panel access
+          // css-admin → Users → Default Page (e.g. form:dnpay) — Login opens it after sign-in
+          defaultpage:  data.user.defaultpage ?? '',
         }
 
         // Mirror Oracle: persist token + appname
@@ -690,6 +715,15 @@ export class AppService {
       exportExcel:  props?.exportExcel  ?? false,
       showColumn:   props?.showColumn   ?? false,
       autoFitColumn: props?.autoFitColumn !== false,
+      altRowColor:  props?.altRowColor  ?? false,
+      exportMenu:   props?.exportMenu   ?? false,
+      viewToggleHidden: props?.viewToggleHidden !== false,
+      tableCardView: props?.tableCardView === 'card' ? 'card' : 'table',
+      cardsPerRow:  Math.max(1, Math.min(6, Number(props?.cardsPerRow) || 1)),
+      cardHideEmpty: props?.cardHideEmpty !== false,
+      cardRowNo: props?.cardRowNo === true,
+      cardCollapse: (['expanded','collapsed'].includes(props?.cardCollapse) ? props.cardCollapse : 'none') as 'none'|'expanded'|'collapsed',
+      cardCollapseRow: props?.cardCollapseRow === true,
       paramColumn:  (Number(props?.paramColumn) || 0) as 0|1|2|3|4,
       pagination:   props?.pagination   ?? false,
       perPageCount: ([10,20,50,100].includes(Number(props?.perPageCount)) ? Number(props?.perPageCount) : 20) as 10|20|50|100,
@@ -697,6 +731,22 @@ export class AppService {
       grouping:     props?.grouping     ?? false,
       print:        props?.print        ?? false,
       defaultCollapse: props?.defaultCollapse ?? false,
+      paraminheader: props?.paraminheader ?? false,
+      paramheaderlayout: (props?.paramheaderlayout === 'top' ? 'top' : 'left') as 'left' | 'top',
+      paramApplyHidden: props?.paramApplyHidden === true,
+      columnSearch:   props?.columnSearch !== false,
+      showPivotChart: props?.showPivotChart !== false,
+      showPivot:      props?.showPivot === undefined ? undefined : props.showPivot !== false,
+      showChart:      props?.showChart === undefined ? undefined : props.showChart !== false,
+      pivotUserConfig: props?.pivotUserConfig !== false,
+      chartUserConfig: props?.chartUserConfig !== false,
+      defaultView:    (props?.defaultView === 'pivot' || props?.defaultView === 'chart' ? props.defaultView : 'table') as 'table'|'pivot'|'chart',
+      chartConfig:    props?.chartConfig ?? {},
+      pivotViews:     Array.isArray(props?.pivotViews) && props.pivotViews.length ? props.pivotViews : undefined,
+      chartViews:     Array.isArray(props?.chartViews) && props.chartViews.length ? props.chartViews : undefined,
+      pivotViewsMode: props?.pivotViewsMode === 'tabs' ? 'tabs' : 'dropdown',
+      chartViewsMode: props?.chartViewsMode === 'tabs' ? 'tabs' : 'dropdown',
+      viewSwitch:     props?.viewSwitch === 'tabs' || props?.viewSwitch === 'onebyone' ? props.viewSwitch : 'default',
       _pageType:    'Report',
     }
   }
@@ -714,9 +764,35 @@ export class AppService {
     return page
   }
 
+  /** Result of the last Startup SQL run (for diagnostics). */
+  startupSqlResult: { status: boolean; ran: number; total: number; error?: string } | null = null
+  /** Ask the server to run the application's saved Startup SQL (the browser never sends SQL). */
+  runStartupSql = async (props: any): Promise<void> => {
+    this.startupSqlResult = null
+    if (!props || props.startupSqlEnabled === false || !String(props.startupSql ?? '').trim()) return
+    try {
+      const { data } = await apiInstance.post(`/api/app-users/${this.appName}/startup-sql`, {})
+      this.startupSqlResult = data
+      if (data && data.status === false) {
+        console.warn('[Startup SQL]', data.error || data.message)
+        toast.error(`Startup SQL: ${data.error || data.message}`, { duration: 8000 })
+      }
+    } catch (e: any) {
+      const d = e?.response?.data
+      this.startupSqlResult = { status: false, ran: 0, total: 0, error: d?.message || e?.message }
+      console.warn('[Startup SQL]', this.startupSqlResult.error)
+      toast.error(`Startup SQL: ${this.startupSqlResult.error}`, { duration: 8000 })
+    }
+  }
+
   // ── loadApplication — mirrors Oracle loadApplication ─────────────────────
   loadApplication = async (): Promise<void> => {
-    this.appProperties = await fetchApplication(this.appName)
+    const props = await fetchApplication(this.appName)
+    // Startup SQL (css-dev → Settings → Application Parameters → Startup SQL) runs BEFORE the
+    // parameters / variables. appProperties is published only afterwards, so the Parameter
+    // window (Home watches appProperties) cannot start before the script has finished.
+    await this.runStartupSql(props)
+    this.appProperties = props
 
     // ── Start notification polling if enabled ─────────────────────────────────
     this._stopNotifPoll()
@@ -794,7 +870,8 @@ export class AppService {
           const paramName = d.name
           if (!unresolved.has(paramName)) continue
           try {
-            const sql = d.value.trim().replace(/;+$/, '')
+            // fill {name} tokens (e.g. {username}_company_list) exactly like the Parameter window
+            const sql = textFormat(d.value.trim().replace(/;+$/, ''), this.variables)
             // Extract param names from SQL and check if all are resolved
             const sqlParams = (sql.match(/:([a-zA-Z_][a-zA-Z0-9_]*)/g) ?? [])
               .map((m: string) => m.slice(1))

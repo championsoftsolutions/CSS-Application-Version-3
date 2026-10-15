@@ -84,8 +84,11 @@ app.use(helmet({
       imgSrc:      ["'self'", 'data:', 'blob:'],
       connectSrc:  ["'self'", 'http://localhost:5000', 'https://localhost:5000', 'http://localhost:*', 'https://localhost:*'],
       fontSrc:     ["'self'", 'data:'],
-      objectSrc:   ["'none'"],
-      frameSrc:    ["'none'"],
+      // Print preview shows the report in an <iframe> from a blob: URL (HTML report,
+      // or a PDF in Chrome's built-in viewer, which also checks object-src).
+      // Only our own blob: documents — no external sites can be framed.
+      objectSrc:   ["'self'", 'blob:'],
+      frameSrc:    ["'self'", 'blob:'],
       // Remove upgrade-insecure-requests when running HTTP.
       // Helmet adds this automatically in production — it tells Chrome to upgrade
       // ALL subresource requests (JS/CSS/images) from http:// to https://, causing
@@ -124,6 +127,7 @@ app.use('/api/app-users/:app/form',    express.json({ limit: FORM_BODY_LIMIT }))
 app.use('/api/app-users/:app/forms',   express.json({ limit: UPLOAD_BODY_LIMIT })); // attachments live here
 app.use('/api/v3/app',                 express.json({ limit: FORM_BODY_LIMIT }));   // designer save
 app.use('/api/plugins',                express.json({ limit: PLUGIN_BODY_LIMIT })); // plugin execute payloads (mail attachments etc.)
+app.use('/api/app-users/:app/html-pdf', express.json({ limit: UPLOAD_BODY_LIMIT })); // print HTML → PDF (images inline as base64)
 
 app.use(express.json({ limit: DEFAULT_BODY_LIMIT }));
 app.use(express.urlencoded({ extended: true, limit: DEFAULT_BODY_LIMIT }));
@@ -172,9 +176,13 @@ app.use((req, res, next) => {
   // Validate only when explicitly enforced in production
   // QR login is exempt — HMAC token is the credential, no session cookie needed
   const isQRLogin = /\/qr\/login$/.test(req.path)
+  // Beacon logout is exempt — sendBeacon cannot set custom headers
+  const isBeaconLogout = /\/logout$/.test(req.path) && req.query._t
+  // FastReport Designer helper upload is exempt — the edit ticket (?t=) is the credential
+  const isFrxTicket = /\/frx-ticket\/upload$/.test(req.path) && req.query.t
   if (process.env.CSRF_ENFORCE === 'true' &&
       !['GET','HEAD','OPTIONS'].includes(req.method) &&
-      !isQRLogin) {
+      !isQRLogin && !isBeaconLogout && !isFrxTicket) {
     const cookieToken = req.cookies?.csrf_token
     const headerToken = req.headers['x-csrf-token']
     if (!cookieToken || !headerToken || cookieToken !== headerToken) {
@@ -214,6 +222,7 @@ const authLimiter = rateLimit({
 // Auth endpoints (tight)
 app.use('/api/auth',                              authLimiter);
 app.use(/^\/api\/app-users\/[^\/]+\/login$/,      authLimiter);
+app.use(/^\/api\/app-users\/[^\/]+\/mfa\/(setup|verify|backup-codes)$/, authLimiter);
 // Per-method buckets: GETs go to readLimiter, the rest to writeLimiter
 // Bulk insert endpoint is exempt — it's 1 request regardless of row count
 app.use((req, res, next) => {
@@ -223,7 +232,73 @@ app.use((req, res, next) => {
 });
 
 // ── Health endpoint ──────────────────────────────────────────────────────────
+
+// ── AI Mappings — GET /api/ai/mappings/:app ───────────────────────────────────
+app.get('/api/ai/mappings/:app', (req, res) => {
+  const fs  = require('fs')
+  const dir = path.join(staticRoot, 'data', 'ai_mappings')
+  const file = path.join(dir, req.params.app + '.json')
+  if (!fs.existsSync(file)) return res.json({ mappings: [], templates: [] })
+  try {
+    const raw = JSON.parse(fs.readFileSync(file, 'utf8'))
+    // Support both old format (array) and new format ({ mappings, templates })
+    if (Array.isArray(raw)) {
+      res.json({ mappings: raw, templates: [] })
+    } else {
+      res.json({ mappings: raw.mappings || [], templates: raw.templates || [] })
+    }
+  } catch {
+    res.json({ mappings: [], templates: [] })
+  }
+})
+
+// ── AI Mappings — POST /api/ai/mappings/:app ──────────────────────────────────
+app.post('/api/ai/mappings/:app', express.json({ limit: '1mb' }), (req, res) => {
+  const fs  = require('fs')
+  const dir = path.join(staticRoot, 'data', 'ai_mappings')
+  if (!fs.existsSync(dir)) fs.mkdirSync(dir, { recursive: true })
+  const file = path.join(dir, req.params.app + '.json')
+  try {
+    const data = { mappings: req.body.mappings || [], templates: req.body.templates || [] }
+    fs.writeFileSync(file, JSON.stringify(data, null, 2), 'utf8')
+    res.json({ status: true, message: 'Mappings saved for ' + req.params.app })
+  } catch (e) {
+    res.status(500).json({ status: false, message: String(e) })
+  }
+})
+
 app.get('/health', (_req, res) => res.json({ status: 'ok', timestamp: new Date(), pid: process.pid }));
+// ── GET /api/ai/status — Check if Anthropic API key is configured ───────────────
+app.get('/api/ai/status', (req, res) => {
+  const hasKey = !!(process.env.ANTHROPIC_API_KEY || '').trim()
+  res.json({ hasApiKey: hasKey })
+})
+
+// ── POST /api/ai/chat — Anthropic Claude proxy ────────────────────────────────
+app.post('/api/ai/chat', express.json({ limit: '1mb' }), async (req, res) => {
+  try {
+    const ANTHROPIC_API_KEY = process.env.ANTHROPIC_API_KEY || '';
+    if (!ANTHROPIC_API_KEY) {
+      return res.status(500).json({ error: 'ANTHROPIC_API_KEY not configured in server .env' });
+    }
+    const { model, max_tokens, system, messages } = req.body;
+    const response = await fetch('https://api.anthropic.com/v1/messages', {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        'x-api-key': ANTHROPIC_API_KEY,
+        'anthropic-version': '2023-06-01'
+      },
+      body: JSON.stringify({ model, max_tokens, system, messages })
+    });
+    const data = await response.json();
+    res.json(data);
+  } catch (e) {
+    res.status(500).json({ error: e.message });
+  }
+});
+
+
 
 // ── Routes ───────────────────────────────────────────────────────────────────
 app.use('/api/v3/app',    appRoutes);
@@ -240,6 +315,7 @@ app.use('/api/import',    importRoutes);
 app.use('/api/chatbot',   chatbotRoutes);
 app.use('/api/audit',          auditRoutes);
 app.use('/api/notifications',  notifRoutes);
+app.use('/api/edit-locks',     require('./routes/editLocks'));   // css-dev: "already open by …"
 
 // ── Static front-end builds ──────────────────────────────────────────────────
 // In production, prefer serving these via nginx. See nginx/css-app.conf.

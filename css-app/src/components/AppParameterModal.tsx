@@ -1,4 +1,5 @@
-import { useState, useLayoutEffect } from 'react'
+import { useState, useLayoutEffect, useRef } from 'react'
+import { textFormat } from '../utils/textFormat'
 import { appService } from '../services/AppService'
 import { queryData } from '../api'
 
@@ -27,13 +28,6 @@ interface Props {
 }
 
 // ── textFormat: replace {varname} tokens with variable values ─────────────────
-function textFormat(template: string, vars: Record<string, any>): string {
-  if (!template) return template
-  return template.replace(/\{([a-zA-Z_][a-zA-Z0-9_.]*)\}/g, (_, k) => {
-    const val = vars[k]
-    return val !== undefined && val !== null ? String(val) : ''
-  })
-}
 
 // ── Simple expression evaluator for value/expression type variables ───────────
 // Handles three patterns:
@@ -58,9 +52,28 @@ function evalExpression(expr: string, vars: Record<string, any>): any {
 export default function AppParameterModal({ open, parameters, onOk, onLogout, autoConfirm }: Props) {
   const [values,     setValues]     = useState<Record<string, any>>({})
   const [options,    setOptions]    = useState<Record<string, SelectOption[]>>({})
+  // same options, readable inside async chains (auto-confirm) where state would be stale
+  const optsRef = useRef<Record<string, SelectOption[]>>({})
+  /** Display text of each chosen value (list label, e.g. company NAME for an id) — shown in the user menu. */
+  const recordLabels = (picked: Record<string, any>) => {
+    const labels: Record<string, string> = { ...((appService as any).paramLabels ?? {}) }
+    for (const [name, v] of Object.entries(picked)) {
+      const opt = (optsRef.current[name] ?? options[name] ?? []).find(o => String(o.value) === String(v))
+      labels[name] = opt ? String(opt.label ?? opt.value) : (v === null || v === undefined ? '' : String(v))
+    }
+    ;(appService as any).paramLabels = labels
+  }
   const [loading,    setLoading]    = useState<Record<string, boolean>>({})
   const [errors,     setErrors]     = useState<Record<string, string>>({})
   const [submitting, setSubmitting] = useState(false)
+  // Background work still running (open sequence, dependent lists, variable queries).
+  // OK stays disabled until every list and variable has finished loading.
+  const [pending, setPending] = useState(0)
+  const track = <T,>(p: Promise<T>): Promise<T> => {
+    setPending(n => n + 1)
+    return p.finally(() => setPending(n => Math.max(0, n - 1)))
+  }
+  const busy = pending > 0 || Object.values(loading).some(Boolean)
 
   const primary = (getComputedStyle(document.documentElement).getPropertyValue('--css-primary').trim()) || (window as any).__cssAppPrimary || appService.profile?.theme?.light?.primary || '#0d5eaa'
 
@@ -68,7 +81,7 @@ export default function AppParameterModal({ open, parameters, onOk, onLogout, au
   useLayoutEffect(() => {
     if (!open) return
     // 1. Resolve all hidden params + variables first (e.g. login_company)
-    void updateVariables(null).then(() => {
+    void track(updateVariables(null).then(() => {
       const hasVisible = parameters.some(p => p.type === 'parameter' && !p.hidden)
       if (!hasVisible) {
         Object.assign(appService.variables, appService.variables)
@@ -77,7 +90,7 @@ export default function AppParameterModal({ open, parameters, onOk, onLogout, au
       }
       // 2. THEN load visible param options sequentially (login_state needs login_company)
       const visibleParamsList = parameters.filter(p => p.type === 'parameter' && !p.hidden)
-      visibleParamsList.reduce(
+      return visibleParamsList.reduce(
         (chain, p) => chain.then(() =>
           loadOptions(p).then(autoVal => {
             if (autoVal) return updateVariables(p.name)
@@ -90,7 +103,7 @@ export default function AppParameterModal({ open, parameters, onOk, onLogout, au
         // so persist and proceed without user interaction.
         if (autoConfirm) commitAuto()
       })
-    })
+    }))
   // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [open])
 
@@ -106,8 +119,17 @@ export default function AppParameterModal({ open, parameters, onOk, onLogout, au
       ? parameters.findIndex(p => p.name === changedName)
       : -1
 
+    // Everything listed after the changed parameter, PLUS any hidden parameter / variable listed
+    // before it that uses the changed value ({name} in a query, or name in an expression) —
+    // otherwise such a variable keeps the value computed before the user picked anything.
+    const usesChanged = (p: AppParameter) => {
+      if (!changedName || p.type === 'parameter' && !p.hidden) return false
+      const text = String(p.value ?? '')
+      const n = changedName.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')
+      return new RegExp(`\\{${n}\\}`, 'i').test(text) || new RegExp(`(^|[^A-Za-z0-9_])${n}(?![A-Za-z0-9_])`, 'i').test(text)
+    }
     const toProcess = idx > -1
-      ? parameters.filter((_, i) => i > idx)
+      ? parameters.filter((p, i) => i > idx || (i < idx && usesChanged(p)))
       : parameters
 
     for (const v of toProcess) {
@@ -175,6 +197,7 @@ export default function AppParameterModal({ open, parameters, onOk, onLogout, au
           label: String(row[firstKey]),
           value: String(row[firstKey]),
         }))
+        optsRef.current[param.name] = opts
         setOptions(prev => ({ ...prev, [param.name]: opts }))
         // Auto-select if only one option, OR pre-select first option as default
         // (user can change it; first option is the most common choice)
@@ -188,14 +211,19 @@ export default function AppParameterModal({ open, parameters, onOk, onLogout, au
           allVars[param.name] = autoVal
           setValues(prev => ({ ...prev, [param.name]: autoVal }))
           setErrors(prev => ({ ...prev, [param.name]: '' }))
+          // signal to the caller that the value changed (single option OR first of several
+          // pre-selected) → hidden parameters / variables that use it are recomputed
+          return autoVal
         }
         if (opts.length === 1) {
           return opts[0].value  // signal to caller that value was auto-set
         }
       } else {
-        setOptions(prev => ({ ...prev, [param.name]: [] }))
+        optsRef.current[param.name] = []
+      setOptions(prev => ({ ...prev, [param.name]: [] }))
       }
     } catch {
+      optsRef.current[param.name] = []
       setOptions(prev => ({ ...prev, [param.name]: [] }))
     } finally {
       setLoading(prev => ({ ...prev, [param.name]: false }))
@@ -216,12 +244,12 @@ export default function AppParameterModal({ open, parameters, onOk, onLogout, au
         .slice(idx + 1)
         .filter(p => p.type === 'parameter' && !p.hidden)
       // Run downstream sequentially, then updateVariables so hidden deps (login_stateid) resolve
-      downstream.reduce(
+      void track(downstream.reduce(
         (chain, p) => chain.then(() => loadOptions(p).then(autoVal => {
           if (autoVal) return updateVariables(p.name)
         })),
         Promise.resolve()
-      ).then(() => { void updateVariables(name) })
+      ).then(() => updateVariables(name)))
     }
   }
 
@@ -242,11 +270,13 @@ export default function AppParameterModal({ open, parameters, onOk, onLogout, au
     const merged = { ...existing, [appName]: { ...(existing[appName] as object || {}), ...picked } }
     localStorage.setItem('appParamValue', JSON.stringify(merged))
     Object.assign(appService.variables, picked)
+    recordLabels(picked)
     onOk()
   }
 
   // ── Validate + commit ─────────────────────────────────────────────────────
   const handleOk = () => {
+    if (busy || submitting) return          // still loading — wait (also blocks Enter)
     const newErrors: Record<string, string> = {}
     parameters
       .filter(p => p.type === 'parameter' && !p.hidden)
@@ -265,6 +295,7 @@ export default function AppParameterModal({ open, parameters, onOk, onLogout, au
     const merged = { ...existing, [appName]: { ...(existing[appName] as object || {}), ...values } }
     localStorage.setItem('appParamValue', JSON.stringify(merged))
     Object.assign(appService.variables, values)
+    recordLabels(values)
     setSubmitting(false)
     onOk()
   }
@@ -372,17 +403,18 @@ export default function AppParameterModal({ open, parameters, onOk, onLogout, au
           </button>
           <button
             onClick={handleOk}
-            disabled={submitting}
+            disabled={submitting || busy}
+            title={busy ? 'Please wait — loading…' : undefined}
             style={{
               padding: '7px 24px', borderRadius: 5,
               border: 'none', background: primary,
               color: '#fff', fontSize: 13, fontWeight: 600,
               fontFamily: 'Outfit, sans-serif',
-              cursor: submitting ? 'not-allowed' : 'pointer',
-              opacity: submitting ? 0.7 : 1, minWidth: 64,
+              cursor: submitting || busy ? 'not-allowed' : 'pointer',
+              opacity: submitting || busy ? 0.55 : 1, minWidth: 64,
             }}
           >
-            OK
+            {busy ? 'Loading…' : 'OK'}
           </button>
         </div>
       </div>

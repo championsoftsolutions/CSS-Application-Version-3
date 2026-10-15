@@ -1,0 +1,298 @@
+<?xml version="1.0" encoding="utf-8"?>
+<Report ScriptLanguage="CSharp" ReportInfo.Created="08/24/2026 11:00:38" ReportInfo.Modified="09/24/2026 17:53:33" ReportInfo.CreatorVersion="2023.2.0.0">
+  <Dictionary>
+    <PostgresDataConnection Name="Connection1" ConnectionString="rijcmlq8ZkN6qUj4G/zvKvLeJ9DDB6WCp22J48oQEWWvz8/J/P/3khruz5si3kR46inkFsHJRTO9FLS/yR7JgStZat3b8p/dqO2R2kg+ZuL2AFH6Ls=">
+      <TableDataSource Name="Table1" Alias="Q1" DataType="System.Int32" Enabled="true" SelectCommand="SELECT&#13;&#10;    A.garimage,&#13;&#10;    c.companyname ,&#13;&#10;    A.compcode,&#13;&#10;    A.otype,&#13;&#10;    A.etype,&#13;&#10;   A.docdate,&#13;&#10;    A.bdate,&#13;&#10;    A.dprefix,&#13;&#10;    B.buyer,&#13;&#10;    A.docid,&#13;&#10;    S.season,&#13;&#10;    MM.empname AS merchmgr,&#13;&#10;    ME.empname AS merch,&#13;&#10;    FF.empname AS fabfollow,&#13;&#10;    FM.empname AS fabmgr,&#13;&#10;    BR.branchname AS produnit,&#13;&#10;    A.paytype,&#13;&#10;    PL.cityname AS portload,&#13;&#10;    A.shipmode,&#13;&#10;    PT.payterm,&#13;&#10;    CU.currency,&#13;&#10;    A.convrate,&#13;&#10;    A.totordqty,&#13;&#10;    A.totprodqty,&#13;&#10;    A.totqrdpcs,&#13;&#10;    A.totprodpcs,&#13;&#10;    A.totfcval,&#13;&#10;    A.totval,&#13;&#10;    A.avgprice,&#13;&#10;    A.avgfc&#13;&#10;FROM pggarment.ordmas A&#13;&#10;JOIN pggarment.company C&#13;&#10;    ON A.company = C.companyid&#13;&#10;JOIN pggarment.buymas B&#13;&#10;    ON A.buyer = B.buymasid&#13;&#10;JOIN pggarment.seasonmas S&#13;&#10;    ON A.season = S.seasonmasid&#13;&#10;    AND S.active = 'Yes'&#13;&#10;JOIN pggarment.empmas MM&#13;&#10;    ON A.merchmgr = MM.empmasid&#13;&#10;    AND MM.active = 'Yes'&#13;&#10;JOIN pggarment.empmas ME&#13;&#10;    ON A.merch = ME.empmasid&#13;&#10;    AND ME.active = 'Yes'&#13;&#10;JOIN pggarment.empmas FF&#13;&#10;    ON A.fabfollow = FF.empmasid&#13;&#10;    AND FF.active = 'Yes'&#13;&#10;JOIN pggarment.empmas FM&#13;&#10;    ON A.fabmgr = FM.empmasid&#13;&#10;    AND FM.active = 'Yes'&#13;&#10;JOIN pggarment.branch BR&#13;&#10;    ON A.produnit = BR.branchid&#13;&#10;JOIN pggarment.citymaster PL&#13;&#10;    ON A.portload = PL.citymasterid&#13;&#10;JOIN pggarment.payterm PT&#13;&#10;    ON A.payterm = PT.paytermid&#13;&#10;JOIN pggarment.curmas CU&#13;&#10;    ON A.currency = CU.curmasid&#13;&#10;where a.docid = 'CSS/26-27/E/01'&#13;&#10;ORDER BY C.companyname;">
+        <Column Name="garimage" DataType="System.String"/>
+        <Column Name="companyname" DataType="System.String"/>
+        <Column Name="compcode" DataType="System.String"/>
+        <Column Name="otype" DataType="System.String"/>
+        <Column Name="etype" DataType="System.String"/>
+        <Column Name="docdate" DataType="System.DateTime"/>
+        <Column Name="bdate" DataType="System.DateTime"/>
+        <Column Name="dprefix" DataType="System.String"/>
+        <Column Name="buyer" DataType="System.String"/>
+        <Column Name="docid" DataType="System.String"/>
+        <Column Name="season" DataType="System.String"/>
+        <Column Name="merchmgr" DataType="System.String"/>
+        <Column Name="merch" DataType="System.String"/>
+        <Column Name="fabfollow" DataType="System.String"/>
+        <Column Name="fabmgr" DataType="System.String"/>
+        <Column Name="produnit" DataType="System.String"/>
+        <Column Name="paytype" DataType="System.String"/>
+        <Column Name="portload" DataType="System.String"/>
+        <Column Name="shipmode" DataType="System.String"/>
+        <Column Name="payterm" DataType="System.String"/>
+        <Column Name="currency" DataType="System.String"/>
+        <Column Name="convrate" DataType="System.Decimal"/>
+        <Column Name="totordqty" DataType="System.Decimal"/>
+        <Column Name="totprodqty" DataType="System.Decimal"/>
+        <Column Name="totqrdpcs" DataType="System.Decimal"/>
+        <Column Name="totprodpcs" DataType="System.Decimal"/>
+        <Column Name="totfcval" DataType="System.Decimal"/>
+        <Column Name="totval" DataType="System.Decimal"/>
+        <Column Name="avgprice" DataType="System.Decimal"/>
+        <Column Name="avgfc" DataType="System.Decimal"/>
+      </TableDataSource>
+      <TableDataSource Name="Table" Alias="Q2" DataType="System.Int32" Enabled="true" SelectCommand="SELECT SUM(prodqty) AS prodqty&#13;&#10;FROM pggarment.orderentry&#13;&#10;WHERE iono = 'CSS/26-27/E/01'&#13;&#10;">
+        <Column Name="prodqty" DataType="System.Decimal"/>
+      </TableDataSource>
+      <TableDataSource Name="Table2" Alias="Q3" DataType="System.Int32" Enabled="true" SelectCommand="select&#13;&#10;	ponum,&#13;&#10;	podate,&#13;&#10;	shipdt,&#13;&#10;	country,&#13;&#10;	city,&#13;&#10;	pcolor,&#13;&#10;	color,&#13;&#10;	sizes,&#13;&#10;	exper,&#13;&#10;	ordqty,&#13;&#10;	prodqty&#13;&#10;from&#13;&#10;	(&#13;&#10;	select&#13;&#10;		distinct&#13;&#10;        1 as d,&#13;&#10;		'' as ponum,&#13;&#10;		'' as podate,&#13;&#10;		'' as shipdt,&#13;&#10;		'' as country,&#13;&#10;		'' as city,&#13;&#10;		'' as pcolor,&#13;&#10;		'' as color,&#13;&#10;		A1.table_row as sno,&#13;&#10;		B.sizes,&#13;&#10;		0 as exper,&#13;&#10;		0 as ordqty,&#13;&#10;		0 as prodqty,&#13;&#10;		'' as prepby&#13;&#10;	from&#13;&#10;		pggarment.sizetemp_mas A&#13;&#10;	join pggarment.sizetemp_det A1&#13;&#10;        on&#13;&#10;		A.sizetemp_masid = A1.sizetemp_masid&#13;&#10;	join pggarment.sizemaster B&#13;&#10;        on&#13;&#10;		A1.sizes = B.sizemasterid&#13;&#10;	join pggarment.ordstyle E&#13;&#10;        on&#13;&#10;		E.sizetempl = A.sizetemp_masid&#13;&#10;	join pggarment.ordmas C&#13;&#10;        on&#13;&#10;		C.ordmasid = E.ordmasid&#13;&#10;	join pggarment.ordsize D&#13;&#10;        on&#13;&#10;		C.ordmasid = D.ordmasid&#13;&#10;		and D.gsize = A1.sizes&#13;&#10;	where&#13;&#10;		C.docid = 'CSS/26-27/E/01'&#13;&#10;union all&#13;&#10;	select&#13;&#10;		distinct&#13;&#10;        2 as d,&#13;&#10;		B.ponum,&#13;&#10;		TO_CHAR(B.podate, 'DD/MM/YYYY') as podate,&#13;&#10;		TO_CHAR(B.shipdate, 'DD/MM/YYYY') as shipdt,&#13;&#10;		C.country,&#13;&#10;		G.cityname as city,&#13;&#10;		D.color as pcolor,&#13;&#10;		I.color,&#13;&#10;		H.sno,&#13;&#10;		F.sizes,&#13;&#10;		SUM(E.sprodqty) - SUM(E.sordqty) as exper,&#13;&#10;		SUM(E.sordqty) as ordqty,&#13;&#10;		SUM(E.sprodqty) as prodqty,&#13;&#10;		a.prepby&#13;&#10;	from&#13;&#10;		pggarment.ordmas A&#13;&#10;	join pggarment.ordstyle B&#13;&#10;        on&#13;&#10;		A.ordmasid = B.ordmasid&#13;&#10;	join pggarment.countrymaster C&#13;&#10;        on&#13;&#10;		B.destcountry = C.countrymasterid&#13;&#10;	join pggarment.colormas D&#13;&#10;        on&#13;&#10;		B.color = D.colormasid&#13;&#10;	join pggarment.ordsize E&#13;&#10;        on&#13;&#10;		B.subkeydc2 = E.subnodc4&#13;&#10;		and B.ordmasid = E.ordmasid&#13;&#10;	join pggarment.sizemaster F&#13;&#10;        on&#13;&#10;		E.gsize = F.sizemasterid&#13;&#10;	left join pggarment.citymaster G&#13;&#10;        on&#13;&#10;		B.destport = G.citymasterid&#13;&#10;	join pggarment.ordcombo J&#13;&#10;        on&#13;&#10;		B.subkeydc2 = J.subnodc3&#13;&#10;	join pggarment.colormas I&#13;&#10;        on&#13;&#10;		J.combo = I.colormasid&#13;&#10;	join (&#13;&#10;		select&#13;&#10;			distinct&#13;&#10;            B.sizes,&#13;&#10;			A1.table_row as sno,&#13;&#10;			C.docid as iono,&#13;&#10;			A.template,&#13;&#10;			A.sizetemp_masid&#13;&#10;		from&#13;&#10;			pggarment.sizetemp_mas A&#13;&#10;		join pggarment.sizetemp_det A1&#13;&#10;            on&#13;&#10;			A.sizetemp_masid = A1.sizetemp_masid&#13;&#10;		join pggarment.sizemaster B&#13;&#10;            on&#13;&#10;			A1.sizes = B.sizemasterid&#13;&#10;		join pggarment.ordstyle D&#13;&#10;            on&#13;&#10;			D.sizetempl = A.sizetemp_masid&#13;&#10;		join pggarment.ordmas C&#13;&#10;            on&#13;&#10;			C.ordmasid = D.ordmasid&#13;&#10;		where&#13;&#10;			C.docid = 'CSS/26-27/E/01'&#13;&#10;    ) H&#13;&#10;        on&#13;&#10;		H.sizetemp_masid = B.sizetempl&#13;&#10;		and A.docid = H.iono&#13;&#10;		and F.sizes = H.sizes&#13;&#10;	where&#13;&#10;		A.docid = 'CSS/26-27/E/01'&#13;&#10;	group by&#13;&#10;		B.ponum,&#13;&#10;		B.podate,&#13;&#10;		B.shipdate,&#13;&#10;		C.country,&#13;&#10;		D.color,&#13;&#10;		F.sizes,&#13;&#10;		E.table_row,&#13;&#10;		A.PREPBY,&#13;&#10;		H.sno,&#13;&#10;		G.cityname,&#13;&#10;		I.color&#13;&#10;) X&#13;&#10;where&#13;&#10;	X.ordqty &gt; 0&#13;&#10;order by&#13;&#10;	d,&#13;&#10;	shipdt,&#13;&#10;	pcolor,&#13;&#10;	color,&#13;&#10;	sno">
+        <Column Name="ponum" DataType="System.String"/>
+        <Column Name="podate" DataType="System.String"/>
+        <Column Name="shipdt" DataType="System.String"/>
+        <Column Name="country" DataType="System.String"/>
+        <Column Name="city" DataType="System.String"/>
+        <Column Name="pcolor" DataType="System.String"/>
+        <Column Name="color" DataType="System.String"/>
+        <Column Name="sizes" DataType="System.String"/>
+        <Column Name="exper" DataType="System.Decimal"/>
+        <Column Name="ordqty" DataType="System.Decimal"/>
+        <Column Name="prodqty" DataType="System.Decimal"/>
+      </TableDataSource>
+      <TableDataSource Name="Table3" Alias="Q4" DataType="System.Int32" Enabled="true" SelectCommand="SELECT MAX(shipdate) AS deldtn&#13;&#10;FROM pggarment.orderentry&#13;&#10;WHERE iono = 'CSS/26-27/E/01'">
+        <Column Name="deldtn" DataType="System.DateTime"/>
+      </TableDataSource>
+      <TableDataSource Name="Table4" Alias="Q6" DataType="System.Int32" Enabled="true" SelectCommand="SELECT&#13;&#10;    styleno,&#13;&#10;    styledesc,&#13;&#10;    pcombo,&#13;&#10;    combo,&#13;&#10;    sno,&#13;&#10;    sizes,&#13;&#10;    orderqty,&#13;&#10;    prodqty,&#13;&#10;    prepby&#13;&#10;FROM (&#13;&#10;    SELECT DISTINCT&#13;&#10;        1 AS d,&#13;&#10;        '' AS styleno,&#13;&#10;        '' AS styledesc,&#13;&#10;        '' AS pcombo,&#13;&#10;        '' AS combo,&#13;&#10;        B.sizes,&#13;&#10;        0 AS orderqty,&#13;&#10;        0 AS prodqty,&#13;&#10;        A1.table_row AS sno,&#13;&#10;        c.prepby &#13;&#10;    FROM pggarment.sizetemp_mas A&#13;&#10;    JOIN pggarment.sizetemp_det A1&#13;&#10;        ON A.sizetemp_masid = A1.sizetemp_masid&#13;&#10;    JOIN pggarment.sizemaster B&#13;&#10;        ON A1.sizes = B.sizemasterid&#13;&#10;    JOIN pggarment.ordsize D&#13;&#10;        ON D.gsize = A1.sizes&#13;&#10;    JOIN pggarment.ordmas C&#13;&#10;        ON C.ordmasid = D.ordmasid&#13;&#10;    JOIN pggarment.ordstyle E&#13;&#10;        ON C.ordmasid = E.ordmasid&#13;&#10;       AND E.sizetempl = A.sizetemp_masid&#13;&#10;    WHERE C.docid ='CSS/26-27/E/01'&#13;&#10;    UNION ALL&#13;&#10;   SELECT&#13;&#10;    2 AS d,&#13;&#10;    S.stylenumber AS styleno,&#13;&#10;    A.styledesc,&#13;&#10;    A.packcombo AS pcombo,&#13;&#10;    A.combo,&#13;&#10;    A.sizes,&#13;&#10;    O.ordqty AS orderqty,&#13;&#10;    A.prodqty,&#13;&#10;    A.table_row AS sno,&#13;&#10;    o2.prepby&#13;&#10;FROM pggarment.orderentry A&#13;&#10;LEFT JOIN pggarment.ordmas O2&#13;&#10;    ON A.iono = O2.docid&#13;&#10;LEFT JOIN pggarment.ordstyle O&#13;&#10;    ON O2.ordmasid = O.ordmasid&#13;&#10;LEFT JOIN pggarment.stylenum S&#13;&#10;    ON O.styleno = S.stylenumid&#13;&#10;WHERE A.iono ='CSS/26-27/E/01'&#13;&#10;) X&#13;&#10;WHERE X.orderqty &gt; 0&#13;&#10;ORDER BY d, styleno, styledesc, pcombo, combo">
+        <Column Name="styleno" DataType="System.String"/>
+        <Column Name="styledesc" DataType="System.String"/>
+        <Column Name="pcombo" DataType="System.String"/>
+        <Column Name="combo" DataType="System.String"/>
+        <Column Name="sno" DataType="System.Int32"/>
+        <Column Name="sizes" DataType="System.String"/>
+        <Column Name="orderqty" DataType="System.Decimal"/>
+        <Column Name="prodqty" DataType="System.Decimal"/>
+        <Column Name="prepby" DataType="System.String"/>
+      </TableDataSource>
+    </PostgresDataConnection>
+  </Dictionary>
+  <ReportPage Name="Page1" Guides="179.55,529.2,274.05,425.25,-9450,-9440.55,0,718.2,113.4,226.8,9.45,94.5,283.5,453.6,548.1,103.95,207.9,330.75,585.9,680.4,321.3,567,576.45,236.25,559.17,451.74,92.63,205.11,293.17,351.46,519.19,619.74,499.64,81.94,144.05,213.8,275.91,352.52,399.36,562.52,151.2,245.7,378,406.35,500.85,538.65,633.15" Watermark.Font="Arial, 60pt">
+    <ReportTitleBand Name="ReportTitle1" Width="718.2" Height="75.6" Guides="9.45,28.35,47.25,66.15,-9450,-9431.1">
+      <TextObject Name="Text1" Left="179.55" Top="9.45" Width="349.65" Height="18.9" Text="[Q1.companyname]" HorzAlign="Center" Font="Arial, 12pt"/>
+      <TextObject Name="Text2" Left="274.05" Top="47.25" Width="151.2" Height="18.9" Text="ORDER SHEET" HorzAlign="Center" Font="Arial, 10pt"/>
+      <TextObject Name="Text30" Left="-9450" Top="-9450" Width="9.45" Height="18.9" Text=":" Font="Arial, 10pt"/>
+    </ReportTitleBand>
+    <PageHeaderBand Name="PageHeader1" Top="79.6" Width="718.2" Height="132.3" Guides="0,122.85,9.449997,28.35,47.25,66.15,85.05,103.95">
+      <ShapeObject Name="Shape1" Width="718.2" Height="122.85"/>
+      <TextObject Name="Text3" Left="113.4" Top="9.45" Width="113.4" Height="18.9" Text="[Q1.docid]&#13;&#10;" Font="Arial, 10pt"/>
+      <TextObject Name="Text4" Left="9.45" Top="9.45" Width="85.05" Height="18.9" Text="ORDER NO&#13;&#10;	&#13;&#10;   	&#13;&#10; 	&#13;&#10;		" Font="Arial, 10pt"/>
+      <TextObject Name="Text6" Left="226.8" Top="9.45" Width="56.7" Height="18.9" Text="BUYER" Font="Arial, 10pt"/>
+      <TextObject Name="Text8" Left="453.6" Top="9.45" Width="94.5" Height="18.9" Text="SEASON	" Font="Arial, 10pt"/>
+      <TextObject Name="Text9" Left="9.45" Top="28.35" Width="94.5" Height="18.9" Text="ORDER QTY" Font="Arial, 10pt"/>
+      <TextObject Name="Text10" Left="9.45" Top="47.25" Width="94.5" Height="18.9" Text="ORDER DT " Font="Arial, 10pt"/>
+      <TextObject Name="Text11" Left="9.45" Top="66.15" Width="94.5" Height="18.9" Text="SHIP MODE " Font="Arial, 10pt"/>
+      <TextObject Name="Text12" Left="9.45" Top="85.05" Width="94.5" Height="18.9" Text="PORT" Font="Arial, 10pt"/>
+      <TextObject Name="Text13" Left="113.4" Top="28.35" Width="113.4" Height="18.9" Text="[Q1.totprodqty]" Format="Number" Format.UseLocale="true" Format.DecimalDigits="2" WordWrap="false" Font="Arial, 10pt" Trimming="EllipsisCharacter"/>
+      <TextObject Name="Text14" Left="113.4" Top="47.25" Width="94.5" Height="18.9" Text="[Q1.docdate]" Format="Date" Format.Format="d" Font="Arial, 10pt"/>
+      <TextObject Name="Text15" Left="113.4" Top="66.15" Width="94.5" Height="18.9" Text="[Q1.shipmode]" Font="Arial, 10pt"/>
+      <TextObject Name="Text16" Left="113.4" Top="85.05" Width="94.5" Height="18.9" Text="[Q1.portload]" Font="Arial, 10pt"/>
+      <TextObject Name="Text17" Left="330.75" Top="9.45" Width="94.5" Height="18.9" Text="[Q1.buyer]" Font="Arial, 10pt"/>
+      <TextObject Name="Text18" Left="330.75" Top="28.35" Width="94.5" Height="18.9" Text="[Q1.bdate]" Format="Date" Format.Format="d" Font="Arial, 10pt"/>
+      <TextObject Name="Text19" Left="585.9" Top="9.45" Width="94.5" Height="18.9" Text="[Q1.season]" Font="Arial, 10pt"/>
+      <TextObject Name="Text20" Left="585.9" Top="28.35" Width="94.5" Height="18.9" Text="[Q1.merch]" Font="Arial, 10pt"/>
+      <TextObject Name="Text21" Left="585.9" Top="47.25" Width="94.5" Height="18.9" Text="[Q1.merchmgr]" Font="Arial, 10pt"/>
+      <TextObject Name="Text22" Left="585.9" Top="66.15" Width="94.5" Height="18.9" Text="[Q1.fabmgr]" Font="Arial, 10pt"/>
+      <TextObject Name="Text23" Left="585.9" Top="85.05" Width="94.5" Height="18.9" Text="[Q1.fabfollow]" Font="Arial, 10pt"/>
+      <TextObject Name="Text24" Left="453.6" Top="28.35" Width="94.5" Height="18.9" Text="MERCH	" Font="Arial, 10pt"/>
+      <TextObject Name="Text25" Left="453.6" Top="47.25" Width="94.5" Height="18.9" Text="MM" Font="Arial, 10pt"/>
+      <TextObject Name="Text26" Left="453.6" Top="66.15" Width="94.5" Height="18.9" Text="FAB Mang." Font="Arial, 10pt"/>
+      <TextObject Name="Text27" Left="453.6" Top="85.05" Width="132.3" Height="18.9" Text="FAB FOLLOWUP" Font="Arial, 10pt"/>
+      <TextObject Name="Text28" Left="226.8" Top="28.35" Width="94.5" Height="18.9" Text="Ord Conf DT" Font="Arial, 10pt"/>
+      <TextObject Name="Text29" Left="567" Top="28.35" Width="9.45" Height="18.9" Text=":" Font="Arial, 10pt"/>
+      <TextObject Name="Text31" Left="567" Top="47.25" Width="9.45" Height="18.9" Text=":" Font="Arial, 10pt"/>
+      <TextObject Name="Text32" Left="567" Top="66.15" Width="9.45" Height="18.9" Text=":" Font="Arial, 10pt"/>
+      <TextObject Name="Text33" Left="567" Top="85.05" Width="9.45" Height="18.9" Text=":" Font="Arial, 10pt"/>
+      <TextObject Name="Text34" Left="321.3" Top="9.45" Width="9.45" Height="18.9" Text=":" Font="Arial, 10pt"/>
+      <TextObject Name="Text35" Left="321.3" Top="28.35" Width="9.45" Height="18.9" Text=":" Font="Arial, 10pt"/>
+      <TextObject Name="Text36" Left="103.95" Top="9.45" Width="9.45" Height="18.9" Text=":" Font="Arial, 10pt"/>
+      <TextObject Name="Text37" Left="103.95" Top="28.35" Width="9.45" Height="18.9" Text=":" Font="Arial, 10pt"/>
+      <TextObject Name="Text38" Left="103.95" Top="47.25" Width="9.45" Height="18.9" Text=":" Font="Arial, 10pt"/>
+      <TextObject Name="Text39" Left="103.95" Top="66.15" Width="9.45" Height="18.9" Text=":" Font="Arial, 10pt"/>
+      <TextObject Name="Text40" Left="103.95" Top="85.05" Width="9.45" Height="18.9" Text=":" Font="Arial, 10pt"/>
+      <TextObject Name="Text41" Left="567" Top="9.45" Width="9.45" Height="18.9" Text=":" Font="Arial, 10pt"/>
+    </PageHeaderBand>
+    <ReportSummaryBand Name="ReportSummary1" Top="215.9" Width="718.2" Height="164.61" Guides="0,18.89999,28.35001,145.71,47.91,67.47,106.59,87.03,126.15">
+      <TextObject Name="Text42" Width="236.25" Height="18.9" Text="STYLEWISE ORDER QTY DETAILS" Font="Arial, 10pt"/>
+      <MatrixObject Name="Matrix1" Top="28.35" Width="559.17" Height="117.36" Border.Lines="All" FixedRows="2" FixedColumns="5" PrintOnParent="true" DataSource="Table4" ShowTitle="true" Style="Gray">
+        <MatrixColumns>
+          <Header Expression="[Q6.sizes]" Sort="None"/>
+        </MatrixColumns>
+        <MatrixRows>
+          <Header Expression="[Q6.styleno]"/>
+          <Header Expression="[Q6.styledesc]" Totals="false"/>
+          <Header Expression="[Q6.pcombo]" Totals="false"/>
+          <Header Expression="[Q6.combo]" Totals="false"/>
+        </MatrixRows>
+        <MatrixCells>
+          <Cell Expression="[Q6.orderqty]"/>
+          <Cell Expression="[Q6.prodqty]"/>
+        </MatrixCells>
+        <TableColumn Name="Column1" Width="92.63" AutoSize="true"/>
+        <TableColumn Name="Column2" Width="112.48" AutoSize="true"/>
+        <TableColumn Name="Column3" Width="88.06" AutoSize="true"/>
+        <TableColumn Name="Column4" Width="58.29" AutoSize="true"/>
+        <TableColumn Name="Column5" Width="100.28" AutoSize="true"/>
+        <TableColumn Name="Column6" Width="67.45" AutoSize="true"/>
+        <TableColumn Name="Column7" Width="39.98" AutoSize="true"/>
+        <TableRow Name="Row1" Height="19.56" AutoSize="true">
+          <TableCell Name="Cell1" Border.Lines="All" Border.Color="White" Fill.Color="Gainsboro" Text="ORDERQTY" HorzAlign="Center" VertAlign="Center" Font="Arial, 10pt" ColSpan="5"/>
+          <TableCell Name="Cell2" Font="Arial, 10pt"/>
+          <TableCell Name="Cell7" Font="Arial, 10pt"/>
+          <TableCell Name="Cell13" Font="Arial, 10pt"/>
+          <TableCell Name="Cell21" Font="Arial, 10pt"/>
+          <TableCell Name="Cell24" Border.Lines="All" Border.Color="White" Fill.Color="Gainsboro" Text="SIZES" HorzAlign="Center" VertAlign="Center" Font="Arial, 10pt" ColSpan="2"/>
+          <TableCell Name="Cell27" Font="Arial, 10pt"/>
+        </TableRow>
+        <TableRow Name="Row2" Height="19.56" AutoSize="true">
+          <TableCell Name="Cell3" Border.Lines="All" Border.Color="White" Fill.Color="Gainsboro" Text="Style Number" HorzAlign="Center" VertAlign="Center" Font="Arial, 10pt"/>
+          <TableCell Name="Cell4" Border.Lines="All" Border.Color="White" Fill.Color="Gainsboro" Text="Style Description" HorzAlign="Center" VertAlign="Center" Font="Arial, 10pt"/>
+          <TableCell Name="Cell8" Border.Lines="All" Border.Color="White" Fill.Color="Gainsboro" Text="Pack Combo" HorzAlign="Center" VertAlign="Center" Font="Arial, 10pt"/>
+          <TableCell Name="Cell14" Border.Lines="All" Border.Color="White" Fill.Color="Gainsboro" Text="Combo" HorzAlign="Center" VertAlign="Center" Font="Arial, 10pt"/>
+          <TableCell Name="Cell22" Border.Lines="All" Border.Color="White" Fill.Color="Gainsboro" HorzAlign="Center" VertAlign="Center" Font="Arial, 10pt"/>
+          <TableCell Name="Cell25" Border.Lines="All" Border.Color="White" Fill.Color="Gainsboro" Text="[sizes]" HorzAlign="Center" VertAlign="Center" Font="Arial, 10pt"/>
+          <TableCell Name="Cell28" Border.Lines="All" Border.Color="White" Fill.Color="Gainsboro" Text="Total" HorzAlign="Center" VertAlign="Center" Font="Arial, 10pt"/>
+        </TableRow>
+        <TableRow Name="Row3" Height="19.56" AutoSize="true">
+          <TableCell Name="Cell5" Border.Lines="All" Border.Color="White" Fill.Color="Gainsboro" Text="[styleno]" HorzAlign="Center" VertAlign="Center" Font="Arial, 10pt" RowSpan="2"/>
+          <TableCell Name="Cell6" Border.Lines="All" Border.Color="White" Fill.Color="Gainsboro" Text="[styledesc]" HorzAlign="Center" VertAlign="Center" Font="Arial, 10pt" RowSpan="2"/>
+          <TableCell Name="Cell9" Border.Lines="All" Border.Color="White" Fill.Color="Gainsboro" Text="[pcombo]" HorzAlign="Center" VertAlign="Center" Font="Arial, 10pt" RowSpan="2"/>
+          <TableCell Name="Cell15" Border.Lines="All" Border.Color="White" Fill.Color="Gainsboro" Text="[combo]" HorzAlign="Center" VertAlign="Center" Font="Arial, 10pt" RowSpan="2"/>
+          <TableCell Name="Cell23" Border.Lines="All" Border.Color="White" Fill.Color="Gainsboro" Text="Order Qty" HorzAlign="Center" VertAlign="Center" Font="Arial, 10pt"/>
+          <TableCell Name="Cell26" Border.Lines="All" Border.Color="White" Fill.Color="WhiteSmoke" Text="[orderqty]" HorzAlign="Right" VertAlign="Center" Font="Arial, 10pt"/>
+          <TableCell Name="Cell29" Border.Lines="All" Border.Color="White" Fill.Color="WhiteSmoke" HorzAlign="Right" VertAlign="Center" Font="Arial, 10pt"/>
+        </TableRow>
+        <TableRow Name="Row4" Height="19.56" AutoSize="true">
+          <TableCell Name="Cell30" Font="Arial, 10pt"/>
+          <TableCell Name="Cell31" Font="Arial, 10pt"/>
+          <TableCell Name="Cell32" Font="Arial, 10pt"/>
+          <TableCell Name="Cell33" Font="Arial, 10pt"/>
+          <TableCell Name="Cell34" Border.Lines="All" Border.Color="White" Fill.Color="Gainsboro" Text="Production Qty" HorzAlign="Center" VertAlign="Center" Font="Arial, 10pt"/>
+          <TableCell Name="Cell35" Border.Lines="All" Border.Color="White" Fill.Color="WhiteSmoke" Text="[prodqty]" HorzAlign="Right" VertAlign="Center" Font="Arial, 10pt"/>
+          <TableCell Name="Cell36" Border.Lines="All" Border.Color="White" Fill.Color="WhiteSmoke" HorzAlign="Right" VertAlign="Center" Font="Arial, 10pt"/>
+        </TableRow>
+        <TableRow Name="Row5" Height="19.56" AutoSize="true">
+          <TableCell Name="Cell37" Border.Lines="All" Border.Color="White" Fill.Color="Gainsboro" Text="Grand Total&#13;&#10;" HorzAlign="Center" VertAlign="Center" Font="Arial, 10pt" ColSpan="4" RowSpan="2"/>
+          <TableCell Name="Cell38" Font="Arial, 10pt"/>
+          <TableCell Name="Cell39" Font="Arial, 10pt"/>
+          <TableCell Name="Cell40" Font="Arial, 10pt"/>
+          <TableCell Name="Cell41" Border.Lines="All" Border.Color="White" Fill.Color="Gainsboro" Text="Order Qty" HorzAlign="Center" VertAlign="Center" Font="Arial, 10pt"/>
+          <TableCell Name="Cell42" Border.Lines="All" Border.Color="White" Fill.Color="WhiteSmoke" HorzAlign="Right" VertAlign="Center" Font="Arial, 10pt"/>
+          <TableCell Name="Cell43" Border.Lines="All" Border.Color="White" Fill.Color="WhiteSmoke" HorzAlign="Right" VertAlign="Center" Font="Arial, 10pt"/>
+        </TableRow>
+        <TableRow Name="Row6" Height="19.56" AutoSize="true">
+          <TableCell Name="Cell44" Font="Arial, 10pt"/>
+          <TableCell Name="Cell45" Font="Arial, 10pt"/>
+          <TableCell Name="Cell46" Font="Arial, 10pt"/>
+          <TableCell Name="Cell47" Font="Arial, 10pt"/>
+          <TableCell Name="Cell48" Border.Lines="All" Border.Color="White" Fill.Color="Gainsboro" Text="Production Qty" HorzAlign="Center" VertAlign="Center" Font="Arial, 10pt"/>
+          <TableCell Name="Cell49" Border.Lines="All" Border.Color="White" Fill.Color="WhiteSmoke" HorzAlign="Right" VertAlign="Center" Font="Arial, 10pt"/>
+          <TableCell Name="Cell50" Border.Lines="All" Border.Color="White" Fill.Color="WhiteSmoke" HorzAlign="Right" VertAlign="Center" Font="Arial, 10pt"/>
+        </TableRow>
+      </MatrixObject>
+      <ChildBand Name="Child1" Top="384.51" Width="718.2" Height="145.71" Guides="9.450012,28.35001,145.71,47.91,67.47,106.59,87.03,126.15">
+        <TextObject Name="Text43" Top="9.45" Width="226.8" Height="18.9" Text="PO WISE ORDER QTY DETAILS&#13;&#10;" Font="Arial, 10pt"/>
+        <MatrixObject Name="Matrix2" Top="28.35" Width="619.74" Height="117.36" Border.Lines="All" FixedRows="2" FixedColumns="7" PrintOnParent="true" DataSource="Table2" ShowTitle="true" Style="Gray">
+          <MatrixColumns>
+            <Header Expression="[Q3.sizes]" Sort="None"/>
+          </MatrixColumns>
+          <MatrixRows>
+            <Header Expression="[Q3.ponum]"/>
+            <Header Expression="[Q3.podate]" Totals="false"/>
+            <Header Expression="[Q3.shipdt]" Totals="false"/>
+            <Header Expression="[Q3.country]" Totals="false"/>
+            <Header Expression="[Q3.pcolor]" Totals="false"/>
+            <Header Expression="[Q3.color]" Totals="false"/>
+          </MatrixRows>
+          <MatrixCells>
+            <Cell Expression="[Q3.ordqty]"/>
+            <Cell Expression="[Q3.prodqty]"/>
+          </MatrixCells>
+          <TableColumn Name="Column8" Width="81.94" AutoSize="true"/>
+          <TableColumn Name="Column9" Width="62.11" AutoSize="true"/>
+          <TableColumn Name="Column10" Width="69.75" AutoSize="true"/>
+          <TableColumn Name="Column11" Width="62.11" AutoSize="true"/>
+          <TableColumn Name="Column12" Width="76.61" AutoSize="true"/>
+          <TableColumn Name="Column13" Width="46.84" AutoSize="true"/>
+          <TableColumn Name="Column14" Width="100.28" AutoSize="true"/>
+          <TableColumn Name="Column15" Width="62.88" AutoSize="true"/>
+          <TableColumn Name="Column16" Width="57.22" AutoSize="true"/>
+          <TableRow Name="Row7" Height="19.56" AutoSize="true">
+            <TableCell Name="Cell51" Border.Lines="All" Border.Color="White" Fill.Color="Gainsboro" Text="PO DETAILS" HorzAlign="Center" VertAlign="Center" Font="Arial, 10pt" ColSpan="7"/>
+            <TableCell Name="Cell52" Font="Arial, 10pt"/>
+            <TableCell Name="Cell57" Font="Arial, 10pt"/>
+            <TableCell Name="Cell63" Font="Arial, 10pt"/>
+            <TableCell Name="Cell71" Font="Arial, 10pt"/>
+            <TableCell Name="Cell81" Font="Arial, 10pt"/>
+            <TableCell Name="Cell93" Font="Arial, 10pt"/>
+            <TableCell Name="Cell96" Border.Lines="All" Border.Color="White" Fill.Color="Gainsboro" Text="SIZES WISE QTY" HorzAlign="Center" VertAlign="Center" Font="Arial, 10pt" ColSpan="2"/>
+            <TableCell Name="Cell99" Font="Arial, 10pt"/>
+          </TableRow>
+          <TableRow Name="Row8" Height="19.56" AutoSize="true">
+            <TableCell Name="Cell53" Border.Lines="All" Border.Color="White" Fill.Color="Gainsboro" Text="PO Number" HorzAlign="Center" VertAlign="Center" Font="Arial, 10pt"/>
+            <TableCell Name="Cell54" Border.Lines="All" Border.Color="White" Fill.Color="Gainsboro" Text="PO Date" HorzAlign="Center" VertAlign="Center" Font="Arial, 10pt"/>
+            <TableCell Name="Cell58" Border.Lines="All" Border.Color="White" Fill.Color="Gainsboro" Text="Ship Date" HorzAlign="Center" VertAlign="Center" Font="Arial, 10pt"/>
+            <TableCell Name="Cell64" Border.Lines="All" Border.Color="White" Fill.Color="Gainsboro" Text="Country" HorzAlign="Center" VertAlign="Center" Font="Arial, 10pt"/>
+            <TableCell Name="Cell72" Border.Lines="All" Border.Color="White" Fill.Color="Gainsboro" Text="Pack Color" HorzAlign="Center" VertAlign="Center" Font="Arial, 10pt"/>
+            <TableCell Name="Cell82" Border.Lines="All" Border.Color="White" Fill.Color="Gainsboro" Text="Color" HorzAlign="Center" VertAlign="Center" Font="Arial, 10pt"/>
+            <TableCell Name="Cell94" Border.Lines="All" Border.Color="White" Fill.Color="Gainsboro" HorzAlign="Center" VertAlign="Center" Font="Arial, 10pt"/>
+            <TableCell Name="Cell97" Border.Lines="All" Border.Color="White" Fill.Color="Gainsboro" Text="[sizes]" HorzAlign="Center" VertAlign="Center" Font="Arial, 10pt"/>
+            <TableCell Name="Cell100" Border.Lines="All" Border.Color="White" Fill.Color="Gainsboro" Text="Total" HorzAlign="Center" VertAlign="Center" Font="Arial, 10pt"/>
+          </TableRow>
+          <TableRow Name="Row9" Height="19.56" AutoSize="true">
+            <TableCell Name="Cell55" Border.Lines="All" Border.Color="White" Fill.Color="Gainsboro" Text="[ponum]" HorzAlign="Center" VertAlign="Center" Font="Arial, 10pt" RowSpan="2"/>
+            <TableCell Name="Cell56" Border.Lines="All" Border.Color="White" Fill.Color="Gainsboro" Text="[podate]" HorzAlign="Center" VertAlign="Center" Font="Arial, 10pt" RowSpan="2"/>
+            <TableCell Name="Cell59" Border.Lines="All" Border.Color="White" Fill.Color="Gainsboro" Text="[shipdt]" HorzAlign="Center" VertAlign="Center" Font="Arial, 10pt" RowSpan="2"/>
+            <TableCell Name="Cell65" Border.Lines="All" Border.Color="White" Fill.Color="Gainsboro" Text="[country]" HorzAlign="Center" VertAlign="Center" Font="Arial, 10pt" RowSpan="2"/>
+            <TableCell Name="Cell73" Border.Lines="All" Border.Color="White" Fill.Color="Gainsboro" Text="[pcolor]" HorzAlign="Center" VertAlign="Center" Font="Arial, 10pt" RowSpan="2"/>
+            <TableCell Name="Cell83" Border.Lines="All" Border.Color="White" Fill.Color="Gainsboro" Text="[color]" HorzAlign="Center" VertAlign="Center" Font="Arial, 10pt" RowSpan="2"/>
+            <TableCell Name="Cell95" Border.Lines="All" Border.Color="White" Fill.Color="Gainsboro" Text="Order Qty" HorzAlign="Center" VertAlign="Center" Font="Arial, 10pt"/>
+            <TableCell Name="Cell98" Border.Lines="All" Border.Color="White" Fill.Color="WhiteSmoke" Text="[ordqty]" HorzAlign="Right" VertAlign="Center" Font="Arial, 10pt"/>
+            <TableCell Name="Cell101" Border.Lines="All" Border.Color="White" Fill.Color="WhiteSmoke" HorzAlign="Right" VertAlign="Center" Font="Arial, 10pt"/>
+          </TableRow>
+          <TableRow Name="Row10" Height="19.56" AutoSize="true">
+            <TableCell Name="Cell102" Font="Arial, 10pt"/>
+            <TableCell Name="Cell103" Font="Arial, 10pt"/>
+            <TableCell Name="Cell104" Font="Arial, 10pt"/>
+            <TableCell Name="Cell105" Font="Arial, 10pt"/>
+            <TableCell Name="Cell106" Font="Arial, 10pt"/>
+            <TableCell Name="Cell107" Font="Arial, 10pt"/>
+            <TableCell Name="Cell108" Border.Lines="All" Border.Color="White" Fill.Color="Gainsboro" Text="Production Qty" HorzAlign="Center" VertAlign="Center" Font="Arial, 10pt"/>
+            <TableCell Name="Cell109" Border.Lines="All" Border.Color="White" Fill.Color="WhiteSmoke" Text="[prodqty]" HorzAlign="Right" VertAlign="Center" Font="Arial, 10pt"/>
+            <TableCell Name="Cell110" Border.Lines="All" Border.Color="White" Fill.Color="WhiteSmoke" HorzAlign="Right" VertAlign="Center" Font="Arial, 10pt"/>
+          </TableRow>
+          <TableRow Name="Row11" Height="19.56" AutoSize="true">
+            <TableCell Name="Cell111" Border.Lines="All" Border.Color="White" Fill.Color="Gainsboro" Text="Grand Total" HorzAlign="Center" VertAlign="Center" Font="Arial, 10pt" ColSpan="6" RowSpan="2"/>
+            <TableCell Name="Cell112" Font="Arial, 10pt"/>
+            <TableCell Name="Cell113" Font="Arial, 10pt"/>
+            <TableCell Name="Cell114" Font="Arial, 10pt"/>
+            <TableCell Name="Cell115" Font="Arial, 10pt"/>
+            <TableCell Name="Cell116" Font="Arial, 10pt"/>
+            <TableCell Name="Cell117" Border.Lines="All" Border.Color="White" Fill.Color="Gainsboro" Text="Order Qty" HorzAlign="Center" VertAlign="Center" Font="Arial, 10pt"/>
+            <TableCell Name="Cell118" Border.Lines="All" Border.Color="White" Fill.Color="WhiteSmoke" HorzAlign="Right" VertAlign="Center" Font="Arial, 10pt"/>
+            <TableCell Name="Cell119" Border.Lines="All" Border.Color="White" Fill.Color="WhiteSmoke" HorzAlign="Right" VertAlign="Center" Font="Arial, 10pt"/>
+          </TableRow>
+          <TableRow Name="Row12" Height="19.56" AutoSize="true">
+            <TableCell Name="Cell120" Font="Arial, 10pt"/>
+            <TableCell Name="Cell121" Font="Arial, 10pt"/>
+            <TableCell Name="Cell122" Font="Arial, 10pt"/>
+            <TableCell Name="Cell123" Font="Arial, 10pt"/>
+            <TableCell Name="Cell124" Font="Arial, 10pt"/>
+            <TableCell Name="Cell125" Font="Arial, 10pt"/>
+            <TableCell Name="Cell126" Border.Lines="All" Border.Color="White" Fill.Color="Gainsboro" Text="Production Qty" HorzAlign="Center" VertAlign="Center" Font="Arial, 10pt"/>
+            <TableCell Name="Cell127" Border.Lines="All" Border.Color="White" Fill.Color="WhiteSmoke" HorzAlign="Right" VertAlign="Center" Font="Arial, 10pt"/>
+            <TableCell Name="Cell128" Border.Lines="All" Border.Color="White" Fill.Color="WhiteSmoke" HorzAlign="Right" VertAlign="Center" Font="Arial, 10pt"/>
+          </TableRow>
+        </MatrixObject>
+        <ChildBand Name="Child2" Top="534.22" Width="718.2" Height="103.95" Guides="56.70001,75.60004,85.04999,103.95">
+          <TextObject Name="Text50" Left="9.45" Top="56.7" Width="94.5" Height="18.9" Text="REMARKS :&#13;&#10;" Font="Arial, 10pt"/>
+          <TextObject Name="Text51" Left="9.45" Top="85.05" Width="94.5" Height="18.9" Text="PREPARED BY&#13;&#10;" Font="Arial, 10pt"/>
+          <TextObject Name="Text52" Left="151.2" Top="85.05" Width="94.5" Height="18.9" Text="VERIFIED BY&#13;&#10;" Font="Arial, 10pt"/>
+          <TextObject Name="Text53" Left="283.5" Top="85.05" Width="94.5" Height="18.9" Text="CHECKED BY&#13;&#10;" Font="Arial, 10pt"/>
+          <TextObject Name="Text54" Left="406.35" Top="85.05" Width="94.5" Height="18.9" Text="APPROVED BY&#13;&#10;" Font="Arial, 10pt"/>
+          <TextObject Name="Text55" Left="538.65" Top="85.05" Width="94.5" Height="18.9" Text="AUTHORISED BY&#13;&#10;" Font="Arial, 10pt"/>
+        </ChildBand>
+      </ChildBand>
+    </ReportSummaryBand>
+    <PageFooterBand Name="PageFooter1" Top="642.17" Width="718.2" Height="28.35"/>
+  </ReportPage>
+</Report>

@@ -1,9 +1,10 @@
 import { useState, useEffect, useRef } from 'react'
 import { useNavigate } from 'react-router-dom'
 import toast from 'react-hot-toast'
-import { getApps, loginApp } from '../api'
+import { getApps, loginApp, redeemDevHandoff } from '../api'
 import { useAuthStore } from '../store/auth'
 import CSSLogo from '../components/CSSLogo'
+import MfaStep, { type MfaChallenge } from './MfaStep'
 
 interface App { lable: string; schema: string; status: string }
 interface LicenceError { message: string; clientName?: string }
@@ -20,7 +21,26 @@ export default function Login() {
   const [licenceError, setLicenceError] = useState<LicenceError | null>(null)
   const [clientName, setClientName]         = useState<string | null>(null)
   const setAuth  = useAuthStore(s => s.setAuth)
+  const [mfa, setMfa] = useState<MfaChallenge | null>(null)
   const navigate = useNavigate()
+
+  // Opened from css-app "Developer Mode": ?handoff=<one-time code>&app=<app> → signed in directly
+  const handoffDone = useRef(false)
+  const [handoffBusy, setHandoffBusy] = useState(() => new URLSearchParams(window.location.search).has('handoff'))
+  useEffect(() => {
+    const q = new URLSearchParams(window.location.search)
+    const code = q.get('handoff'), hApp = q.get('app')
+    if (!code || !hApp || handoffDone.current) return
+    handoffDone.current = true
+    window.history.replaceState(null, '', window.location.pathname)   // the code is single-use; drop it from the address bar
+    redeemDevHandoff(hApp, code)
+      .then(({ data }) => {
+        setAuth(data.token, data.user, data.app || hApp)
+        toast.success(`Welcome, ${data.user?.username ?? ''}!`)
+        navigate('/home')
+      })
+      .catch((e: any) => { toast.error(e?.response?.data?.message || 'Developer Mode link has expired — sign in normally.'); setHandoffBusy(false) })
+  }, [])  // eslint-disable-line react-hooks/exhaustive-deps
   const canvasRef = useRef<HTMLCanvasElement>(null)
 
   // Load apps — detect licence failure
@@ -115,6 +135,12 @@ export default function Login() {
     setLoading(true)
     try {
       const { data } = await loginApp(selectedApp, username, password)
+      // Password OK → server asks for the second factor (no token yet)
+      if (data?.mfaRequired) {
+        setMfa({ app: selectedApp, username: data.user?.username ?? username, stage: data.mfaStage, mfaToken: data.mfaToken })
+        setPassword('')
+        return
+      }
       setAuth(data.token, data.user, selectedApp)
       toast.success(`Welcome, ${data.user.username}!`)
       navigate('/home')
@@ -154,6 +180,14 @@ export default function Login() {
       border: '1px solid rgba(202,12,69,.25)',
     }}>LOCKED</span>
   )
+
+  if (handoffBusy) {
+    return (
+      <div style={{ minHeight: '100vh', display: 'flex', alignItems: 'center', justifyContent: 'center', fontFamily: 'var(--font, system-ui)', color: 'var(--text2, #4b5563)', fontSize: 14 }}>
+        Signing in from css-app…
+      </div>
+    )
+  }
 
   return (
     <div style={{ display: 'flex', minHeight: '100vh', background: 'var(--bglogin)' }}>
@@ -335,6 +369,18 @@ export default function Login() {
             </div>
           )}
 
+          {mfa ? (
+            <MfaStep
+              challenge={mfa}
+              onCancel={() => setMfa(null)}
+              onSuccess={(data) => {
+                setAuth(data.token, data.user, data.app || mfa.app)
+                setMfa(null)
+                toast.success(`Welcome, ${data.user?.username ?? mfa.username}!`)
+                navigate('/home')
+              }}
+            />
+          ) : (
           <form onSubmit={handleSubmit}>
 
             {/* Application Select */}
@@ -496,6 +542,7 @@ export default function Login() {
             </button>
 
           </form>
+          )}
 
           {/* Footer */}
           <div style={{

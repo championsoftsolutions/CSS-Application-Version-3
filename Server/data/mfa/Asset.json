@@ -1,0 +1,25 @@
+{
+  "users": {
+    "admin": {
+      "enabled": true,
+      "createdAt": "2026-09-24T09:52:49.332Z",
+      "updatedAt": "2026-09-24T09:54:29.950Z",
+      "secretEnc": "b356a07afb984ec3259de571:e6b4f9c27068793e36ed722f871aaf02:0b43d25031721e10f5d1baaf7e54afdb32b84076",
+      "backupHashes": [
+        "04d634b56a9fda0e2532ebab46df68271c2e4f8cb073479327ef20a33ad2a130",
+        "c0bd69ed348eee45719e0a90ac3a5eec0066e170d2cbfffe2e8a5e6b55b349fc",
+        "64bab7f6280231238222de170e41fe44d525acb751a13a6595a944edff385a3d",
+        "b28d2c4563ca63922ae34d2093a780000574002ebea11adb9ffe2d0b8e89a37d",
+        "589a3ce4ab95d96788c9e3f3f0402532b1feb5aebe1e27d442ebd32c66697f11",
+        "608f028f0346aaef476a7ec007e53263589c9c6db2b34a2cf99ac0b28829d3e6",
+        "1b199ba95dfc26f257ad0d417271d00f2c937cb551ae18eaca8283436f86fe59",
+        "69905fcc8848e538850f0337c9f325d9b2d298203c7e253af5f124b08e6b7587",
+        "19db1a848d467c827edb728cb231ad397fe62bc073d79a6798e3009aace70e24"
+      ],
+      "lastUsedStep": 59674788,
+      "failCount": 0,
+      "lockUntil": 0,
+      "enabledAt": "2026-09-24T09:53:20.929Z"
+    }
+  }
+}

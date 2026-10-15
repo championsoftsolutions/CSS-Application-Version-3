@@ -32,8 +32,9 @@
 const fs   = require('fs');
 const path = require('path');
 
-const DB_JSON = path.join(
-  process.env.APP_ROOT || process.cwd(),
+// DB_JSON resolved lazily so APP_ROOT is set by the time it's read
+const getDbJsonPath = () => path.join(
+  process.env.APP_ROOT || path.dirname(process.execPath) || process.cwd(),
   'data/databases.json'
 );
 
@@ -54,10 +55,10 @@ const _adapters = new Map();
 // ── Config resolver ───────────────────────────────────────────────────────────
 
 function resolveConfig(lable) {
-  if (!fs.existsSync(DB_JSON))
+  if (!fs.existsSync(getDbJsonPath()))
     throw new Error('databases.json not found');
 
-  const { display, database } = JSON.parse(fs.readFileSync(DB_JSON, 'utf8'));
+  const { display, database } = JSON.parse(fs.readFileSync(getDbJsonPath(), 'utf8'));
   const idx = display.findIndex(d => d.lable === lable);
   if (idx === -1)
     throw new Error(`App "${lable}" not found in databases.json`);

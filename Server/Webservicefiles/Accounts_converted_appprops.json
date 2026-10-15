@@ -1,0 +1,106 @@
+{
+  "general": {
+    "applicationTitle": "Accounts:- {login_company}  {login_branch}"
+  },
+  "parameters": [
+    {
+      "id": "p_1782453581999_ykho1",
+      "name": "login_company",
+      "title": "Company",
+      "type": "parameter",
+      "valueType": "Query",
+      "value": "select companyname from {username}_company_list where companyid>1 order by 1",
+      "hidden": false
+    },
+    {
+      "id": "p_1782453612934_bv6mn",
+      "name": "login_branch",
+      "title": "Branch",
+      "type": "parameter",
+      "valueType": "Query",
+      "value": "select branchname from branch a,company a1 where A.COMPANYNAME=A1.COMPANYID and A1.COMPANYNAME=:login_company order by 1",
+      "hidden": false
+    },
+    {
+      "id": "p_1782453646067_rbxla",
+      "name": "login_branchid",
+      "title": "Branchid",
+      "type": "variable",
+      "valueType": "Query",
+      "value": "select branchid from branch where branchname=:login_branch",
+      "hidden": false
+    },
+    {
+      "id": "p_1783239906385_xx055",
+      "name": "tds_control",
+      "title": "TDS Contril",
+      "type": "variable",
+      "valueType": "Query",
+      "value": "select tdsentry from adminsetup",
+      "hidden": false
+    },
+    {
+      "id": "p_1787503408460_lafjw",
+      "name": "comp_led_flag",
+      "title": "Company Wise Ledger",
+      "type": "variable",
+      "valueType": "Query",
+      "value": "select a.compled from adminsetup a",
+      "hidden": true
+    },
+    {
+      "id": "p_1787503450100_7xi2j",
+      "name": "comp_bank_flag",
+      "title": "Company Wise Bank",
+      "type": "variable",
+      "valueType": "Query",
+      "value": "SELECT  case WHEN a.compbank = true OR a.compled = true THEN true ELSE false END AS ed FROM adminsetup a",
+      "hidden": true
+    },
+    {
+      "id": "p_1787549886550_wt71w",
+      "name": "comp_cash_flag",
+      "title": "Company Wise Cash Ledger",
+      "type": "variable",
+      "valueType": "Query",
+      "value": "SELECT  case WHEN a.compcash = true OR a.compled = true THEN true ELSE false END AS ed FROM adminsetup a",
+      "hidden": true
+    },
+    {
+      "id": "p_1790766137292_nbbwr",
+      "name": "login_finyear",
+      "title": "Financial Year",
+      "type": "parameter",
+      "valueType": "Query",
+      "value": "select sfinyrcode from financial_year fy  order by fy.startdate desc",
+      "hidden": false
+    }
+  ],
+  "mail": {
+    "service": "Gmail / Google Workspace",
+    "secureConnection": false,
+    "rejectUnauthorized": false,
+    "username": "",
+    "password": "",
+    "host": "smtp.gmail.com",
+    "port": "587"
+  },
+  "others": {
+    "loginControl": false,
+    "loginStartTime": "",
+    "loginEndTime": "",
+    "idleSession": false,
+    "idleTimeout": "",
+    "idleTimeoutNotify": "",
+    "passwordResetDays": "",
+    "notifications": true,
+    "chat": true,
+    "esslEnabled": true,
+    "aiAgent": true
+  },
+  "version": "2.0.0",
+  "company": {
+    "name": ""
+  },
+  "startupSql": "CREATE OR REPLACE VIEW {username}_company_list as\nSELECT companyid, companyname, companycode FROM company c\nWHERE (false = (SELECT usercomp FROM adminsetup a) or (true = (SELECT usercomp FROM adminsetup a) and companyname = 'ALL' )\nor (true = (SELECT usercomp FROM adminsetup a) and true = (select allcomp from uservcha where uname = '{username}' )))\nUNION ALL\nSELECT c.companyid, c.companyname, c.companycode FROM uservcha a, usercompb b, company c\nWHERE a.uservchaid = b.uservchaid AND b.company = c.companyid\n  AND a.uname = '{username}' and a.allcomp = false\n  AND true = (SELECT usercomp FROM adminsetup a);\n\nCREATE OR REPLACE VIEW {username}_voucher_list as\nselect vouchertypeid,vouchertype,vouchercode,tds,approval,trim(transname) transname from vouchertype \nwhere vouchercode!='TDS' and false = (select uservtype from adminsetup)\nunion all\nselect a.vouchertypeid,a.vouchertype,a.vouchercode,a.tds,approval,trim(transname) transname \nfrom vouchertype a,user_vocuher_type_list a1 where  a.vouchertypeid=a1.vouchertypeid\nand true = (select uservtype from adminsetup) and a.vouchercode!='TDS'   AND a1.uname = '{username}' ;\n\n"
+}

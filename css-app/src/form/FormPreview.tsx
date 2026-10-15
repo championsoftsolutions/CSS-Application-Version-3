@@ -79,7 +79,18 @@ function FormShell({ openRecId, initialValues, onSaveClose, onValues, onModified
     } catch { /* silent — server TTL will expire it */ }
   }, [svc.appName])
 
+  // One lock attempt per record at a time — whoever starts it (open, prev/next, search, or the
+  // read-only watcher below); prevents a second POST /lock while the first is still in flight
+  const lockBusy = useRef(false)
+  const lockTriedFor = useRef<number | null>(null)
   const tryAcquireLock = useCallback(async (formName: string, recId: number) => {
+    if (lockBusy.current && lockTriedFor.current === recId) return
+    lockBusy.current = true
+    lockTriedFor.current = recId
+    try { await _tryAcquireLock(formName, recId) } finally { lockBusy.current = false }
+  }, [svc])  // eslint-disable-line react-hooks/exhaustive-deps
+
+  const _tryAcquireLock = async (formName: string, recId: number) => {
     // Release any previously held lock first (direct ref — no stale state)
     const prev = currentLockRef.current
     if (prev) {
@@ -87,6 +98,10 @@ function FormShell({ openRecId, initialValues, onSaveClose, onValues, onModified
       currentLockRef.current = null
     }
     setLockedByOther(null)
+
+    // A record that is read-only for this user (ReadOnly Expression, cancelled record, no edit
+    // permission…) cannot be edited, so it takes no edit lock — other users can still edit it
+    if (svc.readonly) { lockTriedFor.current = null; return }   // may become editable later → try again then
 
     try {
       const res = await acquireRecordLock(svc.appName, formName, recId)
@@ -102,7 +117,7 @@ function FormShell({ openRecId, initialValues, onSaveClose, onValues, onModified
       // Lock service unavailable — open normally (graceful degradation)
       setLockedByOther(null)
     }
-  }, [svc])
+  }
 
   useEffect(() => {
     const h = () => setWinWidth(window.innerWidth)
@@ -151,6 +166,22 @@ function FormShell({ openRecId, initialValues, onSaveClose, onValues, onModified
     return unsub
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [svc, onModifiedChange])
+
+  // Read-only can change while the record is open (e.g. an On Load action): hold the edit lock
+  // only while the record is editable
+  useEffect(() => {
+    return svc.subscribe(() => {
+      if (lockBusy.current || svc.isNew || !(svc.recid > 0)) return
+      const held = currentLockRef.current
+      if (svc.readonly) {
+        lockTriedFor.current = null
+        if (held) void releaseLock()
+      } else if (!held && !lockedByOther && lockTriedFor.current !== Number(svc.recid)) {
+        void tryAcquireLock(svc.schema.name, Number(svc.recid))
+      }
+    })
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [svc, lockedByOther])
 
   // Release lock when the component unmounts (tab closed / navigated away)
   useEffect(() => {
@@ -415,7 +446,7 @@ function parseStyles(s: any, winWidth?: number): React.CSSProperties | undefined
   } catch { return undefined }
 }
 
-function normalise(page: any): IFormMeta {
+export function normalise(page: any): IFormMeta {
   return {
     name:         page.name     ?? '',
     caption:      page.caption  ?? '',
@@ -427,8 +458,12 @@ function normalise(page: any): IFormMeta {
     advancedMode: !!page.advancedMode,
     saveCtrl:     page.saveCtrl ?? page.saveControl,
     delCtrl:      page.delCtrl  ?? page.deleteControl,
+    cancelCtrl:   page.cancelCtrl,   // Form Properties → Cancel Expression (empty / true → Cancel allowed)
     readonlyCtrl: page.readonlyCtrl,
     filterData:   page.filterData,
+    partition:    page.partition,   // Form Properties → Table Partition (+ ListView / Search filter variable)
+    partitionActive: page.partitionActive,   // set by the server only when the tables really are partitioned
+    allowCancel:  !!page.allowCancel,   // Form Properties → Cancel (opened records get a Cancel button)
     documents:    (page.documents ?? []).map(normaliseDoc),
     action:       page.action   ?? [],
     sdPost:       page.sdPost   ?? [],
@@ -460,6 +495,9 @@ function normalise(page: any): IFormMeta {
     })(),
     variables:    page.variables ?? [],
     prints:       page.prints   ?? [],
+    // Visual print designs (css-dev → Print tab). Must be copied explicitly —
+    // this schema is built field-by-field, so unknown keys are dropped.
+    printDesigns: Array.isArray(page.printDesigns) ? page.printDesigns : [],
     events:       page.events   ?? {},
     auditLog:     !!page.auditLog,
     dpdpAudit:    !!page.dpdpAudit,
@@ -514,6 +552,14 @@ function normaliseDoc(doc: any) {
     allowDelRow: doc.allowDelRow ?? true,
     allowEmpty:  doc.allowEmpty  ?? true,
     allowChanges:doc.allowChanges ?? true,
+    allowExport: !!doc.allowExport,           // grid: ⤓ Export to Excel
+    allowImport: !!doc.allowImport,           // grid: ⤒ Import from Excel / CSV
+    importMode:  doc.importMode === 'replace' ? 'replace' : 'append',
+    // grid: a Total row after each group of rows with the same key (display only)
+    groupKeyField:    doc.groupKeyField    || undefined,
+    groupTotalFields: doc.groupTotalFields || undefined,
+    groupLabelField:  doc.groupLabelField  || undefined,
+    groupTotalLabel:  doc.groupTotalLabel  || undefined,
     rowControl:  doc.rowControl,
     deleteControl: doc.deleteControl,
     popOpenControl:doc.popOpenControl,
@@ -529,6 +575,7 @@ function normaliseDoc(doc: any) {
 
 function normaliseField(f: any) {
   return {
+    focusHint:    typeof f.focusHint === 'string' ? f.focusHint : '',   // shown while the field has focus
     key:          f.key          ?? f.name,
     name:         f.name,
     caption:      f.caption      ?? f.name,

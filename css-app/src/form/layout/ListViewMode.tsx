@@ -11,6 +11,7 @@
 // activates correctly inside a flex-column parent.
 
 import { useState, useEffect, useMemo, useRef } from 'react'
+import { withPartitionFilter } from './partitionFilter'
 import { useFormState } from '../service/FormContext'
 import { evalCtrlExpr } from '../service/FormService'
 import { apiInstance, queryData } from '../../api'
@@ -27,8 +28,9 @@ type SortDir = 'asc' | 'desc'
 interface ColDef {
   name: string; caption: string
   isNum: boolean; isDate: boolean; dateMode?: string
-  isImage: boolean   // ← NEW: image field flag
-  isBinary: boolean  // ← rendered as Yes/No pill in the cell
+  decimal?: number
+  isImage: boolean
+  isBinary: boolean
 }
 
 function getPrimary() {
@@ -168,6 +170,7 @@ function buildListQuery(schema: any, appVars: Record<string, any> = {}): { sql: 
       isNum: f.fieldType === 'numeric',
       isDate: f.fieldType === 'date' || f.fieldType === 'datetime',
       dateMode: f.dateMode,
+      decimal: f.fieldDecimal ?? 0,
       isImage: isImg,   // ← set image flag
       isBinary: f.fieldType === 'binary',
     })
@@ -208,7 +211,7 @@ function buildListQuery(schema: any, appVars: Record<string, any> = {}): { sql: 
       }) + ')'
     : ''
   const sql = [
-    `SELECT ${selectParts.join(', ')}`,
+    `SELECT ${selectParts.join(', ')}, t1."createdby", t1."createdon", t1."updateby", t1."updateon"`,
     `FROM "${tbl}" t1`,
     ...joinParts,
     `WHERE t1."tsid" = :tsid${filterClause}`,
@@ -263,73 +266,14 @@ function fmtCell(val: any, col: ColDef): string {
   }
   if (col.isNum) {
     const n = Number(val)
-    return isNaN(n) ? String(val) : new Intl.NumberFormat('en-IN').format(n)
+    if (isNaN(n)) return String(val)
+    const dec = col.decimal ?? 0
+    return new Intl.NumberFormat('en-IN', {
+      minimumFractionDigits: dec,
+      maximumFractionDigits: dec,
+    }).format(n)
   }
   return String(val)
-}
-
-// ── Checkbox — custom SVG so colour always matches primary ───────────────────
-function Chk({ checked, indeterminate, onChange }: {
-  checked: boolean; indeterminate?: boolean; onChange: () => void
-}) {
-  const primary = getPrimary()
-  const active = checked || indeterminate
-  return (
-    <div
-      onClick={e => { e.stopPropagation(); onChange() }}
-      style={{
-        width: 16, height: 16, borderRadius: 4, flexShrink: 0,
-        border: `2px solid ${active ? primary : '#d1d5db'}`,
-        background: active ? primary : '#fff',
-        display: 'flex', alignItems: 'center', justifyContent: 'center',
-        cursor: 'pointer', transition: 'all .12s', boxSizing: 'border-box',
-      }}
-    >
-      {checked && !indeterminate && (
-        <svg width="9" height="7" viewBox="0 0 9 7" fill="none">
-          <path d="M1 3.5L3.5 6L8 1" stroke="#fff" strokeWidth="1.6"
-            strokeLinecap="round" strokeLinejoin="round" />
-        </svg>
-      )}
-      {indeterminate && (
-        <svg width="8" height="2" viewBox="0 0 8 2" fill="none">
-          <path d="M1 1H7" stroke="#fff" strokeWidth="2" strokeLinecap="round" />
-        </svg>
-      )}
-    </div>
-  )
-}
-
-// ── Header checkbox — white border/check on primary background ───────────────
-function ChkHeader({ checked, indeterminate, onChange }: {
-  checked: boolean; indeterminate?: boolean; onChange: () => void
-}) {
-  const active = checked || indeterminate
-  return (
-    <div
-      onClick={e => { e.stopPropagation(); onChange() }}
-      style={{
-        width: 16, height: 16, borderRadius: 4, flexShrink: 0,
-        border: `2px solid ${active ? '#fff' : 'rgba(255,255,255,0.5)'}`,
-        background: active ? 'rgba(255,255,255,0.25)' : 'transparent',
-        display: 'flex', alignItems: 'center', justifyContent: 'center',
-        cursor: 'pointer', transition: 'all .12s', boxSizing: 'border-box',
-        margin: '0 auto',
-      }}
-    >
-      {checked && !indeterminate && (
-        <svg width="9" height="7" viewBox="0 0 9 7" fill="none">
-          <path d="M1 3.5L3.5 6L8 1" stroke="#fff" strokeWidth="1.6"
-            strokeLinecap="round" strokeLinejoin="round" />
-        </svg>
-      )}
-      {indeterminate && (
-        <svg width="8" height="2" viewBox="0 0 8 2" fill="none">
-          <path d="M1 1H7" stroke="#fff" strokeWidth="2" strokeLinecap="round" />
-        </svg>
-      )}
-    </div>
-  )
 }
 
 // ── Toolbar button — matches FormToolbar exactly ──────────────────────────────
@@ -602,6 +546,8 @@ export default function ListViewMode({ onSelect }: Props) {
         filteredSql = beforeInsert + userClause + afterInsert
       }
     }
+    // Table Partition filter (Form Properties): only the current partition value (e.g. login_finyear)
+    ;({ sql: filteredSql, params: filteredParams } = withPartitionFilter(filteredSql, filteredParams, svc))
     queryData(svc.appName, filteredSql, filteredParams)
       .then(res => {
         const rows: any[] = res.data?.rows ?? res.data?.data ?? []
@@ -672,20 +618,16 @@ export default function ListViewMode({ onSelect }: Props) {
 
   // Visible columns
   const effectiveVisible = visibleCols ?? new Set(cols.map(c => c.name))
-  const visCols = cols.filter(c => effectiveVisible.has(c.name))
+  const AUDIT_COLS: ColDef[] = [
+    { name: 'createdby', caption: 'Created By', isNum: false, isDate: false, isImage: false, isBinary: false, decimal: 0 },
+    { name: 'createdon', caption: 'Created On', isNum: false, isDate: true,  dateMode: 'datetime', isImage: false, isBinary: false, decimal: 0 },
+    { name: 'updateby',  caption: 'Updated By', isNum: false, isDate: false, isImage: false, isBinary: false, decimal: 0 },
+    { name: 'updateon',  caption: 'Updated On', isNum: false, isDate: true,  dateMode: 'datetime', isImage: false, isBinary: false, decimal: 0 },
+  ]
+  const auditCols = AUDIT_COLS.filter(c => effectiveVisible.has(c.name))
+  const visCols = [...cols.filter(c => effectiveVisible.has(c.name)), ...auditCols]
 
   // ── Selection helpers ─────────────────────────────────────────────────────
-  const pageIds = pageRows.map(r => getRowId(r))
-  const allChecked = pageIds.length > 0 && pageIds.every(id => selected.has(id))
-  const someChecked = !allChecked && pageIds.some(id => selected.has(id))
-
-  const toggleRow = (id: number) => setSelected(prev => {
-    const s = new Set(prev); s.has(id) ? s.delete(id) : s.add(id); return s
-  })
-  const toggleAll = () => {
-    if (allChecked) setSelected(prev => { const s = new Set(prev); pageIds.forEach(id => s.delete(id)); return s })
-    else setSelected(prev => { const s = new Set(prev); pageIds.forEach(id => s.add(id)); return s })
-  }
 
   const delCtrlExpr     = svc.schema.delCtrl
   const readonlyCtrlExpr = svc.schema.readonlyCtrl
@@ -769,15 +711,8 @@ export default function ListViewMode({ onSelect }: Props) {
           throw new Error(res.data?.error?.errMessage || 'Delete failed')
 
         // ── Post-delete hooks (mirrors deleteForm()) ──────────────────────
-        // 1. SDMap cross-app mappings — notify linked apps of the deletion.
-        //    Uses the row data fetched earlier (or the raw list row as fallback).
-        try {
-          await (svc as any)._executeSDMapDelete?.(
-            (svc as any).dbOriginal && Object.keys((svc as any).dbOriginal).length
-              ? (svc as any).dbOriginal
-              : (records.find(r => getRowId(r) === id) ?? {})
-          )
-        } catch { /* sdMap errors are non-fatal */ }
+        // 1. sdMap: the SERVER takes back what the record's maps added, inside the delete
+        //    transaction — no second reversal from here (it would subtract twice)
 
         // 2. Attachments folder cleanup
         try {
@@ -934,7 +869,7 @@ export default function ListViewMode({ onSelect }: Props) {
           <TBtn icon="▤" label={showCards ? '' : `Columns${effectiveVisible.size < cols.length ? ` (${effectiveVisible.size}/${cols.length})` : ''}`}
             active={showColPanel} onClick={() => setShowColPanel(v => !v)} title="Columns" />
           {showColPanel && (
-            <ColVisPanel cols={cols} visible={effectiveVisible}
+            <ColVisPanel cols={[...cols, ...AUDIT_COLS]} visible={effectiveVisible}
               onChange={(name, show) => setVisibleCols(prev => {
                 const s = new Set(prev ?? cols.map(c => c.name))
                 show ? s.add(name) : s.delete(name); return s
@@ -1091,10 +1026,9 @@ export default function ListViewMode({ onSelect }: Props) {
 
             <thead>
               <tr>
-                <th style={{ padding: '9px 12px', width: 40, minWidth: 40, background: primary, borderBottom: '1px solid rgba(0,0,0,0.1)', position: 'sticky', top: 0, left: 0, zIndex: 3, textAlign: 'center' }}>
-                  <ChkHeader checked={allChecked} indeterminate={someChecked} onChange={toggleAll} />
-                </th>
-                <th style={{ padding: '9px 12px', width: 40, minWidth: 40, background: primary, position: 'sticky', top: 0, left: 40, zIndex: 3, textAlign: 'center', color: '#fff', fontSize: 11 }}>#</th>
+                
+                <th style={{ padding: '9px 12px', width: 40, minWidth: 40, background: primary, position: 'sticky', top: 0, left: 0, zIndex: 3, textAlign: 'center', color: '#fff', fontSize: 11 }}>#</th>
+                <th style={{ padding: '9px 12px', width: 40, minWidth: 40, background: primary, position: 'sticky', top: 0, left: 40, zIndex: 3 }} />
                 {visCols.map(c => (
                   <th key={c.name} onClick={() => !c.isImage && handleSort(c.name)}
                     style={{
@@ -1160,20 +1094,18 @@ export default function ListViewMode({ onSelect }: Props) {
                 </tr>
               ) : pageRows.map((row, i) => {
                 const id = getRowId(row)
-                const isChecked = selected.has(id)
                 const status = rowStatus[id]
                 const rowBg =
                   status === 'deleted' ? '#f0fdf4' :
                   status === 'error'   ? '#fef2f2' :
-                  status === 'deleting'? '#fffbeb' :
-                  isChecked            ? `${primary}0d` : 'transparent'
+                  status === 'deleting'? '#fffbeb' : 'transparent'
 
                 return (
                   <tr key={i} style={{ borderBottom: '1px solid #f3f4f6', background: rowBg, transition: 'background .1s', opacity: status === 'deleted' ? 0.5 : 1 }}>
 
-                    {/* Checkbox */}
-                    <td style={{ padding: '8px 12px', textAlign: 'center', width: 40, minWidth: 40, position: 'sticky', left: 0, background: '#fff', zIndex: 1 }}>
-                      <Chk checked={isChecked} onChange={() => toggleRow(id)} />
+                    {/* S.NO */}
+                    <td style={{ padding: '8px 12px', width: 40, minWidth: 40, position: 'sticky', left: 0, background: '#fff', zIndex: 1, textAlign: 'center', fontSize: 12, color: '#9ca3af' }}>
+                      {(page - 1) * PAGE_SIZE + i + 1}
                     </td>
 
                     {/* Edit icon */}
@@ -1228,8 +1160,8 @@ export default function ListViewMode({ onSelect }: Props) {
             {displayed.length > 0 && cols.some(c => c.isNum) && (
               <tfoot>
                 <tr style={{ borderTop: '2px solid #e5e7eb', background: '#f9fafb' }}>
-                  <td style={{ padding: '7px 12px' }} />
-                  <td style={{ padding: '7px 12px' }} />
+                  <td style={{ padding: '7px 12px', width: 40, minWidth: 40, position: 'sticky', left: 0, background: '#f9fafb', zIndex: 1 }} />
+                  <td style={{ padding: '7px 12px', width: 40, minWidth: 40, position: 'sticky', left: 40, background: '#f9fafb', zIndex: 1 }} />
                   {visCols.map((c, i) => c.isImage ? (
                     <td key={c.name} style={{ padding: '7px 12px', minWidth: 80 }} />
                   ) : !c.isNum ? (
@@ -1238,7 +1170,7 @@ export default function ListViewMode({ onSelect }: Props) {
                     </td>
                   ) : (
                     <td key={c.name} style={{ padding: '7px 12px', fontSize: 12, textAlign: 'right', fontWeight: 700, color: '#374151', minWidth: 140 }}>
-                      {new Intl.NumberFormat('en-IN').format(displayed.reduce((s, r) => s + (Number(r[c.name]) || 0), 0))}
+                      {new Intl.NumberFormat('en-IN', { minimumFractionDigits: c.decimal ?? 0, maximumFractionDigits: c.decimal ?? 0 }).format(displayed.reduce((s, r) => s + (Number(r[c.name]) || 0), 0))}
                     </td>
                   ))}
                 </tr>

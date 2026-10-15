@@ -88,7 +88,8 @@ async function initPage(client) {
       pagetype    VARCHAR(255),
       pagecat     VARCHAR(255),
       url       VARCHAR(255),
-      pagedata    TEXT
+      pagedata    TEXT,
+      orientation VARCHAR(20)
     )
   `);
 }
@@ -115,11 +116,13 @@ async function initUserTable(client) {
       chat         VARCHAR(1)    DEFAULT 'F',
       chatbot      VARCHAR(1)    DEFAULT 'F',
       debug        VARCHAR(1)    DEFAULT 'F',
-      defaultpage  VARCHAR(255)  DEFAULT ''
+      defaultpage  VARCHAR(255)  DEFAULT '',
+      appmfa       VARCHAR(1)    DEFAULT 'F'
     )
   `);
   // Backfill for schemas created before these columns existed (idempotent)
   await client.query(`ALTER TABLE cssusers ADD COLUMN IF NOT EXISTS sms VARCHAR(255) DEFAULT 'F'`);
+  await client.query(`ALTER TABLE cssusers ADD COLUMN IF NOT EXISTS appmfa VARCHAR(1) DEFAULT 'F'`);   // 2FA for css-app
   await client.query(`ALTER TABLE cssusers ADD COLUMN IF NOT EXISTS captcha VARCHAR(255) DEFAULT 'F'`);
   await client.query(`ALTER TABLE cssusers ADD COLUMN IF NOT EXISTS application VARCHAR(255) DEFAULT 'F'`);
   await client.query(`ALTER TABLE cssusers ADD COLUMN IF NOT EXISTS loginsession VARCHAR(255) DEFAULT 'F'`);

@@ -58,6 +58,7 @@ const shared = {
     'tedious', 'oracledb',
     '@aws-sdk/client-s3', '@aws-sdk/*',
     'aws-sdk',
+    'puppeteer', 'puppeteer-core',   // html → PDF (services/htmlPdf.js) — loads the installed Chrome / Edge
   ],
 };
 
@@ -110,6 +111,7 @@ async function main() {
         continue;
       }
       if (entry.name === 'databases.json') continue;    // skip — create empty below
+      if (entry.name === 'mfa') continue;               // skip — 2FA secrets of THIS machine's users
       const srcP  = path.join(dataDir, entry.name);
       const destP = path.join(DIST, 'data', entry.name);
       if (entry.isDirectory()) copyDir(srcP, destP);
@@ -147,6 +149,9 @@ async function main() {
       pg:             require('./package.json').dependencies?.pg             || '^8.12.0',
       ws:             require('./package.json').dependencies?.ws             || '^8.18.0',
       jsonwebtoken:   require('./package.json').dependencies?.jsonwebtoken   || '^9.0.2',
+      // html → real PDF (services/htmlPdf.js). Not bundled into the EXE (external) — installed in the host folder.
+      // 24.x: CommonJS + Node 18 (the EXE target); 25.x needs Node 22.12+ and is ES-module only.
+      'puppeteer-core': require('./package.json').dependencies?.['puppeteer-core'] || '^24.43.1',
     },
     pkg: {
       assets: [

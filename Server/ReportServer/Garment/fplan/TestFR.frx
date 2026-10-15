@@ -1,0 +1,15 @@
+<?xml version="1.0" encoding="utf-8"?>
+<Report ScriptLanguage="CSharp" ReportInfo.Name="Fabric Planning Entry" ReportInfo.Created="09/24/2026 11:58:38" ReportInfo.Modified="09/24/2026 17:54:50" ReportInfo.CreatorVersion="2023.2.0.0">
+  <Dictionary/>
+  <ReportPage Name="Page1" Guides="0,718.2,66.15,160.65" Watermark.Font="Arial, 60pt">
+    <ReportTitleBand Name="ReportTitle1" Width="718.2" Height="56.7" Guides="0,28.35,37.8,56.7">
+      <TextObject Name="Title" Width="718.2" Height="28.35" Text="Fabric Planning Entry" HorzAlign="Center" VertAlign="Center" Font="Arial, 14pt, style=Bold"/>
+      <TextObject Name="Text1" Left="66.15" Top="37.8" Width="94.5" Height="18.9" Text="Test" Font="Arial, 10pt"/>
+    </ReportTitleBand>
+    <PageHeaderBand Name="PageHeader1" Top="60.7" Width="718.2" Height="28.35"/>
+    <DataBand Name="Data1" Top="93.05" Width="718.2" Height="18.9"/>
+    <PageFooterBand Name="PageFooter1" Top="115.95" Width="718.2" Height="18.9" Guides="0,18.89999">
+      <TextObject Name="PageNo" Width="718.2" Height="18.9" Text="Page [Page#] of [TotalPages#]" HorzAlign="Right" Font="Arial, 8pt"/>
+    </PageFooterBand>
+  </ReportPage>
+</Report>

@@ -278,7 +278,8 @@ class PostgresAdapter extends BaseAdapter {
     const event   = (trigger.triggerEvent || 'BEFORE').toUpperCase();
     const ops     = (trigger.triggerOps   || 'UPDATE').toUpperCase();
     const rowStmt = trigger.timing === 'STATEMENT' ? 'FOR EACH STATEMENT' : 'FOR EACH ROW';
-    const body    = (trigger.body || '  RETURN NEW;').trimEnd();
+    // DELETE trigger: NEW is NULL — RETURN NEW would silently cancel the delete
+    const body    = /DELETE/i.test(ops) ? (trigger.body || '  RETURN NEW;').trimEnd().replace(/RETURN\s+NEW\s*;/gi, 'RETURN COALESCE(NEW, OLD);') : (trigger.body || '  RETURN NEW;').trimEnd();
 
     const fnDDL = [
       `CREATE OR REPLACE FUNCTION "${fnName}"()`,

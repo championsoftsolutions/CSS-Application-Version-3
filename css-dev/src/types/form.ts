@@ -135,6 +135,7 @@ export interface IField {
   allowEmpty: boolean
   allowDuplicate: boolean
   isPII?: boolean   // Personal Identifiable Information — triggers DPDP audit logging
+  cindex?: boolean  // Create a database index on this column when the form is saved
   allowPos: boolean
   expression: string | undefined
   validation: string | IFieldValidator[]
@@ -269,8 +270,10 @@ export interface IDocumentData {
 export interface IFillMap {
   tScreen: string; fdName: string; srcField: string; tarField: string
   caption: string; footer: 'sum' | 'count' | 'average' | 'none'
-  hidden?: boolean  // hides the target field after fill; default false
-  dataFor?: 'label' | 'value'  // for Select fields: match by label or value; default 'label'
+  hidden?: boolean
+  dataFor?: 'label' | 'value'
+  fieldType?: 'character' | 'numeric' | 'date' | ''
+  defaultValue?: string
 }
 
 export interface IFillData {
@@ -337,6 +340,8 @@ export interface IFormAction {
 // ── IFormBase ──────────────────────────────────────────────────────────────────
 
 export interface IFormBase {
+  /** Visual print designs (css-dev → Print tab). See pages/forms/print/printTypes.ts */
+  printDesigns?: any[]
   functions?: { exports: string[]; code: string }
   saveCtrl: string | undefined
   delCtrl: string | undefined

@@ -24,6 +24,8 @@ import 'react-grid-layout/css/styles.css'
 import 'react-resizable/css/styles.css'
 import { useAuthStore } from '../../store/auth'
 import { getCViews, runCViewSQL } from '../../api'
+import toast from 'react-hot-toast'
+import { exportElement, type ExportKind } from '../../utils/exportView'
 import {
   BarChart, Bar, LineChart, Line, AreaChart, Area,
   PieChart, Pie, Cell, ScatterChart, Scatter,
@@ -1990,6 +1992,9 @@ function CViewTab({ view, app, isActive }: CViewTabProps) {
   const liveLayoutRef = useRef<LayoutItem[]>([])
   const [containerWidth, setContainerWidth] = useState(1200)
   const gridWrapRef = useRef<HTMLDivElement>(null)
+  // Export (PDF / HTML / Image) — same as Dashboard export
+  const [exportOpen, setExportOpen] = useState(false)
+  const [exporting, setExporting]   = useState<ExportKind | null>(null)
   const LAYOUT_KEY = `cview_layout_${view.viewid}`
   const defaultLayout = (sheetPanels?: any[], sheetFiltersArg?: any[], sheetContainersArg?: any[]): LayoutItem[] => {
     const filterList = sheetFiltersArg || view.viewconfig.filters || []
@@ -2874,6 +2879,42 @@ function CViewTab({ view, app, isActive }: CViewTabProps) {
         {lastReload && !reloading && (
           <span style={{ fontSize: 11, color: '#9ca3af', whiteSpace: 'nowrap' }}>🕐 {fmtReload(lastReload)}</span>
         )}
+        {/* Export: PDF / HTML / Image */}
+        <div style={{ position: 'relative' }}>
+          <button onClick={() => setExportOpen(o => !o)} disabled={!!exporting} title="Export this cView"
+            style={{ ...SS.btn(), display: 'flex', alignItems: 'center', gap: 5, cursor: exporting ? 'wait' : 'pointer' }}>
+            <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round">
+              <path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"/><polyline points="7 10 12 15 17 10"/><line x1="12" y1="15" x2="12" y2="3"/>
+            </svg>
+            {exporting ? `Exporting ${exporting.toUpperCase()}…` : 'Export ▾'}
+          </button>
+          {exportOpen && (
+            <>
+              <div onClick={() => setExportOpen(false)} style={{ position: 'fixed', inset: 0, zIndex: 50 }} />
+              <div role="menu" style={{ position: 'absolute', right: 0, top: 'calc(100% + 4px)', zIndex: 51, background: '#fff', border: '1px solid #e5e7eb',
+                borderRadius: 8, boxShadow: '0 10px 30px rgba(0,0,0,.12)', minWidth: 170, padding: 4 }}>
+                {([['pdf', 'PDF', 'A4 landscape, all panels'], ['html', 'HTML', 'Opens in any browser, offline'], ['image', 'Image (PNG)', 'Whole cView']] as const).map(([k, label, hint]) => (
+                  <button key={k} role="menuitem" onClick={async () => {
+                      setExportOpen(false); setExporting(k)
+                      try {
+                        await exportElement(k, (gridWrapRef.current?.querySelector('.layout') as HTMLElement | null) ?? gridWrapRef.current, {
+                          title: sheets.length > 1 ? `${view.viewcaption} - ${activeSheet.caption}` : view.viewcaption,
+                          subtitle: chips.map(c => `${c.label}: ${c.display}`).join('   ·   '),
+                          background: '#f0f2f8',
+                        })
+                      } catch (e: any) { toast.error('Export failed: ' + (e?.message ?? e)) }
+                      finally { setExporting(null) }
+                    }}
+                    style={{ display: 'block', width: '100%', textAlign: 'left', padding: '7px 10px', border: 'none', background: 'transparent', borderRadius: 6, cursor: 'pointer', fontFamily: 'inherit' }}
+                    onMouseEnter={e => (e.currentTarget.style.background = '#f3f4f6')} onMouseLeave={e => (e.currentTarget.style.background = 'transparent')}>
+                    <div style={{ fontSize: 12.5, fontWeight: 600, color: '#111827' }}>{label}</div>
+                    <div style={{ fontSize: 11, color: '#6b7280' }}>{hint}</div>
+                  </button>
+                ))}
+              </div>
+            </>
+          )}
+        </div>
         <button onClick={() => fetchFreshData(view)} disabled={reloading}
           style={{ ...SS.btn(), display: 'flex', alignItems: 'center', gap: 5, opacity: reloading ? 0.6 : 1, minWidth: 80, justifyContent: 'center' }}>
           <span style={{ display: 'inline-block', animation: reloading ? 'spin 1s linear infinite' : 'none' }}>↻</span>

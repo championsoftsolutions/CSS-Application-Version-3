@@ -48,16 +48,6 @@
          "dbtype": "postgres"
       },
       {
-         "lable": "PG_Asset",
-         "server": "bss.access3.in",
-         "service": "postgres",
-         "user": "pgasset",
-         "password": "",
-         "status": "ok",
-         "dbtype": "postgres",
-         "linked": true
-      },
-      {
          "lable": "BSSGarment",
          "server": "bss.access3.in",
          "service": "xe",
@@ -68,14 +58,22 @@
          "port": "1521"
       },
       {
-         "lable": "GarmentORA",
+         "lable": "Asset",
          "server": "localhost",
-         "service": "xe",
-         "user": "garmentord",
+         "service": "postgres",
+         "user": "pgasset",
          "password": "",
          "status": "ok",
-         "dbtype": "oracle",
-         "port": "1521"
+         "dbtype": "postgres"
+      },
+      {
+         "lable": "Payroll",
+         "server": "localhost",
+         "service": "postgres",
+         "user": "payroll",
+         "password": "",
+         "status": "ok",
+         "dbtype": "postgres"
       },
       {
          "lable": "Garment",
@@ -87,13 +85,13 @@
          "dbtype": "postgres"
       },
       {
-         "lable": "Asset",
+         "lable": "Accounts_converted",
          "server": "localhost",
-         "service": "postgres",
-         "user": "pgasset",
+         "service": "xe",
+         "user": "accpgtoora",
          "password": "",
          "status": "ok",
-         "dbtype": "postgres"
+         "dbtype": "oracle"
       }
    ],
    "database": [
@@ -123,19 +121,19 @@
          "connectString": "host=localhost port=5432 dbname=postgres"
       },
       {
-         "user": "pgasset",
-         "password": "cssadmin",
-         "connectString": "host=bss.access3.in port=5432 dbname=postgres"
-      },
-      {
          "user": "cssgar",
          "password": "log",
          "connectString": "host=bss.access3.in port=1521 dbname=xe"
       },
       {
-         "user": "garmentord",
-         "password": "log",
-         "connectString": "host=localhost port=1521 dbname=xe"
+         "user": "pgasset",
+         "password": "csslog",
+         "connectString": "host=localhost port=5432 dbname=postgres"
+      },
+      {
+         "user": "payroll",
+         "password": "csslog",
+         "connectString": "host=localhost port=5432 dbname=postgres"
       },
       {
          "user": "pggarment",
@@ -143,9 +141,9 @@
          "connectString": "host=localhost port=5432 dbname=postgres"
       },
       {
-         "user": "pgasset",
-         "password": "csslog",
-         "connectString": "host=localhost port=5432 dbname=postgres"
+         "user": "accpgtoora",
+         "password": "log",
+         "connectString": "host=localhost port=1521 dbname=xe"
       }
    ]
 }

@@ -1,0 +1,36 @@
+{
+    "companytitle": "CHAMPION SOFT SOLUTIONS",
+    "companydescription": "Empowering Businesses with Enterprise Applications",
+    "logoPath": "/app/clogo1.png",
+    "allowMobile": true,
+    "allowDesktop": true,
+    "allowTablet": true,
+    "messages": [
+        "Welcome To CSS Application"
+    ],
+    "theme": {
+        "light": {
+            "primary": "#0d5eaa",
+            "secondary": ""
+        },
+        "dark": {},
+        "form": {
+            "font": "Verdana",
+            "fontSize": "18px",
+            "background": "#E5097F",
+            "color": "white",
+            "fontWeight": "Regular",
+            "textSize": "Small"
+        },
+        "report": {
+            "font": "Verdana",
+            "fontSize": "16px",
+            "background": "#ffffff",
+            "color": "white"
+        }
+    },
+    "notifications": false,
+    "notificationsConfig": {},
+    "backgroundPath": "/app/background.png",
+    "loginDesign": 4
+}

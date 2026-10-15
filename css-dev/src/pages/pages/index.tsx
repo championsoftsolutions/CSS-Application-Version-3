@@ -1,6 +1,7 @@
-import { useState, useEffect, useCallback } from 'react'
+import { useState, useEffect, useCallback, useRef } from 'react'
 import { useAuthStore } from '../../store/auth'
 import { getForms, getReports, getPages, savePage, deletePage, getReportData } from '../../api'
+import { downloadPacked, unpackText } from '../../utils/cssPack'
 import toast from 'react-hot-toast'
 import MonacoEditor from '@monaco-editor/react'
 
@@ -13,6 +14,15 @@ declare function openInReport(container: string, name: string, params?: Record<s
 declare function openInScreen(container: string, name: string, params?: Record<string, any>): void;
 declare function navigate(name: string, params?: Record<string, any>): void;
 declare function popUp(name: string, params?: Record<string, any>, ltype?: string): void;
+/** Form print as PDF. print: '' = first print · 'invoice' · 'invoice.frx' (FastReport) · 'design:invoice' (Visual).
+ *  target: 'popup' (default) · 'full' (full-screen popup) · '<container name>' · 'tab'. The popup's ⛶ button toggles full screen. */
+declare function printPdf(screen: string, recid: number | string | Record<string, any>, print?: string, target?: string, size?: { width?: number; height?: number; full?: boolean } | 'full'): void;
+/** Download the form print as a .pdf file. */
+declare function downloadPdf(screen: string, recid: number | string | Record<string, any>, print?: string): Promise<void>;
+/** last clicked / selected row of a report container on this page (row() = last clicked anywhere). e.g. row('report1').iono */
+declare function row(container?: string): Record<string, any>;
+/** current values of a container: a screen's fields (Select → its value) or a Plain container's input / select components. e.g. values('plain1').iono */
+declare function values(container: string): Record<string, any>;
 declare function setVar(key: string, value: any): void;
 declare function getVar(key: string): any;
 declare function alert(message: string): void;
@@ -34,7 +44,7 @@ const registerPageActionCompletions = (monaco: any) => {
 // Stored in csspages.pagedata as JSON ({ version:2, page, containers }).
 
 type CompType  = 'button' | 'text' | 'image' | 'input' | 'row' | 'select'
-type Kind      = 'screen' | 'report' | 'plain' | 'html'
+type Kind      = 'screen' | 'report' | 'plain' | 'html' | 'iframe'
 interface PageComp {
   id: string; type: CompType; name: string; css: string
   label?: string; value?: string; src?: string; inputType?: string; placeholder?: string
@@ -48,11 +58,17 @@ interface Container {
   width: string; height: string; position: string; justify: string; align: string; css: string
   screen: string; report: string; components: PageComp[]
   htmlContent?: string   // for kind='html' — static HTML/JS content
+  url?: string           // for kind='iframe' — page shown until a relation fills it (optional)
 }
 interface MapRow  { id: string; target: string; source: string }
 interface Relation {
   id: string; name: string; master: string; detail: string; relateTo: string; autoRefresh: boolean
   detailMode: 'load' | 'new'; map: MapRow[]
+  openKind?: 'report' | 'screen'; openName?: string   // set → open this report / screen
+  openTarget?: 'container' | 'popup' | 'tab'           // where: the detail container (default), a popup or a new tab
+  popupWidth?: number; popupHeight?: number
+  openDynamic?: boolean; openNameCol?: string; openKindCol?: string   // name (and type) taken from master report columns per row
+  printName?: string; printNameCol?: string            // detail = iFrame: which print of the screen (blank = its first print)
 }
 type Layout = 'custom' | 'tab' | 'row' | 'column'
 interface FormRow   { tscid: number; name: string; caption: string }
@@ -110,7 +126,7 @@ const inp: React.CSSProperties = {
 }
 const lbl: React.CSSProperties = { fontSize: 10.5, fontWeight: 600, color: GREY, marginBottom: 3, display: 'block' }
 const sel: React.CSSProperties = { ...inp, appearance: 'auto' as any }
-const kindColor = (k: Kind) => k === 'screen' ? BLUE : k === 'report' ? RED : k === 'html' ? '#f030f3' : GREY
+const kindColor = (k: Kind) => k === 'screen' ? BLUE : k === 'report' ? RED : k === 'html' ? '#f030f3' : k === 'iframe' ? '#0e7490' : GREY
 const compColor = (t: CompType) => t === 'row' ? '#7c3aed' : t === 'button' ? BLUE : GREY
 
 // Styled on/off toggle switch (replaces plain checkboxes).
@@ -154,7 +170,8 @@ export default function PagesPage() {
   const [layout,  setLayout]  = useState<Layout>('column')
   const [containers, setContainers] = useState<Container[]>([])
   const [relations, setRelations]   = useState<Relation[]>([])
-  const [reportCols, setReportCols] = useState<Record<string, { cname: string; caption: string }[]>>({})  // rname → visible columns
+  // rname → its columns (hidden ones too: a hidden column stacked in another can still be mapped / related to)
+  const [reportCols, setReportCols] = useState<Record<string, { cname: string; caption: string; hidden?: boolean; stackedIn?: string }[]>>({})
   const [openAction, setOpenAction] = useState<string | null>(null)  // button id whose Action editor is open
 
   const loadLists = useCallback(async () => {
@@ -180,14 +197,21 @@ export default function PagesPage() {
       const row = data?.data ?? data ?? {}
       let cols: any = row.columnname ?? row.column ?? []
       if (typeof cols === 'string') { try { cols = JSON.parse(cols) } catch { cols = [] } }
+      const nameOf = (c: any) => c.cname || c.name || c.colName || c.columnName || c.field || ''
+      const host: Record<string, string> = {}     // stacked column → the column it is shown in
+      if (Array.isArray(cols)) cols.forEach((c: any) => (Array.isArray(c.stackCols) ? c.stackCols : []).forEach((sc: string) => { if (!host[sc]) host[sc] = nameOf(c) }))
       const visible = Array.isArray(cols)
-        ? cols.filter((c: any) => !c.hidden && !c.hide)
-            .map((c: any) => {
-              const cn = c.cname || c.name || c.colName || c.columnName || c.field || ''
-              return { cname: cn, caption: c.caption || c.ccaption || c.title || cn || '' }
+        ? cols.map((c: any) => {
+              const cn = nameOf(c)
+              return { cname: cn, caption: c.caption || c.ccaption || c.title || cn || '', hidden: !!(c.hidden || c.hide), stackedIn: host[cn] }
             })
-            .filter((c: any) => c.cname)
+            .filter((c: any) => c.cname && (!c.hidden || c.stackedIn))   // hidden columns only when stacked somewhere
         : []
+      // stacked columns listed right under the column they are shown in
+      const ordered = visible.filter((c: any) => !c.stackedIn)
+        .flatMap((c: any) => [c, ...visible.filter((x: any) => x.stackedIn === c.cname)])
+      visible.forEach((c: any) => { if (!ordered.includes(c)) ordered.push(c) })
+      visible.splice(0, visible.length, ...ordered)
       setReportCols(p => ({ ...p, [key]: visible }))
     } catch { /* leave uncached; Source stays free-text */ }
   }, [app, reports, reportCols])
@@ -216,7 +240,7 @@ export default function PagesPage() {
       setContainers(d.containers.map((c: any) => {
         const comps: any[] = Array.isArray(c.components) ? c.components : []
         // Infer kind for older containers that lack it
-        let kind: Kind = (c.kind === 'screen' || c.kind === 'report' || c.kind === 'plain' || c.kind === 'html') ? c.kind : 'plain'
+        let kind: Kind = (c.kind === 'screen' || c.kind === 'report' || c.kind === 'plain' || c.kind === 'html' || c.kind === 'iframe') ? c.kind : 'plain'
         let screen = c.screen ?? ''
         let report = c.report ?? ''
         if (!c.kind) {
@@ -232,6 +256,7 @@ export default function PagesPage() {
           justify: c.justify ?? 'flex-start', align: c.align ?? 'stretch', css: c.css ?? '',
           screen, report,
           htmlContent: c.htmlContent ?? '',
+          url: c.url ?? '',
           components: comps.filter(m => PLAIN_TYPES.includes(m.type) || m.type === 'row').map(m => ({
             id: uid(), css: '', ...m,
             children: m.type === 'row' && Array.isArray(m.children)
@@ -254,6 +279,11 @@ export default function PagesPage() {
     setRelations(Array.isArray(d.relations) ? d.relations.map((r: any) => ({
       id: uid(), name: r.name || 'r', master: r.master || '', detail: r.detail || '',
       relateTo: r.relateTo || '',
+      openKind: r.openKind === 'screen' ? 'screen' : 'report', openName: r.openName || '',
+      openTarget: r.openTarget === 'popup' || r.openTarget === 'tab' ? r.openTarget : 'container',
+      popupWidth: Number(r.popupWidth) || undefined, popupHeight: Number(r.popupHeight) || undefined,
+      openDynamic: !!r.openDynamic, openNameCol: r.openNameCol || '', openKindCol: r.openKindCol || '',
+      printName: r.printName || '', printNameCol: r.printNameCol || '',
       autoRefresh: r.autoRefresh !== false, detailMode: r.detailMode === 'new' ? 'new' : 'load',
       map: Array.isArray(r.map) && r.map.length ? r.map.map((m: any) => ({ id: uid(), target: m.target || '', source: m.source || '' })) : [{ id: uid(), target: '', source: '' }],
     })) : [])
@@ -362,7 +392,7 @@ export default function PagesPage() {
             </div>
             {/* Helpers */}
             <div style={{ padding: '6px 16px', background: '#f0f9ff', borderBottom: '1px solid #e0f2fe', fontSize: 10, color: '#0369a1', lineHeight: 1.6 }}>
-              <strong>Helpers:</strong> openScreen(name,params,target) · openReport(name,params,target) · openIn(container,name,params,'report'|'screen') · openInReport(container,name,params) · openInScreen(container,name,params) · navigate(name,params) · popUp(name,params) · api(url,opts) · setVar(k,v) · getVar(k) · svc · toast · alert
+              <strong>Helpers:</strong> openScreen(name,params,target) · openReport(name,params,target) · openIn(container,name,params,'report'|'screen') · openInReport(container,name,params) · openInScreen(container,name,params) · navigate(name,params) · popUp(name,params) · printPdf(screen,recid | {'{'}iono, styleno{'}'},print,target) · downloadPdf(screen,recid,print) · row('report1') · values('screen1') · api(url,opts) · setVar(k,v) · getVar(k) · svc · toast · alert
             </div>
             {/* Monaco editor */}
             <div style={{ height: 320 }}>
@@ -413,7 +443,7 @@ export default function PagesPage() {
       if (cseen.has(k)) return `Duplicate container name: ${c.name}`
       cseen.add(k)
       const ce = cssError(c.css); if (ce) return `Container "${c.name}" CSS: ${ce}`
-      if (c.kind === 'html') { /* html containers are always valid */ }
+      if (c.kind === 'html' || c.kind === 'iframe') { /* always valid */ }
       else if (c.kind === 'screen' && !c.screen) return `Container "${c.name}": choose a screen`
       if (c.kind === 'report' && !c.report) return `Container "${c.name}": choose a report`
       if (c.kind === 'plain') {
@@ -439,8 +469,13 @@ export default function PagesPage() {
       if (rseen.has(rk)) return `Duplicate relation name: ${r.name}`
       rseen.add(rk)
       if (!r.master) return `Relation "${r.name}": choose a master container`
-      if (!r.detail) return `Relation "${r.name}": choose a detail container`
-      if (r.master === r.detail) return `Relation "${r.name}": master and detail must differ`
+      const toWindow = r.openTarget === 'popup' || r.openTarget === 'tab'
+      if (r.openDynamic && !r.openNameCol) return `Relation "${r.name}": choose the column that holds the report / screen name`
+      if (toWindow && !r.openDynamic && !r.openName?.trim()) return `Relation "${r.name}": choose the report / screen to open`
+      if (!toWindow && !r.detail) return `Relation "${r.name}": choose a detail container`
+      if (!toWindow && r.master === r.detail) return `Relation "${r.name}": master and detail must differ`
+      if (!toWindow && containers.find(c => c.name === r.detail)?.kind === 'iframe' && !r.openDynamic && !r.openName?.trim())
+        return `Relation "${r.name}": choose the screen whose print shows in the iFrame`
       const rows = r.map.filter(m => m.target.trim() || m.source.trim())
       for (const m of rows) {
         if (!m.target.trim() || !m.source.trim()) return `Relation "${r.name}": each map row needs both target and source`
@@ -464,6 +499,7 @@ export default function PagesPage() {
           if (c.kind === 'screen') base.screen = c.screen
           else if (c.kind === 'report') base.report = c.report
           else if (c.kind === 'html') base.htmlContent = c.htmlContent ?? ''
+          else if (c.kind === 'iframe') { if (c.url?.trim()) base.url = c.url.trim() }
           else base.components = c.components.map(function buildComp(m: PageComp): any {
             const b: any = { type: m.type, name: m.name.trim(), css: m.css }
             if (m.type === 'button') { b.label = m.label; b.action = m.action || '' }
@@ -478,6 +514,17 @@ export default function PagesPage() {
         }),
         relations: relations.map(r => ({
           name: r.name.trim(), master: r.master, detail: r.detail, relateTo: r.relateTo, autoRefresh: r.autoRefresh, detailMode: r.detailMode,
+          ...(r.openDynamic && r.openNameCol ? { openDynamic: true, openNameCol: r.openNameCol, openKind: r.openKind === 'screen' ? 'screen' : 'report',
+            ...(r.openKindCol ? { openKindCol: r.openKindCol } : {}),
+            ...(r.openTarget === 'popup' || r.openTarget === 'tab' ? { openTarget: r.openTarget } : {}),
+            ...(r.openTarget === 'popup' && r.popupWidth ? { popupWidth: r.popupWidth } : {}),
+            ...(r.openTarget === 'popup' && r.popupHeight ? { popupHeight: r.popupHeight } : {}) } : {}),
+          ...(!r.openDynamic && r.openName?.trim() ? { openKind: r.openKind === 'screen' ? 'screen' : 'report', openName: r.openName.trim(),
+            ...(r.openTarget === 'popup' || r.openTarget === 'tab' ? { openTarget: r.openTarget } : {}),
+            ...(r.openTarget === 'popup' && r.popupWidth ? { popupWidth: r.popupWidth } : {}),
+            ...(r.openTarget === 'popup' && r.popupHeight ? { popupHeight: r.popupHeight } : {}) } : {}),
+          ...(containers.find(c => c.name === r.detail)?.kind === 'iframe' && (r.openTarget || 'container') === 'container'
+            ? { ...(r.printNameCol ? { printNameCol: r.printNameCol } : r.printName?.trim() ? { printName: r.printName.trim() } : {}) } : {}),
           map: r.map.filter(m => m.target.trim() && m.source.trim()).map(m => ({ target: m.target.trim(), source: m.source.trim() })),
         })),
       }
@@ -486,6 +533,38 @@ export default function PagesPage() {
     } catch (e: any) {
       toast.error(e.response?.data?.message || 'Save failed')
     } finally { setSaving(false) }
+  }
+
+  // ── Export / Import (JSON file: one page, or a list of pages) ──
+  const parsePD = (pd: any) => { if (pd && typeof pd === 'object') return pd; try { return pd ? JSON.parse(pd) : {} } catch { return {} } }
+  const download = (data: any, file: string) => downloadPacked('CSSPAGE1', data, file)
+  const exportPage = (p: PageRow) =>
+    download({ type: 'css-page', version: 1, exportedAt: new Date().toISOString(), name: p.name, caption: p.caption, pagedata: parsePD(p.pagedata) }, `page_${p.name}.csspage`)
+  const exportAll = () =>
+    download({ type: 'css-pages', version: 1, exportedAt: new Date().toISOString(),
+      pages: pages.map(p => ({ name: p.name, caption: p.caption, pagedata: parsePD(p.pagedata) })) }, `pages_all.csspage`)
+  const importInput = useRef<HTMLInputElement>(null)
+  const importPages = async (file: File) => {
+    if (!app) return
+    let json: any
+    try { json = await unpackText(await file.text(), 'CSSPAGE1', 'page export (.csspage)') } catch (e: any) { toast.error(e?.message || 'Not a valid page export file'); return }
+    const list: any[] = Array.isArray(json) ? json : Array.isArray(json?.pages) ? json.pages : [json]
+    const items = list.filter(x => x && typeof x.name === 'string' && x.name.trim() && x.pagedata !== undefined)
+    if (!items.length) { toast.error('No page found in the file (needs name + pagedata)'); return }
+    const existing = new Set(pages.map(p => p.name.toLowerCase()))
+    const clash = items.filter(x => existing.has(x.name.trim().toLowerCase())).map(x => x.name.trim())
+    if (clash.length && !window.confirm(`These pages already exist and will be REPLACED:\n\n${clash.join(', ')}\n\nContinue?`)) return
+    setSaving(true)
+    let ok = 0
+    try {
+      for (const x of items) {
+        await savePage(app, { name: x.name.trim().replace(/\s+/g, '_'), caption: String(x.caption ?? x.name).trim(), pagedata: parsePD(x.pagedata) })
+        ok++
+      }
+      toast.success(`Imported ${ok} page${ok === 1 ? '' : 's'}`)
+    } catch (e: any) {
+      toast.error(`${e.response?.data?.message || 'Import failed'} (imported ${ok} of ${items.length})`)
+    } finally { setSaving(false); await loadLists() }
   }
 
   const del = async () => {
@@ -508,7 +587,15 @@ export default function PagesPage() {
       <div style={{ width: 230, borderRight: '1px solid #e5e7eb', display: 'flex', flexDirection: 'column', background: '#fafafa' }}>
         <div style={{ padding: '12px 14px', borderBottom: '1px solid #e5e7eb', display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}>
           <span style={{ fontSize: 13, fontWeight: 700, color: '#374151' }}>Pages</span>
-          <button onClick={newPage} style={{ background: BLUE, color: '#fff', border: 'none', borderRadius: 6, padding: '5px 10px', fontSize: 12, fontWeight: 600, cursor: 'pointer' }}>+ New</button>
+          <span style={{ display: 'flex', gap: 4 }}>
+            <button onClick={() => importInput.current?.click()} disabled={saving} title="Import page(s) from a .csspage file"
+              style={{ background: '#fff', color: BLUE, border: `1px solid ${BLUE}`, borderRadius: 6, padding: '4px 7px', fontSize: 12, fontWeight: 600, cursor: 'pointer' }}>⤒</button>
+            <button onClick={exportAll} disabled={!pages.length} title="Export all pages to one .csspage file"
+              style={{ background: '#fff', color: BLUE, border: `1px solid ${BLUE}`, borderRadius: 6, padding: '4px 7px', fontSize: 12, fontWeight: 600, cursor: pages.length ? 'pointer' : 'default', opacity: pages.length ? 1 : 0.5 }}>⤓</button>
+            <button onClick={newPage} style={{ background: BLUE, color: '#fff', border: 'none', borderRadius: 6, padding: '5px 10px', fontSize: 12, fontWeight: 600, cursor: 'pointer' }}>+ New</button>
+          </span>
+          <input ref={importInput} type="file" accept=".csspage" style={{ display: 'none' }}
+            onChange={e => { const f = e.target.files?.[0]; e.target.value = ''; if (f) importPages(f) }} />
         </div>
         <div style={{ flex: 1, overflowY: 'auto' }}>
           {loading ? <div style={{ padding: 16, fontSize: 12, color: '#9ca3af' }}>Loading…</div>
@@ -517,8 +604,14 @@ export default function PagesPage() {
               <div key={p.id} onClick={() => openPage(p)} style={{ padding: '9px 14px', cursor: 'pointer', fontSize: 13, borderBottom: '1px solid #f0f0f0',
                 background: loadedName === p.name && editing ? 'rgba(7,71,189,.06)' : 'transparent',
                 borderLeft: loadedName === p.name && editing ? `3px solid ${BLUE}` : '3px solid transparent' }}>
-                <div style={{ fontWeight: 600, color: '#111' }}>{p.caption || p.name}</div>
-                <div style={{ fontSize: 11, color: '#9ca3af', fontFamily: "'JetBrains Mono', monospace" }}>{p.name}</div>
+                <div style={{ display: 'flex', alignItems: 'center', gap: 6 }}>
+                  <div style={{ flex: 1, minWidth: 0 }}>
+                    <div style={{ fontWeight: 600, color: '#111', overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>{p.caption || p.name}</div>
+                    <div style={{ fontSize: 11, color: '#9ca3af', fontFamily: "'JetBrains Mono', monospace" }}>{p.name}</div>
+                  </div>
+                  <button onClick={e => { e.stopPropagation(); exportPage(p) }} title={`Export "${p.name}" to a .csspage file`}
+                    style={{ background: 'none', border: '1px solid #e5e7eb', borderRadius: 5, color: '#6b7280', fontSize: 12, padding: '2px 6px', cursor: 'pointer', flexShrink: 0 }}>⤓</button>
+                </div>
               </div>
             ))}
         </div>
@@ -535,6 +628,12 @@ export default function PagesPage() {
             <Field label="Name" w={170}><input style={{ ...inp, fontFamily: "'JetBrains Mono', monospace", opacity: loadedName ? 0.6 : 1 }} value={name} disabled={!!loadedName} placeholder="pagename" onChange={e => setName(e.target.value.replace(/\s+/g, '_'))} /></Field>
             <Field label="Caption" w={220}><input style={inp} value={caption} placeholder="Page caption" onChange={e => setCaption(e.target.value)} /></Field>
             <div style={{ flex: 1 }} />
+            {loadedName && pages.some(p => p.name === loadedName) && (
+              <button onClick={() => { const p = pages.find(x => x.name === loadedName); if (p) exportPage(p) }} title="Export the saved page to a .csspage file"
+                style={{ background: '#fff', color: BLUE, border: `1px solid ${BLUE}`, borderRadius: 6, padding: '8px 14px', fontSize: 13, fontWeight: 600, cursor: 'pointer' }}>
+                ⤓ Export
+              </button>
+            )}
             {loadedName && (
               <button onClick={del} disabled={saving}
                 style={{ background: '#fff', color: RED, border: `1px solid ${RED}`, borderRadius: 6, padding: '8px 16px', fontSize: 13, fontWeight: 600, cursor: saving ? 'wait' : 'pointer' }}>
@@ -584,6 +683,7 @@ export default function PagesPage() {
               <button onClick={() => addContainer('report')} style={{ background: '#fff', color: RED, border: `1px solid ${RED}`, borderRadius: 6, padding: '5px 11px', fontSize: 12, fontWeight: 600, cursor: 'pointer' }}>+ Report</button>
               <button onClick={() => addContainer('plain')} style={{ background: '#fff', color: GREY, border: `1px solid ${GREY}`, borderRadius: 6, padding: '5px 11px', fontSize: 12, fontWeight: 600, cursor: 'pointer' }}>+ Plain</button>
               <button onClick={() => addContainer('html')} style={{ background: '#fff', color: '#f030f3', border: '1px solid #f030f3', borderRadius: 6, padding: '5px 11px', fontSize: 12, fontWeight: 600, cursor: 'pointer' }}>+ HTML</button>
+              <button onClick={() => addContainer('iframe')} title="Shows a screen record's print (PDF) when a relation fires — or a fixed URL" style={{ background: '#fff', color: '#0e7490', border: '1px solid #0e7490', borderRadius: 6, padding: '5px 11px', fontSize: 12, fontWeight: 600, cursor: 'pointer' }}>+ iFrame</button>
             </div>
 
             {containers.map((c, ci) => (
@@ -642,6 +742,17 @@ export default function PagesPage() {
                         />
                       </div>
                       <div style={{ fontSize: 11, color: '#9ca3af', marginTop: 4 }}>Full HTML pages (with &lt;script&gt;) render in an iframe. Plain HTML snippets render inline.</div>
+                    </div>
+                  )}
+                  {c.kind === 'iframe' && (
+                    <div style={{ marginTop: 10 }}>
+                      <Field label="URL (optional — shown until a relation fills it)">
+                        <input style={{ ...inp, fontFamily: "'JetBrains Mono', monospace" }} value={c.url || ''} placeholder="https://… (blank = empty until a row is clicked)" onChange={e => updContainer(c.id, { url: e.target.value })} />
+                      </Field>
+                      <div style={{ fontSize: 11, color: '#9ca3af', marginTop: 4 }}>
+                        Print PDF: add a Relation with this container as <b>Detail</b>, pick the screen (or 🔀 Dynamic — screen name from a column),
+                        and in Map give either the record id (<b>recid</b> ← id column) or the print's SQL parameters (e.g. <b>iono</b> ← ciono, <b>styleno</b> ← cstyleno — for a Visual print whose data all comes from its SQL). The print is shown here as a PDF (print / download from the viewer).
+                      </div>
                     </div>
                   )}
                   {c.kind === 'plain' && (
@@ -773,7 +884,7 @@ export default function PagesPage() {
                                                 <button onClick={() => setOpenAction(null)} style={{ background: 'none', border: 'none', cursor: 'pointer', fontSize: 18, color: '#9ca3af' }}>✕</button>
                                               </div>
                                               <div style={{ padding: '6px 16px', background: '#f0f9ff', borderBottom: '1px solid #e0f2fe', fontSize: 10, color: '#0369a1', lineHeight: 1.6 }}>
-                                                <strong>Helpers:</strong> openScreen · openReport · openIn(container,name,params,'report'|'screen') · openInReport · openInScreen · navigate · popUp · api · setVar · getVar · svc · toast · alert
+                                                <strong>Helpers:</strong> openScreen · openReport · openIn(container,name,params,'report'|'screen') · openInReport · openInScreen · navigate · popUp · printPdf(screen,recid | {'{'}iono, styleno{'}'},print,'popup'|'full'|container|'tab') · downloadPdf · row('report1').iono · values('screen1') · api · setVar · getVar · svc · toast · alert
                                               </div>
                                               <div style={{ height: 320 }}>
                                                 <MonacoEditor height="100%" language="javascript" theme="vs"
@@ -817,6 +928,7 @@ export default function PagesPage() {
               const detailC = containers.find(c => c.name === r.detail)
               const masterCols = masterC?.kind === 'report' && masterC.report ? (reportCols[masterC.report.trim()] || []) : []
               const dlId = `dl_${r.id}`
+              const isFrame = (r.openTarget || 'container') === 'container' && detailC?.kind === 'iframe'
               return (
               <div key={r.id} style={{ border: '1px solid #d1d5db', borderRadius: 8, marginBottom: 14, background: '#fff' }}>
                 <div style={{ padding: '10px 12px', borderBottom: '1px solid #eef0f3', display: 'flex', gap: 10, flexWrap: 'wrap', alignItems: 'flex-end' }}>
@@ -829,19 +941,97 @@ export default function PagesPage() {
                   </Field>
                   {masterC?.kind === 'report' && (
                     <Field label="Related To (column)" w={190}>
-                      <input list={masterCols.length ? `rt_${r.id}` : undefined} style={{ ...inp, fontFamily: "'JetBrains Mono', monospace" }}
-                        value={r.relateTo} placeholder="blank = any row click"
-                        onChange={e => updRelation(r.id, { relateTo: e.target.value })} />
-                      {masterCols.length > 0 && <datalist id={`rt_${r.id}`}>{masterCols.map(c => <option key={c.cname} value={c.cname}>{c.caption}</option>)}</datalist>}
+                      {masterCols.length > 0 ? (
+                        // pick from the master report's columns (no typos: the value must be the column NAME)
+                        <select style={sel} value={r.relateTo || ''} onChange={e => updRelation(r.id, { relateTo: e.target.value })}
+                          title="Click on this column fires the relation (values stacked in it count too); blank = any row click">
+                          <option value="">— any row click —</option>
+                          {r.relateTo && !masterCols.some(c => c.cname === r.relateTo) && <option value={r.relateTo}>{r.relateTo} (not a column)</option>}
+                          {masterCols.map(c => <option key={c.cname} value={c.cname}>{c.stackedIn ? '  ↳ ' : ''}{c.caption && c.caption !== c.cname ? `${c.caption} (${c.cname})` : c.cname}{c.stackedIn ? ` — stacked in ${masterCols.find(x => x.cname === c.stackedIn)?.caption || c.stackedIn}` : ''}</option>)}
+                        </select>
+                      ) : (
+                        <input style={{ ...inp, fontFamily: "'JetBrains Mono', monospace" }}
+                          value={r.relateTo} placeholder="blank = any row click"
+                          onChange={e => updRelation(r.id, { relateTo: e.target.value })} />
+                      )}
                     </Field>
                   )}
+                  <Field label="Open as" w={130}>
+                    <select style={sel} value={r.openTarget || 'container'} onChange={e => updRelation(r.id, { openTarget: e.target.value as any })}
+                      title="Container = inside a container of this page · Popup = a popup window · Tab = a new tab">
+                      <option value="container">Container</option>
+                      <option value="popup">Popup</option>
+                      <option value="tab">New Tab</option>
+                    </select>
+                  </Field>
+                  {(r.openTarget || 'container') === 'container' && (
                   <Field label="Detail container" w={190}>
                     <select style={sel} value={r.detail} onChange={e => updRelation(r.id, { detail: e.target.value })}>
                       <option value="">— select —</option>
                       {containers.map(c => <option key={c.id} value={c.name}>{c.name} ({c.kind})</option>)}
                     </select>
                   </Field>
-                  {detailC?.kind === 'screen' && (
+                  )}
+                  {((r.openTarget || 'container') !== 'container' || detailC) && (
+                    <Field label={isFrame ? 'Print of screen' : (r.openTarget || 'container') === 'container' ? 'Open in detail' : 'Report / Screen'} w={230}>
+                      <select style={sel} value={r.openDynamic ? '__dyn' : r.openName ? `${r.openKind === 'screen' ? 'screen' : 'report'}:${r.openName}` : ''}
+                        title="Each relation can open its own report / screen — or take the name from a column of the clicked row"
+                        onChange={e => { const v = e.target.value
+                          if (v === '__dyn') { updRelation(r.id, { openDynamic: true, openName: '', ...(isFrame ? { openKind: 'screen', openKindCol: '' } : {}) }); return }
+                          if (!v) { updRelation(r.id, { openName: '', openDynamic: false }); return }
+                          const [k, ...n] = v.split(':'); updRelation(r.id, { openKind: k === 'screen' ? 'screen' : 'report', openName: n.join(':'), openDynamic: false }) }}>
+                        <option value="">{(r.openTarget || 'container') === 'container' && (detailC?.kind === 'report' || detailC?.kind === 'screen') ? '— the container’s own —' : '— select —'}</option>
+                        {masterCols.length > 0 && <option value="__dyn">🔀 Dynamic — {isFrame ? 'screen' : 'name'} from a column</option>}
+                        {!isFrame && <optgroup label="Reports">{reports.map(rp => <option key={`r${rp.iviewid}`} value={`report:${rp.rname}`}>{rp.rcaption || rp.rname} ({rp.rname})</option>)}</optgroup>}
+                        <optgroup label="Screens">{forms.map(f => <option key={`s${f.tscid}`} value={`screen:${f.name}`}>{f.caption || f.name} ({f.name})</option>)}</optgroup>
+                      </select>
+                    </Field>
+                  )}
+                  {r.openDynamic && ((r.openTarget || 'container') !== 'container' || detailC) && (<>
+                    <Field label={isFrame ? 'Screen name column' : 'Name column'} w={180}>
+                      <select style={sel} value={r.openNameCol || ''} onChange={e => updRelation(r.id, { openNameCol: e.target.value })}
+                        title="Column of the clicked row that holds the report / screen NAME">
+                        <option value="">— select —</option>
+                        {masterCols.map(c => <option key={c.cname} value={c.cname}>{c.caption && c.caption !== c.cname ? `${c.caption} (${c.cname})` : c.cname}</option>)}
+                      </select>
+                    </Field>
+                    {!isFrame && <Field label="Type" w={170}>
+                      <select style={sel} value={r.openKindCol ? `col:${r.openKindCol}` : (r.openKind === 'screen' ? 'screen' : 'report')}
+                        title="Report / Screen — or a column whose value says which (report / screen)"
+                        onChange={e => { const v = e.target.value
+                          if (v.startsWith('col:')) updRelation(r.id, { openKindCol: v.slice(4) })
+                          else updRelation(r.id, { openKind: v === 'screen' ? 'screen' : 'report', openKindCol: '' }) }}>
+                        <option value="report">Report</option>
+                        <option value="screen">Screen</option>
+                        <optgroup label="From column">{masterCols.map(c => <option key={c.cname} value={`col:${c.cname}`}>{c.caption && c.caption !== c.cname ? `${c.caption} (${c.cname})` : c.cname}</option>)}</optgroup>
+                      </select>
+                    </Field>}
+                  </>)}
+                  {isFrame && (<>
+                    <Field label="Print" w={200}>
+                      <select style={sel} value={r.printNameCol ? `col:${r.printNameCol}` : r.printName ? '__name' : ''}
+                        title="Which print of the screen — its first print, a print name, or a column holding the print name"
+                        onChange={e => { const v = e.target.value
+                          if (v.startsWith('col:')) updRelation(r.id, { printNameCol: v.slice(4), printName: '' })
+                          else if (v === '__name') updRelation(r.id, { printNameCol: '', printName: r.printName || 'print1' })
+                          else updRelation(r.id, { printNameCol: '', printName: '' }) }}>
+                        <option value="">First print of the screen</option>
+                        <option value="__name">Print name…</option>
+                        {masterCols.length > 0 && <optgroup label="From column">{masterCols.map(c => <option key={c.cname} value={`col:${c.cname}`}>{c.caption && c.caption !== c.cname ? `${c.caption} (${c.cname})` : c.cname}</option>)}</optgroup>}
+                      </select>
+                    </Field>
+                    {!r.printNameCol && !!r.printName && (
+                      <Field label="Print name" w={170}>
+                        <input style={{ ...inp, fontFamily: "'JetBrains Mono', monospace" }} value={r.printName} placeholder="design name / caption or .frx"
+                          onChange={e => updRelation(r.id, { printName: e.target.value })} />
+                      </Field>
+                    )}
+                  </>)}
+                  {r.openTarget === 'popup' && (<>
+                    <Field label="Popup width" w={95}><input style={inp} type="number" value={r.popupWidth ?? ''} placeholder="auto" onChange={e => updRelation(r.id, { popupWidth: Number(e.target.value) || undefined })} /></Field>
+                    <Field label="Popup height" w={95}><input style={inp} type="number" value={r.popupHeight ?? ''} placeholder="auto" onChange={e => updRelation(r.id, { popupHeight: Number(e.target.value) || undefined })} /></Field>
+                  </>)}
+                  {!isFrame && (r.openDynamic ? (r.openKind === 'screen' || !!r.openKindCol) : r.openName ? r.openKind === 'screen' : detailC?.kind === 'screen') && (
                     <Field label="Mode" w={110}>
                       <select style={sel} value={r.detailMode} onChange={e => updRelation(r.id, { detailMode: e.target.value as 'load' | 'new' })}>
                         <option value="load">Load</option>
@@ -861,7 +1051,7 @@ export default function PagesPage() {
                     <div style={{ flex: 1 }} />
                     <button onClick={() => addMap(r.id)} style={{ background: 'none', border: `1px solid ${BLUE}`, color: BLUE, borderRadius: 6, padding: '3px 9px', fontSize: 11.5, fontWeight: 600, cursor: 'pointer' }}>+ Add row</button>
                   </div>
-                  {masterCols.length > 0 && <datalist id={dlId}>{masterCols.map(c => <option key={c.cname} value={c.cname} />)}</datalist>}
+                  {masterCols.length > 0 && <datalist id={dlId}>{masterCols.map(c => <option key={c.cname} value={c.cname}>{c.caption}{c.stackedIn ? ` (stacked in ${c.stackedIn})` : ''}</option>)}</datalist>}
                   <div style={{ display: 'flex', gap: 8, padding: '0 28px 4px 0' }}>
                     <div style={{ flex: 1, fontSize: 10.5, fontWeight: 600, color: GREY }}>Target</div>
                     <div style={{ flex: 1, fontSize: 10.5, fontWeight: 600, color: GREY }}>Source</div>

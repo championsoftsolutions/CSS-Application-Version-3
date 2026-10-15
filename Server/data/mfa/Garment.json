@@ -1,0 +1,70 @@
+{
+  "users": {
+    "bss": {
+      "enabled": true,
+      "createdAt": "2026-09-24T10:03:33.973Z",
+      "updatedAt": "2026-09-24T10:04:55.859Z",
+      "secretEnc": "e934f4972ea12d4f4415653c:0d8de71b26f1a655275a16e8d09e4c85:87eb02287ffaa517ac0421c485f343abf9d33ec5",
+      "backupHashes": [
+        "f4359da030b25cea36d02abe663d99eb1e00918df11a7268fa9d2ca0c2914e55",
+        "6bd68d986a1f39f3dfd9860a0e5a99eb189e43c3ecae9ab56221d36ed114c865",
+        "5b588417682e07e508781f9a02749d28c00e5b4131661560100d5e68b1d36658",
+        "c6734197eda377446b1c9fa5b4d77d3c02ade13885a9be51d51d3fdc2a2a5c79",
+        "db9343423c0a4eb6e7a5734fcfa8478fc42c8b9efafdc2e5cb4d28c2d54987c4",
+        "744ec2b7c460f74a3446b55f6729bf520a2b2ac922439484f058bc9769ab79f1",
+        "512096de2201258385813068d75a5fe861b529f0c95e62d9758918465562ff87",
+        "a04882d5ca2be24d022e9d639f3edec1e25bed95fd4984339ffc6375f7bb05d7",
+        "2f3ba26f058c7f3151ec362609e812e90337a9c04dfa94f32941568b1f173397",
+        "63ec16ea77eaf10d2e6a80d76af224f69341b4d18ebc54cb444594c291d3f16f"
+      ],
+      "lastUsedStep": 59674808,
+      "failCount": 1,
+      "lockUntil": 0,
+      "enabledAt": "2026-09-24T10:04:23.379Z"
+    },
+    "carloo": {
+      "enabled": true,
+      "createdAt": "2026-09-24T10:11:10.991Z",
+      "updatedAt": "2026-09-24T10:37:40.361Z",
+      "secretEnc": "8baadf203cb7894f10b2cbb4:5db372117c546385770ef02924310b32:0fd8f5388b21a1fb003d16f7bc11bab00d05cf5e",
+      "backupHashes": [
+        "6efcf70129350545055819c5addf90756a73184a0726eda7073f57622af46ef1",
+        "b19e32f487620b15b16547f2586106a3e038b54ff43441c29bad414b3549d538",
+        "067c269cb91fd0f33cef0a9dfec78365729d28199334f8e3333f32207d4d2f54",
+        "1b316ba5a89cc859a0947a0eb99715409df23dc7652763307e71198c3c1db8c8",
+        "8c32d2793c68b77eeeec364e32c3950c1a1b3fc65bea8f690a76c2aae0a785c7",
+        "7eeec379ab3c2466961f18b21b61476993a76a293b0bef958259e3389d7cdc14",
+        "399316ab52a843ef6a8d8522704e07e916a94be07094f584d848db5658301d46",
+        "a070a1f548269ed602f67881f218ca48acb863ede1582bffdbf66c443d4b4622",
+        "13adc98ad55f48c1d9bdc20cbb328526da6bedf196730b2387ca10c295a1f711",
+        "1a31f303b71f50a312c576281579e48dfa7474115057b9b684dea9f6a8b9bef0"
+      ],
+      "lastUsedStep": 59674875,
+      "failCount": 0,
+      "lockUntil": 0,
+      "enabledAt": "2026-09-24T10:37:00.165Z"
+    },
+    "admin": {
+      "enabled": true,
+      "createdAt": "2026-10-06T12:16:40.296Z",
+      "updatedAt": "2026-10-06T12:18:53.819Z",
+      "secretEnc": "579347b074c7d242315b3cf8:eb4bf4f06b714c57cec194146e2e0816:730c1f11aff6057284da9ca55d23d153f63710c9",
+      "backupHashes": [
+        "f2195ae60db850aa930e60fd7b81ae647e3b590e8139a661270a483c60b4acf6",
+        "ab5b7511197151c03cb61f7f1cb2ccdf1bd9c376dcb51587ad5fce2b903078f4",
+        "75c293fdb0b6065db85e26aedfa43c3a5cbf1b83c095d3e163eaa3acaa22a979",
+        "1f5602dba623843282c5e1bfdf45a24080bdcd672152d8431f09226dca75345c",
+        "39639c73d5ca258e0942a8d9b0e4167496007d58808fa4d97544cc4344e46feb",
+        "725a507ad0edb166bbe863660ae65320e3a86dd5ac07234c2106745cf8bc205f",
+        "1691fa4b2a0958ef0e0e2aac55d36f254894b0d6b3bf94fc307509655d8a5be3",
+        "6fa50fb46dfb08185a391eb3969368df60939ee4110a380ac691a5bde1682acd",
+        "56e5eeb5ddd3bd740be82d5d7d0abb4f153764d7d610bbfdb29a0fd1a256bf9f",
+        "12dac43e9e9d7fa33ca37db5dbc9d3aa77ffad038be5cb71b09c22c822f0f923"
+      ],
+      "lastUsedStep": 59709637,
+      "failCount": 0,
+      "lockUntil": 0,
+      "enabledAt": "2026-10-06T12:17:09.615Z"
+    }
+  }
+}

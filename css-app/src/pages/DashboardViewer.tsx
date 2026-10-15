@@ -1,4 +1,5 @@
-import { useState, useEffect, useLayoutEffect, useRef, useCallback } from 'react'
+import React, { useState, useEffect, useLayoutEffect, useRef, useCallback } from 'react'
+import toast from 'react-hot-toast'
 import { createPortal } from 'react-dom'
 import { useAuthStore } from '../store/auth'
 import { useAppService } from '../services/AppServiceContext'
@@ -92,6 +93,30 @@ function badgeColor(s: string) {
   if (['hold','pending','review','warning'].includes(l))     return 'amber'
   if (['inactive','failed','cancelled','no'].includes(l))    return 'red'
   return 'blue'
+}
+
+/** Data Table widget → Excel: its original SQL rows (numbers stay numbers), one sheet. */
+async function exportTableToExcel(rows: any[] | undefined, title: string) {
+  if (!Array.isArray(rows) || !rows.length) { toast('No rows to export.'); return }
+  try {
+    const XLSX = await import('xlsx')
+    const wb = XLSX.utils.book_new()
+    const sheet = (String(title || 'Data').replace(/[\\/?*[\]:]/g, ' ').trim() || 'Data').slice(0, 31)
+    XLSX.utils.book_append_sheet(wb, XLSX.utils.json_to_sheet(rows), sheet)
+    const d = new Date(), p2 = (n: number) => String(n).padStart(2, '0')
+    const name = `${String(title || 'table').replace(/[^\w\-]+/g, '_')}_${d.getFullYear()}${p2(d.getMonth() + 1)}${p2(d.getDate())}_${p2(d.getHours())}${p2(d.getMinutes())}.xlsx`
+    const buf = XLSX.write(wb, { bookType: 'xlsx', type: 'array' })
+    const url = URL.createObjectURL(new Blob([buf], { type: 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet' }))
+    const a = document.createElement('a'); a.href = url; a.download = name; document.body.appendChild(a); a.click(); a.remove()
+    setTimeout(() => URL.revokeObjectURL(url), 2000)
+  } catch (e: any) { toast.error('Excel export failed: ' + (e?.message ?? e)) }
+}
+function ExcelIcon({ color }: { color: string }) {
+  return (
+    <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke={color} strokeWidth="2" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
+      <rect x="3" y="3" width="18" height="18" rx="2"/><path d="M3 9h18M3 15h18M9 3v18"/>
+    </svg>
+  )
 }
 
 function parseCompData(type: string, rows: any[]): any {
@@ -246,6 +271,7 @@ function parseCompData(type: string, rows: any[]): any {
 // ── DashboardViewer ───────────────────────────────────────────────────────────
 export default function DashboardViewer({ dashboardId }: Props) {
   const { app, user } = useAuthStore()
+  console.debug('[DashboardViewer:mount]', { app, dashboardId })
   const currentUser = user?.username ?? ''
   const svc = useAppService()
   const navigate = (type: string, name: string, params?: Record<string,string>, popup?: boolean) => {
@@ -278,9 +304,16 @@ export default function DashboardViewer({ dashboardId }: Props) {
   const chartRefs = useRef<Record<string, any>>({})
   const activeDash = dashboards.find(d => d.id === activeId) ?? dashboards[0] ?? null
   const [activeDashCache, setActiveDashCache] = useState<Record<string, { rows: any[] }> | null>(null)
+  const [lastRefreshTime, setLastRefreshTime] = useState<Date | null>(null)
+  // Export (PDF / HTML / Image) — hooks must stay above the early returns below
+  const canvasRef = useRef<HTMLDivElement>(null)
+  const [exportOpen, setExportOpen] = useState(false)
+  const [exporting, setExporting]   = useState<string | null>(null)
   const activeDashCacheRef = useRef<Record<string, { rows: any[] }> | null>(null)
+  const runAllInProgress = useRef(false)
 
   useEffect(() => {
+    console.debug('[DashboardViewer:useEffect:app]', { app })
     if (!app) return
     setLoading(true); setError(null)
     getDashboards(app)
@@ -296,12 +329,15 @@ export default function DashboardViewer({ dashboardId }: Props) {
         setLoading(false)
       })
       .catch(e => { setError(e?.message ?? 'Failed to load dashboards'); setLoading(false) })
-  }, [app, cleanId])
+  // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [app])
 
-  const runAll = useCallback(async (dash: Dashboard, forceRefresh = false) => {
+  const runAll = useCallback(async (dash: Dashboard, forceRefresh = false, paramChanged = false) => {
     if (!app) return
+    runAllInProgress.current = true
     const paramValues: Record<string, any> = {}
     dash.params.forEach(p => { paramValues[p.key] = p.value })
+    console.debug('[runAll:start]', { dashName: dash.name, forceRefresh, hasCacheRef: !!activeDashCacheRef.current, cacheKeys: Object.keys(activeDashCacheRef.current ?? {}) })
     setDashboards(prev => prev.map(d => {
       if (d.id !== dash.id) return d
       const markLoad = (c: Component) => ({ ...c, loading: true, error: undefined })
@@ -314,9 +350,11 @@ export default function DashboardViewer({ dashboardId }: Props) {
     }))
     const dashKey = _safeName(dash.name || dash.id)
     // 1 GET — load full dashboard cache file
+    // useCache flag: if false, skip cache entirely — always re-query from DB
+    const cacheEnabled = (dash as any).useCache !== false
     // Use ref (sync) to avoid duplicate GET on second runAll call
     let dashCache: { ts?: number; components?: Record<string, { rows: any[] }> } | null = null
-    if (!forceRefresh) {
+    if (!forceRefresh && cacheEnabled) {
       if (activeDashCacheRef.current) {
         dashCache = { components: activeDashCacheRef.current }
       } else {
@@ -324,12 +362,31 @@ export default function DashboardViewer({ dashboardId }: Props) {
         if (dashCache?.components) {
           activeDashCacheRef.current = dashCache.components
           setActiveDashCache(dashCache.components)
+          // Restore last refresh time from cache timestamp
+          if (dashCache.ts) setLastRefreshTime(new Date(dashCache.ts))
+          // Restore param values that were active when cache was saved
+          const savedParams = (dashCache.components as any)['__params__']
+          if (savedParams && typeof savedParams === 'object') {
+            setDashboards(prev => prev.map(d => {
+              if (d.id !== dash.id) return d
+              return {
+                ...d,
+                params: d.params.map(p =>
+                  savedParams[p.key] !== undefined
+                    ? { ...p, value: String(savedParams[p.key]) }
+                    : p
+                )
+              }
+            }))
+          }
         }
       }
     } else {
       activeDashCacheRef.current = null
       setActiveDashCache(null)
     activeDashCacheRef.current = null
+    runAllInProgress.current = false
+    prevExprApplied.current = false
     }
     const freshComponents: Record<string, { rows: any[] }> = {}
     const results = await Promise.all(dash.components.map(async comp => {
@@ -338,11 +395,11 @@ export default function DashboardViewer({ dashboardId }: Props) {
           return { ...comp, loading: false, data: comp.data ?? null }
         const compKey = _safeName(comp.title || comp.id)
         // Cache hit — no SQL
-        if (!forceRefresh && dashCache?.components?.[compKey]?.rows) {
-          console.debug('[cache:hit]', { compKey, type: comp.type, rows: dashCache.components[compKey].rows.length })
-          return { ...comp, loading: false, data: parseCompData(comp.type, dashCache.components[compKey].rows) }
+        const cacheHit = !forceRefresh && !!dashCache?.components?.[compKey]?.rows
+        console.debug(cacheHit ? '[cache:hit]' : '[cache:miss]', { compKey, type: comp.type, dashCacheLoaded: !!dashCache, keys: Object.keys(dashCache?.components ?? {}) })
+        if (cacheHit) {
+          return { ...comp, loading: false, data: parseCompData(comp.type, dashCache!.components![compKey].rows) }
         }
-        console.debug('[cache:miss]', { compKey, type: comp.type, hasDashCache: !!dashCache, keys: dashCache ? Object.keys(dashCache.components??{}) : [] })
         // Cache miss — fetch from DB
         const r = await runDashboardQuery(app, comp.sql, paramValues)
         if (r.data?.status === false)
@@ -355,14 +412,25 @@ export default function DashboardViewer({ dashboardId }: Props) {
       }
     }))
     // 1 POST — save all fresh components at once
-    if (Object.keys(freshComponents).length > 0) {
+    // Skip cache save when parameter changed — param-filtered data must not be cached
+    // (cache is for default/initial load only; param changes always re-query)
+    if (Object.keys(freshComponents).length > 0) setLastRefreshTime(new Date())
+    if (Object.keys(freshComponents).length > 0 && !paramChanged && cacheEnabled) {
       // Merge with existing cache so partial refreshes don't wipe other components
       const existing = dashCache?.components ?? activeDashCacheRef.current ?? {}
       const merged = { ...existing, ...freshComponents }
+      // Also save current param values so reopen restores the same param state
+      const _cacheParamKey = '__params__'
+      ;(merged as any)[_cacheParamKey] = paramValues
       activeDashCacheRef.current = merged
       setActiveDashCache(merged)
       setDashCacheBulk(app, dashKey, merged).catch(() => {})
     }
+    // Tabs widgets wait for the cache before loading a tab. If none was set (cache disabled,
+    // parameter changed, nothing fetched fresh) mark it as resolved-but-empty so they query.
+    if (!activeDashCacheRef.current) { activeDashCacheRef.current = {}; setActiveDashCache({}) }
+    runAllInProgress.current = false
+    runAllInProgress.current = false
     setDashboards(prev => prev.map(d => {
       if (d.id !== dash.id) return d
       const compMap = new Map(results.map((c: Component) => [c.id, c]))
@@ -373,9 +441,10 @@ export default function DashboardViewer({ dashboardId }: Props) {
   }, [app])
 
   useEffect(() => {
-    if (activeDash) runAll(activeDash)
+    console.debug('[DashboardViewer:useEffect:activeId]', { activeId, activeDash: activeDash?.name })
+    if (activeDash && activeId) runAll(activeDash)
   // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [activeId])
+  }, [activeId, dashboards.length])
 
   // ── Component Relations handler ──────────────────────────────────────────────
   const handleRelationClick = (sourceComp: Component, rowData: any, overrideSrcId?: string) => {
@@ -486,7 +555,9 @@ export default function DashboardViewer({ dashboardId }: Props) {
     if (!exprApplied || prevExprApplied.current) return
     prevExprApplied.current = true
     const dash = dashboards.find(d => d.id === activeId) ?? dashboards[0]
-    if (dash) runAll(dash)
+    // Only re-run if dashboard has expression params (avoid duplicate with [activeId])
+    const hasExpr = dash?.params?.some((p: DashParam) => p.expression?.trim())
+    if (dash && hasExpr) runAll(dash)
   // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [exprApplied])
 
@@ -559,7 +630,8 @@ export default function DashboardViewer({ dashboardId }: Props) {
         ? { ...d, params: d.params.map(p => p.key === key ? { ...p, value: val } : p) }
         : d)
       const dash = next.find(d => d.id === activeId)
-      if (dash) setTimeout(() => runAll(dash), 0)
+      // forceRefresh=true, paramChanged=true — bypass cache + don't save param-filtered results
+      if (dash) setTimeout(() => runAll(dash, true, true), 0)
       return next
     })
   }
@@ -580,6 +652,87 @@ export default function DashboardViewer({ dashboardId }: Props) {
       <p style={{ fontSize: 13 }}>No dashboards configured for this app.</p>
     </div>
   )
+
+  // ── Export: PDF / HTML / Image ─────────────────────────────────────────────
+  const exportBase = () => {
+    const d = new Date(), p2 = (n: number) => String(n).padStart(2, '0')
+    return `${String(activeDash?.name || 'dashboard').replace(/[^\w\-]+/g, '_')}_${d.getFullYear()}${p2(d.getMonth() + 1)}${p2(d.getDate())}_${p2(d.getHours())}${p2(d.getMinutes())}`
+  }
+  const download = (blob: Blob, fileName: string) => {
+    const url = URL.createObjectURL(blob); const a = document.createElement('a')
+    a.href = url; a.download = fileName; document.body.appendChild(a); a.click(); a.remove()
+    setTimeout(() => URL.revokeObjectURL(url), 2000)
+  }
+  const layoutEl = () => (canvasRef.current?.querySelector('.layout') as HTMLElement | null) ?? canvasRef.current
+  const paramText = () => (activeDash?.params ?? []).map((p: any) => `${p.label || p.key}: ${p.value ?? ''}`).filter((t: string) => !/: $/.test(t)).join('   ·   ')
+  const capture = async () => {
+    const el = layoutEl(); if (!el) throw new Error('Nothing to export')
+    const { default: html2canvas } = await import('html2canvas')
+    // full content size: the grid container can be a little shorter than its lowest widget
+    let W = el.scrollWidth, H = el.scrollHeight
+    const box = el.getBoundingClientRect()
+    el.querySelectorAll<HTMLElement>('.react-grid-item').forEach(it => {
+      const r = it.getBoundingClientRect()
+      W = Math.max(W, Math.ceil(r.right - box.left)); H = Math.max(H, Math.ceil(r.bottom - box.top))
+    })
+    W += 8; H += 12
+    return html2canvas(el, { backgroundColor: '#f0f2f7', scale: 2, useCORS: true, logging: false,
+      width: W, height: H, windowWidth: W, windowHeight: H,
+      // grid widgets are placed with transform: translate(x, y), which html2canvas mis-positions —
+      // in the copy it renders (not on screen), place them with left / top instead
+      onclone: (doc: Document) => {
+        doc.querySelectorAll<HTMLElement>('.react-grid-item').forEach(it => {
+          const m = (it.style.transform || '').match(/translate\(\s*(-?[\d.]+)px\s*,\s*(-?[\d.]+)px\s*\)/)
+          if (m) { it.style.transform = 'none'; it.style.left = m[1] + 'px'; it.style.top = m[2] + 'px' }
+        })
+      } })
+  }
+  const runExport = async (kind: 'pdf' | 'html' | 'image') => {
+    setExportOpen(false); setExporting(kind)
+    try {
+      if (kind === 'image') {
+        const c = await capture()
+        await new Promise<void>(res => c.toBlob(b => { if (b) download(b, exportBase() + '.png'); res() }, 'image/png'))
+      } else if (kind === 'pdf') {
+        const c = await capture()
+        const { jsPDF } = await import('jspdf')
+        const pdf = new jsPDF({ orientation: 'landscape', unit: 'mm', format: 'a4' })
+        const pw = pdf.internal.pageSize.getWidth(), ph = pdf.internal.pageSize.getHeight(), m = 8, head = 14
+        pdf.setFontSize(13); pdf.text(String(activeDash?.name || 'Dashboard'), m, m + 4)
+        pdf.setFontSize(8); pdf.setTextColor(110); pdf.text(`${paramText()}${paramText() ? '   ·   ' : ''}Exported ${new Date().toLocaleString()}`, m, m + 9); pdf.setTextColor(0)
+        const imgW = pw - 2 * m, pxPerMm = c.width / imgW
+        let y = 0, first = true
+        while (y < c.height) {                       // slice the capture into A4 pages
+          const avail = (first ? ph - m - head : ph - 2 * m) * pxPerMm
+          const sliceH = Math.min(avail, c.height - y)
+          const part = document.createElement('canvas'); part.width = c.width; part.height = Math.ceil(sliceH)
+          part.getContext('2d')!.drawImage(c, 0, y, c.width, sliceH, 0, 0, c.width, sliceH)
+          if (!first) pdf.addPage()
+          pdf.addImage(part.toDataURL('image/jpeg', 0.92), 'JPEG', m, first ? m + head : m, imgW, sliceH / pxPerMm)
+          y += sliceH; first = false
+        }
+        download(pdf.output('blob'), exportBase() + '.pdf')
+      } else if (kind === 'html') {
+        const el = layoutEl(); if (!el) throw new Error('Nothing to export')
+        const clone = el.cloneNode(true) as HTMLElement
+        // charts are <canvas> — replace each with an image of it
+        const src = Array.from(el.querySelectorAll('canvas')), dst = Array.from(clone.querySelectorAll('canvas'))
+        dst.forEach((cv, k) => { try { const img = document.createElement('img'); img.src = (src[k] as HTMLCanvasElement).toDataURL('image/png'); img.style.cssText = cv.getAttribute('style') || ''; img.style.width = (src[k] as HTMLElement).clientWidth + 'px'; img.style.height = (src[k] as HTMLElement).clientHeight + 'px'; cv.replaceWith(img) } catch { /* tainted canvas — leave as is */ } })
+        clone.querySelectorAll('button, [data-export-hide]').forEach(b => b.remove())
+        let css = ''
+        for (const sh of Array.from(document.styleSheets)) { try { css += Array.from(sh.cssRules).map(r => r.cssText).join('\n') + '\n' } catch { /* cross-origin sheet */ } }
+        const title = String(activeDash?.name || 'Dashboard').replace(/</g, '&lt;')
+        const html = `<!doctype html><html><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><title>${title}</title><style>${css}
+body{margin:0;background:#f0f2f7;font-family:system-ui,-apple-system,'Segoe UI',sans-serif}.css-exp-head{padding:14px 18px;background:#fff;border-bottom:1px solid #e5e7eb}
+.css-exp-head h1{margin:0;font-size:18px;color:#0d1a3a}.css-exp-head div{font-size:12px;color:#6b7280;margin-top:4px}.css-exp-body{padding:16px;overflow:auto}</style></head>
+<body><div class="css-exp-head"><h1>${title}</h1><div>${paramText().replace(/</g, '&lt;')}${paramText() ? ' · ' : ''}Exported ${new Date().toLocaleString()}</div></div>
+<div class="css-exp-body"><div style="position:relative;width:${el.scrollWidth}px;height:${el.scrollHeight}px">${clone.outerHTML}</div></div></body></html>`
+        download(new Blob([html], { type: 'text/html' }), exportBase() + '.html')
+      }
+    } catch (e: any) {
+      toast.error('Export failed: ' + (e?.message ?? e))
+    } finally { setExporting(null) }
+  }
 
   return (
     <div style={{ display: 'flex', flexDirection: 'column', height: '100%', overflow: 'hidden', background: '#f3f4f6' }}>
@@ -611,6 +764,11 @@ export default function DashboardViewer({ dashboardId }: Props) {
                 }}
                 onNavigate={navigate} chartRefs={chartRefs}
                 dashParams={activeDash?.params} currentUser={currentUser} appVars={appVars}
+                // same cache props as the dashboard's own cards — a Tabs widget waits for the cache
+                // before loading a tab, so without them the expanded view showed "No data"
+                dashName={activeDash ? _safeName(activeDash.name || activeDash.id) : undefined}
+                preloadedCache={activeDashCache ?? {}}
+                onCacheUpdate={(data) => { activeDashCacheRef.current = { ...(activeDashCacheRef.current ?? {}), ...data }; setActiveDashCache(prev => ({ ...(prev ?? {}), ...data })) }}
                 fullHeight
               />
             </div>
@@ -635,19 +793,63 @@ export default function DashboardViewer({ dashboardId }: Props) {
         {activeDash.params.map(p => (
           <ParamPill key={`${p.key}-${exprApplied}`} param={p} loadedOpts={selectOpts[p.key]} onChange={(val: string) => updateParam(p.key, val)} />
         ))}
-        <button onClick={() => { if (app) clearDashCache(app, _safeName(activeDash.name||activeDash.id)).catch(()=>{}); runAll(activeDash, true) }} title="Refresh all (clear cache)" style={{
-          marginLeft: 'auto', display: 'flex', alignItems: 'center', gap: 5, padding: '6px 12px', border: '1px solid #e5e7eb', borderRadius: 7,
-          background: '#fff', color: '#374151', fontSize: 12, cursor: 'pointer', fontFamily: 'inherit',
-        }}>
-          <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round">
-            <polyline points="1 4 1 10 7 10"/><path d="M3.51 15a9 9 0 1 0 .49-4"/>
-          </svg>
-          Refresh
-        </button>
+        <div style={{ marginLeft: 'auto', display: 'flex', alignItems: 'center', gap: 8 }}>
+          {lastRefreshTime && (
+            <span style={{ fontSize: 11, color: '#9ca3af', whiteSpace: 'nowrap' }}>
+              {(() => {
+                const d = lastRefreshTime
+                const dd = String(d.getDate()).padStart(2,'0')
+                const mm = String(d.getMonth()+1).padStart(2,'0')
+                const yy = String(d.getFullYear()).slice(-2)
+                const hh = String(d.getHours()).padStart(2,'0')
+                const min = String(d.getMinutes()).padStart(2,'0')
+                const ss = String(d.getSeconds()).padStart(2,'0')
+                return `Last: ${dd}-${mm}-${yy} ${hh}:${min}:${ss}`
+              })()}
+            </span>
+          )}
+          <button onClick={() => { if (app) clearDashCache(app, _safeName(activeDash.name||activeDash.id)).catch(()=>{}); runAll(activeDash, true) }} title="Refresh all (clear cache)" style={{
+            display: 'flex', alignItems: 'center', gap: 5, padding: '6px 12px', border: '1px solid #e5e7eb', borderRadius: 7,
+            background: '#fff', color: '#374151', fontSize: 12, cursor: 'pointer', fontFamily: 'inherit',
+          }}>
+            <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round">
+              <polyline points="1 4 1 10 7 10"/><path d="M3.51 15a9 9 0 1 0 .49-4"/>
+            </svg>
+            Refresh
+          </button>
+          {/* Export: PDF / HTML / Image */}
+          <div style={{ position: 'relative' }}>
+            <button onClick={() => setExportOpen(o => !o)} disabled={!!exporting} title="Export this dashboard" style={{
+              display: 'flex', alignItems: 'center', gap: 5, padding: '6px 12px', border: '1px solid #e5e7eb', borderRadius: 7,
+              background: '#fff', color: '#374151', fontSize: 12, cursor: exporting ? 'wait' : 'pointer', fontFamily: 'inherit',
+            }}>
+              <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round">
+                <path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"/><polyline points="7 10 12 15 17 10"/><line x1="12" y1="15" x2="12" y2="3"/>
+              </svg>
+              {exporting ? `Exporting ${exporting.toUpperCase()}…` : 'Export ▾'}
+            </button>
+            {exportOpen && (
+              <>
+                <div onClick={() => setExportOpen(false)} style={{ position: 'fixed', inset: 0, zIndex: 50 }} />
+                <div role="menu" style={{ position: 'absolute', right: 0, top: 'calc(100% + 4px)', zIndex: 51, background: '#fff', border: '1px solid #e5e7eb',
+                  borderRadius: 8, boxShadow: '0 10px 30px rgba(0,0,0,.12)', minWidth: 170, padding: 4 }}>
+                  {([['pdf', 'PDF', 'A4 landscape, all widgets'], ['html', 'HTML', 'Opens in any browser, offline'], ['image', 'Image (PNG)', 'Whole dashboard']] as const).map(([k, label, hint]) => (
+                    <button key={k} role="menuitem" onClick={() => runExport(k)} style={{ display: 'block', width: '100%', textAlign: 'left', padding: '7px 10px', border: 'none',
+                      background: 'transparent', borderRadius: 6, cursor: 'pointer', fontFamily: 'inherit' }}
+                      onMouseEnter={e => (e.currentTarget.style.background = '#f3f4f6')} onMouseLeave={e => (e.currentTarget.style.background = 'transparent')}>
+                      <div style={{ fontSize: 12.5, fontWeight: 600, color: '#111827' }}>{label}</div>
+                      <div style={{ fontSize: 11, color: '#6b7280' }}>{hint}</div>
+                    </button>
+                  ))}
+                </div>
+              </>
+            )}
+          </div>
+        </div>
       </div>
 
       {/* ── Canvas ── */}
-      <div style={{ flex: 1, overflow: 'auto', padding: 16, background: '#f0f2f7', position: 'relative' }}>
+      <div ref={canvasRef} style={{ flex: 1, overflow: 'auto', padding: 16, background: '#f0f2f7', position: 'relative' }}>
         <style>{`.react-grid-layout{background:transparent!important}.react-grid-item.react-grid-placeholder{background:#0747bd!important;opacity:.1;border-radius:8px}`}</style>
         {activeDash.components.length === 0 && (activeDash.containers ?? []).length === 0 ? (
           <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'center', height: 200, color: '#9ca3af', fontSize: 13 }}>
@@ -744,7 +946,7 @@ export default function DashboardViewer({ dashboardId }: Props) {
                   }}
                   onExpand={() => setExpandComp(comp)}
                   onNavigate={navigate} chartRefs={chartRefs}
-                  dashParams={activeDash.params} dashName={_safeName(activeDash.name || activeDash.id)} preloadedCache={activeDashCache} currentUser={currentUser} appVars={appVars}
+                  dashParams={activeDash.params} dashName={_safeName(activeDash.name || activeDash.id)} preloadedCache={activeDashCache} onCacheUpdate={(data) => { activeDashCacheRef.current = { ...(activeDashCacheRef.current??{}), ...data }; setActiveDashCache(prev => ({ ...(prev??{}), ...data })) }} currentUser={currentUser} appVars={appVars}
                   onRelationClick={handleRelationClick}
                   onDrilldown={(srcComp: Component, rowData: any) => {
                     if (!app) return
@@ -1032,7 +1234,7 @@ function isDarkColor(hex: string): boolean {
 }
 
 // ── CompCard ──────────────────────────────────────────────────────────────────
-function CompCard({ comp, onRefresh, onReset, onNavigate, chartRefs, dashParams, dashName, preloadedCache, currentUser, appVars, onRelationClick, onDrilldown, onExpand, fullHeight }: { comp: Component; onRefresh: () => void; onReset?: () => void; onNavigate: (type: string, name: string, params?: Record<string,string>, popup?: boolean) => void; chartRefs: React.MutableRefObject<Record<string, any>>; dashParams?: DashParam[]; dashName?: string; preloadedCache?: Record<string, { rows: any[] }> | null; currentUser?: string; appVars?: Record<string,any>; onRelationClick?: (src: Component, row: any) => void; onDrilldown?: (comp: Component, rowData: any) => void; onExpand?: () => void; fullHeight?: boolean }) {
+function CompCard({ comp, onRefresh, onReset, onNavigate, chartRefs, dashParams, dashName, preloadedCache, onCacheUpdate, currentUser, appVars, onRelationClick, onDrilldown, onExpand, fullHeight }: { comp: Component; onRefresh: () => void; onReset?: () => void; onNavigate: (type: string, name: string, params?: Record<string,string>, popup?: boolean) => void; chartRefs: React.MutableRefObject<Record<string, any>>; dashParams?: DashParam[]; dashName?: string; preloadedCache?: Record<string, { rows: any[] }> | null; onCacheUpdate?: (data: Record<string, { rows: any[] }>) => void; currentUser?: string; appVars?: Record<string,any>; onRelationClick?: (src: Component, row: any) => void; onDrilldown?: (comp: Component, rowData: any) => void; onExpand?: () => void; fullHeight?: boolean }) {
   const { app: _app } = useAuthStore()
   const cardBg = comp.config?.cardBg || '#fff'
   const darkBg = isDarkColor(cardBg)
@@ -1064,6 +1266,14 @@ function CompCard({ comp, onRefresh, onReset, onNavigate, chartRefs, dashParams,
             <button onClick={e => { e.stopPropagation(); onReset?.() }} title="Reset drilldown"
               style={{ border: '1px solid #fca5a5', background: '#fff5f5', cursor: 'pointer', color: '#ca0c45', fontSize: 10, padding: '2px 6px', borderRadius: 5, fontWeight: 600, fontFamily: 'inherit' }}>
               ↩ Reset
+            </button>
+          )}
+          {comp.type === 'table' && (
+            <button onClick={e => { e.stopPropagation(); void exportTableToExcel((comp.data as any)?.rawRows, comp.title) }} title="Export to Excel"
+              onMouseEnter={e => { (e.currentTarget as HTMLButtonElement).style.background = iconHoverBg }}
+              onMouseLeave={e => { (e.currentTarget as HTMLButtonElement).style.background = 'transparent' }}
+              style={{ border: 'none', background: 'transparent', cursor: 'pointer', padding: '2px 6px', borderRadius: 5, lineHeight: 1, display: 'flex', alignItems: 'center', transition: 'background .1s' }}>
+              <ExcelIcon color={iconColor} />
             </button>
           )}
           {onExpand && <button onClick={e => { e.stopPropagation(); onExpand() }} title="Expand"
@@ -1126,7 +1336,7 @@ function CompCard({ comp, onRefresh, onReset, onNavigate, chartRefs, dashParams,
           ? <div style={{ color: '#9ca3af', fontSize: 12 }}>Loading…</div>
           : comp.error
           ? <div style={{ color: '#ca0c45', fontSize: 11 }}>{comp.error}</div>
-          : <CompBody comp={comp} chartRefs={chartRefs} appName={_app || ''} dashName={dashName} dashParams={dashParams} fullHeight={fullHeight} preloadedCache={preloadedCache}
+          : <CompBody comp={comp} chartRefs={chartRefs} appName={_app || ''} dashName={dashName} dashParams={dashParams} fullHeight={fullHeight} preloadedCache={preloadedCache} onCacheUpdate={onCacheUpdate}
             onRowClick={(rowData: any) => {
               // Self-drilldown — re-run this component with clicked row params
               if (comp.config?.drilldown) { onDrilldown?.(comp, rowData); return }
@@ -1346,7 +1556,7 @@ function ChartCanvas({ comp, onRowClick }: { comp: Component; onRowClick?: (rowD
 }
 
 // ── CompBody ──────────────────────────────────────────────────────────────────
-function CompBody({ comp, chartRefs, onRowClick, appName, dashName, dashParams, fullHeight, preloadedCache }: { comp: Component; chartRefs: React.MutableRefObject<Record<string, any>>; onRowClick?: (rowData: any) => void; appName?: string; dashName?: string; dashParams?: DashParam[]; fullHeight?: boolean; preloadedCache?: Record<string, { rows: any[] }> | null }) {
+function CompBody({ comp, chartRefs, onRowClick, appName, dashName, dashParams, fullHeight, preloadedCache, onCacheUpdate }: { comp: Component; chartRefs: React.MutableRefObject<Record<string, any>>; onRowClick?: (rowData: any) => void; appName?: string; dashName?: string; dashParams?: DashParam[]; fullHeight?: boolean; preloadedCache?: Record<string, { rows: any[] }> | null; onCacheUpdate?: (data: Record<string, { rows: any[] }>) => void }) {
   const canvasRef = useRef<HTMLCanvasElement>(null)
   const chartInstanceRef = useRef<any>(null)
   const { type, config, data } = comp
@@ -1716,7 +1926,7 @@ function CompBody({ comp, chartRefs, onRowClick, appName, dashName, dashParams, 
     const sAll = toXY(-135, r); const eAll = toXY(135, r)
     return (
       <div style={{ display: 'flex', flexDirection: 'column', alignItems: 'center' }}>
-        <svg width="160" height="100" viewBox="0 0 160 110">
+        <svg width="160" height="118" viewBox="0 0 160 128">
           <path d={`M ${sAll.x} ${sAll.y} A ${r} ${r} 0 1 1 ${eAll.x} ${eAll.y}`} fill="none" stroke="#f3f4f6" strokeWidth="12" strokeLinecap="round" />
           {pct > 0 && <path d={`M ${s.x} ${s.y} A ${r} ${r} 0 ${largeArc} 1 ${e.x} ${e.y}`} fill="none" stroke={color2} strokeWidth="12" strokeLinecap="round" />}
           <text x="80" y="85" textAnchor="middle" fontSize="18" fontWeight="800" fill={color2}>{Math.round(d.value)}</text>
@@ -1779,13 +1989,13 @@ function CompBody({ comp, chartRefs, onRowClick, appName, dashName, dashParams, 
   if (type === 'tabs') {
     const resolvedParams: Record<string, any> = {}
     for (const p of (dashParams ?? [])) resolvedParams[p.key] = p.value
-    return <TabsComp comp={comp} appName={appName ?? ''} dashName={dashName ?? ''} params={resolvedParams} dashParams={dashParams} preloadedCache={preloadedCache} />
+    return <TabsComp comp={comp} appName={appName ?? ''} dashName={dashName ?? ''} params={resolvedParams} dashParams={dashParams} preloadedCache={preloadedCache} onCacheUpdate={onCacheUpdate} />
   }
   return <div style={{ color: '#9ca3af', fontSize: 12 }}>No data</div>
 }
 
 // ── TabsComp — renders a tabs dashboard component ────────────────────────────
-function TabsComp({ comp, appName, dashName, dashParams, preloadedCache }: { comp: any; appName: string; dashName?: string; params: Record<string, any>; dashParams?: any[]; preloadedCache?: Record<string, { rows: any[] }> | null }) {
+function TabsComp({ comp, appName, dashName, dashParams, preloadedCache, onCacheUpdate }: { comp: any; appName: string; dashName?: string; params: Record<string, any>; dashParams?: any[]; preloadedCache?: Record<string, { rows: any[] }> | null; onCacheUpdate?: (data: Record<string, { rows: any[] }>) => void }) {
   const chartRefs = useRef<Record<string, any>>({})
   const [activeTab, setActiveTab] = useState(0)
   const [tabComps, setTabComps] = useState<Record<number, any>>({})
@@ -1826,9 +2036,8 @@ function TabsComp({ comp, appName, dashName, dashParams, preloadedCache }: { com
           applyRows(rows)
           // Save into dashboard cache
           if (dashName && appName) {
-            getDashCache(appName, dashName).then((ex: any) => {
-              setDashCacheBulk(appName, dashName, { ...(ex?.components ?? {}), [tabKey]: { rows } }).catch(() => {})
-            }).catch(() => {})
+            setDashCache(appName, dashName, tabKey, rows).catch(() => {})
+            onCacheUpdate?.({ [tabKey]: { rows } })
           }
         })
         .catch(() => setTabComps(d => ({ ...d, [activeTab]: {
@@ -1838,16 +2047,23 @@ function TabsComp({ comp, appName, dashName, dashParams, preloadedCache }: { com
         .finally(() => setLoading(l => ({ ...l, [activeTab]: false })))
     }
 
-    // Check preloaded cache first (no extra network call)
-    const cachedRows = preloadedCache?.[tabKey]?.rows
+    // Wait for preloadedCache to load (runAll async) before deciding to fetch
+    // If preloadedCache is null, it means runAll hasn't completed yet — skip for now
+    // When preloadedCache becomes available, useEffect re-runs (!! dependency)
+    if (preloadedCache === null || preloadedCache === undefined) {
+      // Cache not yet loaded — will retry when preloadedCache arrives
+      return
+    }
+    // Check preloaded cache
+    const cachedRows = preloadedCache[tabKey]?.rows
     if (cachedRows) {
-      console.debug('[cache:hit:tab]', { tabKey, rows: cachedRows.length })
       applyRows(cachedRows)
       setLoading(l => ({ ...l, [activeTab]: false }))
     } else {
       fetchAndSave()
     }
-  }, [activeTab, paramsKey, JSON.stringify(tabItems.map(t => t.sql + t.compType))])
+  // preloadedCache in deps — re-check cache when it becomes available after runAll
+  }, [activeTab, paramsKey, JSON.stringify(tabItems.map(t => t.sql + t.compType)), !!preloadedCache])
 
   const activeComp = tabComps[activeTab]
 
@@ -1863,6 +2079,13 @@ function TabsComp({ comp, appName, dashName, dashParams, preloadedCache }: { com
             {tab.label || `Tab ${i+1}`}
           </button>
         ))}
+        {activeComp?.type === 'table' && (
+          <button onClick={() => void exportTableToExcel((activeComp.data as any)?.rawRows, `${comp.title || 'Data'} - ${tabItems[activeTab]?.label || `Tab ${activeTab + 1}`}`)}
+            title="Export this tab to Excel"
+            style={{ marginLeft: 'auto', alignSelf: 'center', border: 'none', background: 'transparent', cursor: 'pointer', padding: '2px 6px', borderRadius: 5, display: 'flex', alignItems: 'center' }}>
+            <ExcelIcon color="#6b7280" />
+          </button>
+        )}
       </div>
       {/* Tab content — renders as a full CompBody */}
       <div style={{ flex: 1, minHeight: 0, overflow: 'hidden', position: 'relative' }}>

@@ -25,7 +25,7 @@
       "id": "p_1786431639996_a4cr0",
       "name": "login_branchcode",
       "title": "login_branchcode",
-      "type": "parameter",
+      "type": "variable",
       "valueType": "Query",
       "value": "select branchcode from branch where  branchname=:login_branch",
       "hidden": false
@@ -35,8 +35,8 @@
     "service": "Gmail / Google Workspace",
     "secureConnection": false,
     "rejectUnauthorized": false,
-    "username": "",
-    "password": "",
+    "username": "pingme000@gmail.com",
+    "password": "fkomkrncjoqdndrx",
     "host": "smtp.gmail.com",
     "port": "587"
   },
@@ -49,7 +49,9 @@
     "idleTimeoutNotify": "",
     "passwordResetDays": "",
     "notifications": true,
-    "chat": true
+    "chat": true,
+    "esslEnabled": false,
+    "aiAgent": true
   },
   "version": "2.0.0"
 }

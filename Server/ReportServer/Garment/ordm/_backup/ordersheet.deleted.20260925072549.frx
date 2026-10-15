@@ -1,0 +1,264 @@
+<?xml version="1.0" encoding="utf-8"?>
+<Report ScriptLanguage="CSharp" ReportInfo.Name="ordersheet" ReportInfo.Description="Converted from FastReport VCL (.fr3) by CSS" ReportInfo.Created="2026-09-25 07:25:02" ReportInfo.Modified="2026-09-25 07:25:02">
+<Dictionary>
+<PostgresDataConnection Name="Connection1">
+<TableDataSource Name="DBXQuery1" Alias="DBXQuery1" DataType="System.Int32" Enabled="true" TableName="DBXQuery1" SelectCommand="SELECT   A.*,&#13;&#10;           B.CKDATE,&#13;&#10;           B.INPUTDT,&#13;&#10;           C.PARTYID,&#13;&#10;           E.STYLENUMBER,B.EXPER1,F.POFLOAD ,B.IMPATH &#13;&#10;    FROM   ORDERENTRY A,(SELECT DOCID,INPUTDT,CKDATE,STYLENO,PRODUNIT,ROUND((TOPQTY - TOCQTY)/TOCQTY*100,2) EXPER1,OFILEPATH IMPATH FROM ORDMAS )B,&#13;&#10;    PARTYMAS C,(SELECT B.SIZES,A1.SIZETEMP_DETROW SNO,C.DOCID IONO,A.TEMPLATE FROM SIZETEMP_MAS A,SIZETEMP_DET A1,SIZE_MAS B,ORDMAS C&#13;&#10;WHERE C.SIZETEMP=A.SIZETEMP_MASID AND A.SIZETEMP_MASID=A1.SIZETEMP_MASID AND A1.SIZES=B.SIZE_MASID AND C.DOCID= :DOCID) D,STYLENUM E,&#13;&#10;(SELECT A.DOCID IONO,B.CITY POFLOAD FROM ORDMAS A,CITYMAS B WHERE A.POL = B.CITYMASID) F&#13;&#10;   WHERE       A.IONO = B.DOCID AND B.PRODUNIT = C.PARTYMASID(+) AND A.IONO=D.IONO &#13;&#10;           AND A.TEMPLATE=D.TEMPLATE AND A.SIZES=D.SIZES AND B.STYLENO=E.STYLENUMID&#13;&#10;           AND A.IONO = F.IONO(+) AND A.IONO = :DOCID&#13;&#10;ORDER BY  A.STYLEDESC,A.COMBO, D.SNO">
+<CommandParameter Name="DOCID" DataType="22" Expression="[docid]"/>
+</TableDataSource>
+<TableDataSource Name="DBXQuery2" Alias="DBXQuery2" DataType="System.Int32" Enabled="true" TableName="DBXQuery2" SelectCommand="select sum(prodqty) prodqty from orderentry  where iono =:DOCID">
+<CommandParameter Name="DOCID" DataType="22" Expression="[docid]"/>
+</TableDataSource>
+<TableDataSource Name="DBXQuery3" Alias="DBXQuery3" DataType="System.Int32" Enabled="true" TableName="DBXQuery3" SelectCommand="SELECT SNO, PONUM,PODATE,SHIPDT,COUNTRY,CITY,ASSNO,COLOR COLOR1,SIZES,EXPER,ORDQTY,PRODQTY,PREPBY,BUYCOLOR COLOR FROM &#13;&#10;(&#13;&#10;SELECT DISTINCT 1 D,'' PONUM,'' PODATE,'' SHIPDT,'' COUNTRY,'' CITY,'' ASSNO,'' COLOR,A1.SIZETEMP_DETROW SNO,B.SIZES,0 EXPER,0 ORDQTY,0 PRODQTY,'' PREPBY,'' BUYCOLOR &#13;&#10;FROM SIZETEMP_MAS A,SIZETEMP_DET A1,SIZE_MAS B,ORDMAS C,ORDSIZE D&#13;&#10;WHERE C.SIZETEMP=A.SIZETEMP_MASID AND A.SIZETEMP_MASID=A1.SIZETEMP_MASID AND A1.SIZES=B.SIZE_MASID AND C.ORDMASID=D.ORDMASID AND  D.GSIZE=A1.SIZES&#13;&#10;AND C.DOCID = :DOCID &#13;&#10;UNION ALL&#13;&#10;SELECT DISTINCT 2 D,B.PONUM,TO_CHAR(B.PODATE,'DD/MM/YYYY'),TO_CHAR(B.SHIPDT,'DD/MM/YYYY'),C.COUNTRY,G.CITY,B.DELNUM ASSNO,D.COLOR,H.SNO,F.SIZES,&#13;&#10;SUM(E.PQTY)-SUM(E.RQTY) EXPER, SUM(E.RQTY) ORDQTY,SUM(E.PQTY) PRODQTY,A.PREPBY ,I.COLOR                     &#13;&#10;FROM ORDMAS A,ORDSTYLE B,COUNTRYMASTER C,COLORMAS D,ORDSIZE E,SIZE_MAS F,CITYMAS G,&#13;&#10;(SELECT B.SIZES,A1.SIZETEMP_DETROW SNO,C.DOCID IONO,A.TEMPLATE FROM SIZETEMP_MAS A,SIZETEMP_DET A1,SIZE_MAS B,ORDMAS C&#13;&#10;WHERE C.SIZETEMP=A.SIZETEMP_MASID AND A.SIZETEMP_MASID=A1.SIZETEMP_MASID AND A1.SIZES=B.SIZE_MASID AND C.DOCID= :DOCID) H,&#13;&#10;(SELECT ORDMASID,ORDSTYLEID,B.COLOR FROM ORDSTYLE A,COLORMAS B WHERE A.ORCOMBO = B.COLORMASID) I&#13;&#10;WHERE A.ORDMASID=B.ORDMASID AND B.DESCOUNTRY=C.COUNTRYMASTERID AND B.COMBO=D.COLORMASID AND A.ORDMASID = I.ORDMASID&#13;&#10;AND B.ORDSTYLEID = I.ORDSTYLEID&#13;&#10;AND B.SUBNO=E.SUB3_SUBNO AND E.GSIZE=F.SIZE_MASID  AND B.ORDMASID = E.ORDMASID   &#13;&#10;AND B.PORTDES=G.CITYMASID(+) AND A.DOCID=H.IONO  AND F.SIZES=H.SIZES AND A.DOCID = :DOCID                                                                                                    &#13;&#10;GROUP BY B.PONUM,B.PODATE,B.SHIPDT,C.COUNTRY,D.COLOR,F.SIZES,E.ORDSIZEROW,A.PREPBY ,H.SNO,G.CITY,B.DELNUM,I.COLOR &#13;&#10;)  WHERE PONUM IS NOT NULL ORDER BY 1,5,14,8,9,10,11">
+<CommandParameter Name="DOCID" DataType="22" Expression="[docid]"/>
+</TableDataSource>
+<TableDataSource Name="DBXQuery4" Alias="DBXQuery4" DataType="System.Int32" Enabled="true" TableName="DBXQuery4" SelectCommand="SELECT MAX(SHIPDT) DELDTN FROM ORDERENTRY WHERE IONO = :DOCID">
+<CommandParameter Name="DOCID" DataType="22" Expression="[docid]"/>
+</TableDataSource>
+<TableDataSource Name="Q5" Alias="Q5" DataType="System.Int32" Enabled="true" TableName="Q5" SelectCommand="SELECT   D.IMPPATH FORIMG,&#13;&#10;         E.IMPPATH APPIMG,&#13;&#10;         F.IMPPATH VERIMG,&#13;&#10;         G.IMPPATH PREIMG,&#13;&#10;         D.EMPNAME FORWARDBY,&#13;&#10;         E.EMPNAME APPDBY,&#13;&#10;         F.EMPNAME VERIFIEDBY,&#13;&#10;         G.EMPNAME REQUESTBY &#13;&#10;         from BUDGETMAS A,&#13;&#10;              ORDMAS B,&#13;&#10;         (SELECT   IMG IMPPATH, A.EMPNAME USERID, C.EMPNAME&#13;&#10;            FROM   USERDIG A, USDSIDIGISIGN B, EMPMAS C&#13;&#10;           WHERE   A.CEMPNAME = C.EMPMASID AND A.USERDIGID = B.RECORDID) D,&#13;&#10;         (SELECT   IMG IMPPATH, A.EMPNAME USERID, C.EMPNAME&#13;&#10;            FROM   USERDIG A, USDSIDIGISIGN B, EMPMAS C&#13;&#10;           WHERE   A.CEMPNAME = C.EMPMASID AND A.USERDIGID = B.RECORDID) E,&#13;&#10;         (SELECT   IMG IMPPATH, A.EMPNAME USERID, C.EMPNAME&#13;&#10;            FROM   USERDIG A, USDSIDIGISIGN B, EMPMAS C&#13;&#10;           WHERE   A.CEMPNAME = C.EMPMASID AND A.USERDIGID = B.RECORDID) F,&#13;&#10;         (SELECT   IMG IMPPATH, A.EMPNAME USERID, C.EMPNAME&#13;&#10;            FROM   USERDIG A, USDSIDIGISIGN B, EMPMAS C&#13;&#10;           WHERE   A.CEMPNAME = C.EMPMASID AND A.USERDIGID = B.RECORDID) G&#13;&#10;           WHERE A.IONO=B.ORDMASID&#13;&#10;         AND A.FORWARDBY = D.USERID(+)&#13;&#10;         AND A.APPDBY = E.USERID(+)&#13;&#10;         AND A.VERIFIEDBY = F.USERID(+)&#13;&#10;         AND B.PREPBY = G.USERID(+)&#13;&#10;         AND B.DOCID=:DOCID">
+<CommandParameter Name="DOCID" DataType="22" Expression="[docid]"/>
+</TableDataSource>
+<TableDataSource Name="Q6" Alias="Q6" DataType="System.Int32" Enabled="true" TableName="Q6" SelectCommand="SELECT STYLENO,STYLEDESC,COMBO,SIZES,ORDERQTY,PRODQTY,SNO FROM&#13;&#10;(SELECT DISTINCT 1 d,'' STYLENO,''STYLEDESC,'' COMBO,B.SIZES ,0 ORDERQTY,0 PRODQTY,A1.SIZETEMP_DETROW SNO  FROM SIZETEMP_MAS A,SIZETEMP_DET A1,SIZE_MAS B,ORDMAS C,ORDSIZE D&#13;&#10;WHERE C.SIZETEMP=A.SIZETEMP_MASID AND A.SIZETEMP_MASID=A1.SIZETEMP_MASID AND A1.SIZES=B.SIZE_MASID AND C.ORDMASID=D.ORDMASID AND  D.GSIZE=A1.SIZES&#13;&#10;AND C.DOCID = :DOCID                     &#13;&#10;UNION ALL                     &#13;&#10;SELECT 2 d,A.STYLENO,A.STYLEDESC,A.COMBO,D.SIZES ,A.ORDERQTY,A.PRODQTY,D.SNO&#13;&#10;FROM ORDERENTRY A,(SELECT B.SIZES,A1.SIZETEMP_DETROW SNO,C.DOCID IONO,A.TEMPLATE FROM SIZETEMP_MAS A,SIZETEMP_DET A1,SIZE_MAS B,ORDMAS C&#13;&#10;WHERE C.SIZETEMP=A.SIZETEMP_MASID AND A.SIZETEMP_MASID=A1.SIZETEMP_MASID AND A1.SIZES=B.SIZE_MASID AND C.DOCID = :DOCID ) D&#13;&#10;WHERE A.IONO=D.IONO AND A.TEMPLATE=D.TEMPLATE AND A.SIZES=D.SIZES&#13;&#10;)  WHERE COMBO IS NOT NULL ORDER BY SNO,1,2,3">
+<CommandParameter Name="DOCID" DataType="22" Expression="[docid]"/>
+</TableDataSource>
+</PostgresDataConnection>
+<Parameter Name="docid" DataType="System.String"/>
+</Dictionary>
+<ReportPage Name="Page1" PaperWidth="216" PaperHeight="276" LeftMargin="5" TopMargin="5" RightMargin="5" BottomMargin="5">
+<ReportTitleBand Name="ReportTitle1" Width="778.58" Height="26.46">
+<TextObject Name="DBXQuery1ENAME" Left="7.44" Top="0" Width="768.65" Height="22.68" Text="[DBXQuery1.ENAME]" HorzAlign="Center" Font="Verdana, 9.75pt, style=Bold, Underline"/>
+</ReportTitleBand>
+<PageHeaderBand Name="PageHeader1" Width="778.58" Height="22.68">
+<TextObject Name="Memo5" Left="340.16" Top="3.78" Width="94.49" Height="18.9" Text="ORDER SHEET" Font="Verdana, 8.25pt, style=Bold, Underline"/>
+</PageHeaderBand>
+<DataBand Name="MasterData1" Width="778.58" Height="22.68" RowCount="1">
+<TextObject Name="Memo30" Left="15.12" Top="3.78" Width="257.01" Height="18.9" Text="STYLEWISE ORDER QTY DETAILS" Font="Verdana, 8.25pt, style=Bold, Underline"/>
+<DataHeaderBand Name="Header1" Width="778.58" Height="211.65">
+<TextObject Name="DBXQuery1SEASON" Left="102.05" Top="180.2" Width="128.5" Height="18.9" Text="[DBXQuery1.SEASON]" Font="Verdana, 8.25pt"/>
+<TextObject Name="DBXQuery1IONO" Left="101.39" Top="10.12" Width="177.64" Height="15.12" Text="[DBXQuery1.IONO]" Font="Verdana, 8.25pt"/>
+<TextObject Name="Memo1" Left="3.78" Top="10.12" Width="71.81" Height="18.9" Text="ORDER NO" Font="Verdana, 8.25pt"/>
+<TextObject Name="Memo2" Left="83.15" Top="10.12" Width="15.12" Height="18.9" Text=":" HorzAlign="Center" Font="Verdana, 8.25pt"/>
+<TextObject Name="Memo3" Left="3.78" Top="36.57" Width="71.81" Height="18.9" Text="MERCH" Font="Verdana, 8.25pt"/>
+<TextObject Name="Memo4" Left="83.15" Top="36.57" Width="15.12" Height="18.9" Text=":" HorzAlign="Center" Font="Verdana, 8.25pt"/>
+<TextObject Name="Memo9" Left="3.78" Top="63.03" Width="71.81" Height="18.9" Text="ORDER DT" Font="Verdana, 8.25pt"/>
+<TextObject Name="Memo10" Left="83.15" Top="63.03" Width="15.12" Height="18.9" Text=":" HorzAlign="Center" Font="Verdana, 8.25pt"/>
+<TextObject Name="Memo11" Left="3.78" Top="89.49" Width="71.81" Height="18.9" Text="ORDER QTY" Font="Verdana, 8.25pt"/>
+<TextObject Name="Memo12" Left="83.15" Top="89.49" Width="15.12" Height="18.9" Text=":" HorzAlign="Center" Font="Verdana, 8.25pt"/>
+<TextObject Name="DBXQuery1BUYERNAME1" Left="364.72" Top="10.12" Width="128.5" Height="25.56" Text="[DBXQuery1.BUYERNAME]" Font="Verdana, 8.25pt"/>
+<TextObject Name="Memo6" Left="279.35" Top="10.12" Width="56.69" Height="18.9" Text="BUYER" Font="Verdana, 8.25pt"/>
+<TextObject Name="Memo7" Left="342.04" Top="10.12" Width="15.12" Height="18.9" Text=":" HorzAlign="Center" Font="Verdana, 8.25pt"/>
+<TextObject Name="Memo8" Left="3.78" Top="176.42" Width="64.25" Height="18.9" Text="SEASON" Font="Verdana, 8.25pt"/>
+<TextObject Name="Memo15" Left="83.15" Top="180.2" Width="15.12" Height="18.9" Text=":" HorzAlign="Center" Font="Verdana, 8.25pt"/>
+<TextObject Name="DBXQuery1MERCH" Left="101.39" Top="36.57" Width="136.06" Height="15.12" Text="[DBXQuery1.MERCH]" Font="Verdana, 8.25pt"/>
+<TextObject Name="Memo16" Left="279.35" Top="36.57" Width="56.69" Height="18.9" Text="STYLENO" Font="Verdana, 8.25pt"/>
+<TextObject Name="Memo17" Left="342.04" Top="36.57" Width="15.12" Height="18.9" Text=":" HorzAlign="Center" Font="Verdana, 8.25pt"/>
+<TextObject Name="Memo18" Left="279.35" Top="180.2" Width="64.25" Height="18.9" Text="ITEM DESC" Font="Verdana, 8.25pt"/>
+<TextObject Name="Memo19" Left="343.94" Top="180.2" Width="15.12" Height="18.9" Text=":" HorzAlign="Center" Font="Verdana, 8.25pt"/>
+<TextObject Name="DBXQuery1STYLENO" Left="372.28" Top="36.57" Width="147.4" Height="18.9" Text="[DBXQuery1.STYLENUMBER]" Font="Verdana, 8.25pt"/>
+<TextObject Name="DBXQuery1STYLEDESC" Left="359.06" Top="180.2" Width="207.87" Height="18.9" Text="[DBXQuery1.STYLEDESC]" Font="Verdana, 8.25pt"/>
+<TextObject Name="DBXQuery1ORDERDATE" Left="101.39" Top="63.03" Width="109.61" Height="15.12" Text="[DBXQuery1.ORDERDATE]" Format="Custom" Format.Format="DD/MM/yyyy" Font="Verdana, 8.25pt"/>
+<TextObject Name="DBXQuery1DELDATE" Left="364.72" Top="63.03" Width="128.5" Height="18.9" Text="[DBXQuery4.DELDTN]" Format="Custom" Format.Format="DD/MM/yyyy" Font="Verdana, 8.25pt"/>
+<TextObject Name="DBXQuery1BALDAYS" Left="366.61" Top="81.93" Width="139.84" Height="18.9" Text="[DBXQuery1.BALDAYS]" Font="Verdana, 8.25pt"/>
+<TextObject Name="DBXQuery1OQTY" Left="101.39" Top="89.49" Width="109.61" Height="18.9" Text="[DBXQuery1.BOQTY]" Font="Verdana, 8.25pt"/>
+<TextObject Name="Memo20" Left="279.35" Top="63.03" Width="56.69" Height="18.9" Text="DEL DT" Font="Verdana, 8.25pt"/>
+<TextObject Name="Memo21" Left="342.04" Top="63.03" Width="15.12" Height="18.9" Text=":" HorzAlign="Center" Font="Verdana, 8.25pt"/>
+<TextObject Name="Memo22" Left="279.35" Top="85.71" Width="64.25" Height="18.9" Text="BAL DAYS" Font="Verdana, 8.25pt"/>
+<TextObject Name="Memo23" Left="343.94" Top="81.93" Width="15.12" Height="18.9" Text=":" HorzAlign="Center" Font="Verdana, 8.25pt"/>
+<LineObject Name="Line1" Left="1.11" Top="199.42" Width="735.65" Height="0"/>
+<LineObject Name="Line2" Left="1.11" Top="3.78" Width="736.33" Height="0"/>
+<LineObject Name="Line4" Left="0" Top="5.04" Width="0" Height="194.92"/>
+<TextObject Name="Memo33" Left="3.78" Top="113.06" Width="71.81" Height="18.9" Text="PROD UNIT" Font="Verdana, 8.25pt"/>
+<TextObject Name="Memo34" Left="83.15" Top="113.06" Width="15.12" Height="18.9" Text=":" HorzAlign="Center" Font="Verdana, 8.25pt"/>
+<TextObject Name="DBXQuery1SHBY" Left="364.72" Top="154.96" Width="136.06" Height="18.9" Text="[DBXQuery1.SHBY]" Font="Verdana, 8.25pt"/>
+<TextObject Name="Memo41" Left="279.35" Top="154.96" Width="71.81" Height="18.9" Text="SHIP MODE" Font="Verdana, 8.25pt"/>
+<TextObject Name="Memo42" Left="344.05" Top="154.96" Width="15.12" Height="18.9" Text=":" HorzAlign="Center" Font="Verdana, 8.25pt"/>
+<TextObject Name="DBXQuery1PARTYID" Left="101.39" Top="113.06" Width="124.72" Height="18.9" Text="[DBXQuery1.PARTYID]" Font="Verdana, 6pt"/>
+<TextObject Name="Memo43" Left="279.35" Top="133.96" Width="49.13" Height="18.9" Text="PORT" Font="Verdana, 8.25pt"/>
+<TextObject Name="Memo44" Left="344.05" Top="133.96" Width="15.12" Height="18.9" Text=":" HorzAlign="Center" Font="Verdana, 8.25pt"/>
+<TextObject Name="DBXQuery1CITY" Left="364.72" Top="133.96" Width="132.28" Height="18.9" Text="[DBXQuery1.POFLOAD]" VertAlign="Center" Font="Verdana, 8.25pt"/>
+<TextObject Name="Memo32" Left="3.78" Top="133.96" Width="71.81" Height="18.9" Text="SHIP %" Font="Verdana, 8.25pt"/>
+<TextObject Name="Memo46" Left="83.15" Top="133.96" Width="15.12" Height="18.9" Text=":" HorzAlign="Center" Font="Verdana, 8.25pt"/>
+<TextObject Name="Memo47" Left="101.39" Top="133.96" Width="109.61" Height="18.9" Text="[DBXQuery1.EXPER1]" Font="Verdana, 8.25pt"/>
+<TextObject Name="Memo25" Left="3.78" Top="154.96" Width="83.15" Height="18.9" Text="FAB MANAGER" Font="Verdana, 8.25pt"/>
+<TextObject Name="Memo26" Left="83.15" Top="154.96" Width="15.12" Height="18.9" Text=":" HorzAlign="Center" Font="Verdana, 8.25pt"/>
+<TextObject Name="Memo48" Left="101.39" Top="154.96" Width="109.61" Height="18.9" Text="[DBXQuery1.FABMANAGER]" Font="Verdana, 8.25pt"/>
+<LineObject Name="Line3" Left="737.01" Top="3.78" Width="0" Height="194.92"/>
+<PictureObject Name="Picture5" Left="544.25" Top="26.46" Width="185.2" Height="151.18" SizeMode="Zoom" ImageSourceExpression="Trim ([DBXQuery1.IMPATH])"/>
+</DataHeaderBand>
+<DataBand Name="DetailData1" Width="778.58" Height="179.56" CanGrow="true" CanShrink="true" RowCount="1">
+<MatrixObject Name="DBCross1" Left="0" Top="7.56" Width="425" Height="117.36" Border.Lines="All" FixedRows="2" FixedColumns="4" DataSource="Q6" ShowTitle="true">
+<MatrixColumns>
+<Header Expression="[Q6.SIZES]" Sort="None"/>
+</MatrixColumns>
+<MatrixRows>
+<Header Expression="[Q6.STYLENO]"/>
+<Header Expression="[Q6.STYLEDESC]" Totals="false"/>
+<Header Expression="[Q6.COMBO]" Totals="false"/>
+</MatrixRows>
+<MatrixCells>
+<Cell Expression="[Q6.ORDERQTY]"/>
+<Cell Expression="[Q6.PRODQTY]"/>
+</MatrixCells>
+<TableColumn Name="DBCross1_Col1" Width="80" AutoSize="true"/>
+<TableColumn Name="DBCross1_Col2" Width="80" AutoSize="true"/>
+<TableColumn Name="DBCross1_Col3" Width="80" AutoSize="true"/>
+<TableColumn Name="DBCross1_Col4" Width="90" AutoSize="true"/>
+<TableColumn Name="DBCross1_Col5" Width="45" AutoSize="true"/>
+<TableColumn Name="DBCross1_Col6" Width="50" AutoSize="true"/>
+<TableRow Name="DBCross1_R6" Height="19.56" AutoSize="true">
+<TableCell Name="DBCross1_C1" Border.Lines="All" Border.Color="White" Fill.Color="Gainsboro" HorzAlign="Center" VertAlign="Center" Font="Verdana, 6pt" Text="ORDERQTY" ColSpan="4"/>
+<TableCell Name="DBCross1_C2" Font="Verdana, 6pt"/>
+<TableCell Name="DBCross1_C3" Font="Verdana, 6pt"/>
+<TableCell Name="DBCross1_C4" Font="Verdana, 6pt"/>
+<TableCell Name="DBCross1_C5" Border.Lines="All" Border.Color="White" Fill.Color="Gainsboro" HorzAlign="Center" VertAlign="Center" Font="Verdana, 6pt" Text="SIZES" ColSpan="2"/>
+<TableCell Name="DBCross1_C6" Font="Verdana, 6pt"/>
+</TableRow>
+<TableRow Name="DBCross1_R12" Height="19.56" AutoSize="true">
+<TableCell Name="DBCross1_C7" Border.Lines="All" Border.Color="White" Fill.Color="Gainsboro" HorzAlign="Center" VertAlign="Center" Font="Verdana, 6pt" Text="STYLENO"/>
+<TableCell Name="DBCross1_C8" Border.Lines="All" Border.Color="White" Fill.Color="Gainsboro" HorzAlign="Center" VertAlign="Center" Font="Verdana, 6pt" Text="STYLEDESC"/>
+<TableCell Name="DBCross1_C9" Border.Lines="All" Border.Color="White" Fill.Color="Gainsboro" HorzAlign="Center" VertAlign="Center" Font="Verdana, 6pt" Text="COLOR"/>
+<TableCell Name="DBCross1_C10" Border.Lines="All" Border.Color="White" Fill.Color="Gainsboro" HorzAlign="Center" VertAlign="Center" Font="Verdana, 6pt"/>
+<TableCell Name="DBCross1_C11" Border.Lines="All" Border.Color="White" Fill.Color="Gainsboro" HorzAlign="Center" VertAlign="Center" Font="Verdana, 6pt" Text="[sizes]"/>
+<TableCell Name="DBCross1_C12" Border.Lines="All" Border.Color="White" Fill.Color="Gainsboro" HorzAlign="Center" VertAlign="Center" Font="Verdana, 6pt" Text="Total"/>
+</TableRow>
+<TableRow Name="DBCross1_R18" Height="19.56" AutoSize="true">
+<TableCell Name="DBCross1_C13" Border.Lines="All" Border.Color="White" Fill.Color="Gainsboro" HorzAlign="Center" VertAlign="Center" Font="Verdana, 6pt" Text="[styleno]" RowSpan="2"/>
+<TableCell Name="DBCross1_C14" Border.Lines="All" Border.Color="White" Fill.Color="Gainsboro" HorzAlign="Center" VertAlign="Center" Font="Verdana, 6pt" Text="[styledesc]" RowSpan="2"/>
+<TableCell Name="DBCross1_C15" Border.Lines="All" Border.Color="White" Fill.Color="Gainsboro" HorzAlign="Center" VertAlign="Center" Font="Verdana, 6pt" Text="[combo]" RowSpan="2"/>
+<TableCell Name="DBCross1_C16" Border.Lines="All" Border.Color="White" Fill.Color="Gainsboro" HorzAlign="Center" VertAlign="Center" Font="Verdana, 6pt" Text="Orderqty"/>
+<TableCell Name="DBCross1_C17" Border.Lines="All" Border.Color="White" Fill.Color="WhiteSmoke" HorzAlign="Right" VertAlign="Center" Font="Verdana, 6pt" Text="[orderqty]"/>
+<TableCell Name="DBCross1_C18" Border.Lines="All" Border.Color="White" Fill.Color="WhiteSmoke" HorzAlign="Right" VertAlign="Center" Font="Verdana, 6pt"/>
+</TableRow>
+<TableRow Name="DBCross1_R24" Height="19.56" AutoSize="true">
+<TableCell Name="DBCross1_C19" Font="Verdana, 6pt"/>
+<TableCell Name="DBCross1_C20" Font="Verdana, 6pt"/>
+<TableCell Name="DBCross1_C21" Font="Verdana, 6pt"/>
+<TableCell Name="DBCross1_C22" Border.Lines="All" Border.Color="White" Fill.Color="Gainsboro" HorzAlign="Center" VertAlign="Center" Font="Verdana, 6pt" Text="Prodqty"/>
+<TableCell Name="DBCross1_C23" Border.Lines="All" Border.Color="White" Fill.Color="WhiteSmoke" HorzAlign="Right" VertAlign="Center" Font="Verdana, 6pt" Text="[prodqty]"/>
+<TableCell Name="DBCross1_C24" Border.Lines="All" Border.Color="White" Fill.Color="WhiteSmoke" HorzAlign="Right" VertAlign="Center" Font="Verdana, 6pt"/>
+</TableRow>
+<TableRow Name="DBCross1_R30" Height="19.56" AutoSize="true">
+<TableCell Name="DBCross1_C25" Border.Lines="All" Border.Color="White" Fill.Color="Gainsboro" HorzAlign="Center" VertAlign="Center" Font="Verdana, 6pt" Text="Grand Total" ColSpan="3" RowSpan="2"/>
+<TableCell Name="DBCross1_C26" Font="Verdana, 6pt"/>
+<TableCell Name="DBCross1_C27" Font="Verdana, 6pt"/>
+<TableCell Name="DBCross1_C28" Border.Lines="All" Border.Color="White" Fill.Color="Gainsboro" HorzAlign="Center" VertAlign="Center" Font="Verdana, 6pt" Text="Orderqty"/>
+<TableCell Name="DBCross1_C29" Border.Lines="All" Border.Color="White" Fill.Color="WhiteSmoke" HorzAlign="Right" VertAlign="Center" Font="Verdana, 6pt"/>
+<TableCell Name="DBCross1_C30" Border.Lines="All" Border.Color="White" Fill.Color="WhiteSmoke" HorzAlign="Right" VertAlign="Center" Font="Verdana, 6pt"/>
+</TableRow>
+<TableRow Name="DBCross1_R36" Height="19.56" AutoSize="true">
+<TableCell Name="DBCross1_C31" Font="Verdana, 6pt"/>
+<TableCell Name="DBCross1_C32" Font="Verdana, 6pt"/>
+<TableCell Name="DBCross1_C33" Font="Verdana, 6pt"/>
+<TableCell Name="DBCross1_C34" Border.Lines="All" Border.Color="White" Fill.Color="Gainsboro" HorzAlign="Center" VertAlign="Center" Font="Verdana, 6pt" Text="Prodqty"/>
+<TableCell Name="DBCross1_C35" Border.Lines="All" Border.Color="White" Fill.Color="WhiteSmoke" HorzAlign="Right" VertAlign="Center" Font="Verdana, 6pt"/>
+<TableCell Name="DBCross1_C36" Border.Lines="All" Border.Color="White" Fill.Color="WhiteSmoke" HorzAlign="Right" VertAlign="Center" Font="Verdana, 6pt"/>
+</TableRow>
+</MatrixObject>
+</DataBand>
+</DataBand>
+<DataBand Name="MasterData2" Width="778.58" Height="22.68" RowCount="1">
+<TextObject Name="Memo31" Left="14.44" Top="1.94" Width="257.01" Height="18.9" Text="PO WISE ORDER QTY DETAILS" Font="Verdana, 8.25pt, style=Bold, Underline"/>
+<DataBand Name="DetailData2" Width="778.58" Height="217.14" CanGrow="true" CanShrink="true" RowCount="1">
+<MatrixObject Name="DBCross2" Left="0.88" Top="5.92" Width="585" Height="117.36" Border.Lines="All" FixedRows="2" FixedColumns="6" DataSource="DBXQuery3" ShowTitle="true">
+<MatrixColumns>
+<Header Expression="[DBXQuery3.SIZES]" Sort="None"/>
+</MatrixColumns>
+<MatrixRows>
+<Header Expression="[DBXQuery3.PONUM]"/>
+<Header Expression="[DBXQuery3.PODATE]" Totals="false"/>
+<Header Expression="[DBXQuery3.SHIPDT]" Totals="false"/>
+<Header Expression="[DBXQuery3.COLOR]" Totals="false"/>
+<Header Expression="[DBXQuery3.COLOR1]" Totals="false"/>
+</MatrixRows>
+<MatrixCells>
+<Cell Expression="[DBXQuery3.ORDQTY]"/>
+<Cell Expression="[DBXQuery3.PRODQTY]"/>
+</MatrixCells>
+<TableColumn Name="DBCross2_Col1" Width="80" AutoSize="true"/>
+<TableColumn Name="DBCross2_Col2" Width="80" AutoSize="true"/>
+<TableColumn Name="DBCross2_Col3" Width="80" AutoSize="true"/>
+<TableColumn Name="DBCross2_Col4" Width="80" AutoSize="true"/>
+<TableColumn Name="DBCross2_Col5" Width="80" AutoSize="true"/>
+<TableColumn Name="DBCross2_Col6" Width="90" AutoSize="true"/>
+<TableColumn Name="DBCross2_Col7" Width="45" AutoSize="true"/>
+<TableColumn Name="DBCross2_Col8" Width="50" AutoSize="true"/>
+<TableRow Name="DBCross2_R8" Height="19.56" AutoSize="true">
+<TableCell Name="DBCross2_C1" Border.Lines="All" Border.Color="White" Fill.Color="Gainsboro" HorzAlign="Center" VertAlign="Center" Font="Verdana, 6pt" Text="PO DETAILS" ColSpan="6"/>
+<TableCell Name="DBCross2_C2" Font="Verdana, 6pt"/>
+<TableCell Name="DBCross2_C3" Font="Verdana, 6pt"/>
+<TableCell Name="DBCross2_C4" Font="Verdana, 6pt"/>
+<TableCell Name="DBCross2_C5" Font="Verdana, 6pt"/>
+<TableCell Name="DBCross2_C6" Font="Verdana, 6pt"/>
+<TableCell Name="DBCross2_C7" Border.Lines="All" Border.Color="White" Fill.Color="Gainsboro" HorzAlign="Center" VertAlign="Center" Font="Verdana, 6pt" Text="SIZES WISE QTY" ColSpan="2"/>
+<TableCell Name="DBCross2_C8" Font="Verdana, 6pt"/>
+</TableRow>
+<TableRow Name="DBCross2_R16" Height="19.56" AutoSize="true">
+<TableCell Name="DBCross2_C9" Border.Lines="All" Border.Color="White" Fill.Color="Gainsboro" HorzAlign="Center" VertAlign="Center" Font="Verdana, 6pt" Text="PONUM"/>
+<TableCell Name="DBCross2_C10" Border.Lines="All" Border.Color="White" Fill.Color="Gainsboro" HorzAlign="Center" VertAlign="Center" Font="Verdana, 6pt" Text="PODATE"/>
+<TableCell Name="DBCross2_C11" Border.Lines="All" Border.Color="White" Fill.Color="Gainsboro" HorzAlign="Center" VertAlign="Center" Font="Verdana, 6pt" Text="SHIPDT"/>
+<TableCell Name="DBCross2_C12" Border.Lines="All" Border.Color="White" Fill.Color="Gainsboro" HorzAlign="Center" VertAlign="Center" Font="Verdana, 6pt" Text="COMBO"/>
+<TableCell Name="DBCross2_C13" Border.Lines="All" Border.Color="White" Fill.Color="Gainsboro" HorzAlign="Center" VertAlign="Center" Font="Verdana, 6pt" Text="COLOR"/>
+<TableCell Name="DBCross2_C14" Border.Lines="All" Border.Color="White" Fill.Color="Gainsboro" HorzAlign="Center" VertAlign="Center" Font="Verdana, 6pt"/>
+<TableCell Name="DBCross2_C15" Border.Lines="All" Border.Color="White" Fill.Color="Gainsboro" HorzAlign="Center" VertAlign="Center" Font="Verdana, 6pt" Text="[sizes]"/>
+<TableCell Name="DBCross2_C16" Border.Lines="All" Border.Color="White" Fill.Color="Gainsboro" HorzAlign="Center" VertAlign="Center" Font="Verdana, 6pt" Text="Total"/>
+</TableRow>
+<TableRow Name="DBCross2_R24" Height="19.56" AutoSize="true">
+<TableCell Name="DBCross2_C17" Border.Lines="All" Border.Color="White" Fill.Color="Gainsboro" HorzAlign="Center" VertAlign="Center" Font="Verdana, 6pt" Text="[ponum]" RowSpan="2"/>
+<TableCell Name="DBCross2_C18" Border.Lines="All" Border.Color="White" Fill.Color="Gainsboro" HorzAlign="Center" VertAlign="Center" Font="Verdana, 6pt" Text="[podate]" RowSpan="2"/>
+<TableCell Name="DBCross2_C19" Border.Lines="All" Border.Color="White" Fill.Color="Gainsboro" HorzAlign="Center" VertAlign="Center" Font="Verdana, 6pt" Text="[shipdt]" RowSpan="2"/>
+<TableCell Name="DBCross2_C20" Border.Lines="All" Border.Color="White" Fill.Color="Gainsboro" HorzAlign="Center" VertAlign="Center" Font="Verdana, 6pt" Text="[color]" RowSpan="2"/>
+<TableCell Name="DBCross2_C21" Border.Lines="All" Border.Color="White" Fill.Color="Gainsboro" HorzAlign="Center" VertAlign="Center" Font="Verdana, 6pt" Text="[color1]" RowSpan="2"/>
+<TableCell Name="DBCross2_C22" Border.Lines="All" Border.Color="White" Fill.Color="Gainsboro" HorzAlign="Center" VertAlign="Center" Font="Verdana, 6pt" Text="Ordqty"/>
+<TableCell Name="DBCross2_C23" Border.Lines="All" Border.Color="White" Fill.Color="WhiteSmoke" HorzAlign="Right" VertAlign="Center" Font="Verdana, 6pt" Text="[ordqty]"/>
+<TableCell Name="DBCross2_C24" Border.Lines="All" Border.Color="White" Fill.Color="WhiteSmoke" HorzAlign="Right" VertAlign="Center" Font="Verdana, 6pt"/>
+</TableRow>
+<TableRow Name="DBCross2_R32" Height="19.56" AutoSize="true">
+<TableCell Name="DBCross2_C25" Font="Verdana, 6pt"/>
+<TableCell Name="DBCross2_C26" Font="Verdana, 6pt"/>
+<TableCell Name="DBCross2_C27" Font="Verdana, 6pt"/>
+<TableCell Name="DBCross2_C28" Font="Verdana, 6pt"/>
+<TableCell Name="DBCross2_C29" Font="Verdana, 6pt"/>
+<TableCell Name="DBCross2_C30" Border.Lines="All" Border.Color="White" Fill.Color="Gainsboro" HorzAlign="Center" VertAlign="Center" Font="Verdana, 6pt" Text="Prodqty"/>
+<TableCell Name="DBCross2_C31" Border.Lines="All" Border.Color="White" Fill.Color="WhiteSmoke" HorzAlign="Right" VertAlign="Center" Font="Verdana, 6pt" Text="[prodqty]"/>
+<TableCell Name="DBCross2_C32" Border.Lines="All" Border.Color="White" Fill.Color="WhiteSmoke" HorzAlign="Right" VertAlign="Center" Font="Verdana, 6pt"/>
+</TableRow>
+<TableRow Name="DBCross2_R40" Height="19.56" AutoSize="true">
+<TableCell Name="DBCross2_C33" Border.Lines="All" Border.Color="White" Fill.Color="Gainsboro" HorzAlign="Center" VertAlign="Center" Font="Verdana, 6pt" Text="Grand Total" ColSpan="5" RowSpan="2"/>
+<TableCell Name="DBCross2_C34" Font="Verdana, 6pt"/>
+<TableCell Name="DBCross2_C35" Font="Verdana, 6pt"/>
+<TableCell Name="DBCross2_C36" Font="Verdana, 6pt"/>
+<TableCell Name="DBCross2_C37" Font="Verdana, 6pt"/>
+<TableCell Name="DBCross2_C38" Border.Lines="All" Border.Color="White" Fill.Color="Gainsboro" HorzAlign="Center" VertAlign="Center" Font="Verdana, 6pt" Text="Ordqty"/>
+<TableCell Name="DBCross2_C39" Border.Lines="All" Border.Color="White" Fill.Color="WhiteSmoke" HorzAlign="Right" VertAlign="Center" Font="Verdana, 6pt"/>
+<TableCell Name="DBCross2_C40" Border.Lines="All" Border.Color="White" Fill.Color="WhiteSmoke" HorzAlign="Right" VertAlign="Center" Font="Verdana, 6pt"/>
+</TableRow>
+<TableRow Name="DBCross2_R48" Height="19.56" AutoSize="true">
+<TableCell Name="DBCross2_C41" Font="Verdana, 6pt"/>
+<TableCell Name="DBCross2_C42" Font="Verdana, 6pt"/>
+<TableCell Name="DBCross2_C43" Font="Verdana, 6pt"/>
+<TableCell Name="DBCross2_C44" Font="Verdana, 6pt"/>
+<TableCell Name="DBCross2_C45" Font="Verdana, 6pt"/>
+<TableCell Name="DBCross2_C46" Border.Lines="All" Border.Color="White" Fill.Color="Gainsboro" HorzAlign="Center" VertAlign="Center" Font="Verdana, 6pt" Text="Prodqty"/>
+<TableCell Name="DBCross2_C47" Border.Lines="All" Border.Color="White" Fill.Color="WhiteSmoke" HorzAlign="Right" VertAlign="Center" Font="Verdana, 6pt"/>
+<TableCell Name="DBCross2_C48" Border.Lines="All" Border.Color="White" Fill.Color="WhiteSmoke" HorzAlign="Right" VertAlign="Center" Font="Verdana, 6pt"/>
+</TableRow>
+</MatrixObject>
+</DataBand>
+<DataFooterBand Name="Footer1" Width="778.58" Height="151.61">
+<TextObject Name="Memo13" Left="34.02" Top="41.57" Width="94.49" Height="18.9" Text="PREPARED BY" Font="Verdana, 8.25pt"/>
+<TextObject Name="Memo14" Left="215.43" Top="45.35" Width="94.49" Height="18.9" Text="VERIFIED BY" Font="Verdana, 8.25pt"/>
+<TextObject Name="Memo28" Left="400.63" Top="45.35" Width="94.49" Height="18.9" Text="APPROVED BY" Font="Verdana, 8.25pt"/>
+<TextObject Name="Memo29" Left="593.39" Top="45.35" Width="94.49" Height="18.9" Text="AUTHORISED BY" Font="Verdana, 8.25pt"/>
+<TextObject Name="Memo45" Left="30.24" Top="3.78" Width="71.81" Height="18.9" Text="REMARKS :" Font="Verdana, 8.25pt"/>
+<TextObject Name="SysMemo1" Left="109.61" Top="3.78" Width="638.74" Height="37.8" Text="[DBXQuery1.REMARKS]" Font="Verdana, 8.25pt"/>
+<PictureObject Name="Picture1" Left="7.56" Top="64.25" Width="139.84" Height="75.59" SizeMode="Zoom" DataColumn="Q5.PREIMG"/>
+<PictureObject Name="Picture2" Left="190.11" Top="64.25" Width="139.84" Height="79.37" SizeMode="Zoom" DataColumn="Q5.VERIMG"/>
+<PictureObject Name="Picture3" Left="373.65" Top="64.25" Width="139.84" Height="79.37" SizeMode="Zoom" DataColumn="Q5.FORIMG"/>
+<PictureObject Name="Picture4" Left="573.08" Top="64.25" Width="139.84" Height="75.59" SizeMode="Zoom" DataColumn="Q5.APPIMG"/>
+<TextObject Name="Q1REQUESTBY" Left="16.8" Top="124.72" Width="120.94" Height="18.9" Text="[Q5.REQUESTBY]" Font="Arial, 9.75pt"/>
+<TextObject Name="Q1VERIFIEDBY" Left="215.43" Top="124.72" Width="158.74" Height="18.9" Text="[Q5.VERIFIEDBY]" Font="Arial, 9.75pt"/>
+<TextObject Name="Q1FORWARDBY" Left="400.63" Top="124.72" Width="158.74" Height="18.9" Text="[Q5.FORWARDBY]" Font="Arial, 9.75pt"/>
+<TextObject Name="Q1APPDBY" Left="593.39" Top="124.72" Width="120.94" Height="18.9" Text="[Q5.APPDBY]" Font="Arial, 9.75pt"/>
+</DataFooterBand>
+</DataBand>
+</ReportPage>
+</Report>

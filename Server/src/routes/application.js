@@ -1475,10 +1475,10 @@ router.post('/saveschemefromprops', authenticate, async (req, res) => {
       for (let fi = 0; fi < fields.length; fi++) {
         const f = fields[fi]
         const fldInsQ = isOracle
-            ? `INSERT INTO cssdcfields(name,caption,tscreen,dcname,modeofentry,fieldtype,fieldwidth,fielddecimal,allowduplicate,allowempty,savecontrol,formid,documenttsdocid,tablename) VALUES(:b1,:b2,:b3,:b4,:b5,:b6,:b7,:b8,:b9,:b10,:b11,:b12,:b13,:b14)`
-            : `INSERT INTO cssdcfields(name,caption,tscreen,dcname,modeofentry,fieldtype,fieldwidth,fielddecimal,allowduplicate,allowempty,savecontrol,formid,documenttsdocid,tablename) VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14)`
+            ? `INSERT INTO cssdcfields(name,caption,tscreen,dcname,modeofentry,fieldtype,fieldwidth,fielddecimal,allowduplicate,allowempty,savecontrol,formid,documenttsdocid,tablename,cindex) VALUES(:b1,:b2,:b3,:b4,:b5,:b6,:b7,:b8,:b9,:b10,:b11,:b12,:b13,:b14,:b15)`
+            : `INSERT INTO cssdcfields(name,caption,tscreen,dcname,modeofentry,fieldtype,fieldwidth,fielddecimal,allowduplicate,allowempty,savecontrol,formid,documenttsdocid,tablename,cindex) VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15)`
         await adapter.query(fldInsQ,
-          [f.name, f.caption||f.name, formName, docName, f.modeOfEntry||'Input', f.fieldType||'character', f.fieldWidth||100, f.fieldDecimal||0, isOracle?(f.allowDuplicate!==false?'T':'F'):f.allowDuplicate!==false, isOracle?(f.allowEmpty!==false?'T':'F'):f.allowEmpty!==false, isOracle?(f.saveControl!==false?'T':'F'):f.saveControl!==false, String(tscid), tsdocid, (f.tableName||doc.tableName||'').toLowerCase()]
+          [f.name, f.caption||f.name, formName, docName, f.modeOfEntry||'Input', f.fieldType||'character', f.fieldWidth||100, f.fieldDecimal||0, isOracle?(f.allowDuplicate!==false?'T':'F'):f.allowDuplicate!==false, isOracle?(f.allowEmpty!==false?'T':'F'):f.allowEmpty!==false, isOracle?(f.saveControl!==false?'T':'F'):f.saveControl!==false, String(tscid), tsdocid, (f.tableName||doc.tableName||'').toLowerCase(), isOracle?(f.cindex?'T':'F'):!!f.cindex]
         ).catch(e => console.warn('[saveschemefromprops] cssdcfields:', e.message))
       }
     }

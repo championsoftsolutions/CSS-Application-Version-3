@@ -11,6 +11,15 @@
       "valueType": "Value",
       "value": "1",
       "hidden": false
+    },
+    {
+      "id": "p_1790756278135_zfrf6",
+      "name": "login_finyear",
+      "title": "Login Finyear",
+      "type": "parameter",
+      "valueType": "Query",
+      "value": "select '2025-26' as finyear \nunion\nselect '2026-27'\nunion \nselect  '2027-28'",
+      "hidden": false
     }
   ],
   "mail": {

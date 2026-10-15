@@ -3,8 +3,10 @@ import toast from 'react-hot-toast'
 import {
   getAppList, getAppUsers,
   createAppUser, updateAppUser, deleteAppUser, kickAppUser, getLicInfo,
-  getAppUserGroups,
+  getAppUserGroups, getMfaUsers,
 } from '../../api'
+import UserMfaModal, { type MfaInfo } from './UserMfaModal'
+import { useAuthStore } from '../../store/auth'
 import {
   Btn, Badge, Modal, Field, PageHeader,
   Card, Table, Confirm,
@@ -16,6 +18,8 @@ interface User {
   build: string; email: string; reportingto: string; usergroup: string
   application: string; loginsession: string; sms: string; captcha: string
   skiplogincontrol: string; isactive: string; chat: string; chatbot: string
+  /** 'T' = css-app login needs the authenticator code (2FA) */
+  appmfa?: string
   defaultpage?: string
 }
 interface UserGroup { id: number; name: string; roles: string[]; rollcount: number }
@@ -24,7 +28,7 @@ const emptyCreate = {
   username: '', password: '', userrole: '',
   rollno: 1, build: 'F', email: '', reportingto: '', usergroup: '',
   application: 'F', loginsession: 'F', sms: 'F', captcha: 'F',
-  skiplogincontrol: 'F', isactive: 'T', chat: 'F', chatbot: 'F',
+  skiplogincontrol: 'F', isactive: 'T', chat: 'F', chatbot: 'F', appmfa: 'F',
   defaultpage: '',
 }
 
@@ -45,10 +49,12 @@ export default function Users() {
   const [deleteOpen, setDeleteOpen] = useState(false)
   const [selected, setSelected]     = useState<User | null>(null)
   const [form, setForm]             = useState(emptyCreate)
-  const [editForm, setEditForm]     = useState({ userrole:'', email:'', password:'', rollno:1, build:'F', debug:'F', usergroup:'', reportingto:'', application:'F', loginsession:'F', sms:'F', captcha:'F', skiplogincontrol:'F', isactive:'T', chat:'F', chatbot:'F', defaultpage:'' })
+  const [editForm, setEditForm]     = useState({ userrole:'', email:'', password:'', rollno:1, build:'F', debug:'F', appmfa:'F', usergroup:'', reportingto:'', application:'F', loginsession:'F', sms:'F', captcha:'F', skiplogincontrol:'F', isactive:'T', chat:'F', chatbot:'F', defaultpage:'' })
   const [saving, setSaving]         = useState(false)
   const [search, setSearch]         = useState('')
   const [devNoOfUsers, setDevNoOfUsers] = useState(0)
+  const [mfaUsers, setMfaUsers]     = useState<Record<string, MfaInfo>>({})
+  const [mfaFor, setMfaFor]         = useState<string | null>(null)
 
   // ── Map of group name → roles array, recomputed when groups list changes ──
   // Used to display the read-only role list under the User Group dropdown.
@@ -89,10 +95,19 @@ export default function Users() {
       ])
       setUsers(u.data.users || [])
       setGroups(g.data.groups || [])
+      loadMfa(app)
     } catch {
       toast.error(`Failed to load users for ${app}`)
     } finally { setLoadingUsers(false) }
   }, [])
+
+  // css-dev 2FA status per user — best-effort (older servers have no endpoint)
+  const loadMfa = useCallback((app: string) => {
+    getMfaUsers(app)
+      .then(({ data }) => setMfaUsers(data.users || {}))
+      .catch(() => setMfaUsers({}))
+  }, [])
+  const mfaOf = (username: string) => mfaUsers[String(username ?? '').trim().toLowerCase()]
 
   const handleAppSelect = (app: string) => {
     setSelectedApp(app)
@@ -130,6 +145,7 @@ export default function Users() {
       chat: u.chat || 'F',
       chatbot: (u as any).chatbot || 'F',
       debug: (u as any).debug || 'F',
+      appmfa: (u as any).appmfa || 'F',
       defaultpage: (u as any).defaultpage || '',
     })
     setEditOpen(true)
@@ -163,7 +179,11 @@ export default function Users() {
     } finally { setSaving(false) }
   }
 
-  const filtered = users.filter(u =>
+  // Admin sees (and manages) only users without Build access; Super Admin sees everyone.
+  // The server applies the same rule, so this is not only cosmetic.
+  const isSuperAdmin = useAuthStore(s => s.user)?.role === 'superadmin'
+  const visibleUsers = isSuperAdmin ? users : users.filter(u => u.build !== 'T')
+  const filtered = visibleUsers.filter(u =>
     u.username?.toLowerCase().includes(search.toLowerCase()) ||
     u.email?.toLowerCase().includes(search.toLowerCase())
   )
@@ -201,11 +221,21 @@ export default function Users() {
     },
     { key: 'email', label: 'Email' },
     { key: 'usergroup', label: 'Group' },
-    {
+    ...(isSuperAdmin ? [{
       key: 'build', label: 'Build',
       render: (v: string) => (
         <Badge color={v === 'T' ? 'green' : 'gray'}>{v === 'T' ? 'Yes' : 'No'}</Badge>
       )
+    }] : []),
+    {
+      key: '_mfa', label: '2FA (Dev)',
+      render: (_: any, row: User) => {
+        const m = mfaOf(row.username)
+        if (m?.locked)       return <Badge color="red">Locked</Badge>
+        if (m?.enabled)      return <Badge color={m.backupCodesLeft <= 3 ? 'amber' : 'green'}>On · {m.backupCodesLeft}/10</Badge>
+        if (m?.setupPending) return <Badge color="amber">Pending</Badge>
+        return <Badge color="gray">{row.build === 'T' ? 'Not set' : '—'}</Badge>
+      }
     },
     {
       key: 'application', label: 'Application',
@@ -256,10 +286,17 @@ export default function Users() {
       )
     },
     {
+      key: 'appmfa', label: '2FA (css-app)',
+      render: (v: string) => (
+        <Badge color={v === 'T' ? 'green' : 'gray'}>{v === 'T' ? 'On' : 'Off'}</Badge>
+      )
+    },
+    {
       key: 'actions', label: 'Actions',
       render: (_: any, row: User) => (
         <div style={{ display: 'flex', gap: 8 }}>
           <Btn size="sm" variant="ghost" onClick={() => openEdit(row)}>Edit</Btn>
+          <Btn size="sm" variant="ghost" onClick={() => setMfaFor(row.username)}>2FA</Btn>
           <Btn size="sm" variant="danger"
             disabled={row.username === 'admin'}
             onClick={() => { setSelected(row); setDeleteOpen(true) }}>Delete</Btn>
@@ -449,6 +486,7 @@ export default function Users() {
               <Field label="Roll No">
                 <input type="number" value={form.rollno} onChange={e => setForm(f => ({ ...f, rollno: parseInt(e.target.value, 10) || 1 }))} />
               </Field>
+              {isSuperAdmin && (<>
               <Field label="Build Access">
                 {(() => {
                   const buildCount = users.filter(u => u.build === 'T').length
@@ -476,6 +514,7 @@ export default function Users() {
                 </select>
                 {form.build !== 'T' && <div style={{ fontSize: 11, color: 'var(--text3)', marginTop: 3 }}>Requires Build Access</div>}
               </Field>
+              </>)}
             </div>
             {/* ── Yes/No toggles — 3 column layout ─────────────────── */}
             <div style={{ gridColumn: '1 / -1',
@@ -489,6 +528,7 @@ export default function Users() {
                 { key: 'skiplogincontrol', label: 'Skip Login Control' },
                 { key: 'chat',             label: 'Chat Access'        },
                 { key: 'chatbot',          label: 'Chatbot Access'     },
+                { key: 'appmfa',           label: '2FA (css-app)'      },
               ] as { key: keyof typeof form; label: string }[]).map(({ key, label }) => (
                 <label key={key} style={{ display: 'flex', alignItems: 'center',
                   justifyContent: 'space-between', gap: 8, cursor: 'pointer',
@@ -585,6 +625,7 @@ export default function Users() {
               <Field label="Roll No">
                 <input type="number" value={editForm.rollno} onChange={e => setEditForm(f => ({ ...f, rollno: parseInt(e.target.value, 10) || 1 }))} />
               </Field>
+              {isSuperAdmin && (<>
               <Field label="Build Access">
                 {(() => {
                   const buildCount = users.filter(u => u.build === 'T' && u.username !== selected?.username).length
@@ -612,6 +653,7 @@ export default function Users() {
                 </select>
                 {editForm.build !== 'T' && <div style={{ fontSize: 11, color: 'var(--text3)', marginTop: 3 }}>Requires Build Access</div>}
               </Field>
+              </>)}
             </div>
             {/* ── Yes/No toggles — 3 column layout ─────────────────── */}
             <div style={{ gridColumn: '1 / -1',
@@ -625,6 +667,7 @@ export default function Users() {
                 { key: 'skiplogincontrol', label: 'Skip Login Control' },
                 { key: 'chat',             label: 'Chat Access'        },
                 { key: 'chatbot',          label: 'Chatbot Access'     },
+                { key: 'appmfa',           label: '2FA (css-app)'      },
               ] as { key: keyof typeof editForm; label: string }[]).map(({ key, label }) => (
                 <label key={key} style={{ display: 'flex', alignItems: 'center',
                   justifyContent: 'space-between', gap: 8, cursor: 'pointer',
@@ -681,6 +724,17 @@ export default function Users() {
         onConfirm={handleDelete} loading={saving}
         message={`Delete "${selected?.username}" from ${selectedApp}.cssusers? This cannot be undone.`}
       />
+      {mfaFor && selectedApp && (
+        <UserMfaModal
+          app={selectedApp}
+          username={mfaFor}
+          info={mfaOf(mfaFor)}
+          build={users.find(u => u.username === mfaFor)?.build}
+          appmfa={(users.find(u => u.username === mfaFor) as any)?.appmfa}
+          onClose={() => setMfaFor(null)}
+          onChanged={() => loadMfa(selectedApp)}
+        />
+      )}
     </div>
   )
 }
