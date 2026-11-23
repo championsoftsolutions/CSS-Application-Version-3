@@ -31,10 +31,11 @@ function resolveApp(lable) {
     const [k, v] = pair.split('=');
     if (k && v) parts[k] = v;
   });
+  const _dbt = (disp.dbtype || conn.dbtype || 'postgres').toLowerCase()
   return {
     schemaName: disp.user,
     host:       parts.host     || 'localhost',
-    port:       parseInt(parts.port || '5432'),
+    port:       parseInt(parts.port || (_dbt === 'oracle' ? '1521' : _dbt === 'mssql' ? '1433' : _dbt === 'mysql' ? '3306' : '5432')),   // default by db type
     database:   parts.dbname   || 'postgres',
     user:       conn.user,
     password:   conn.password,
@@ -47,42 +48,15 @@ function resolveApp(lable) {
 async function dbQuery(cfg, sql, params = []) {
   // console.log(`[notif:${cfg.dbtype}] ${sql.replace(/\s+/g,' ').substring(0,300)}`);
   // if (params.length) console.log(`[notif:params]`, JSON.stringify(params).substring(0,200));
-  const dt = cfg.dbtype;
-
-  if (dt === 'oracle') {
-    const { getClient } = require('../services/db');
-    const client = await getClient(cfg.lable);
-    try {
-      return await client.query(sql, params);
-    } finally {
-      await client.release();
-    }
-  }
-
-  if (dt === 'mssql') {
-    const { getClient } = require('../services/db');
-    const client = await getClient(cfg.lable);
-    try {
-      return await client.query(sql, params);
-    } finally {
-      await client.release();
-    }
-  }
-
-  // PostgreSQL (default)
-  const { Pool } = require('pg');
-  const pool = new Pool({
-    host: cfg.host, port: cfg.port, database: cfg.database,
-    user: cfg.user, password: cfg.password,
-    max: 2, connectionTimeoutMillis: 10000,
-  });
-  const client = await pool.connect();
+  // Use the app's SHARED pool (services/db) for every DB type. The old code created a brand-new
+  // pg Pool + TCP connection on every poll and closed it again — with many users polling the bell
+  // that exhausted Postgres connections and produced "Connection terminated due to connection timeout".
+  const { getClient } = require('../services/db');
+  const client = await getClient(cfg.lable);
   try {
-    await client.query(`SET search_path TO "${cfg.schemaName}", public`);
     return await client.query(sql, params);
   } finally {
-    client.release();
-    await pool.end();
+    await client.release();
   }
 }
 

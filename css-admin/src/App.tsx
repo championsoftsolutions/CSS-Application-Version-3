@@ -28,6 +28,7 @@ import AIAgentAdmin   from './pages/AIAgentAdmin'
 import DPDPReport        from './pages/DPDPReport'
 import PunchingMachine  from './pages/PunchingMachine'
 import QRGenerator      from './pages/QRGenerator'
+import TraceBuilder     from './pages/Trace'
 
 // ── Theme context ──────────────────────────────────────────────────────────
 export const ThemeContext = React.createContext<{
@@ -140,6 +141,7 @@ export default function App() {
           <Route path="/roles"        element={<Roles />} />
           <Route path="/usergroups"   element={<UserGroups />} />
           <Route path="/security"         element={<Security />} />
+          <Route path="/trace"            element={<TraceBuilder />} />
           <Route path="/appsetting"       element={<AppSettingPage />} />
           <Route path="/licencesettings"  element={<LicenceSettings />} />
           <Route path="/plugins"       element={<Plugins />} />

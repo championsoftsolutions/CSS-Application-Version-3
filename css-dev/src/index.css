@@ -69,6 +69,22 @@ select {
   appearance: none;
 }
 
+/* The app's own pages are light surfaces drawn with inline styles, so a select
+   that sets only its background ends up with the dark theme's near-white text
+   on white. Default dropdowns to white + black; Login keeps its dark look by
+   setting both colours inline. The native option list does not inherit the
+   select's colours at all, so it is set on its own. */
+select {
+  background: #fff;
+  color: #111827;
+}
+
+select option,
+select optgroup {
+  background: #fff;
+  color: #111827;
+}
+
 /* Restore native checkbox and radio appearance */
 input[type="checkbox"],
 input[type="radio"] {

@@ -72,6 +72,28 @@ async function extractZip(zipPath, outDir) {
     .promise();
 }
 
+// Column definition of `col` as the exported schema.sql declares it, so a CSS system
+// table created from an older/newer definition can be brought in line on import.
+// NOT NULL is dropped: rows already in the table have no value for a new column.
+function _colDefFromSql(sqlText, table, col) {
+  try {
+    if (!sqlText) return null;
+    const re = new RegExp(`CREATE\\s+TABLE[^;(]*?"?${table}"?\\s*\\(([\\s\\S]*?)\\n\\s*\\)`, 'i');
+    const m = re.exec(sqlText);
+    if (!m) return null;
+    for (const raw of m[1].split('\n')) {
+      const line = raw.trim().replace(/,$/, '');
+      if (/^(CONSTRAINT|PRIMARY|UNIQUE|FOREIGN|CHECK|EXCLUDE)\b/i.test(line)) continue;
+      const cm = /^"?([A-Za-z_][\w$]*)"?\s+(.+)$/.exec(line);
+      if (cm && cm[1].toLowerCase() === String(col).toLowerCase()) {
+        const def = cm[2].replace(/\s+NOT\s+NULL/i, '').replace(/\s+PRIMARY\s+KEY/i, '').trim();
+        return def || null;
+      }
+    }
+  } catch { /* fall through */ }
+  return null;
+}
+
 // ── Run schema.sql against a schema via superuser ─────────────────────────────
 async function runSchemaSql(sql, cfg, emit = () => {}) {
   const pool = new Pool({
@@ -167,6 +189,18 @@ async function runSchemaSql(sql, cfg, emit = () => {}) {
 // ── Import sessions (SSE progress) ───────────────────────────────────────────
 const importSessions = new Map(); // token → progress callback
 
+// ── POST /api/import/test-connection — superuser login + new schema must not exist yet ──
+router.post('/test-connection', authenticate, express.json(), async (req, res) => {
+  const b = req.body || {};
+  const missing = ['server', 'service', 'user', 'password', 'newUser'].filter(k => !b[k]);
+  if (missing.length) return res.status(400).json({ success: false, message: `Missing: ${missing.join(', ')}` });
+  try {
+    const { testDbConnection } = require('../services/dbConnTest');
+    const steps = await testDbConnection({ ...b, schema: b.newUser }, 'new');
+    res.json({ success: steps.every(x => x.ok), steps });
+  } catch (e) { res.status(500).json({ success: false, message: e.message }); }
+});
+
 // ── POST /api/import/start — SSE-based import with live progress ──────────────
 // Step 1: POST to /import/start — returns an SSE token
 // Step 2: GET  /import/progress/:token — SSE stream
@@ -244,6 +278,9 @@ router.get('/progress/:token', authenticate, async (req, res) => {
 
     const routinesRaw   = readEncFile(functionsPath);
     const routineDefs   = routinesRaw ? JSON.parse(routinesRaw) : [];
+    // Triggers ship as their own list (older exports have none)
+    const triggersRaw   = readEncFile(path.join(tmpDir, 'triggers.json'));
+    const triggerDefs   = triggersRaw ? JSON.parse(triggersRaw) : [];
     const tabledataRaw  = readEncFile(tabledataPath);
     const tableData     = tabledataRaw ? JSON.parse(tabledataRaw) : [];
     const manifest      = manifestRaw ? JSON.parse(manifestRaw) : {};
@@ -254,7 +291,7 @@ router.get('/progress/:token', authenticate, async (req, res) => {
     const importMode     = manifest.mode || 'full';
     const isStructureOnly = importMode === 'structure';
 
-    emit('read', { message: `Manifest OK · ${tableData.length} tables · ${routineDefs.length} functions` });
+    emit('read', { message: `Manifest OK · ${tableData.length} tables · ${routineDefs.length} functions · ${triggerDefs.length} triggers` });
 
     // Create schema + CSS system tables
     emit('schema', { message: `Creating schema "${newUser}" and CSS system tables…` });
@@ -461,6 +498,14 @@ CONNECT BY ${connectBy}`;
 
       function translateDDLForImport(sql, targetDb) {
         let s = sql;
+        // ── PostgreSQL Table Partition → non-PG target ───────────────────────
+        // Declarative partitioning (PARTITION BY / PARTITION OF) has no portable equivalent,
+        // so land the data in ONE plain table. The export already carries every row on the
+        // partitioned master, so nothing is lost by dropping the child partitions.
+        //   CREATE TABLE x PARTITION OF y …   → skipped (child partition)
+        //   CREATE TABLE y (…) PARTITION BY … → plain CREATE TABLE y (…)
+        if (/^\s*CREATE\s+TABLE\b[^(]*\bPARTITION\s+OF\b/i.test(s)) return null;
+        s = s.replace(/\)\s*PARTITION\s+BY\s+(?:RANGE|LIST|HASH)\s*\([^)]*\)/gi, ')');
         if (targetDb === 'oracle') {
           s = s.replace(/CHARACTER VARYING\((\d+)\)/gi, 'VARCHAR2($1)');
           s = s.replace(/\bVARCHAR\((\d+)\)/gi, 'VARCHAR2($1)');
@@ -842,7 +887,31 @@ CONNECT BY ${connectBy}`;
               targetCols = (tc.rows || []).map(r => (r.COLUMN_NAME || r.column_name || '').toLowerCase())
             }
             if (targetCols.length) {
+              const _dropped = insertCols.filter(c => !targetCols.includes(c.toLowerCase()))
               insertCols = insertCols.filter(c => targetCols.includes(c.toLowerCase()))
+              if (_dropped.length) {
+                // A CSS system table is created from this server's own definition, so a table
+                // exported by a newer/older build can have columns this one lacks. Add them from
+                // the exported CREATE TABLE instead of dropping the data.
+                const _added = [], _missing = [];
+                for (const c of _dropped) {
+                  const cdef = isPg ? _colDefFromSql(schemaSqlRaw, tbl, c) : null;
+                  if (!cdef) { _missing.push(c); continue; }
+                  try {
+                    await dClient.query(`ALTER TABLE "${newUser}"."${tbl}" ADD COLUMN IF NOT EXISTS "${c}" ${cdef}`);
+                    insertCols.push(c); _added.push(c);
+                  } catch (ae) {
+                    console.warn(`[import:${tbl}] add column ${c} failed: ${ae.message.slice(0,120)}`);
+                    _missing.push(c);
+                  }
+                }
+                if (_added.length) emit('schema', { name: tbl, message: `[${tbl}] column(s) added to match the export: ${_added.join(', ')}` });
+                // Never lose data silently — tell the user which columns the target table lacks
+                if (_missing.length) {
+                  totalWarn++;
+                  emit('warn', { name: tbl, message: `[${tbl}] column(s) not in target table, data skipped: ${_missing.join(', ')}` });
+                }
+              }
             }
           } catch(colErr) { /* ignore — proceed with all cols */ }
 
@@ -1086,6 +1155,52 @@ WHEN NOT MATCHED THEN INSERT (${colSql}) VALUES (${phList})`;
       }
     }
 
+    // ── TRIGGERS ──────────────────────────────────────────────────────────────
+    // Last DDL step: the trigger functions exist by now and the data is already
+    // loaded, so nothing fires while importing.
+    if (triggerDefs.length && (dbtype === 'postgres' || dbtype === 'pg')) {
+      emit('trigger', { message: `Creating ${triggerDefs.length} triggers…`, total: triggerDefs.length });
+      const Pool3 = require('pg').Pool;
+      const tPool = new Pool3({ host: server, port: parseInt(port), database: service, user, password, max: 1, connectionTimeoutMillis: 30000 });
+      let tClient = null;
+      try {
+        tClient = await tPool.connect();
+        await tClient.query(`SET search_path TO "${newUser}", public`);
+        let tOk = 0;
+        for (let ti = 0; ti < triggerDefs.length; ti++) {
+          const td = triggerDefs[ti];
+          const rawDef = typeof td === 'string' ? td : (td.definition || '');
+          if (!rawDef.trim()) continue;
+          const tName = (typeof td === 'object' && td.name) ? td.name
+            : (rawDef.match(/CREATE\s+(?:CONSTRAINT\s+)?TRIGGER\s+"?([\w$]+)"?/i) || [])[1] || 'trigger';
+          const tTable = (typeof td === 'object' && td.table) ? td.table : '';
+          const def = importedSchema && importedSchema !== newUser
+            ? rawDef.replace(new RegExp(`"${importedSchema}"`, 'g'), `"${newUser}"`)
+                    .replace(new RegExp(`\\b${importedSchema}\\.`, 'g'), `${newUser}.`)
+            : rawDef;
+          try {
+            if (tTable) await tClient.query(`DROP TRIGGER IF EXISTS "${tName}" ON "${newUser}"."${tTable}"`);
+            await tClient.query(def);
+            tOk++;
+            emit('trigger', { name: tName, table: tTable, count: ti + 1, total: triggerDefs.length,
+              message: `Trigger: ${tName}${tTable ? ' on ' + tTable : ''}` });
+          } catch (e) {
+            emit('warn', { message: `Trigger warn (${tName}): ${e.message.slice(0, 90)}` });
+          }
+        }
+        emit('trigger', { message: `Triggers: ${tOk}/${triggerDefs.length} created ✓` });
+      } catch (e) {
+        emit('warn', { message: `Trigger step skipped: ${e.message.slice(0, 90)}` });
+      } finally {
+        if (tClient) tClient.release();
+        await tPool.end().catch(() => {});
+      }
+    }
+
+    else if (triggerDefs.length) {
+      emit('warn', { message: `${triggerDefs.length} PL/pgSQL triggers skipped — ${String(dbtype).toUpperCase()} needs manual conversion` });
+    }
+
     // App files
     emit('files', { message: 'Copying application files…' });
     const filesDir = path.join(tmpDir, 'files');
@@ -1134,7 +1249,7 @@ WHEN NOT MATCHED THEN INSERT (${colSql}) VALUES (${phList})`;
     emit('done', {
       message: `"${lable}" imported successfully!`,
       lable, schema: newUser, tables: tableData.length,
-      rows: totalRows, functions: routineDefs.length,
+      rows: totalRows, functions: routineDefs.length, triggers: triggerDefs.length,
     });
     res.end();
 

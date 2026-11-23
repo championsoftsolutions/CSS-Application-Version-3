@@ -11,6 +11,7 @@
 // activates correctly inside a flex-column parent.
 
 import { useState, useEffect, useMemo, useRef } from 'react'
+import type { CSSProperties, MouseEvent as ReactMouseEvent } from 'react'
 import { withPartitionFilter } from './partitionFilter'
 import { useFormState } from '../service/FormContext'
 import { evalCtrlExpr } from '../service/FormService'
@@ -39,6 +40,32 @@ function getPrimary() {
   return (getComputedStyle(document.documentElement).getPropertyValue('--css-primary').trim()) || (window as any).__cssAppPrimary || appService.profile?.theme?.light?.primary || '#0d5eaa'
 }
 
+/** Blend a hex colour + 8-digit hex alpha onto white → opaque hex.
+ *  e.g. '#0d5eaa0d' → '#f0f4fb'  (used for sticky cells on zebra rows) */
+function blendOnWhite(hex8: string): string {
+  // strip '#', take r/g/b/a components
+  const h = hex8.replace('#', '')
+  if (h.length !== 8) return hex8   // not 8-digit — return as-is
+  const r = parseInt(h.slice(0, 2), 16)
+  const g = parseInt(h.slice(2, 4), 16)
+  const b = parseInt(h.slice(4, 6), 16)
+  const a = parseInt(h.slice(6, 8), 16) / 255
+  const blend = (c: number) => Math.round(c * a + 255 * (1 - a))
+  return `#${[blend(r), blend(g), blend(b)].map(v => v.toString(16).padStart(2, '0')).join('')}`
+}
+
+/**
+ * The image paths in one cell. A grid image column marked Show In List View
+ * holds every row's path, comma separated, so the cell shows several photos.
+ */
+function resolveImgList(value: any): string[] {
+  if (!value || typeof value !== 'string') return []
+  const s = value.trim()
+  if (s.startsWith('data:')) { const r = resolveImgSrc(s); return r ? [r] : [] }
+  return s.split(/[,;\n]+/).map(x => x.trim())
+    .map(x => resolveImgSrc(x)).filter((x): x is string => !!x)
+}
+
 // ── Resolve image src (same logic as FieldComponents.resolveImgSrc) ───────────
 function resolveImgSrc(value: any): string | null {
   if (!value || typeof value !== 'string') return null
@@ -48,6 +75,54 @@ function resolveImgSrc(value: any): string | null {
     return `${base}${value}`
   }
   return null
+}
+
+/**
+ * Full-size image popup — the same one a report's image column opens.
+ * `all` is every image in that cell, so a cell holding several grid photos
+ * gets ‹ › arrows, an "n / total" counter and ←/→ keys; Esc or a click closes.
+ */
+function showImagePopup(src: string, all?: string[]) {
+  if (!src) return
+  const list = (all ?? []).filter(Boolean)
+  const srcs = list.length ? list : [src]
+  let i = Math.max(0, srcs.indexOf(src))
+
+  const overlay = document.createElement('div')
+  overlay.style.cssText = 'position:fixed;inset:0;background:rgba(0,0,0,.82);z-index:99999;display:flex;align-items:center;justify-content:center;cursor:zoom-out'
+  const img = document.createElement('img')
+  img.style.cssText = 'max-width:92vw;max-height:90vh;object-fit:contain;border-radius:6px;box-shadow:0 8px 40px rgba(0,0,0,.6);background:#fff'
+  overlay.appendChild(img)
+
+  const close = () => { overlay.remove(); document.removeEventListener('keydown', onKey) }
+  let show = () => { img.src = srcs[i] }
+
+  if (srcs.length > 1) {
+    const counter = document.createElement('div')
+    counter.style.cssText = 'position:absolute;top:18px;left:50%;transform:translateX(-50%);color:#fff;font:600 13px Outfit,sans-serif;background:rgba(0,0,0,.45);padding:4px 12px;border-radius:99px'
+    const arrow = (left: boolean) => {
+      const b = document.createElement('div')
+      b.textContent = left ? '‹' : '›'
+      b.style.cssText = `position:absolute;top:50%;${left ? 'left' : 'right'}:18px;transform:translateY(-50%);color:#fff;font-size:44px;line-height:1;cursor:pointer;padding:6px 16px;border-radius:8px;background:rgba(0,0,0,.35);user-select:none`
+      b.addEventListener('click', e => { e.stopPropagation(); step(left ? -1 : 1) })
+      return b
+    }
+    const prev = arrow(true), next = arrow(false)
+    overlay.append(counter, prev, next)
+    const base = show
+    show = () => { base(); counter.textContent = `${i + 1} / ${srcs.length}` }
+  }
+  const step = (d: number) => { i = (i + d + srcs.length) % srcs.length; show() }
+
+  const onKey = (e: KeyboardEvent) => {
+    if (e.key === 'Escape') close()
+    else if (e.key === 'ArrowLeft') step(-1)
+    else if (e.key === 'ArrowRight') step(1)
+  }
+  overlay.addEventListener('click', close)
+  document.addEventListener('keydown', onKey)
+  show()
+  document.body.appendChild(overlay)
 }
 
 // ── Build SQL with LEFT JOINs for isReference fields ─────────────────────────
@@ -174,6 +249,101 @@ function buildListQuery(schema: any, appVars: Record<string, any> = {}): { sql: 
       isImage: isImg,   // ← set image flag
       isBinary: f.fieldType === 'binary',
     })
+  }
+
+  // ── Grid image columns (field prop "Show In List View") ──────────────────
+  // The list is built from the header DCs, so a photo that lives on a grid row
+  // never reaches it. A grid image field marked Show In List View is pulled in
+  // as ONE column holding every row's path, comma separated — which the viewer
+  // renders as several thumbnails in that cell.
+  const gridImgNames = new Set<string>()
+  {
+    const taken = new Set(cols.map(c => String(c.name).toLowerCase()))
+    const scan: string[] = []          // what the scan saw, for the diagnostic below
+    let added = 0
+    // Every grid DC is scanned, pop-grids (dc3 / dc4 style sub-grids) included:
+    // _buildSavePayload writes the master FK on each row of each asGrid doc, so
+    // a sub-grid's rows carry "<master>id" exactly like a first-level grid's and
+    // the subquery below can reach them straight from the master row.
+    const gridDocs = (schema.documents || []).filter((d: any) => d.asGrid || d.asPopGrid)
+    for (const gdoc of gridDocs) {
+      const gt = String(gdoc.tableName || '').toLowerCase()
+      if (!gt) { scan.push(`${gdoc.name}: no tableName`); continue }
+      // asPopGrid without asGrid is not saved by that loop, so its rows have no
+      // master FK — selecting on it would break the whole list query.
+      if (!gdoc.asGrid) { scan.push(`${gdoc.name}: pop grid only, no master key`); continue }
+      const gFields: any[] = gdoc.fields || []
+      for (const f of gFields) {
+        if (!f?.name) continue
+        const isImgF = f.modeOfEntry === 'Image' || f.isImage || f.imgUpload
+        // the designer only offers the toggle on a character image field, so the
+        // flag on its own is enough — a field whose modeOfEntry has since been
+        // edited must not silently drop out of the list
+        if (!isImgF && !f.showInListView) continue
+        if (!f.showInListView) {
+          scan.push(`${gdoc.name}.${f.name}: image, showInListView=${JSON.stringify(f.showInListView)}`)
+          continue
+        }
+        const nameLc = String(f.name).toLowerCase()
+        if (taken.has(nameLc)) {                  // a header field already owns this name
+          scan.push(`${gdoc.name}.${f.name}: skipped — a header field already has this name`)
+          continue
+        }
+        taken.add(nameLc)
+        gridImgNames.add(nameLc)
+        added++
+        // Keep the thumbnails in grid-row order. Every grid table carries its own
+        // "<table>id" key — FormService builds rows on exactly that convention —
+        // even when the designer never lists it as a field, so it is safe to order
+        // by it without finding it in gdoc.fields.
+        const ordCol = ` ORDER BY g."${gt}id"`
+        // alias in lower case: the loader lower-cases every key of every row,
+        // so a column aliased with a capital in it could never be read back
+        selectParts.push(
+          `(SELECT string_agg(g."${f.name}", ',' ${ordCol}) FROM "${gt}" g ` +
+          `WHERE g."${pkCol}" = t1."${pkCol}" ` +
+          `AND g."${f.name}" IS NOT NULL AND TRIM(g."${f.name}") <> '') AS "${nameLc}"`
+        )
+        cols.push({
+          name: nameLc, caption: resolveCaption(f.caption || f.name),
+          isNum: false, isDate: false, decimal: 0,
+          isImage: true, isBinary: false,
+        })
+        console.info(`[ListView] grid image column "${nameLc}" from ${gdoc.name} ("${gt}") — Show In List View`)
+      }
+    }
+    // Always report the scan, so a run that produced no column still says why.
+    console.info(
+      `[ListView] grid image scan: ${gridDocs.length} grid DC(s) ` +
+      `[${gridDocs.map((d: any) => `${d.name}/${d.tableName}`).join(', ') || 'none'}], ` +
+      `${added} column(s) added` +
+      (scan.length ? ` — not used: ${scan.join(' | ')}` : ''),
+    )
+  }
+
+  // ── Column order: photos first ───────────────────────────────────────────
+  // The list reads best with the pictures on the left, so the columns are
+  // banded: the header DC's image fields, then the grid DC's image columns,
+  // then everything else. Inside each band the form's own field order is kept
+  // (Array.prototype.sort is stable), so this only moves the images forward —
+  // it never reshuffles the rest.
+  {
+    const bandOf = (name: string, isImage: boolean) =>
+      !isImage ? 2 : gridImgNames.has(String(name).toLowerCase()) ? 1 : 0
+    cols.sort((a, b) => bandOf(a.name, a.isImage) - bandOf(b.name, b.isImage))
+
+    // Keep the SELECT list in the same order — the primary key stays first, and
+    // a part whose alias is not a visible column (there are none yet at this
+    // point) sorts with the plain columns rather than jumping to the front.
+    const bandByAlias = new Map(cols.map(c => [c.name.toLowerCase(), bandOf(c.name, c.isImage)]))
+    const head = selectParts[0]
+    const rest = selectParts.slice(1)
+    rest.sort((a, b) => {
+      const alias = (p: string) => (p.match(/AS "([^"]+)"$/i)?.[1] ?? '').toLowerCase()
+      return (bandByAlias.get(alias(a)) ?? 2) - (bandByAlias.get(alias(b)) ?? 2)
+    })
+    selectParts.length = 0
+    selectParts.push(head, ...rest)
   }
 
   // ── Inject delCtrl / readonlyCtrl-referenced fields into SELECT ──────────
@@ -474,6 +644,8 @@ export default function ListViewMode({ onSelect }: Props) {
   // Column visibility
   const [showColPanel, setShowColPanel] = useState(false)
   const [visibleCols, setVisibleCols] = useState<Set<string> | null>(null)
+  // Per-column width in px, set by dragging a header's right edge
+  const [colW, setColW] = useState<Record<string, number>>({})
   const colPanelRef = useRef<HTMLDivElement>(null)
 
   // Mobile detection - starts as card on mobile, table on desktop; user can toggle
@@ -563,9 +735,23 @@ export default function ListViewMode({ onSelect }: Props) {
 
   useEffect(() => { load() }, [sql, loadLimit])
 
-  // Init all cols visible
+  // All columns visible to begin with — and a column that appears LATER (the
+  // screen was edited, e.g. a grid photo was given Show In List View) is shown
+  // too. Without this the set is built once and anything added afterwards stays
+  // invisible until the whole page is reloaded. Columns the user turned off by
+  // hand are remembered, because only names never seen before are added.
+  const seenColsRef = useRef<Set<string>>(new Set())
   useEffect(() => {
-    if (cols.length && !visibleCols) setVisibleCols(new Set(cols.map(c => c.name)))
+    if (!cols.length) return
+    const fresh = cols.map(c => c.name).filter(n => !seenColsRef.current.has(n))
+    if (!fresh.length) return
+    fresh.forEach(n => seenColsRef.current.add(n))
+    setVisibleCols(prev => {
+      if (!prev) return new Set(cols.map(c => c.name))
+      const next = new Set(prev)
+      fresh.forEach(n => next.add(n))
+      return next
+    })
   }, [cols])
 
   // Reset page on filter/search/sort change
@@ -790,6 +976,42 @@ export default function ListViewMode({ onSelect }: Props) {
 
   const selCount = selected.size
 
+  // ── Column resize ──────────────────────────────────────────────────────
+  // A width set here wins over the column's default. Dragging the handle on a
+  // header's right edge sets it; double-clicking the handle clears it again.
+  const defaultColW = (c: ColDef) => c.isImage ? 80 : 140
+  const sizedCell = (c: ColDef): CSSProperties => {
+    const w = colW[c.name]
+    return w
+      ? { width: w, minWidth: w, maxWidth: w, overflow: 'hidden', textOverflow: 'ellipsis' }
+      : { minWidth: defaultColW(c) }
+  }
+  const startResize = (e: ReactMouseEvent<HTMLDivElement>, name: string) => {
+    e.preventDefault()
+    e.stopPropagation()                         // never sort on a resize drag
+    const th = e.currentTarget.parentElement as HTMLElement | null
+    const startW = th?.offsetWidth ?? 140
+    const startX = e.clientX
+    const move = (ev: MouseEvent) =>
+      setColW(prev => ({ ...prev, [name]: Math.max(56, startW + (ev.clientX - startX)) }))
+    const up = () => {
+      window.removeEventListener('mousemove', move)
+      window.removeEventListener('mouseup', up)
+      document.body.style.cursor = ''
+      document.body.style.userSelect = ''
+    }
+    window.addEventListener('mousemove', move)
+    window.addEventListener('mouseup', up)
+    document.body.style.cursor = 'col-resize'
+    document.body.style.userSelect = 'none'
+  }
+  const resetWidth = (name: string) =>
+    setColW(prev => { const n = { ...prev }; delete n[name]; return n })
+
+  // Alternate row colour, drawn from the theme's primary at a low alpha so it
+  // stays a light tint of whatever colour the app is themed with.
+  const zebra = (i: number) => (i % 2 ? `${primary}0d` : '#ffffff')
+
   return (
     <div style={{ flex: 1, minHeight: 0, display: 'flex', flexDirection: 'column', overflow: 'hidden', background: '#fff', fontFamily: 'Outfit, sans-serif' }}>
 
@@ -800,6 +1022,28 @@ export default function ListViewMode({ onSelect }: Props) {
         .css-lv::-webkit-scrollbar-thumb:hover { background: #94a3b8; }
         .css-lv::-webkit-scrollbar-corner { background: #f1f5f9; }
         @keyframes spin { to { transform: rotate(360deg) } }
+
+        /* ── Grid lines ───────────────────────────────────────────────────
+           Every cell gets a right edge; the row's own border-bottom draws the
+           horizontal one. The header keeps a lighter divider so the lines do
+           not cut through the solid theme colour. */
+        .css-lv-tbl td, .css-lv-tbl th { border-right: 1px solid #e8ebef; }
+        .css-lv-tbl thead th { border-right-color: rgba(255,255,255,.28); }
+        .css-lv-tbl td:last-child, .css-lv-tbl th:last-child { border-right: none; }
+
+        /* ── Cursor-move highlight ────────────────────────────────────────
+           The row under the pointer lifts to a stronger tint. !important is
+           needed because the zebra colour is an inline style on the row, and
+           targeting the cells carries it into the two sticky columns too. */
+        .css-lv-tbl tbody tr:hover > td { background: ${primary}24 !important; }
+        .css-lv-tbl tbody tr { cursor: default; }
+
+        /* A column being dragged must not also select text or sort. */
+        .css-lv-rsz { position: absolute; top: 0; right: -3px; width: 7px; height: 100%;
+          cursor: col-resize; z-index: 4; user-select: none; }
+        .css-lv-rsz::after { content: ''; position: absolute; top: 6px; bottom: 6px; left: 3px;
+          width: 1px; background: rgba(255,255,255,.45); }
+        .css-lv-rsz:hover::after { background: #fff; width: 2px; }
       `}</style>
 
       {/* ── Toolbar ── */}
@@ -895,7 +1139,9 @@ export default function ListViewMode({ onSelect }: Props) {
           }}>
           {cardView ? (showCards ? '☰' : '☰ Table') : (showCards ? '⊞' : '⊞ Cards')}
         </button>
-        <TBtn icon="←" label={showCards ? '' : 'Form View'} title="Form View" onClick={async () => { await svc.newForm(); svc.setFormMode('page') }} />
+        {!svc.isFormViewHidden() && (
+          <TBtn icon="←" label={showCards ? '' : 'Form View'} title="Form View" onClick={async () => { await svc.newForm(); svc.setFormMode('page') }} />
+        )}
       </div>
 
       {/* ── Card Filter Panel (mobile) ── */}
@@ -978,12 +1224,18 @@ export default function ListViewMode({ onSelect }: Props) {
                     if (raw === null || raw === undefined || raw === '') return null
                     const formatted = fmtCell(raw, c)
                     if (c.isImage) {
-                      const src = resolveImgSrc(raw)
-                      if (!src) return null
+                      const srcs = resolveImgList(raw)
+                      if (!srcs.length) return null
                       return (
-                        <div key={c.name} style={{ marginBottom: 6 }}>
-                          <img src={src} alt={c.caption}
-                            style={{ width: 60, height: 60, objectFit: 'cover', borderRadius: 6, border: '1px solid #e5e7eb' }} />
+                        <div key={c.name} style={{ marginBottom: 6, display: 'flex', gap: 4, flexWrap: 'wrap' }}>
+                          {srcs.map((src, si) => (
+                            <img key={si} src={src} alt={c.caption}
+                              title={srcs.length > 1 ? `${si + 1} / ${srcs.length}` : undefined}
+                              style={{ width: 60, height: 60, objectFit: 'cover', borderRadius: 6, border: '1px solid #e5e7eb', cursor: 'zoom-in' }}
+                              // stopPropagation: the card itself opens the record on click
+                              onClick={e => { e.stopPropagation(); showImagePopup(src, srcs) }}
+                              onError={e => { (e.target as HTMLImageElement).style.display = 'none' }} />
+                          ))}
                         </div>
                       )
                     }
@@ -1022,7 +1274,7 @@ export default function ListViewMode({ onSelect }: Props) {
           </div>
         ) : (
         <div style={{ minHeight: '100%', paddingBottom: 12 }}>
-          <table style={{ width: 'max-content', minWidth: '100%', borderCollapse: 'collapse' }}>
+          <table className="css-lv-tbl" style={{ width: 'max-content', minWidth: '100%', borderCollapse: 'collapse', tableLayout: 'auto' }}>
 
             <thead>
               <tr>
@@ -1033,7 +1285,7 @@ export default function ListViewMode({ onSelect }: Props) {
                   <th key={c.name} onClick={() => !c.isImage && handleSort(c.name)}
                     style={{
                       padding: '9px 12px',
-                      minWidth: c.isImage ? 80 : 140,
+                      ...sizedCell(c),
                       textAlign: c.isNum ? 'right' : 'left',
                       fontSize: 11, fontWeight: 700, color: '#fff',
                       textTransform: 'uppercase', letterSpacing: '0.04em',
@@ -1045,6 +1297,11 @@ export default function ListViewMode({ onSelect }: Props) {
                     {c.caption}
                     {!c.isImage && <SortArrows col={c.name} sortCol={sortCol} sortDir={sortDir} />}
                     {c.isImage && <span style={{ marginLeft: 4, opacity: 0.7 }}>📷</span>}
+                    {/* drag to resize, double-click to go back to the default */}
+                    <div className="css-lv-rsz" title="Drag to resize · double-click to reset"
+                      onMouseDown={e => startResize(e, c.name)}
+                      onClick={e => e.stopPropagation()}
+                      onDoubleClick={e => { e.stopPropagation(); resetWidth(c.name) }} />
                   </th>
                 ))}
               </tr>
@@ -1095,21 +1352,25 @@ export default function ListViewMode({ onSelect }: Props) {
               ) : pageRows.map((row, i) => {
                 const id = getRowId(row)
                 const status = rowStatus[id]
+                // A status colour wins; otherwise the row takes its zebra tint.
                 const rowBg =
                   status === 'deleted' ? '#f0fdf4' :
                   status === 'error'   ? '#fef2f2' :
-                  status === 'deleting'? '#fffbeb' : 'transparent'
+                  status === 'deleting'? '#fffbeb' : zebra(i)
+                // Sticky cells must be fully opaque — zebra tint is semi-transparent
+                // (e.g. #0d5eaa0d) so blend it onto white for the sticky columns.
+                const stickyBg = rowBg.length === 9 ? blendOnWhite(rowBg) : rowBg
 
                 return (
-                  <tr key={i} style={{ borderBottom: '1px solid #f3f4f6', background: rowBg, transition: 'background .1s', opacity: status === 'deleted' ? 0.5 : 1 }}>
+                  <tr key={i} style={{ borderBottom: '1px solid #e8ebef', background: rowBg, transition: 'background .1s', opacity: status === 'deleted' ? 0.5 : 1 }}>
 
                     {/* S.NO */}
-                    <td style={{ padding: '8px 12px', width: 40, minWidth: 40, position: 'sticky', left: 0, background: '#fff', zIndex: 1, textAlign: 'center', fontSize: 12, color: '#9ca3af' }}>
+                    <td style={{ padding: '8px 12px', width: 40, minWidth: 40, position: 'sticky', left: 0, background: stickyBg, zIndex: 1, textAlign: 'center', fontSize: 12, color: '#9ca3af' }}>
                       {(page - 1) * PAGE_SIZE + i + 1}
                     </td>
 
                     {/* Edit icon */}
-                    <td style={{ padding: '8px 12px', width: 40, minWidth: 40, position: 'sticky', left: 40, background: '#fff', zIndex: 1, textAlign: 'center', cursor: 'pointer' }}
+                    <td style={{ padding: '8px 12px', width: 40, minWidth: 40, position: 'sticky', left: 40, background: stickyBg, zIndex: 1, textAlign: 'center', cursor: 'pointer' }}
                       onClick={() => { if (!status) { const orderedIds = displayed.map(r => getRowId(r)); onSelect(id, orderedIds) } }}>
                       ✏️
                     </td>
@@ -1120,14 +1381,20 @@ export default function ListViewMode({ onSelect }: Props) {
 
                       // ── Image cell ────────────────────────────────────────
                       if (c.isImage) {
-                        const src = resolveImgSrc(rawVal)
+                        const srcs = resolveImgList(rawVal)
                         return (
-                          <td key={c.name} style={{ padding: '6px 12px', minWidth: 80, verticalAlign: 'middle' }}>
-                            {src ? (
-                              <img src={src} alt={c.caption}
-                                style={{ width: 40, height: 40, objectFit: 'cover', borderRadius: 6, border: '1px solid #e5e7eb', display: 'block' }}
-                                onError={e => { (e.target as HTMLImageElement).style.display = 'none' }}
-                              />
+                          <td key={c.name} style={{ padding: '6px 12px', ...sizedCell(c), verticalAlign: 'middle' }}>
+                            {srcs.length ? (
+                              <div style={{ display: 'flex', gap: 3 }}>
+                                {srcs.map((src, si) => (
+                                  <img key={si} src={src} alt={c.caption} title={srcs.length > 1 ? `${si + 1} / ${srcs.length}` : undefined}
+                                    style={{ width: 40, height: 40, objectFit: 'cover', borderRadius: 6, border: '1px solid #e5e7eb', display: 'block', flexShrink: 0, cursor: 'zoom-in' }}
+                                    // stopPropagation: the row itself opens the record on click
+                                    onClick={e => { e.stopPropagation(); showImagePopup(src, srcs) }}
+                                    onError={e => { (e.target as HTMLImageElement).style.display = 'none' }}
+                                  />
+                                ))}
+                              </div>
                             ) : (
                               <div style={{ width: 40, height: 40, borderRadius: 6, border: '1px dashed #d1d5db', display: 'flex', alignItems: 'center', justifyContent: 'center', color: '#d1d5db', fontSize: 16 }}>📷</div>
                             )}
@@ -1138,7 +1405,7 @@ export default function ListViewMode({ onSelect }: Props) {
                       // ── Binary cell (Yes/No pill) ─────────────────────────
                       if (c.isBinary) {
                         return (
-                          <td key={c.name} style={{ padding: '8px 12px', minWidth: 140, textAlign: c.isNum ? 'right' : 'left', whiteSpace: 'nowrap' }}>
+                          <td key={c.name} style={{ padding: '8px 12px', ...sizedCell(c), textAlign: c.isNum ? 'right' : 'left', whiteSpace: 'nowrap' }}>
                             <BinaryTag yes={isBinaryYes(rawVal)} />
                           </td>
                         )
@@ -1146,7 +1413,8 @@ export default function ListViewMode({ onSelect }: Props) {
 
                       // ── Regular cell ──────────────────────────────────────
                       return (
-                        <td key={c.name} style={{ padding: '8px 12px', minWidth: 140, fontSize: 13, color: '#374151', textAlign: c.isNum ? 'right' : 'left', whiteSpace: 'nowrap' }}>
+                        <td key={c.name} title={colW[c.name] ? String(fmtCell(rawVal, c)) : undefined}
+                          style={{ padding: '8px 12px', ...sizedCell(c), fontSize: 13, color: '#374151', textAlign: c.isNum ? 'right' : 'left', whiteSpace: 'nowrap' }}>
                           {fmtCell(rawVal, c)}
                         </td>
                       )
@@ -1163,13 +1431,13 @@ export default function ListViewMode({ onSelect }: Props) {
                   <td style={{ padding: '7px 12px', width: 40, minWidth: 40, position: 'sticky', left: 0, background: '#f9fafb', zIndex: 1 }} />
                   <td style={{ padding: '7px 12px', width: 40, minWidth: 40, position: 'sticky', left: 40, background: '#f9fafb', zIndex: 1 }} />
                   {visCols.map((c, i) => c.isImage ? (
-                    <td key={c.name} style={{ padding: '7px 12px', minWidth: 80 }} />
+                    <td key={c.name} style={{ padding: '7px 12px', ...sizedCell(c) }} />
                   ) : !c.isNum ? (
-                    <td key={c.name} style={{ padding: '7px 12px', fontSize: 11, color: '#6b7280', fontWeight: 600, minWidth: 140 }}>
+                    <td key={c.name} style={{ padding: '7px 12px', fontSize: 11, color: '#6b7280', fontWeight: 600, ...sizedCell(c) }}>
                       {i === 0 ? `Total (${displayed.length})` : ''}
                     </td>
                   ) : (
-                    <td key={c.name} style={{ padding: '7px 12px', fontSize: 12, textAlign: 'right', fontWeight: 700, color: '#374151', minWidth: 140 }}>
+                    <td key={c.name} style={{ padding: '7px 12px', fontSize: 12, textAlign: 'right', fontWeight: 700, color: '#374151', ...sizedCell(c) }}>
                       {new Intl.NumberFormat('en-IN', { minimumFractionDigits: c.decimal ?? 0, maximumFractionDigits: c.decimal ?? 0 }).format(displayed.reduce((s, r) => s + (Number(r[c.name]) || 0), 0))}
                     </td>
                   ))}

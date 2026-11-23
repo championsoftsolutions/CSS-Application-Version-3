@@ -63,6 +63,10 @@ input::placeholder { color: var(--text3); }
 ::-webkit-scrollbar-track { background: var(--bg2); }
 ::-webkit-scrollbar-thumb { background: var(--border2); border-radius: 3px; }
 
+@keyframes cssWave {
+  0%   { transform: translateX(0); }
+  100% { transform: translateX(-50%); }
+}
 @keyframes fadeUp {
   from { opacity: 0; transform: translateY(16px); }
   to   { opacity: 1; transform: translateY(0); }
@@ -144,7 +148,18 @@ input::placeholder { color: var(--text3); }
   --css-form-bg: transparent;
   --css-form-fontweight: unset;
   --css-form-label-fontsize: unset;
-  --css-field-height: 32px;
+  --css-field-height: 34px;
+
+  /* ── Professional form tokens ──
+     The app setting picks the font; its size is held to a business-form range so an
+     18px setting no longer blows labels and values up (labels were forced to the same
+     size as values). Labels are a step smaller and lighter than the values they name. */
+  --pf-font: var(--css-form-font, "Segoe UI", Inter, system-ui, -apple-system, Roboto, sans-serif);
+  --pf-ctl-size: clamp(12.5px, var(--css-form-fontsize, 13px), 14px);
+  --pf-label-size: clamp(11.5px, calc(var(--css-form-fontsize, 13px) * 0.86), 12.5px);
+  --pf-label-color: #475569;
+  --pf-page-bg: #f3f5f8;
+  --pf-card-border: #e2e8f0;
 }
 
 .css-form-field input,
@@ -153,17 +168,36 @@ input::placeholder { color: var(--text3); }
 .css-form-field input[type="date"],
 .css-form-field input[type="datetime-local"],
 .css-form-field input[type="text"],
-.css-form-field input[type="number"],
+.css-form-field input[type="number"] {
+  font-family: var(--pf-font) !important;
+  font-size: var(--pf-ctl-size) !important;
+  font-weight: var(--css-form-fontweight, 400) !important;
+  color: #0f172a;
+}
 .css-form-field label,
 .css-form-field span.css-field-label {
-  font-family: var(--css-form-font) !important;
-  font-size: var(--css-form-fontsize) !important;
-  font-weight: var(--css-form-fontweight) !important;
+  font-family: var(--pf-font) !important;
+  font-size: var(--css-form-label-fontsize, var(--pf-label-size)) !important;
+  font-weight: 500 !important;
+  color: var(--pf-label-color);
+  letter-spacing: .01em;
 }
-/* Required field label — overrides app-setting fontWeight */
+/* Required field label — a touch stronger, never bold-black */
 .css-form-field label.css-label-required {
-  font-weight: 700 !important;
+  font-weight: 600 !important;
+  color: #334155;
 }
+.css-form-field label.css-label-required span { color: #dc2626; }
+/* Grid cells: a step denser than the header — 13px values and 30px selects, so a
+   150px date column shows the whole "20-11-2026" with its calendar icon. */
+.css-form-field td { --pf-select-h: 30px; --pf-ctl-size: 13px; --css-field-height: 30px; }
+.css-form-field td input[type],
+.css-form-field td select,
+.css-form-field td textarea { font-size: 13px !important; }
+.css-form-field td input[type="date"]::-webkit-calendar-picker-indicator { margin-left: 2px; padding: 0; }
+
+.css-form-field input::placeholder,
+.css-form-field textarea::placeholder { color: #94a3b8; font-weight: 400; }
 
 /* Uniform field height — header fields only (not grid) */
 .css-form-field:not(.css-grid-field) input,
@@ -179,3 +213,207 @@ input::placeholder { color: var(--text3); }
   padding-top: 0 !important;
   padding-bottom: 0 !important;
 }
+/* ═══════════════════════════════════════════════════════════════════════════
+   CUSTOM THEME  (html.css-custom-theme)
+   Applied only when svc.profile.customTheme === true
+   ═══════════════════════════════════════════════════════════════════════════ */
+
+/* ── Topbar ── */
+html.css-custom-theme .css-topbar,
+html.css-custom-theme [class*="css-topbar"] {
+  height: 56px !important;
+  box-shadow: 0 2px 12px rgba(0,0,0,.20) !important;
+}
+
+/* Logo box */
+html.css-custom-theme .css-app-logo {
+  padding: 0 !important;
+}
+html.css-custom-theme .css-app-logo > div:first-child {
+  width: 60px !important;
+  background: rgba(255,255,255,.12) !important;
+  border-right: 1px solid rgba(255,255,255,.18) !important;
+}
+
+/* NexGen brand text */
+html.css-custom-theme .css-app-name {
+  font-size: 15px !important;
+  font-weight: 700 !important;
+  letter-spacing: .5px !important;
+}
+
+/* Search bar */
+html.css-custom-theme .css-search-wrap input {
+  background: rgba(255,255,255,.15) !important;
+  border: 1px solid rgba(255,255,255,.25) !important;
+  color: #fff !important;
+  border-radius: 20px !important;
+  padding: 6px 16px !important;
+  width: 220px !important;
+  font-size: 13px !important;
+}
+html.css-custom-theme .css-search-wrap input,
+html.css-custom-theme #css-topbar-search {
+  color: #fff !important;
+  caret-color: #fff !important;
+}
+html.css-custom-theme .css-search-wrap input::placeholder,
+html.css-custom-theme #css-topbar-search::placeholder {
+  color: rgba(255,255,255,.80) !important;
+}
+html.css-custom-theme .css-search-wrap input:focus {
+  background: rgba(255,255,255,.25) !important;
+  outline: none !important;
+}
+
+/* ── Sidebar ── */
+html.css-custom-theme .css-sidebar {
+  background: #f8fafc !important;
+  border-right: 1px solid #e2e8f0 !important;
+}
+
+/* Category / section headers in the sidebar menu */
+html.css-custom-theme .css-menu-group-header,
+html.css-custom-theme [class*="menu-head"],
+html.css-custom-theme [data-menu-type="h"] {
+  font-size: 10px !important;
+  font-weight: 700 !important;
+  text-transform: uppercase !important;
+  letter-spacing: 1px !important;
+  color: #9ca3af !important;
+  padding: 14px 16px 4px !important;
+}
+
+/* Menu items */
+html.css-custom-theme .css-menu-item,
+html.css-custom-theme [class*="menu-item"] {
+  border-radius: 8px !important;
+  margin: 1px 8px !important;
+  padding: 8px 10px !important;
+  font-size: 13px !important;
+  color: #374151 !important;
+  transition: background .15s, color .15s !important;
+}
+html.css-custom-theme .css-menu-item:hover,
+html.css-custom-theme [class*="menu-item"]:hover {
+  background: #f3f4f6 !important;
+}
+html.css-custom-theme .css-menu-item.active,
+html.css-custom-theme [class*="menu-item"].active {
+  background: color-mix(in srgb, var(--css-primary) 12%, transparent) !important;
+  color: var(--css-primary) !important;
+  font-weight: 600 !important;
+}
+
+/* ── Tab bar ── */
+html.css-custom-theme .css-tabs-bar,
+html.css-custom-theme [class*="tab-bar"] {
+  background: #f8f9fb !important;
+  border-bottom: 1px solid #e5e7eb !important;
+  padding: 0 8px !important;
+}
+html.css-custom-theme .css-tab,
+html.css-custom-theme [class*="css-tab"] {
+  border-radius: 6px 6px 0 0 !important;
+  font-size: 12.5px !important;
+  padding: 6px 14px !important;
+}
+
+/* ── Content area ── */
+html.css-custom-theme .css-content-area,
+html.css-custom-theme [class*="content-area"] {
+  background: #f1f3f7 !important;
+}
+
+/* Form card */
+html.css-custom-theme .css-form-container,
+html.css-custom-theme [class*="form-container"] {
+  background: #ffffff !important;
+  border-radius: 10px !important;
+  box-shadow: 0 1px 6px rgba(0,0,0,.08) !important;
+  border: 1px solid #e8eaf0 !important;
+}
+
+
+/* Grid header */
+html.css-custom-theme .css-grid-header,
+html.css-custom-theme th:not(.css-filter-th) {
+  background: var(--css-primary) !important;
+  color: #fff !important;
+  font-size: 11.5px !important;
+  font-weight: 600 !important;
+  letter-spacing: .3px !important;
+}
+
+/* Form grids (entry screens) with customTheme: header in the theme colour (rule above),
+   white text, the required-field star in a light shade so it still reads on the colour. */
+html.css-custom-theme .css-form-field th:not(.css-filter-th) {
+  /* 70% of the theme colour on white — softer than the full brand colour */
+  background: var(--css-primary) !important;                                   /* fallback */
+  background: color-mix(in srgb, var(--css-primary) 70%, #fff) !important;
+  /* text: dark or white, whichever reads better on this theme's 70% shade
+     (worked out in applyGridHeadVars — dark for light themes, white for deep ones) */
+  color: var(--pf-grid-head-text, #0f172a) !important;
+  /* column dividers visible on the shade — the right edge is also the resize handle */
+  border-right: 1px solid var(--pf-grid-head-line, rgba(15,23,42,.22)) !important;
+  border-bottom: 1px solid var(--pf-grid-head-line, rgba(15,23,42,.22)) !important;
+  font-size: 11px !important;
+  letter-spacing: .04em !important;
+}
+html.css-custom-theme .css-form-field th:not(.css-filter-th):last-child { border-right: none !important; }
+html.css-custom-theme .css-form-field th:not(.css-filter-th) { --pf-grid-head-handle: transparent; }
+html.css-custom-theme .css-form-field th:not(.css-filter-th) * { color: inherit !important; }
+html.css-custom-theme .css-form-field th:not(.css-filter-th) span[style*="color"] { color: var(--pf-grid-head-star, #b91c1c) !important; }
+
+/* Form grid header: rounded top corners on the first (S NO) and last column */
+.css-form-field thead tr:first-child > th:first-child { border-top-left-radius: 8px; }
+.css-form-field thead tr:first-child > th:last-child  { border-top-right-radius: 8px; }
+
+/* Form grid rows: a bottom line under EVERY row, active one included. The line used to be
+   on <tr>, which browsers do not draw when the table uses separate borders (frozen
+   columns / custom theme) — so it goes on the cells. */
+.css-form-field tbody > tr > td {
+  border-bottom: 1px solid #e2e8f0 !important;
+}
+
+/* Column-filter row (fill popup / grid) — plain background, never the theme colour */
+html.css-custom-theme th.css-filter-th {
+  background: #f8fafc !important;
+  color: #334155 !important;
+  font-weight: 400 !important;
+  letter-spacing: normal !important;
+}
+
+/* Buttons */
+html.css-custom-theme button.css-btn-primary,
+html.css-custom-theme .css-toolbar button {
+  border-radius: 7px !important;
+  font-weight: 600 !important;
+  font-size: 13px !important;
+  letter-spacing: .2px !important;
+}
+
+/* User avatar circle */
+html.css-custom-theme .css-user-avatar {
+  border-radius: 50% !important;
+  background: rgba(255,255,255,.2) !important;
+  border: 2px solid rgba(255,255,255,.4) !important;
+  width: 34px !important; height: 34px !important;
+  display: flex !important; align-items: center !important; justify-content: center !important;
+  font-weight: 700 !important; font-size: 14px !important; color: #fff !important;
+}
+
+/* Topbar divider */
+html.css-custom-theme .css-topbar-divider {
+  background: rgba(255,255,255,.2) !important;
+}
+
+/* ── Notification bell ── */
+html.css-custom-theme .css-notif-btn {
+  color: rgba(255,255,255,.85) !important;
+}
+
+/* Scrollbar slim */
+html.css-custom-theme ::-webkit-scrollbar { width: 5px; height: 5px; }
+html.css-custom-theme ::-webkit-scrollbar-thumb { background: #d1d5db; border-radius: 4px; }
+html.css-custom-theme ::-webkit-scrollbar-track { background: transparent; }

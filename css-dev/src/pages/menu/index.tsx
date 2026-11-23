@@ -229,7 +229,7 @@ function EditModal({ item, onClose, onSave }: EditModalProps) {
   const [selectedViewIds, setSelectedViewIds] = useState<string[]>(() =>
     item.pagetype === 'cView' && rawPagedata ? rawPagedata.split(',').map(s => s.trim()).filter(Boolean) : []
   )
-  const [dashList, setDashList] = useState<{id: string; name: string}[]>([])
+  const [dashList, setDashList] = useState<{id: string; name: string; kind?: string}[]>([])
   const [cviewList, setCviewList] = useState<{viewid: string; viewcaption: string}[]>([])
   const [inputFocused, setInputFocused] = useState(false)
   const [isVertical, setIsVertical] = useState(item.orientation === 'vertical')
@@ -240,7 +240,7 @@ function EditModal({ item, onClose, onSave }: EditModalProps) {
     if (pagetype !== 'Dashboard' || !app) return
     getDashboards(app).then(r => {
       const data: any[] = r.data?.data ?? []
-      setDashList(data.map((d: any) => ({ id: d.id, name: d.name })))
+      setDashList(data.map((d: any) => ({ id: d.id, name: d.kind === 'trace' ? (d.trace?.title || d.name) : d.name, kind: d.kind })).sort((a, b) => Number(b.kind === 'trace') - Number(a.kind === 'trace')))
     }).catch(() => {})
   }, [pagetype, app])
 
@@ -433,7 +433,7 @@ function EditModal({ item, onClose, onSave }: EditModalProps) {
                       style={{ width: '100%', boxSizing: 'border-box', padding: '11px 14px', borderRadius: 10, border: '2px solid #e2e8f0', background: '#fff', color: '#111827', fontSize: 14, outline: 'none', fontFamily: "'Outfit', sans-serif" }}>
                       <option value="">— Show all dashboards —</option>
                       {dashList.map(d => (
-                        <option key={d.id} value={d.id}>{d.name} ({d.id})</option>
+                        <option key={d.id} value={d.id}>{d.kind === 'trace' ? '⛓ Trace — ' : ''}{d.name} ({d.id})</option>
                       ))}
                     </select>
                   ) : (

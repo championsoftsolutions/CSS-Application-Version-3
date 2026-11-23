@@ -19,6 +19,7 @@ interface OthersConfig {
   chat:              boolean
   esslEnabled:       boolean
   aiAgent:           boolean
+  dpdpEnabled:       boolean
 }
 
 const DEFAULT_OTHERS: OthersConfig = {
@@ -29,6 +30,7 @@ const DEFAULT_OTHERS: OthersConfig = {
   chat: false,
   esslEnabled: false,
   aiAgent: false,
+  dpdpEnabled: false,
 }
 
 // Shared input style (admin dark theme via CSS vars)
@@ -300,6 +302,33 @@ export default function Security() {
           </Card>
           )}
 
+
+          {/* DPDP — Digital Personal Data Protection */}
+          <Card style={{ padding: 0, overflow: 'hidden' }}>
+            <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', padding: '16px 20px' }}>
+              <div>
+                <div style={{ fontSize: 14, fontWeight: 600, color: 'var(--text)' }}>🛡️ DPDP Audit</div>
+                <div style={{ fontSize: 12, color: 'var(--text3)', marginTop: 2 }}>
+                  Enable Digital Personal Data Protection audit for this application — logs VIEW, EDIT, DELETE, EXPORT events for PII fields
+                </div>
+              </div>
+              <Toggle value={others.dpdpEnabled ?? false} onChange={v => set({ dpdpEnabled: v })} />
+            </div>
+            {others.dpdpEnabled && (
+              <div style={{ padding: '10px 20px', borderTop: '1px solid var(--border)', background: 'rgba(139,92,246,0.05)' }}>
+                <div style={{ fontSize: 12, color: '#7c3aed' }}>
+                  ✓ DPDP Audit panel enabled — forms with <strong>DPDP Audit</strong> prop will show the shield button. PII fields will be encrypted and masked in list view.
+                </div>
+              </div>
+            )}
+            {!others.dpdpEnabled && (
+              <div style={{ padding: '10px 20px', borderTop: '1px solid var(--border)', background: 'rgba(107,114,128,0.05)' }}>
+                <div style={{ fontSize: 12, color: 'var(--text3)' }}>
+                  ⚠ DPDP Audit is disabled — PII encryption and audit logging will not work for this application.
+                </div>
+              </div>
+            )}
+          </Card>
 
         </div>
       ))}

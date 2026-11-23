@@ -89,9 +89,14 @@ async function initPage(client) {
       pagecat     VARCHAR(255),
       url       VARCHAR(255),
       pagedata    TEXT,
-      orientation VARCHAR(20)
+      orientation VARCHAR(20),
+      icon        VARCHAR(20)
     )
   `);
+  // Backfill for schemas created before these columns existed (idempotent)
+  await client.query(`ALTER TABLE csspages ADD COLUMN IF NOT EXISTS pagedata TEXT`);
+  await client.query(`ALTER TABLE csspages ADD COLUMN IF NOT EXISTS orientation VARCHAR(20)`);
+  await client.query(`ALTER TABLE csspages ADD COLUMN IF NOT EXISTS icon VARCHAR(20)`);
 }
 
 // ── cssusers ─────────────────────────────────────────────────────────────────

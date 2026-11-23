@@ -106,10 +106,18 @@ export const getAppProps = (app: string) =>
 const _queryInflight = new Map<string, Promise<any>>()
 // params in a stable key order (the same params built in another order are still the same request)
 const _sortedJson = (o: Record<string, any>) => JSON.stringify(Object.keys(o).sort().reduce((a: any, k) => { a[k] = o[k]; return a }, {}))
-export const queryData = (app: string, sql: string, params?: Record<string, any>, paramTypes?: Record<string, string>, extra?: { search?: string; searchCols?: string[]; limit?: number; fieldname?: string }) => {
+export const queryData = (app: string, sql: string, params?: Record<string, any>, paramTypes?: Record<string, string>, extra?: { search?: string; searchCols?: string[]; limit?: number; fieldname?: string; noCache?: boolean; _svrQuery?: string }) => {
+  // noCache: the same SQL asked twice must really be asked twice — a sequence
+  // query (MAX(no)+1) run once per imported record would otherwise be served
+  // the first record's answer and every record would get the same number.
+  if (extra?.noCache) {
+    const { noCache: _nc, ...rest } = extra
+    return apiInstance.post(`/api/app-users/${app}/query`, { sql, params: params ?? {}, paramTypes: paramTypes ?? {}, ...rest })
+  }
   // Dedup identical selects — also when extra only names the field (fieldname: logging, not a different query);
-  // live search (search / searchCols / limit) must always fire
-  const onlyName = !!extra && extra.search === undefined && !extra.searchCols?.length && extra.limit === undefined
+  // live search (search / searchCols / limit) must always fire.
+  // _svrQuery = SVR expr field query — must always go to server (ENC-scan, plain decrypt).
+  const onlyName = !!extra && extra.search === undefined && !extra.searchCols?.length && extra.limit === undefined && !extra._svrQuery
   if (!extra || onlyName) {
     const key = app + '|' + sql.trim() + '|' + _sortedJson(params ?? {})
     const inflight = _queryInflight.get(key)
@@ -134,6 +142,23 @@ export const acquireRecordLock = (app: string, form: string, recId: number | str
 // releaseRecordLock — give up lock when leaving the record
 export const releaseRecordLock = (app: string, form: string, recId: number | string) =>
   apiInstance.delete(`/api/app-users/${app}/form/${form}/${recId}/lock`)
+
+// releaseRecordLockBeacon — same as releaseRecordLock, but survives the page being closed.
+// axios is cancelled when the tab unloads; fetch(keepalive) is still delivered, so a lock is
+// not left behind for the whole TTL when the user simply closes the tab or the browser.
+export const releaseRecordLockBeacon = (app: string, form: string, recId: number | string) => {
+  try {
+    let token = sessionStorage.getItem('css-app-token')
+    if (!token) {
+      try { token = JSON.parse(localStorage.getItem('css-app-runtime-auth') || '{}')?.state?.token ?? null } catch { /* ignore */ }
+    }
+    if (!token) return
+    void fetch(`/api/app-users/${app}/form/${form}/${recId}/lock`, {
+      method: 'DELETE', keepalive: true,
+      headers: { Authorization: `Bearer ${token}`, ...csrfHeader() },
+    }).catch(() => {})
+  } catch { /* best effort */ }
+}
 
 // checkRecordLock — peek at lock without acquiring (list-view badge)
 export const checkRecordLock = (app: string, form: string, recId: number | string) =>

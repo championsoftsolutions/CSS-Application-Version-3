@@ -1,4 +1,4 @@
-import { useEffect, useRef } from 'react'
+import { useEffect, useRef, useState } from 'react'
 import { getLoginTime } from '../store/auth'
 import { appService } from '../services/AppService'
 
@@ -19,9 +19,15 @@ interface Props {
   // POS session: when the session is open, offer "Logout Session" (slogou).
   showLogoutSession?: boolean
   onLogoutSession?: () => void
-  onThemeChange?: (color: string) => void
+  /** `commit` = the user settled on this colour (preset swatch / OK) — the caller may
+   *  close the menu. While they are still dragging in the colour picker or typing a
+   *  hex code it is false, so the menu has to stay open. */
+  onThemeChange?: (color: string, commit?: boolean) => void
   app?: string
   currentTheme?: string
+  /** Which edge the menu sits on, and how to move it */
+  menuSide?: 'left' | 'right' | 'top'
+  onMenuSideChange?: (side: 'left' | 'right' | 'top') => void
 }
 
 /**
@@ -35,8 +41,35 @@ export default function UserMenu({
   open, anchor, username, userrole, version, primary,
   onChangePassword, onLogout, onClose, onDeveloperMode, onSwitchApp,
   showLogoutSession, onLogoutSession, onThemeChange, app, currentTheme,
+  menuSide = 'left', onMenuSideChange,
 }: Props) {
   const cardRef = useRef<HTMLDivElement>(null)
+
+  // ── Full Screen ───────────────────────────────────────────────────────────
+  // Browser fullscreen (same as F11) — the whole app, address bar and tabs hidden.
+  // The browser also leaves fullscreen on Esc / F11, so the label follows the real
+  // state rather than what this menu last did.
+  const [isFull, setIsFull] = useState(() => !!document.fullscreenElement)
+  useEffect(() => {
+    const sync = () => setIsFull(!!document.fullscreenElement)
+    document.addEventListener('fullscreenchange', sync)
+    return () => document.removeEventListener('fullscreenchange', sync)
+  }, [])
+  const toggleFullScreen = async () => {
+    const el = document.documentElement as any
+    try {
+      if (!document.fullscreenElement) {
+        const req = el.requestFullscreen ?? el.webkitRequestFullscreen ?? el.msRequestFullscreen
+        if (req) await req.call(el)
+      } else {
+        const exit = (document as any).exitFullscreen ?? (document as any).webkitExitFullscreen ?? (document as any).msExitFullscreen
+        if (exit) await exit.call(document)
+      }
+    } catch (e) {
+      // Denied (iframe without allow="fullscreen", or an OS/browser restriction)
+      console.warn('[fullscreen]', e)
+    }
+  }
 
   // Outside click / Esc → close
   useEffect(() => {
@@ -172,7 +205,7 @@ export default function UserMenu({
               '#7c3aed','#4f46e5','#312e81','#374151',
             ].map(color => (
               <button key={color} title={color}
-                onClick={() => onThemeChange(color)}
+                onClick={() => onThemeChange(color, true)}
                 style={{
                   width: 22, height: 22, borderRadius: '50%',
                   background: color,
@@ -187,10 +220,120 @@ export default function UserMenu({
               />
             ))}
           </div>
+
+          {/* ── Custom color picker + hex input ── */}
+          <div style={{ display: 'flex', alignItems: 'center', gap: 6, marginTop: 10 }}>
+            {/* Native color picker — shown as a small colored swatch button */}
+            <div style={{ position: 'relative', width: 28, height: 28, flexShrink: 0 }}>
+              <div style={{
+                width: 28, height: 28, borderRadius: 6,
+                background: currentTheme || '#0d5eaa',
+                border: '2px solid #e5e7eb',
+                cursor: 'pointer', overflow: 'hidden',
+                display: 'flex', alignItems: 'center', justifyContent: 'center',
+              }}>
+                <svg width="12" height="12" viewBox="0 0 24 24" fill="none"
+                  stroke="#fff" strokeWidth="2.5" strokeLinecap="round" strokeLinejoin="round">
+                  <path d="M12 20h9"/><path d="M16.5 3.5a2.121 2.121 0 0 1 3 3L7 19l-4 1 1-4L16.5 3.5z"/>
+                </svg>
+              </div>
+              <input type="color"
+                value={currentTheme || '#0d5eaa'}
+                onChange={e => onThemeChange(e.target.value)}
+                style={{
+                  position: 'absolute', inset: 0, opacity: 0,
+                  width: '100%', height: '100%', cursor: 'pointer', border: 'none', padding: 0,
+                }}
+              />
+            </div>
+            {/* Hex code input */}
+            <input
+              type="text"
+              maxLength={7}
+              defaultValue={currentTheme || '#0d5eaa'}
+              key={currentTheme}
+              placeholder="#000000"
+              onChange={e => {
+                const val = e.target.value.trim()
+                if (/^#[0-9a-fA-F]{6}$/.test(val)) onThemeChange(val)
+              }}
+              onKeyDown={e => {
+                if (e.key === 'Enter') {
+                  const val = (e.currentTarget.value || '').trim()
+                  if (/^#[0-9a-fA-F]{6}$/.test(val)) onThemeChange(val, true)
+                }
+              }}
+              style={{
+                flex: 1, height: 28, borderRadius: 6,
+                border: '1px solid #e5e7eb',
+                padding: '0 8px', fontSize: 12,
+                fontFamily: 'monospace', color: '#374151',
+                outline: 'none', background: '#f9fafb',
+              }}
+              onFocus={e => e.currentTarget.style.borderColor = currentTheme || '#0d5eaa'}
+              onBlur={e => e.currentTarget.style.borderColor = '#e5e7eb'}
+            />
+            {/* Apply button */}
+            <button
+              onClick={e => {
+                const input = (e.currentTarget.previousSibling as HTMLInputElement)
+                const val = input?.value?.trim() || ''
+                if (/^#[0-9a-fA-F]{6}$/.test(val)) onThemeChange(val, true)
+              }}
+              style={{
+                height: 28, padding: '0 10px', borderRadius: 6,
+                border: 'none', background: currentTheme || '#0d5eaa',
+                color: '#fff', fontSize: 11, fontWeight: 600,
+                cursor: 'pointer', flexShrink: 0, fontFamily: 'inherit',
+              }}
+            >OK</button>
+          </div>
+
+          {/* Which edge the menu sits on — kept in this browser, like the menu width */}
+          {onMenuSideChange && (
+            <div style={{ marginTop: 12 }}>
+              <div style={{ fontSize: 10, color: '#6b7280', marginBottom: 5 }}>Menu Side</div>
+              <div style={{ display: 'inline-flex', border: '1px solid #e5e7eb', borderRadius: 7, overflow: 'hidden' }}>
+                {([
+                  { v: 'left'  as const, label: 'Left'  },
+                  { v: 'top'   as const, label: 'Top'   },
+                  { v: 'right' as const, label: 'Right' },
+                ]).map(o => {
+                  const on = menuSide === o.v
+                  return (
+                    <button key={o.v} onClick={() => onMenuSideChange(o.v)}
+                      title={o.v === 'top' ? 'Menu as a bar across the top' : `Menu on the ${o.label.toLowerCase()}`}
+                      style={{
+                        display: 'inline-flex', alignItems: 'center', gap: 6,
+                        padding: '5px 12px', border: 'none', cursor: 'pointer',
+                        background: on ? primary : '#fff', color: on ? '#fff' : '#374151',
+                        fontSize: 12, fontWeight: on ? 700 : 500,
+                        fontFamily: 'inherit', transition: 'background .12s',
+                      }}>
+                      {/* a tiny page with the bar on that side */}
+                      <svg width="14" height="12" viewBox="0 0 14 12" fill="none"
+                        stroke="currentColor" strokeWidth="1.4">
+                        <rect x="0.7" y="0.7" width="12.6" height="10.6" rx="1.6" />
+                        {o.v === 'top'
+                          ? <rect x="0.7" y="0.7" width="12.6" height="3.6" rx="1.6"
+                              fill="currentColor" stroke="none" opacity="0.85" />
+                          : <rect x={o.v === 'left' ? 0.7 : 9.3} y="0.7" width="4" height="10.6"
+                              rx="1.6" fill="currentColor" stroke="none" opacity="0.85" />}
+                      </svg>
+                      {o.label}
+                    </button>
+                  )
+                })}
+              </div>
+            </div>
+          )}
         </div>
       )}
 
       {/* ── Actions ── */}
+      <MenuRow icon={isFull ? <ExitFullIcon /> : <FullIcon />}
+        label={isFull ? 'Exit Full Screen' : 'Full Screen'}
+        onClick={() => { onClose(); void toggleFullScreen() }} primary={primary} />
       {onSwitchApp && (
         <MenuRow icon={<SwitchIcon />} label="Switch Application"
           onClick={() => { onClose(); onSwitchApp() }} primary={primary} />
@@ -246,6 +389,24 @@ function MenuRow({
       <span style={{ display: 'inline-flex', width: 18, color: 'inherit' }}>{icon}</span>
       {label}
     </button>
+  )
+}
+
+function FullIcon() {
+  return (
+    <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
+      <path d="M8 3H5a2 2 0 0 0-2 2v3"/><path d="M16 3h3a2 2 0 0 1 2 2v3"/>
+      <path d="M8 21H5a2 2 0 0 1-2-2v-3"/><path d="M16 21h3a2 2 0 0 0 2-2v-3"/>
+    </svg>
+  )
+}
+
+function ExitFullIcon() {
+  return (
+    <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
+      <path d="M3 8h3a2 2 0 0 0 2-2V3"/><path d="M21 8h-3a2 2 0 0 1-2-2V3"/>
+      <path d="M3 16h3a2 2 0 0 1 2 2v3"/><path d="M21 16h-3a2 2 0 0 0-2 2v3"/>
+    </svg>
   )
 }
 

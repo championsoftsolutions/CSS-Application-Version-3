@@ -6,6 +6,14 @@ const express = require('express')
 const router  = express.Router({ mergeParams: true })
 const { appQuery } = require('./appUsers')
 const { resolveDbType } = require('../services/db_router')
+const { authenticate } = require('../middleware/auth')
+
+// Every DPDP route reads or changes personal data — a logged-in user is required.
+// (css-app / css-admin call these through the axios instance, which sends the Bearer token.)
+router.use(authenticate)
+
+// screen / field names are placed into SQL as quoted identifiers, so only plain names are accepted
+const SAFE_IDENT = /^[A-Za-z_][A-Za-z0-9_]*$/
 
 // DB-aware query helper
 const q = (app, sql, params = []) => appQuery(app, sql, params)
@@ -73,12 +81,16 @@ router.get('/summary', async (req, res, next) => {
     const dt = resolveDbType(app)
     const { from_date, to_date } = req.query
 
-    const dateWhere = from_date || to_date
-      ? `WHERE ${[from_date && `logged_on >= '${from_date}'`, to_date && `logged_on <= '${to_date}'`].filter(Boolean).join(' AND ')}`
-      : ''
+    // Build parameterised date filter to avoid SQL injection
+    const dateVals = []
+    const dateClauses = []
+    let dn = 1
+    if (from_date) { dateClauses.push(`logged_on >= ${ph(dt,dn++)}`); dateVals.push(from_date) }
+    if (to_date)   { dateClauses.push(`logged_on <= ${ph(dt,dn++)}`); dateVals.push(to_date) }
+    const dateWhere = dateClauses.length ? `WHERE ${dateClauses.join(' AND ')}` : ''
 
-    const byType = await q(app, `SELECT event_type, COUNT(*) cnt FROM dpdp_audit_log ${dateWhere} GROUP BY event_type ORDER BY cnt DESC`)
-    const byUser = await q(app, `SELECT username, COUNT(*) cnt FROM dpdp_audit_log ${dateWhere} GROUP BY username ORDER BY cnt DESC${dt==='oracle'?' FETCH FIRST 10 ROWS ONLY':' LIMIT 10'}`)
+    const byType = await q(app, `SELECT event_type, COUNT(*) cnt FROM dpdp_audit_log ${dateWhere} GROUP BY event_type ORDER BY cnt DESC`, dateVals)
+    const byUser = await q(app, `SELECT username, COUNT(*) cnt FROM dpdp_audit_log ${dateWhere} GROUP BY username ORDER BY cnt DESC${dt==='oracle'?' FETCH FIRST 10 ROWS ONLY':' LIMIT 10'}`, dateVals)
 
     let consents, requests
     if (dt === 'oracle') {
@@ -149,6 +161,8 @@ router.post('/request', async (req, res, next) => {
     const { app } = req.params
     const dt = resolveDbType(app)
     const { request_type, requester, record_id, screen, notes } = req.body
+    if (screen != null && screen !== '' && !SAFE_IDENT.test(String(screen)))
+      return res.status(400).json({ status: false, error: 'Invalid screen name' })
 
     if (dt === 'oracle') {
       await q(app, `INSERT INTO dpdp_data_requests (request_type,requester,record_id,screen,notes)
@@ -228,22 +242,26 @@ router.get('/report', async (req, res, next) => {
     const { app } = req.params
     const dt = resolveDbType(app)
     const { from_date, to_date } = req.query
-    const dateFilter = from_date || to_date
-      ? `WHERE logged_on BETWEEN '${from_date||'2000-01-01'}' AND '${to_date||new Date().toISOString()}'`
-      : ''
+    // Parameterised date filter to avoid SQL injection
+    const rptVals = []
+    const rptClauses = []
+    let rn = 1
+    if (from_date) { rptClauses.push(`logged_on >= ${ph(dt,rn++)}`); rptVals.push(from_date) }
+    if (to_date)   { rptClauses.push(`logged_on <= ${ph(dt,rn++)}`); rptVals.push(to_date) }
+    const dateFilter = rptClauses.length ? `WHERE ${rptClauses.join(' AND ')}` : ''
 
-    const events = await q(app, `SELECT event_type, COUNT(*) cnt FROM dpdp_audit_log ${dateFilter} GROUP BY event_type ORDER BY cnt DESC`)
+    const events = await q(app, `SELECT event_type, COUNT(*) cnt FROM dpdp_audit_log ${dateFilter} GROUP BY event_type ORDER BY cnt DESC`, rptVals)
 
     let users, consentStats
     if (dt === 'oracle') {
-      users = await q(app, `SELECT username, COUNT(*) total_events FROM dpdp_audit_log ${dateFilter} GROUP BY username ORDER BY total_events DESC FETCH FIRST 20 ROWS ONLY`)
+      users = await q(app, `SELECT username, COUNT(*) total_events FROM dpdp_audit_log ${dateFilter} GROUP BY username ORDER BY total_events DESC FETCH FIRST 20 ROWS ONLY`, rptVals)
       consentStats = await q(app, `SELECT COUNT(*) total, SUM(CASE WHEN granted='T' THEN 1 ELSE 0 END) granted, SUM(CASE WHEN granted='F' THEN 1 ELSE 0 END) revoked FROM dpdp_consent_log`)
     } else {
       users = await q(app, `SELECT username, COUNT(*) total_events,
         COUNT(*) FILTER (WHERE event_type='VIEW') views,
         COUNT(*) FILTER (WHERE event_type='EDIT') edits,
         COUNT(*) FILTER (WHERE event_type='EXPORT') exports
-        FROM dpdp_audit_log ${dateFilter} GROUP BY username ORDER BY total_events DESC LIMIT 20`)
+        FROM dpdp_audit_log ${dateFilter} GROUP BY username ORDER BY total_events DESC LIMIT 20`, rptVals)
       consentStats = await q(app, `SELECT COUNT(*) total, COUNT(*) FILTER (WHERE granted=true) granted, COUNT(*) FILTER (WHERE granted=false) revoked FROM dpdp_consent_log`)
     }
     const pendingReqs = await q(app, `SELECT request_type, status, COUNT(*) cnt FROM dpdp_data_requests GROUP BY request_type, status ORDER BY cnt DESC`)
@@ -253,6 +271,163 @@ router.get('/report', async (req, res, next) => {
       period: { from: from_date||'all time', to: to_date||'now' },
       eventSummary: events.rows, userActivity: users.rows,
       dataRequests: pendingReqs.rows, consentSummary: consentStats.rows[0]||{},
+    })
+  } catch (err) { next(err) }
+})
+
+// ── POST /requests/:id/erasure — Anonymize PII fields for ERASURE request ─────
+// Replaces PII field values with '[ERASED]' and marks request COMPLETED
+router.post('/requests/:id/erasure', async (req, res, next) => {
+  try {
+    const { app } = req.params
+    const dt = resolveDbType(app)
+    const id = parseInt(req.params.id, 10)
+    if (isNaN(id)) return res.status(400).json({ status: false, error: 'Invalid request id' })
+
+    // Load the data request
+    const reqRow = dt === 'oracle'
+      ? await q(app, `SELECT * FROM dpdp_data_requests WHERE id=:b1`, [id])
+      : await q(app, `SELECT * FROM dpdp_data_requests WHERE id=$1`, [id])
+    if (!reqRow.rows.length) return res.status(404).json({ status: false, error: 'Request not found' })
+    const dr = reqRow.rows[0]
+    if (dr.request_type !== 'ERASURE') return res.status(400).json({ status: false, error: 'Not an ERASURE request' })
+
+    // Load form schema to find PII fields
+    const { getSchemaFields } = require('./appUsers')
+    const { decryptPII } = require('../services/piiEncryption')
+    const screen = String(dr.screen || '').trim()
+    const recordId = dr.record_id
+    if (!SAFE_IDENT.test(screen))
+      return res.status(400).json({ status: false, error: 'Invalid screen name on request' })
+
+    let piiFieldNames = []
+    try {
+      const fields = await getSchemaFields(app, screen)
+      piiFieldNames = fields.filter(f => f.isPII === true || f.isPII === 'true').map(f => f.name)
+        .filter(n => SAFE_IDENT.test(String(n)))
+    } catch (e) {
+      return res.status(400).json({ status: false, error: `Schema not found for form: ${screen}` })
+    }
+
+    if (!piiFieldNames.length) {
+      return res.json({ status: true, message: 'No PII fields to erase', erased: [] })
+    }
+
+    // Build UPDATE: set each PII field to '[ERASED]'
+    const tableName = screen
+    let updateSql, updateParams
+    if (dt === 'oracle') {
+      const setClauses = piiFieldNames.map((f, i) => `"${f}"=:b${i+1}`).join(', ')
+      updateSql = `UPDATE "${tableName}" SET ${setClauses} WHERE "${tableName}id"=:b${piiFieldNames.length+1}`
+      updateParams = [...piiFieldNames.map(() => '[ERASED]'), recordId]
+    } else {
+      const setClauses = piiFieldNames.map((f, i) => `"${f}"=$${i+1}`).join(', ')
+      updateSql = `UPDATE "${tableName}" SET ${setClauses} WHERE "${tableName}id"=$${piiFieldNames.length+1}`
+      updateParams = [...piiFieldNames.map(() => '[ERASED]'), recordId]
+    }
+    await q(app, updateSql, updateParams)
+
+    // Mark request COMPLETED
+    const handled = req.body.handled_by || 'system'
+    if (dt === 'oracle') {
+      await q(app, `UPDATE dpdp_data_requests SET status='COMPLETED',handled_by=:b1,completed_on=SYSDATE WHERE id=:b2`, [handled, id])
+    } else {
+      await q(app, `UPDATE dpdp_data_requests SET status='COMPLETED',handled_by=$1,completed_on=NOW() WHERE id=$2`, [handled, id])
+    }
+
+    // Audit log
+    try {
+      if (dt === 'oracle') {
+        await q(app, `INSERT INTO dpdp_audit_log (action,field_name,record_id,screen,performed_by,logged_on)
+          VALUES (:b1,:b2,:b3,:b4,:b5,SYSDATE)`,
+          ['ERASURE', piiFieldNames.join(','), String(recordId), screen, handled])
+      } else {
+        await q(app, `INSERT INTO dpdp_audit_log (action,field_name,record_id,screen,performed_by)
+          VALUES ($1,$2,$3,$4,$5)`,
+          ['ERASURE', piiFieldNames.join(','), String(recordId), screen, handled])
+      }
+    } catch (_) {}
+
+    res.json({ status: true, message: 'PII fields erased', erased: piiFieldNames, recordId })
+  } catch (err) { next(err) }
+})
+
+// ── POST /requests/:id/portability — Export record data as JSON (PORTABILITY) ──
+router.post('/requests/:id/portability', async (req, res, next) => {
+  try {
+    const { app } = req.params
+    const dt = resolveDbType(app)
+    const id = parseInt(req.params.id, 10)
+    if (isNaN(id)) return res.status(400).json({ status: false, error: 'Invalid request id' })
+
+    const reqRow = dt === 'oracle'
+      ? await q(app, `SELECT * FROM dpdp_data_requests WHERE id=:b1`, [id])
+      : await q(app, `SELECT * FROM dpdp_data_requests WHERE id=$1`, [id])
+    if (!reqRow.rows.length) return res.status(404).json({ status: false, error: 'Request not found' })
+    const dr = reqRow.rows[0]
+    if (dr.request_type !== 'PORTABILITY') return res.status(400).json({ status: false, error: 'Not a PORTABILITY request' })
+
+    const screen   = String(dr.screen || '').trim()
+    const recordId = dr.record_id
+    if (!SAFE_IDENT.test(screen))
+      return res.status(400).json({ status: false, error: 'Invalid screen name on request' })
+
+    // Load schema for PII field names + captions
+    const { getSchemaFields } = require('./appUsers')
+    const { decryptPII } = require('../services/piiEncryption')
+    let schema = []
+    try { schema = await getSchemaFields(app, screen) } catch (_) {}
+
+    // Fetch the actual record
+    const tableName = screen
+    let row
+    if (dt === 'oracle') {
+      const r = await q(app, `SELECT * FROM "${tableName}" WHERE "${tableName}id"=:b1`, [recordId])
+      row = r.rows[0]
+    } else {
+      const r = await q(app, `SELECT * FROM "${tableName}" WHERE "${tableName}id"=$1`, [recordId])
+      row = r.rows[0]
+    }
+    if (!row) return res.status(404).json({ status: false, error: 'Record not found' })
+
+    // Decrypt PII fields for export
+    const piiSet = new Set(schema.filter(f => f.isPII === true || f.isPII === 'true').map(f => f.name.toLowerCase()))
+    const exported = {}
+    for (const [k, v] of Object.entries(row)) {
+      exported[k] = piiSet.has(k.toLowerCase()) ? decryptPII(v) : v
+    }
+
+    // Mark request COMPLETED
+    const handled = req.body.handled_by || 'system'
+    if (dt === 'oracle') {
+      await q(app, `UPDATE dpdp_data_requests SET status='COMPLETED',handled_by=:b1,completed_on=SYSDATE WHERE id=:b2`, [handled, id])
+    } else {
+      await q(app, `UPDATE dpdp_data_requests SET status='COMPLETED',handled_by=$1,completed_on=NOW() WHERE id=$2`, [handled, id])
+    }
+
+    // Audit log
+    try {
+      if (dt === 'oracle') {
+        await q(app, `INSERT INTO dpdp_audit_log (action,field_name,record_id,screen,performed_by,logged_on)
+          VALUES (:b1,:b2,:b3,:b4,:b5,SYSDATE)`,
+          ['PORTABILITY_EXPORT', [...piiSet].join(','), String(recordId), screen, handled])
+      } else {
+        await q(app, `INSERT INTO dpdp_audit_log (action,field_name,record_id,screen,performed_by)
+          VALUES ($1,$2,$3,$4,$5)`,
+          ['PORTABILITY_EXPORT', [...piiSet].join(','), String(recordId), screen, handled])
+      }
+    } catch (_) {}
+
+    // Return data for client to download as JSON file
+    res.json({
+      status: true,
+      export: {
+        generatedAt: new Date().toISOString(),
+        app, screen, recordId,
+        data: exported,
+        piiFields: [...piiSet],
+        note: 'Exported under DPDP Act 2023 — Data Portability Right (Section 16)'
+      }
     })
   } catch (err) { next(err) }
 })

@@ -23,10 +23,10 @@ class DPDPService {
   private username = ''
   private enabled  = false
 
-  init(appName: string, username: string) {
+  init(appName: string, username: string, dpdpEnabled = false) {
     this.appName  = appName
     this.username = username
-    this.enabled  = true
+    this.enabled  = dpdpEnabled
   }
 
   getUsername() { return this.username }
@@ -83,8 +83,8 @@ class DPDPService {
   /** Log EXPORT when data is downloaded (report/Excel) */
   logExport(screen: string, format: string, rowCount: number) {
     console.log('[DPDP] logExport', screen, format, rowCount, 'enabled:', this.enabled, 'app:', this.appName)
-    // Force log even if no PII fields — export of any data is auditable
-    if (!this.appName) return
+    // Export of any data is auditable, but only after service is initialised
+    if (!this.enabled || !this.appName) return
     apiInstance.post(`/api/dpdp/${this.appName}/log`, {
       event_type: 'EXPORT',
       screen:     String(screen ?? '').trim(),

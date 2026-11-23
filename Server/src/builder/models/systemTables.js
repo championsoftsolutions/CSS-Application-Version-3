@@ -247,6 +247,8 @@ function sqlCsspages(adapter) {
     ['pagecat',   'varchar(255)', NUL],
     ['url',       'varchar(255)', NUL],
     ['pagedata',  'text',         NUL],
+    ['orientation','varchar(20)', NUL],   // Page designer — Portrait / Landscape
+    ['icon',      'varchar(20)',  NUL],   // Page menu icon
   ]);
 }
 
@@ -269,6 +271,9 @@ function sqlCssusers(adapter) {
     ['isactive',         'varchar(1)',   NUL],
     ['chat',             'varchar(1)',   NUL],
     ['chatbot',          'varchar(1)',   NUL],
+    ['debug',            'varchar(1)',   NUL],     // css-app debug panel     (NULL ≡ 'F')
+    ['defaultpage',      'varchar(255)', NUL],     // page opened after login (NULL ≡ '')
+    ['appmfa',           'varchar(1)',   NUL],     // 2FA for css-app         (NULL ≡ 'F')
   ]);
 }
 

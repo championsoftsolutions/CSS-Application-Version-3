@@ -2,6 +2,7 @@ import { useState, useEffect, useRef } from 'react'
 import toast from 'react-hot-toast'
 import { getLicStatus, uploadLicence } from '../api'
 import { PageHeader, Card, Btn } from '../components/ui'
+import EnvConfigPanel from '../components/EnvConfigPanel'
 
 interface LicInfo { valid: boolean; message: string; data: Record<string,any> }
 interface LicStatus { developer: LicInfo; application: LicInfo }
@@ -46,6 +47,7 @@ function LicCard({ title, info, icon }: { title: string; info: LicInfo; icon: st
 }
 
 export default function LicMgr() {
+  const [tab, setTab]             = useState<'licence' | 'env'>('env')
   const [status, setStatus]       = useState<LicStatus | null>(null)
   const [loading, setLoading]     = useState(true)
   const [uploading, setUploading] = useState(false)
@@ -78,6 +80,17 @@ export default function LicMgr() {
   return (
     <div className="animate-in">
       <PageHeader title="Licence" subtitle="View and update CSS Platform V3 licence" />
+      <div style={{ display:'flex', gap:6, marginBottom:16, borderBottom:'1px solid var(--border)' }}>
+        {([['env','⚙ Server Settings (.env)'],['licence','🔑 Licence']] as const).map(([k,l]) => (
+          <button key={k} type="button" onClick={() => setTab(k)} style={{
+            padding:'9px 16px', background:'transparent', cursor:'pointer', fontSize:13, fontWeight:700,
+            color: tab===k ? 'var(--text)' : 'var(--text2)', border:'none',
+            borderBottom: tab===k ? '2px solid var(--accent)' : '2px solid transparent', marginBottom:-1,
+          }}>{l}</button>
+        ))}
+      </div>
+      {tab === 'env' && <EnvConfigPanel alwaysOpen />}
+      {tab === 'licence' && (<>
 
       <Card style={{ marginBottom:24, padding:24 }}>
         <div style={{ fontSize:14, fontWeight:600, marginBottom:12 }}>Update Licence File</div>
@@ -108,6 +121,7 @@ export default function LicMgr() {
           <LicCard title="Application Licence" info={status.application} icon="⬡" />
         </div>
       ) : null}
+      </>)}
     </div>
   )
 }

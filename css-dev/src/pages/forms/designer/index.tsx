@@ -1790,7 +1790,7 @@ export default function FormDesigner({ formName, formCaption, initialData, onClo
                       }).map(t => <button key={t} style={fTabStyle(fieldTab === t)} onClick={() => setFieldTab(t)}>{t}</button>)}
                     </div>
                     <div style={{ flex: 1, overflowY: 'auto', padding: '20px 24px' }}>
-                      {fieldTab === 'Field Info' && <FieldInfoPanel field={activeField} onChange={updateField} docs={docs} fieldKey={activeField.key} />}
+                      {fieldTab === 'Field Info' && <FieldInfoPanel field={activeField} onChange={updateField} docs={docs} fieldKey={activeField.key} traceOn={!!(form as any).trace} />}
                       {fieldTab === 'Appearance' && <AppearancePanel field={activeField} onChange={updateField} docs={docs} />}
                       {fieldTab === 'Data Source' && <DataSourcePanel field={activeField} onChange={updateField} docs={docs} />}
                       {fieldTab === 'Expression' && <ExpressionPanel field={activeField} onChange={updateField} docs={docs} />}
@@ -2834,12 +2834,13 @@ const Toggle = ({ value, onChange, disabled }: {
 
 // ── Field Info Panel — matches reference "basic" tab ───────────────────────────
 function FieldInfoPanel({
-  field, onChange, docs, fieldKey,
+  field, onChange, docs, fieldKey, traceOn,
 }: {
   field: IField
   onChange: (f: IField) => void
   docs: IDocumentData[]
   fieldKey: string
+  traceOn?: boolean
 }) {
   const set = <K extends keyof IField>(k: K, v: IField[K]) => onChange({ ...field, [k]: v })
   const isNumeric = field.fieldType === FieldType.numeric
@@ -2972,6 +2973,16 @@ function FieldInfoPanel({
       </Row>
       <Row label="🔒 PII (Personal Data)" hidden={false}>
         <Toggle value={!!(field as any).isPII} onChange={v => set('isPII' as any, v)} />
+      </Row>
+      <Row label="🔗 Trace" hidden={!traceOn}>
+        <Toggle value={!!(field as any).trace} onChange={v => set('trace' as any, v)} />
+      </Row>
+      <Row label="Trace Category" hidden={!traceOn || !(field as any).trace}>
+        <Sel value={(field as any).traceCategory ?? ''} onChange={v => onChange({ ...field, traceCategory: v, ...(v !== 'Card' ? { traceAlias: '' } : {}) } as any)}
+          options={[{ label: '— Select —', value: '' }, { label: 'Number', value: 'Number' }, { label: 'Date', value: 'Date' }, { label: 'Param', value: 'Param' }, { label: 'Card', value: 'Card' }] as any} />
+      </Row>
+      <Row label="Alias Name" hidden={!traceOn || !(field as any).trace || (field as any).traceCategory !== 'Card'}>
+        <Inp value={(field as any).traceAlias ?? ''} onChange={v => onChange({ ...field, traceAlias: v } as any)} />
       </Row>
       <Row label="Table Name" hidden={true}>
         <Inp value={field.tableName} onChange={v => set('tableName', v)} mono />
@@ -6039,6 +6050,25 @@ function PropertiesPanel({ form, onChange, layouts, viewModes, docs = [] }: {
                 onFocus={e => e.currentTarget.style.borderColor = '#2563eb'}
                 onBlur={e => e.currentTarget.style.borderColor = '#cfd2d8'} />
             </div>
+          </div>
+
+          {/* Trace (stock traceability / genealogy) + Trace Type on one row */}
+          <div style={{ display: 'flex', alignItems: 'center', marginBottom: 14 }}>
+            <span style={{ fontSize: 13, color: '#374151', minWidth: 110, flexShrink: 0 }}>Trace</span>
+            <ToggleBlue value={!!(form as any).trace} onChange={v => onChange({ ...form, trace: v } as any)} />
+            {!!(form as any).trace && (<>
+              <span style={{ fontSize: 13, color: '#374151', margin: '0 12px 0 28px', flexShrink: 0 }}>Trace Type</span>
+              <div style={{ display: 'flex', gap: 6, flexWrap: 'wrap', flex: 1 }}>
+                {['Trace 1', 'Trace 2', 'Trace 3', 'Trace 4', 'Trace 5'].map(t => {
+                  const cur: string[] = Array.isArray((form as any).traceType) ? (form as any).traceType : [((form as any).traceType ?? 'Trace 1')]
+                  const on = cur.includes(t)
+                  return (
+                    <button key={t} type="button" onClick={() => { const next = on ? cur.filter(x => x !== t) : [...cur, t]; onChange({ ...form, traceType: next.length ? next : [t] } as any) }}
+                      style={{ padding: '5px 12px', borderRadius: 14, fontSize: 12, cursor: 'pointer', border: `1px solid ${on ? '#0747bd' : '#d1d5db'}`, background: on ? '#e0e7ff' : '#fff', color: on ? '#0747bd' : '#374151', fontWeight: on ? 700 : 500 }}>{t}</button>
+                  )
+                })}
+              </div>
+            </>)}
           </div>
 
           {/* Layout — Desktop / Tablet / Mobile on one row */}

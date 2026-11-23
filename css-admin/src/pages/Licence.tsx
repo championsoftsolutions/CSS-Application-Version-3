@@ -2,6 +2,7 @@ import { useState, useEffect } from 'react'
 import toast from 'react-hot-toast'
 import api from '../api/client'
 import { Btn, Field } from '../components/ui'
+import EnvConfigPanel from '../components/EnvConfigPanel'
 
 interface LicenceEntry {
   name: string
@@ -17,6 +18,7 @@ type Mode = 'loading' | 'activate' | 'view' | 'edit'
 
 export default function LicencePage({ onActivated }: Props) {
   const [mode, setMode]             = useState<Mode>('loading')
+  const [tab, setTab]               = useState<'licence' | 'env'>('env')
   const [saving, setSaving]         = useState(false)
   const [deleting, setDeleting]     = useState(false)
   const [confirmDelete, setConfirmDelete] = useState(false)
@@ -216,6 +218,17 @@ export default function LicencePage({ onActivated }: Props) {
           </p>
         </div>
 
+        <div style={{ display: 'flex', gap: 6, marginBottom: 14, borderBottom: '1px solid var(--border)' }}>
+          {([['env', '⚙ Server Settings (.env)'], ['licence', '🔑 Licence']] as const).map(([k, l]) => (
+            <button key={k} type="button" onClick={() => setTab(k)} style={{
+              padding: '9px 16px', background: 'transparent', cursor: 'pointer', fontSize: 13, fontWeight: 700,
+              color: tab === k ? 'var(--text)' : 'var(--text2)', border: 'none',
+              borderBottom: tab === k ? '2px solid var(--accent)' : '2px solid transparent', marginBottom: -1,
+            }}>{l}</button>
+          ))}
+        </div>
+
+        {tab === 'licence' && (
         <form onSubmit={handleSubmit}>
           <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: 16 }}>
 
@@ -320,6 +333,8 @@ export default function LicencePage({ onActivated }: Props) {
             </Btn>
           </div>
         </form>
+        )}
+        {tab === 'env' && <EnvConfigPanel alwaysOpen />}
       </div>
     </div>
   )

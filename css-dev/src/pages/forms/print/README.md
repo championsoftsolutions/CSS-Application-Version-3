@@ -176,6 +176,7 @@ marked *pop-up*; a tested SQL appears as *SQL: q1*). Tick columns under *Columns
 | Space above (mm) | Gap above the table |
 | Borders | All · Rows · None |
 | Font size, Row height, Header colour | Per table |
+| Start a new page before this table | Body tables after the first: the table and everything below it starts on a new page (sections of a multi-page document) |
 | Rows per page | 0 = as many as fit; N = page break after every N rows. Shows ✓ Fits or *Too tall by ≈ N mm* with **Use N rows** / **Use row height X mm** |
 | Fill the last page with blank rows | Pads to N rows; lines in blank rows: column lines only (default), all lines, none |
 | Total at the end of every page | Page Total row (label editable); the grand total stays on the last page |
@@ -461,3 +462,13 @@ to start from a click; if the browser blocks the tab, the preview opens in the a
 3. Copy `printTypes.ts` / `printRender.ts` / `printCodes.ts` to css-app; if new data is needed at print
    time, extend `designPrint.ts`.
 4. `npx tsc --noEmit -p .` in both projects, `vite build`, test Preview (css-dev) and a real print (css-app).
+
+## Print bundle (several designs → one document)
+
+For a document set such as a *Personal File* (Check List + Appointment Order + Induction …): make one
+design per document, then **📦 New bundle** in the toolbar. Add the designs, order them with ↑ ↓.
+
+- The bundle shows up in the form's Print list (and `print('name')` / `printPdf('name')`) like any design.
+- Each design starts on a new page; every design keeps its own header, tables, footer and fonts.
+- Page size, margins and the page stamp (`Page {{page}} of {{pages}}`, counted over the whole bundle) come from the **first** design.
+- Keep the designs on the same paper size / orientation. A watermark prints once per design (not on every page).

@@ -49,6 +49,8 @@ export interface ActionCommand {
   importSkipHeader?: boolean
   importGroupField?: string
   importFields?: ImportFieldMap[]
+  /** Replay each imported grid cell's field events (OnFieldValueChange …). */
+  importGridEvents?: boolean
   // api (HTTP call — mirrors the Report API command)
   apiUrl?: string
   apiMethod?: 'GET' | 'POST' | 'PUT' | 'DELETE'
@@ -174,7 +176,7 @@ function makeCommand(type: CommandType): ActionCommand {
     commands: [],
     ...(type === 'message' ? { messageType: 'info', actionText: 'OK' } : {}),
     ...(type === 'var'     ? { valueType: 'value' } : {}),
-    ...(type === 'import'  ? { importFileType: 'excel', importSkipHeader: true, importDcname: '', importGroupField: '', importFields: [] } : {}),
+    ...(type === 'import'  ? { importFileType: 'excel', importSkipHeader: true, importDcname: '', importGroupField: '', importFields: [], importGridEvents: false } : {}),
     ...(type === 'api'     ? { apiMethod: 'GET' as const, apiUrl: '', apiBody: '', apiResultVar: '' } : {}),
     ...(type === 'post'    ? { postScreen: '', postSourceVar: '', postMapFields: [], postResultVar: '', postErrorVar: '', postBatchSize: 10 } : {}),
     ...(type === 'plugin'  ? { pluginId: '', pluginAction: '', pluginParam: '', pluginResultVar: '', pluginApp: '' } : {}),
@@ -218,15 +220,33 @@ function ImportEditor({ cmd, docs, onChange }: {
   const patch = (p: Partial<ActionCommand>) => onChange({ ...cmd, ...p })
 
   // All fields from ALL documents (header + grid DCs)
-  const availableFields = docs
-    .flatMap(d => (d.fields ?? []))
-    .filter(f => f.name !== 'recid' && !f.hidden)
+  // Hidden fields are offered too: a column can legitimately feed one (a code
+  // the sheet carries but the form never shows), so they are listed in their
+  // own group rather than left out.
+  const withDc = (d: any) => (d.fields ?? []).map((f: any) => ({ ...f, _dc: d.name }))
+  const pickable = (f: any) => f.name !== 'recid'
+
+  const availableFields = docs.flatMap(withDc).filter(pickable)
 
   // Group field: only from header DC (asGrid:false) — groups records
-  const headerFields = docs
-    .filter(d => !d.asGrid)
-    .flatMap(d => (d.fields ?? []))
-    .filter(f => f.name !== 'recid' && !f.hidden)
+  const headerFields = docs.filter(d => !d.asGrid).flatMap(withDc).filter(pickable)
+
+  /** Options split into Visible / Hidden, each labelled "Caption (name)". */
+  const fieldOptions = (list: any[]) => {
+    const opt = (f: any) => (
+      <option key={`${f._dc}.${f.name}`} value={f.name} style={{ background: '#fff', color: '#111827' }}>
+        {(f.caption || f.name)} ({f.name})
+      </option>
+    )
+    const shown  = list.filter(f => !f.hidden)
+    const hidden = list.filter(f => f.hidden)
+    return (
+      <>
+        {shown.length > 0 && <optgroup label="Fields" style={{ background: '#fff', color: '#111827' }}>{shown.map(opt)}</optgroup>}
+        {hidden.length > 0 && <optgroup label="Hidden fields" style={{ background: '#fff', color: '#111827' }}>{hidden.map(opt)}</optgroup>}
+      </>
+    )
+  }
 
   const importFields: ImportFieldMap[] = cmd.importFields ?? []
 
@@ -235,10 +255,24 @@ function ImportEditor({ cmd, docs, onChange }: {
     next[i] = { ...next[i], ...p }
     patch({ importFields: next })
   }
+  /** Insert an empty row at `i` — the list IS the file's column order, so a
+   *  column missed in the middle must not mean redoing the ones after it. */
+  const insField = (i: number) => {
+    const next = [...importFields]
+    next.splice(i, 0, { id: uid(), fieldname: '' })
+    patch({ importFields: next })
+  }
+  const moveField = (i: number, dir: -1 | 1) => {
+    const j = i + dir
+    if (j < 0 || j >= importFields.length) return
+    const next = [...importFields]
+    ;[next[i], next[j]] = [next[j], next[i]]
+    patch({ importFields: next })
+  }
 
   const color = '#0e7490'
   const rowStyle: React.CSSProperties = {
-    display: 'grid', gridTemplateColumns: '28px 1fr 36px',
+    display: 'grid', gridTemplateColumns: '28px 1fr auto',
     alignItems: 'center', gap: 8, padding: '5px 10px',
     borderBottom: '1px solid #f3f4f6',
   }
@@ -264,9 +298,7 @@ function ImportEditor({ cmd, docs, onChange }: {
             <select value={cmd.importGroupField ?? ''} onChange={e => patch({ importGroupField: e.target.value })}
               style={{ ...sel }}>
               <option value="">-- none --</option>
-              {headerFields.map(f => (
-                <option key={f.name} value={f.name}>{f.caption || f.name}</option>
-              ))}
+              {fieldOptions(headerFields)}
             </select>
             <span style={{ position:'absolute', right:10, top:'50%', transform:'translateY(-50%)', pointerEvents:'none', fontSize:11, color:'#6b7280' }}>▾</span>
           </div>
@@ -293,6 +325,32 @@ function ImportEditor({ cmd, docs, onChange }: {
         </span>
       </div>
 
+      {/* Grid field events — off by default */}
+      <div style={{ display: 'flex', alignItems: 'flex-start', gap: 8, marginBottom: 16,
+        padding: '8px 12px', background: '#fffbeb', borderRadius: 8, border: '1px solid #fde68a' }}>
+        <input
+          type="checkbox"
+          id="importGridEvents"
+          checked={!!cmd.importGridEvents}
+          onChange={e => patch({ importGridEvents: e.target.checked })}
+          style={{ width: 14, height: 14, cursor: 'pointer', accentColor: color, flexShrink: 0, marginTop: 2,
+            appearance: 'checkbox', WebkitAppearance: 'checkbox' }}
+        />
+        <div>
+          <label htmlFor="importGridEvents" style={{ fontSize: 12, color: '#92400e', cursor: 'pointer',
+            fontFamily: "'Outfit',sans-serif", fontWeight: 500 }}>
+            Run grid field events
+          </label>
+          <div style={{ fontSize: 11, color: '#a16207', marginTop: 3, lineHeight: 1.6 }}>
+            Rows are filled in one go, so no cell fires <b>OnFieldValueChange</b> the way typing does.
+            Tick this to replay those events for every imported cell — needed when a grid script
+            fills other cells. It runs one pass per cell, so a long sheet takes noticeably longer,
+            and a script that adds to a cell rather than setting it may now run twice.
+            Header fields fire their events either way.
+          </div>
+        </div>
+      </div>
+
       {/* Fields — column order in file */}
       <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', marginBottom: 8 }}>
         <Lbl>Fields <span style={{ fontSize: 10, fontWeight: 400, color: '#9ca3af', textTransform: 'none' }}>(column order in file)</span></Lbl>
@@ -310,7 +368,7 @@ function ImportEditor({ cmd, docs, onChange }: {
             <div style={{ ...rowStyle, background: '#f3f4f6', borderBottom: '1px solid #e5e7eb' }}>
               <span style={{ fontSize: 11, fontWeight: 700, color: '#374151' }}>#</span>
               <span style={{ fontSize: 11, fontWeight: 700, color: '#374151', textTransform: 'uppercase', letterSpacing: '0.04em' }}>Field</span>
-              <span />
+              <span style={{ fontSize: 10, color: '#9ca3af', whiteSpace: 'nowrap', paddingRight: 2 }}>▲▼ move · + insert</span>
             </div>
             {importFields.map((mf, i) => (
               <div key={mf.id} style={{ ...rowStyle, background: i % 2 === 0 ? '#fff' : '#fafafa' }}>
@@ -319,16 +377,37 @@ function ImportEditor({ cmd, docs, onChange }: {
                   <select value={mf.fieldname} onChange={e => updField(i, { fieldname: e.target.value })}
                     style={{ ...sel, fontSize: 12, padding: '5px 28px 5px 8px' }}>
                     <option value="">-- field --</option>
-                    {availableFields.map(f => (
-                      <option key={f.name} value={f.name}>{f.caption || f.name}</option>
-                    ))}
+                    {fieldOptions(availableFields)}
                   </select>
                   <span style={{ position:'absolute', right:8, top:'50%', transform:'translateY(-50%)', pointerEvents:'none', fontSize:10, color:'#6b7280' }}>▾</span>
                 </div>
-                <button onClick={() => patch({ importFields: importFields.filter((_, fi) => fi !== i) })}
-                  style={{ width: 28, height: 28, borderRadius: '50%', border: 'none', background: '#ca0c45', color: '#fff', cursor: 'pointer', fontSize: 15, fontWeight: 700, display: 'flex', alignItems: 'center', justifyContent: 'center', margin: '0 auto' }}
-                  onMouseEnter={e => e.currentTarget.style.background = '#a00835'}
-                  onMouseLeave={e => e.currentTarget.style.background = '#ca0c45'}>−</button>
+                <div style={{ display: 'flex', alignItems: 'center', gap: 4 }}>
+                  {(() => {
+                    const ico: React.CSSProperties = {
+                      width: 22, height: 22, borderRadius: 5, border: '1px solid #e5e7eb', background: '#fff',
+                      color: '#6b7280', fontSize: 11, lineHeight: 1, cursor: 'pointer',
+                      display: 'flex', alignItems: 'center', justifyContent: 'center', padding: 0, flexShrink: 0,
+                    }
+                    const dim = (on: boolean): React.CSSProperties =>
+                      on ? ico : { ...ico, color: '#d1d5db', cursor: 'not-allowed' }
+                    return (
+                      <>
+                        <button onClick={() => moveField(i, -1)} disabled={i === 0} title="Move up" style={dim(i > 0)}>▲</button>
+                        <button onClick={() => moveField(i, 1)} disabled={i === importFields.length - 1}
+                          title="Move down" style={dim(i < importFields.length - 1)}>▼</button>
+                        <button onClick={() => insField(i)} title="Insert a column above this one"
+                          style={{ ...ico, color, borderColor: `${color}66` }}
+                          onMouseEnter={e => { e.currentTarget.style.background = `${color}12` }}
+                          onMouseLeave={e => { e.currentTarget.style.background = '#fff' }}>+</button>
+                      </>
+                    )
+                  })()}
+                  <button onClick={() => patch({ importFields: importFields.filter((_, fi) => fi !== i) })}
+                    title="Remove this column"
+                    style={{ width: 22, height: 22, borderRadius: '50%', border: 'none', background: '#ca0c45', color: '#fff', cursor: 'pointer', fontSize: 14, fontWeight: 700, display: 'flex', alignItems: 'center', justifyContent: 'center', padding: 0, flexShrink: 0 }}
+                    onMouseEnter={e => e.currentTarget.style.background = '#a00835'}
+                    onMouseLeave={e => e.currentTarget.style.background = '#ca0c45'}>−</button>
+                </div>
               </div>
             ))}
           </div>
@@ -421,6 +500,10 @@ interface CSSRow {
   setRowValue(fieldName: string, value: any): void
   setReadonly(readonly: boolean): void
   setStyle(style: CSSFieldStyle): void
+  /** Raw data object of this row */
+  value: Record<string, any>
+  /** The row's own columns are readable by name — dc2.rows[0].amount */
+  [fieldName: string]: any
 }`
 
   const dcInterface = `
@@ -437,8 +520,8 @@ interface CSSDC {
   rows: CSSRow[]
   /** Get a field proxy by name */
   getField(name: string): CSSField
-  /** Get a specific row proxy by zero-based index (grid only) */
-  getRow(index: number): Record<string, any>
+  /** Get a specific row proxy by zero-based index (grid only) — dc2.getRow(0).setReadonly(true) */
+  getRow(index: number): CSSRow
   /** Iterate rows (grid only) */
   eachRow(cb: (row: Record<string, any>, index: number) => void): void
   setHidden(hidden: boolean): void
@@ -458,6 +541,12 @@ interface CSSDC {
    *   dc2.setValue(rowIndex, 'amount', 5000)
    */
   setValue(rowIndex: number, fieldName: string, value: any): void
+  /** Set many cells with ONE grid update (each setValue re-renders the grid).
+   *   dc2.setValues([[0, 'rate', 1.5], [1, 'rate', 2]])
+   *   dc2.setValues([{ rowIndex: 0, field: 'rate', value: 1.5 }]) */
+  setValues(list: Array<[number, string, any] | { rowIndex: number; field: string; value: any }>): void
+  /** Run many updates and re-render once at the end. */
+  batch<T>(fn: () => T): T
   /**
    * Sum a field across all rows.
    *   dc2.sumBy('amount')
@@ -469,10 +558,14 @@ interface CSSDC {
    */
   sumWhere(matchField: string, matchValue: any, sumField: string): number
   /**
-   * Sum with two filter conditions.
-   *   dc2.sumWhereBy(matchField, matchFn, valueField)
+   * Sum with a row predicate.
+   *   dc2.sumWhereBy(row => row.linecat === 'Expenses', 'dramount')
+   *   dc2.sumWhereBy(row => row.taxper > 0, row => row.amount * row.taxper / 100)
    */
-  sumWhereBy(matchField: string, matchFn: (v: any) => boolean, valueField: string): number
+  sumWhereBy(
+    match: (row: Record<string, any>, index: number) => boolean,
+    valueKey: string | ((row: Record<string, any>, index: number) => number),
+  ): number
   /**
    * Sum up to a threshold.
    *   dc2.sumWhereTill(valueKey, whereField, tillValue, maxCount?, maxSum?, reverse?)
@@ -496,6 +589,38 @@ interface CSSDC {
    *   dc2.fillData('fill1', false, { erpsourceid: 100 }) // skip confirm + extra SQL params
    */
   fillData(fillName: string, confirm?: boolean, params?: Record<string, any>): void
+  /**
+   * Make this DC the visible tab (tabbed layouts).
+   *   dc5.activate()
+   */
+  activate(): void
+  /**
+   * Put the cursor in one of this DC's fields.
+   *   dc2.focus('barcode')                    // active row
+   *   dc2.focus('barcode', 0)                 // first row
+   *   dc1.focus('partyledger')                // header DC — rowIndex ignored
+   */
+  focus(fieldName: string, rowIndex?: number): void
+  /** Row data: the row array for a grid DC, the field values for a header DC */
+  value: any
+  /** Index of the row with the largest value of a field */
+  GetMaxIndex(fieldName: string): number
+  /** Index of the row with the smallest value of a field */
+  GetMinIndex(fieldName: string): number
+  /** Largest value of a field across the rows */
+  GetMax(fieldName: string): number
+  /** Smallest value of a field across the rows */
+  GetMin(fieldName: string): number
+  /** One row's field value — type 'label' | 'value' | 'raw' for reference fields */
+  GetIndexValue(index: number, fieldName: string, type?: 'label' | 'value' | 'raw'): any
+  /** Sum of a field across the rows (same as sumBy) */
+  GetFieldSum(fieldName: string): number
+  /** How many rows have a value in this field */
+  GetFieldCount(fieldName: string): number
+  /** First row index where the field equals the value, or -1 */
+  FindRowIndex(fieldName: string, matchValue: any): number
+  /** All the rows' values of a field joined into one string — dc2.GetDelimiter('ledger', 'label', ', ') */
+  GetDelimiter(fieldName: string, type?: 'label' | 'value' | 'raw', separator?: string): string
   /** Access a field's values across all rows as an array — dc2.dramount → number[] */
   [fieldName: string]: any
 }`
@@ -562,6 +687,19 @@ declare const deletedRow: Record<string, any>`
 /** Run an async SQL query. Returns Promise<any[]>.
  *  @example await runQuery("select * from t where id=:id", { id: myfield.value }) */
 declare function runQuery(sql: string, params?: Record<string, any>): Promise<any[]>
+
+/** Show the full-screen "please wait" overlay (call hideLoading() when done).
+ *  @example showLoading('Loading rates…') */
+declare function showLoading(message?: string): void
+/** Hide the overlay shown by showLoading(). */
+declare function hideLoading(): void
+/** Show the overlay while fn runs, then hide it (even on error).
+ *  @example await withLoading('Saving…', async () => { await runQuery(...) }) */
+declare function withLoading<T>(message: string | undefined, fn: () => Promise<T> | T): Promise<T>
+/** Change the overlay message while it is showing. */
+declare function setLoadingText(message: string): void
+/** Show a progress bar in the overlay. @example setLoadingProgress(10, 73, 'Rates…') */
+declare function setLoadingProgress(done: number, total: number, message?: string): void
 
 /** Open a report as a new tab, or as a popup when popUp=true. Params become the report's load/link params.
  *  @example openReport('SalesRegister', { fromdate: $fromdate.value, todate: $todate.value })
@@ -652,6 +790,26 @@ declare function setTitle(title: string): void
 
 /** Whether this is a new (unsaved) record */
 declare const isNew: boolean
+
+/** Make a DC the visible tab — same as dc5.activate() */
+declare function activateTab(dcName: string): void
+
+/** The application's live theme colours, for row / field styling */
+declare const theme: {
+  /** The app's main colour — follows the theme picker */
+  primary: string
+  /** The app's second colour */
+  secondary: string
+  /** A see-through shade: theme.tint(12) → 12% of the primary */
+  tint(pct?: number, color?: string): string
+  /** Black or white — whichever stays readable on this background */
+  contrast(bg?: string): string
+  danger: string
+  success: string
+  warning: string
+  info: string
+  muted: string
+}
 
 // ── App-level variables ──────────────────────────────────────────────────────
 /** Logged-in username */
@@ -766,6 +924,9 @@ function ActionHelperSidebar({ docs, onInsert }: { docs: IDocumentData[]; onInse
 
       <ActHelperSection title="Data / SQL / API" color="#4f46e5">
         <ActHelperSnippet label="Run Query" code={`const rows = await runQuery(\n  "SELECT col FROM tbl WHERE id=:id",\n  { id: recid }\n)`} onInsert={onInsert} />
+        <ActHelperSnippet label="withLoading" code={`await withLoading('Loading…', async () => {\n  const rows = await runQuery("SELECT col FROM tbl WHERE id=:id", { id: recid })\n})`} onInsert={onInsert} />
+        <ActHelperSnippet label="show/hideLoading" code={`showLoading('Please wait…')\ntry {\n  // ...\n} finally {\n  hideLoading()\n}`} onInsert={onInsert} />
+        <ActHelperSnippet label="dc.setValues (bulk)" code={`dc2.setValues([\n  [0, 'fieldname', value],\n  // [rowIndex, 'field', value], ...\n])`} onInsert={onInsert} />
         <ActHelperSnippet label="Run DDL" code={`await runDDL(\n  \`update tbl set col=:v where id=:id\`,\n  { v: value, id: recid }\n)`} onInsert={onInsert} />
         <ActHelperSnippet label="api.get" code={`const data = await api.get(\`/api/app-users/\${appname}/reports\`)`} onInsert={onInsert} />
         <ActHelperSnippet label="api.post" code={`const res = await api.post('/api/app-users/' + appname + '/query', {\n  sql: 'SELECT col FROM tbl WHERE id=:id',\n  params: { id: recid }\n})`} onInsert={onInsert} />
@@ -1798,6 +1959,24 @@ export default function ActionPanel({ form, onFormChange, docs }: Props) {
                 <span style={{ position:'absolute',right:8,top:'50%',transform:'translateY(-50%)',pointerEvents:'none',fontSize:9,color:'#9ca3af' }}>▼</span>
               </div>
             </div>
+          </div>
+
+          {/* Loading overlay option — css-app shows "please wait" while this action runs */}
+          <div style={{ display: 'flex', alignItems: 'center', gap: 12, padding: '8px 16px', borderBottom: '1px solid #e5e7eb', background: '#fafafa', flexShrink: 0 }}>
+            <label style={{ display: 'flex', alignItems: 'center', gap: 6, fontSize: 12, color: '#374151', cursor: 'pointer', whiteSpace: 'nowrap' }}
+              title="css-app shows a full-screen 'please wait' overlay while this action runs (useful for slow queries / fills)">
+              <input type="checkbox" checked={!!selectedAction.showLoading}
+                onChange={e => patchAction({ showLoading: e.target.checked })} />
+              Show loading while running
+            </label>
+            <input style={{ ...inp, flex: 1, maxWidth: 420, opacity: selectedAction.showLoading ? 1 : 0.5 }}
+              disabled={!selectedAction.showLoading}
+              placeholder={`Loading message (default: ${selectedAction.caption || selectedAction.name || 'Please wait'}…)`}
+              value={selectedAction.loadingText || ''}
+              onChange={e => patchAction({ loadingText: e.target.value })} />
+            <span style={{ fontSize: 11, color: '#9ca3af' }}>
+              In scripts: showLoading('…') · hideLoading() · await withLoading('…', async () =&gt; …) · setLoadingProgress(done, total)
+            </span>
           </div>
 
           {/* Command area: tree left + editor right */}

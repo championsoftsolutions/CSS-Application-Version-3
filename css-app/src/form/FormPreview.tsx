@@ -13,7 +13,7 @@ import SearchDialog from './layout/SearchDialog'
 import { appService } from '../services/AppService'
 import DebugPanel from './components/DebugPanel'
 import ListViewMode from './layout/ListViewMode'
-import { acquireRecordLock, releaseRecordLock } from '../api'
+import { acquireRecordLock, releaseRecordLock, releaseRecordLockBeacon } from '../api'
 import { dpdpService } from '../services/DPDPService'
 
 // ── Public API: <FormPreview page={...} /> ─────────────────────────────────
@@ -188,6 +188,21 @@ function FormShell({ openRecId, initialValues, onSaveClose, onValues, onModified
     return () => { releaseLock() }
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [])
+
+  // Closing the tab / browser does not run React cleanup reliably, and the lock would then sit
+  // in the server's store for the whole TTL (30 min) — blocking the user's own next session.
+  // pagehide fires in that case, and fetch(keepalive) still reaches the server.
+  useEffect(() => {
+    const bye = () => {
+      const lk = currentLockRef.current
+      if (!lk) return
+      currentLockRef.current = null
+      releaseRecordLockBeacon(svc.appName, lk.formName, lk.recId)
+    }
+    window.addEventListener('pagehide', bye)
+    return () => window.removeEventListener('pagehide', bye)
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [svc.appName])
 
   // Hidden save trigger — called by popup bottom bar "Save & Close" button
   const handlePopupSave = async () => {
@@ -372,6 +387,48 @@ function FormShell({ openRecId, initialValues, onSaveClose, onValues, onModified
               pointerEvents: 'all',
             }} />
           )}
+          {/* ── Watermark — Form Properties → Watermark Expression / Watermark Style ──
+              Above the fields but ignores the mouse, so the form stays usable. */}
+          {(() => {
+            const wmk = svc.watermark()
+            if (!wmk) return null
+            // Drawn as SVG so the stamp always scales to fit — a long caption shrinks
+            // instead of running past the edges of the form.
+            const text = wmk.text.toUpperCase()
+            const F = 100                                   // nominal font size inside the viewBox
+            const W = Math.max(1, text.length) * 0.68 * F   // text width incl. letter spacing
+            const H = F * 1.34                              // box height around the text
+            const rad = Math.abs(wmk.angle) * Math.PI / 180
+            const BW = W * Math.cos(rad) + H * Math.sin(rad)
+            const BH = W * Math.sin(rad) + H * Math.cos(rad)
+            const scale = Math.min(100, Math.max(20, wmk.size)) / 100   // 100 = fills the form, lower = smaller
+            return (
+              // sticky + zero height: the stamp stays in view while the form scrolls
+              <div aria-hidden style={{
+                position: 'sticky', top: 0, left: 0, height: 0, zIndex: 50,
+                pointerEvents: 'none', userSelect: 'none',
+              }}>
+                <div style={{
+                  position: 'absolute', top: 0, left: 0, width: '100%', height: '68vh',
+                  display: 'flex', alignItems: 'center', justifyContent: 'center', overflow: 'hidden',
+                }}>
+                  <svg viewBox={`0 0 ${BW} ${BH}`} preserveAspectRatio="xMidYMid meet"
+                    style={{ width: `${92 * scale}%`, height: `${76 * scale}%`, overflow: 'visible',
+                             opacity: wmk.opacity, color: wmk.color }}>
+                    <g transform={`rotate(${wmk.angle} ${BW / 2} ${BH / 2})`}>
+                      {wmk.border && (
+                        <rect x={(BW - W) / 2} y={(BH - H) / 2} width={W} height={H} rx={18}
+                          fill="none" stroke="currentColor" strokeWidth={10} />
+                      )}
+                      <text x={BW / 2} y={BH / 2} textAnchor="middle" dominantBaseline="central"
+                        fontSize={F} fontWeight={900} letterSpacing={F * 0.06} fill="currentColor"
+                        fontFamily="inherit">{text}</text>
+                    </g>
+                  </svg>
+                </div>
+              </div>
+            )
+          })()}
           <div style={(() => {
             const raw = (svc.schema as any)._rawStyles ?? svc.schema.styles
             const s = parseStyles(raw, winWidth) ?? {}
@@ -450,6 +507,7 @@ export function normalise(page: any): IFormMeta {
   return {
     name:         page.name     ?? '',
     caption:      page.caption  ?? '',
+    captionIcon:  page.captionIcon,
     version:      page.version  ?? '3.1',
     layout:       page.layout   ?? 'default',
     mobileLayout: page.mobileLayout,
@@ -460,6 +518,9 @@ export function normalise(page: any): IFormMeta {
     delCtrl:      page.delCtrl  ?? page.deleteControl,
     cancelCtrl:   page.cancelCtrl,   // Form Properties → Cancel Expression (empty / true → Cancel allowed)
     readonlyCtrl: page.readonlyCtrl,
+    formViewHideCtrl: page.formViewHideCtrl,   // Form Properties → Form View Hidden Expression (List view)
+    watermarkCtrl:    page.watermarkCtrl,      // Form Properties → Watermark Expression
+    watermarkStyle:   page.watermarkStyle,     // Form Properties → Watermark Style (JSON)
     filterData:   page.filterData,
     partition:    page.partition,   // Form Properties → Table Partition (+ ListView / Search filter variable)
     partitionActive: page.partitionActive,   // set by the server only when the tables really are partitioned
@@ -524,6 +585,7 @@ function normaliseDoc(doc: any) {
   return {
     name:        doc.name,
     caption:     doc.caption     ?? doc.name,
+    captionIcon: doc.captionIcon,
     tableName:   doc.tableName   ?? doc.name,
     asGrid:      !!doc.asGrid,
     asPopGrid:   !!doc.asPopGrid,
@@ -579,6 +641,7 @@ function normaliseField(f: any) {
     key:          f.key          ?? f.name,
     name:         f.name,
     caption:      f.caption      ?? f.name,
+    captionIcon:  (f as any).captionIcon,
     fieldType:    f.fieldType    ?? 'character',
     modeOfEntry:  f.modeOfEntry  ?? 'Input',
     hidden:       !!f.hidden,
@@ -638,6 +701,10 @@ function normaliseField(f: any) {
     camera:       f.camera,
     cameraFacing: (f as any).cameraFacing ?? 'back',
     imageMode:    f.imageMode,
+    // Grid image field → one column of thumbnails in the record list.
+    // normalise() rebuilds every field key by key, so this must be copied
+    // explicitly or ListViewMode never sees it.
+    showInListView: (f as any).showInListView,
     radioGroupList: f.radioGroupList ?? [],
     noLabel:      f.noLabel,
     isQRReader:   f.isQRReader,

@@ -56,7 +56,7 @@ function resolveApp(lable) {
   return {
     schemaName: schema,
     host:     parts.host   || 'localhost',
-    port:     parseInt(parts.port || '5432'),
+    port:     parseInt(parts.port || (dbtype === 'oracle' ? '1521' : dbtype === 'mssql' ? '1433' : dbtype === 'mysql' ? '3306' : '5432')),   // default by db type
     database: parts.dbname || 'postgres',
     user:     conn.user,
     password: conn.password,
@@ -332,10 +332,18 @@ async function buildFullExport(client, schemaName, mode, emit = () => {}, cfg = 
   }
 
   // ── 2. TABLES ──────────────────────────────────────────────────────────────
+  // Table Partition (Form Properties → Table Partition): a partitioned master shows up in
+  // information_schema.tables TOGETHER WITH every child partition. Exporting them all as plain
+  // tables would lose PARTITION BY and write each row twice (parent SELECT already returns the
+  // children's rows). So: skip child partitions here, carry the parent's partition key
+  // (`partkey`), and re-create the children below with PARTITION OF.
   const tables = await client.query(
-    `SELECT table_name FROM information_schema.tables
-     WHERE table_schema = $1 AND table_type = 'BASE TABLE'
-     ORDER BY table_name`,
+    `SELECT t.table_name, pg_get_partkeydef(c.oid) AS partkey
+     FROM information_schema.tables t
+     JOIN pg_namespace n ON n.nspname = t.table_schema
+     JOIN pg_class c     ON c.relnamespace = n.oid AND c.relname = t.table_name
+     WHERE t.table_schema = $1 AND t.table_type = 'BASE TABLE' AND NOT c.relispartition
+     ORDER BY t.table_name`,
     [schemaName]
   );
   console.log(`[export] found ${tables.rows.length} tables:`, tables.rows.map(t => t.table_name).join(', '));
@@ -412,7 +420,26 @@ async function buildFullExport(client, schemaName, mode, emit = () => {}, cfg = 
         colDefs.push(`  CONSTRAINT "${u.constraint_name}" UNIQUE (${cols.map(c => `"${c}"`).join(', ')})`);
       }
 
-      sql += colDefs.join(',\n') + '\n);\n';
+      // Partitioned master → keep PARTITION BY (e.g. RANGE ("docdate") / LIST ("finyear"))
+      sql += colDefs.join(',\n') + '\n)' + (t.partkey ? ` PARTITION BY ${t.partkey}` : '') + ';\n';
+
+      // Child partitions of this master (incl. the DEFAULT partition the platform creates)
+      if (t.partkey) {
+        const parts = await client.query(
+          `SELECT cc.relname AS part_name, pg_get_expr(cc.relpartbound, cc.oid) AS bound
+           FROM pg_inherits i
+           JOIN pg_class cc ON cc.oid = i.inhrelid
+           JOIN pg_class pc ON pc.oid = i.inhparent
+           JOIN pg_namespace pn ON pn.oid = pc.relnamespace
+           WHERE pn.nspname = $1 AND pc.relname = $2
+           ORDER BY cc.relname`,
+          [schemaName, t.table_name]
+        );
+        for (const p of parts.rows) {
+          sql += `CREATE TABLE IF NOT EXISTS "${schemaName}"."${p.part_name}" PARTITION OF "${schemaName}"."${t.table_name}" ${p.bound};\n`;
+        }
+        console.log(`[export] partitioned table ${t.table_name} BY ${t.partkey} — ${parts.rows.length} partition(s)`);
+      }
     }
     sql += '\n';
   }
@@ -424,6 +451,11 @@ async function buildFullExport(client, schemaName, mode, emit = () => {}, cfg = 
      WHERE schemaname = $1
        AND indexname NOT LIKE '%_pkey'
        AND indexdef NOT ILIKE '%unique%'  -- already covered by constraints
+       -- a partitioned master's index is propagated to its partitions on import;
+       -- re-creating the partitions' own copies would fail with "already exists"
+       AND tablename NOT IN (SELECT c.relname FROM pg_class c
+                             JOIN pg_namespace n ON n.oid = c.relnamespace
+                             WHERE n.nspname = $1 AND c.relispartition)
      ORDER BY indexname`,
     [schemaName]
   );
@@ -432,7 +464,11 @@ async function buildFullExport(client, schemaName, mode, emit = () => {}, cfg = 
     sql += `-- INDEXES\n`;
     sql += `-- ------------------------------------------------------------\n`;
     for (const i of idxs.rows) {
-      sql += `${i.indexdef};\n`;
+      // pg_get_indexdef prints "ON ONLY schema.table" for an index on a partitioned master
+      // (it would be left INVALID, with no partition indexes attached). Plain "ON" makes
+      // CREATE INDEX build and attach the index on every partition. Normal tables never
+      // print ONLY, so this is a no-op for them.
+      sql += `${i.indexdef.replace(/\bON\s+ONLY\s+/i, 'ON ')};\n`;
     }
     sql += '\n';
   }
@@ -491,6 +527,38 @@ async function buildFullExport(client, schemaName, mode, emit = () => {}, cfg = 
   });
   const routineDefs = routines.rows.map(r => translateDDL(r.definition, cfg?.targetDb));
 
+  // ── 5b. TRIGGERS ──────────────────────────────────────────────────────────
+  // Kept out of schema.sql and shipped as their own list: a trigger needs its
+  // function to exist first, and it must not fire while the data is loaded.
+  // Internal (FK/constraint) triggers and the copies on partitions are skipped —
+  // both are re-created by the server when the constraint / partition is made.
+  let triggerDefs = [];
+  try {
+    const trgs = await client.query(
+      `SELECT t.tgname AS name, c.relname AS table_name,
+              pg_get_triggerdef(t.oid, true) AS definition
+       FROM pg_trigger t
+       JOIN pg_class c ON c.oid = t.tgrelid
+       JOIN pg_namespace n ON n.oid = c.relnamespace
+       WHERE n.nspname = $1
+         AND NOT t.tgisinternal
+         AND NOT c.relispartition
+       ORDER BY c.relname, t.tgname`,
+      [schemaName]
+    );
+    triggerDefs = trgs.rows.map(r => ({
+      name: r.name, table: r.table_name, definition: translateDDL(r.definition, cfg?.targetDb),
+    }));
+    console.log(`[export] found ${triggerDefs.length} triggers in schema ${schemaName}`);
+    triggerDefs.forEach((t, i) => emit('trigger', {
+      name: t.name, table: t.table, count: i + 1, total: triggerDefs.length,
+      message: `Trigger: ${t.name} on ${t.table}`,
+    }));
+  } catch (e) {
+    console.warn('[export] trigger export skipped:', e.message);
+    emit('warn', { message: `Triggers could not be read: ${e.message.slice(0, 80)}` });
+  }
+
   // ── 6. FOREIGN KEYS ────────────────────────────────────────────────────────
   const fks = await client.query(
     `SELECT tc.constraint_name, tc.table_name,
@@ -506,6 +574,10 @@ async function buildFullExport(client, schemaName, mode, emit = () => {}, cfg = 
      JOIN information_schema.referential_constraints rc
        ON tc.constraint_name = rc.constraint_name AND tc.table_schema = rc.constraint_schema
      WHERE tc.constraint_type = 'FOREIGN KEY' AND tc.table_schema = $1
+       -- FK on a partitioned master is cloned onto its partitions automatically — skip the copies
+       AND tc.table_name NOT IN (SELECT c.relname FROM pg_class c
+                                 JOIN pg_namespace n ON n.oid = c.relnamespace
+                                 WHERE n.nspname = $1 AND c.relispartition)
      ORDER BY tc.table_name, tc.constraint_name`,
     [schemaName]
   );
@@ -604,7 +676,7 @@ async function buildFullExport(client, schemaName, mode, emit = () => {}, cfg = 
     }
   }
 
-  return { sql, routineDefs, tableData };
+  return { sql, routineDefs, triggerDefs, tableData };
 }
 
 
@@ -656,7 +728,7 @@ router.get('/:app/progress', authenticate, async (req, res) => {
     const { client, done: rel } = await getExportClient(cfg);
     done = rel;
 
-    const { sql: schemaSql, routineDefs, tableData, progress } =
+    const { sql: schemaSql, routineDefs, triggerDefs = [], tableData, progress } =
       await buildFullExport(client, cfg.schemaName, mode, emit, cfg);
 
     await done(); done = null;
@@ -697,6 +769,7 @@ router.get('/:app/progress', authenticate, async (req, res) => {
 
     archive.append(encrypt(schemaSql),                              { name: 'schema.sql.enc' });
     archive.append(encrypt(JSON.stringify(routineDefs, null, 2)),   { name: 'functions.json.enc' });
+    archive.append(encrypt(JSON.stringify(triggerDefs, null, 2)),   { name: 'triggers.json.enc' });
     archive.append(encrypt(JSON.stringify(tableData, null, 2)),     { name: 'tabledata.json.enc' });
     archive.append(encrypt(JSON.stringify(schedulerData, null, 2)), { name: 'scheduler.json.enc' });
 
@@ -707,6 +780,7 @@ router.get('/:app/progress', authenticate, async (req, res) => {
       tableCount: tableData.length,
       rowCounts: Object.fromEntries(tableData.map(t => [t.table, t.rows.length])),
       routineCount: routineDefs.length,
+      triggerCount: triggerDefs.length,
       appFiles: Object.keys(appFiles),
       version: 'CSS-V3',
     };
@@ -734,6 +808,7 @@ router.get('/:app/progress', authenticate, async (req, res) => {
       tables: tableData.length,
       rows: tableData.reduce((s, t) => s + t.rows.length, 0),
       functions: routineDefs.length,
+      triggers: triggerDefs.length,
       message: 'Export complete! Download starting…',
     });
     res.end();
@@ -771,7 +846,7 @@ router.get('/:app', authenticate, async (req, res) => {
     const { client, done: rel } = await getExportClient(cfg);
     done = rel;
 
-    const { sql: schemaSql, routineDefs, tableData } = await buildFullExport(client, cfg.schemaName, mode, () => {}, cfg);
+    const { sql: schemaSql, routineDefs, triggerDefs = [], tableData } = await buildFullExport(client, cfg.schemaName, mode, () => {}, cfg);
 
     await done(); done = null;
 
@@ -792,6 +867,7 @@ router.get('/:app', authenticate, async (req, res) => {
       tableCount: tableData.length,
       rowCounts: Object.fromEntries(tableData.map(t => [t.table, t.rows.length])),
       routineCount: routineDefs.length,
+      triggerCount: triggerDefs.length,
       appFiles: Object.keys(appFiles),
       version: 'CSS-V3',
     };
@@ -833,6 +909,7 @@ router.get('/:app', authenticate, async (req, res) => {
 
     archive.append(encrypt(schemaSql),                                   { name: 'schema.sql.enc' });
     archive.append(encrypt(JSON.stringify(routineDefs, null, 2)),        { name: 'functions.json.enc' });
+    archive.append(encrypt(JSON.stringify(triggerDefs, null, 2)),        { name: 'triggers.json.enc' });
     archive.append(encrypt(JSON.stringify(tableData, null, 2)),          { name: 'tabledata.json.enc' });
     archive.append(encrypt(JSON.stringify(schedulerData, null, 2)),      { name: 'scheduler.json.enc' });
     archive.append(JSON.stringify(manifest, null, 2),                    { name: 'manifest.json' }); // manifest stays plain

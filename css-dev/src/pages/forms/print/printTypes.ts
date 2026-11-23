@@ -175,6 +175,7 @@ export interface IPrintTable {
   sameRow?:    boolean       // print BESIDE the previous table (side by side) instead of below it
   gapLeft?:    number        // mm between this table and the one on its left (sameRow)
   hideWhenEmpty?: boolean    // no rows → print nothing (no title, no header). Default true
+  pageBreakBefore?: boolean  // body table: start a NEW PAGE before it (ignored for the first table)
   autoFit?:       boolean    // column widths from the printed data (text gets room, short columns narrow); off = the Width (mm) of each column
   rowsPerPage?:   number     // 0/undefined = as many as fit; N = page break after every N rows
   fillBlankRows?: boolean    // with rowsPerPage: pad the last page with empty rows up to N
@@ -300,6 +301,9 @@ export interface IPrintDesign {
   /** @deprecated single table of older designs — normalizeDesign() moves it into `tables` */
   table?:      IPrintTable | null
   footer:      IPrintBand
+  /** BUNDLE: when an array, this entry has no layout of its own — it prints the designs whose ids
+   *  are listed (in this order) one after another as ONE document (e.g. a Personal File). */
+  bundle?:     string[]
   updatedAt?:  string
 }
 

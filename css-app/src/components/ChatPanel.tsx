@@ -19,11 +19,13 @@ const fmtTime = (d?:string) => {
 const plug = (app: string, action: string, param: any) =>
   api.post(`/api/plugins/${app}/com.css.chat/execute`, { action, param: { ...param, app } })
 
-export default function ChatPanel({ open, onClose, primary, onNewMessage, onRead, onlineUsers = [] }: {
+export default function ChatPanel({ open, onClose, primary, onNewMessage, onRead, onlineUsers = [], side = 'right' }: {
   open: boolean; onClose: () => void; primary: string
   onNewMessage?: (msg: any) => void
   onRead?: () => void
   onlineUsers?: string[]
+  /** which edge to sit on — follows the menu, so the two never overlap */
+  side?: 'left' | 'right'
 }) {
   const { app, token, user } = useAuthStore()
   const svc = appService
@@ -216,7 +218,10 @@ export default function ChatPanel({ open, onClose, primary, onNewMessage, onRead
 
   return (
     <div style={{ position:'fixed', bottom:0,
-      right: isMob ? 0 : 0, left: isMob ? 0 : 'auto',
+      // full width on a phone; otherwise pinned to whichever edge the menu is NOT on
+      ...(isMob
+        ? { left: 0, right: 0 }
+        : side === 'left' ? { left: 0, right: 'auto' } : { right: 0, left: 'auto' }),
       zIndex:500, width: panelW, height: panelH,
       display:'flex', borderRadius: isMob ? 0 : '12px 12px 0 0',
       boxShadow:'0 -4px 32px rgba(0,0,0,.2)', overflow:'hidden',

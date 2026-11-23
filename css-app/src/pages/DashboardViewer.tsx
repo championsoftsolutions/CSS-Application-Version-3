@@ -1,12 +1,65 @@
 import React, { useState, useEffect, useLayoutEffect, useRef, useCallback } from 'react'
+import { KpiCardsBody } from './kpiCards'
+import { Pane } from './CompositePage'
 import toast from 'react-hot-toast'
 import { createPortal } from 'react-dom'
 import { useAuthStore } from '../store/auth'
 import { useAppService } from '../services/AppServiceContext'
+import TraceViewer from './TraceViewer'
 import { getDashboards, runDashboardQuery, getDashCache, setDashCache, setDashCacheBulk, clearDashCache } from '../api'
 
 const _safeName = (s: string) => s.replace(/[^a-zA-Z0-9_-]/g, '_').slice(0, 80)
 import GridLayout from 'react-grid-layout'
+/** Lets a KPI card's click script place a report / screen INTO a dashboard container: openIn('Container title', 'bslib', {…}, 'report') */
+const DashOpenInCtx = React.createContext<((target: any, name: any, params?: any, kind?: string) => void) | null>(null)
+
+/** KPI Cards "Card click action": a small script run when a card is clicked (same idea as Pages buttons).
+ *  card.title / card.value / card.<column> = the clicked card's record; application variables
+ *  (login_company …) are usable by name. openReport(name, params, popup) · openScreen(name, params, popup) ·
+ *  getVar(name) · toast(...) */
+function runKpiAction(script: string, row: any, ctx: { openIn?: ((target: any, name: any, params?: any, kind?: string) => void) | null; onNavigate: (t: string, n: string, p?: Record<string,string>, popup?: boolean) => void; vars: Record<string, any>; dashVars: Record<string, any> }) {
+  const card = { ...row, title: row?.label ?? row?.item, value: row?.value }
+  const strParams = (p?: Record<string, any>) => Object.fromEntries(Object.entries(p ?? {}).map(([k, v]) => [k, String(v ?? '')]))
+  const api: Record<string, any> = {
+    card,
+    openReport: (name: string, params?: Record<string, any>, popup?: boolean) => ctx.onNavigate('Report', name, strParams(params), popup),
+    openScreen: (name: string, params?: Record<string, any>, popup?: boolean) => ctx.onNavigate('Screen', name, strParams(params), popup),
+    // place into a named container (its title): openIn('Container', 'bslib', {…}, 'report'); target 'popup' opens a popup
+    openIn: (target: any, name: any, params?: any, kind?: string) => {
+      if (String(target).toLowerCase() === 'popup') { ctx.onNavigate(kind === 'report' ? 'Report' : 'Screen', name, strParams(params), true); return }
+      if (ctx.openIn) ctx.openIn(target, name, params, kind); else ctx.onNavigate(kind === 'report' ? 'Report' : 'Screen', name, strParams(params))
+    },
+    openInReport: (target: any, name: any, params?: any) => api.openIn(target, name, params, 'report'),
+    openInScreen: (target: any, name: any, params?: any) => api.openIn(target, name, params, 'screen'),
+    getVar: (k: string) => ctx.dashVars[k] ?? ctx.vars[k] ?? '',
+    toast: Object.assign((m: any) => toast(String(m)), {
+      success: (m: any) => toast.success(String(m)), error: (m: any) => toast.error(String(m)), info: (m: any) => toast(String(m)),
+    }),
+  }
+  const RESERVED = new Set(['arguments', 'eval', 'class', 'const', 'function', 'var', 'let', 'new', 'return', 'this', 'null', 'true', 'false', 'default', 'delete', 'if', 'else', 'for', 'while', 'switch', 'case', 'break', 'continue', 'try', 'catch', 'finally', 'throw', 'typeof', 'void', 'with', 'yield', 'await', 'enum', 'export', 'import', 'super', 'in', 'instanceof', 'do', 'debugger', 'static', 'public', 'private', 'protected', 'package', 'interface', 'implements'])
+  const all: Record<string, any> = { ...api }
+  Object.entries({ ...ctx.vars, ...ctx.dashVars }).forEach(([k, v]) => {
+    if (/^[A-Za-z_$][A-Za-z0-9_$]*$/.test(k) && !RESERVED.has(k) && !(k in all)) all[k] = v ?? ''
+  })
+  try {
+    // eslint-disable-next-line no-new-func
+    new Function(...Object.keys(all), script)(...Object.values(all))
+  } catch (e: any) { toast.error('Card action: ' + (e?.message ?? e)) }
+}
+
+/** :login_company / :login_branch / :login_finyear … — any :name in the SQL that is not a dashboard parameter
+ *  is filled from the application variables, so dashboard SQL can use them just like screens and reports do. */
+function withAppVars(sql: string, params: Record<string, any> | undefined, vars: any): Record<string, any> {
+  const out: Record<string, any> = { ...(params ?? {}) }
+  if (!vars) return out
+  for (const m of String(sql || '').matchAll(/(?<!:):([a-zA-Z_][a-zA-Z0-9_]*)/g)) {
+    const k = m[1]
+    if ((out[k] === undefined || out[k] === null || out[k] === '') && vars[k] !== undefined && vars[k] !== null) out[k] = vars[k]
+  }
+  return out
+}
+
+
 // @ts-ignore
 import 'react-grid-layout/css/styles.css'
 import {
@@ -33,6 +86,13 @@ Chart.register(
 // ── Types (mirrors css-dev) ───────────────────────────────────────────────────
 interface DashParam  { key: string; label: string; type: string; value: string; options?: string; sql?: string; expression?: string }
 interface CompConfig {
+  // KPI Cards (type 'kpis') — one SQL, many cards
+  kpisMode?: 'auto'|'row'|'column'; kpisPerRow?: number; kpisMinWidth?: number; kpisGap?: number
+  kpisLabelCol?: string; kpisValueCol?: string; kpisSubCol?: string; kpisDeltaCol?: string
+  kpisColorCol?: string; kpisSkipCols?: string; kpisMultiColor?: boolean; kpisRules?: any[]
+  kpisAction?: string; kpisLayout?: 'card'|'panel'; kpisLines?: any[]; kpisHeaderArrow?: boolean; kpisBadgeBg?: string
+  kpisTitlePos?: string; kpisTitleAlign?: string; kpisTitleCase?: string; kpisTitleSpacing?: number; kpisTitleItalic?: boolean; kpisTitleBg?: string
+  kpisBorderPos?: string; kpisBorderColor?: string; kpisBorderWidth?: number; kpisSubFormat?: boolean; kpisDeltaInvert?: boolean
   prefix?: string; suffix?: string; format?: string; deltaLabel?: string
   color?: string; valuePrefix?: string; columns?: string[]
   showLabels?: boolean; multiColor?: boolean; stacked?: boolean
@@ -82,6 +142,7 @@ const fmtNum = (v: any, cfg: CompConfig): string => {
     if (Math.abs(n) >= 1000)     return fmt(n / 1000, 1) + 'K'
     return fmt(n, dec)
   }
+  if (cfg.format === 'accounting') { const d = cfg.decimals ?? 2; const t = fmt(Math.abs(n), d); return n < 0 ? '(' + t + ')' : t }
   if (cfg.format === 'full') return fmt(n, dec)
   if (cfg.format === 'decimal') return fmt(n, Math.max(dec, 1))
   return fmt(Math.round(n), 0)
@@ -127,8 +188,13 @@ function parseCompData(type: string, rows: any[]): any {
     if (type === 'number')   return { value: 0, label: '' }
     if (type === 'text')     return { content: '' }
     if (type === 'mixed')    return { labels: [], bars: [], lines: [] }
+    if (type === 'kpis')     return { rows: [], keys: [] }
     return { labels: [], values: [] }  // bar, line, area, donut, pie
   }
+
+  // KPI Cards: rows kept as they are — the config decides at render time which
+  // column is the title and which the value (see buildKpiCards).
+  if (type === 'kpis') return { rows, keys: Object.keys(rows[0] ?? {}) }
 
   if (type === 'kpi') {
     const r = rows.length > 1 ? rows[rows.length - 1] : rows[0]
@@ -274,6 +340,8 @@ export default function DashboardViewer({ dashboardId }: Props) {
   console.debug('[DashboardViewer:mount]', { app, dashboardId })
   const currentUser = user?.username ?? ''
   const svc = useAppService()
+  // report / screen a KPI card click script placed into a container (hook kept above any early return)
+  const [slots, setSlots] = useState<Record<string, { kind: 'report' | 'screen'; name: string; params: Record<string, any>; key: number }>>({})
   const navigate = (type: string, name: string, params?: Record<string,string>, popup?: boolean) => {
     if (!type || !name) return
     svc.onOpenPage?.(type.toLowerCase() as 'screen'|'report', name, params ?? {}, !!popup)
@@ -401,7 +469,7 @@ export default function DashboardViewer({ dashboardId }: Props) {
           return { ...comp, loading: false, data: parseCompData(comp.type, dashCache!.components![compKey].rows) }
         }
         // Cache miss — fetch from DB
-        const r = await runDashboardQuery(app, comp.sql, paramValues)
+        const r = await runDashboardQuery(app, comp.sql, withAppVars(comp.sql, paramValues, (svc as any)?.variables))
         if (r.data?.status === false)
           return { ...comp, loading: false, error: r.data.message || 'Query error', data: undefined }
         const rows = r.data?.rows ?? []
@@ -442,7 +510,7 @@ export default function DashboardViewer({ dashboardId }: Props) {
 
   useEffect(() => {
     console.debug('[DashboardViewer:useEffect:activeId]', { activeId, activeDash: activeDash?.name })
-    if (activeDash && activeId) runAll(activeDash)
+    if (activeDash && activeId && (activeDash as any).kind !== 'trace') runAll(activeDash)
   // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [activeId, dashboards.length])
 
@@ -498,7 +566,7 @@ export default function DashboardViewer({ dashboardId }: Props) {
       const targetCompDef = (dash.components ?? []).find((c: Component) => c.id === rel.targetId)
       const wasHidden = targetCompDef?.config?.hidden ?? false
       if (!targetCompDef) return
-      runDashboardQuery(app, targetCompDef.sql, merged).then(r => {
+      runDashboardQuery(app, targetCompDef.sql, withAppVars(targetCompDef.sql, merged, (svc as any)?.variables)).then(r => {
         const errMsg = r.data?.status === false ? (r.data.message || 'Query error') : null
         const rows2: any[] = r.data?.rows ?? []
         if (wasHidden && targetCompDef) {
@@ -529,7 +597,7 @@ export default function DashboardViewer({ dashboardId }: Props) {
     await Promise.all(params.map(async p => {
       if (p.type !== 'select' || !p.sql?.trim()) return
       try {
-        const r = await runDashboardQuery(app, p.sql, {})
+        const r = await runDashboardQuery(app, p.sql, withAppVars(p.sql, {}, (svc as any)?.variables))
         const rows: any[] = r.data?.rows ?? []
         if (!rows.length) return
         const keys = Object.keys(rows[0])
@@ -610,7 +678,7 @@ export default function DashboardViewer({ dashboardId }: Props) {
         const paramValues: Record<string, any> = {}
         activeDash.params.forEach((p: DashParam) => { paramValues[p.key] = p.value })
         try {
-          const r = await runDashboardQuery(app, comp.sql, paramValues)
+          const r = await runDashboardQuery(app, comp.sql, withAppVars(comp.sql, paramValues, (svc as any)?.variables))
           setDashboards(prev => prev.map(d => {
             if (d.id !== activeDash.id) return d
             const upd = (c: Component) => c.id === comp.id ? { ...c, data: parseCompData(c.type, r.data?.rows ?? []) } : c
@@ -651,6 +719,10 @@ export default function DashboardViewer({ dashboardId }: Props) {
       <span style={{ fontSize: 32 }}>📊</span>
       <p style={{ fontSize: 13 }}>No dashboards configured for this app.</p>
     </div>
+  )
+
+  if ((activeDash as any).kind === 'trace') return (
+    <div style={{ flex: 1, minHeight: 0, display: 'flex', flexDirection: 'column' }}><TraceViewer key={activeDash.id} def={(activeDash as any).trace ?? { stages: [] }} name={activeDash.name} /></div>
   )
 
   // ── Export: PDF / HTML / Image ─────────────────────────────────────────────
@@ -734,7 +806,16 @@ body{margin:0;background:#f0f2f7;font-family:system-ui,-apple-system,'Segoe UI',
     } finally { setExporting(null) }
   }
 
+  // ── report / screen placed into a container by a KPI card click script ──
+  const openInFn = (target: any, name: any, params?: any, kind?: string) => {
+    const want = String(target ?? '').trim().toLowerCase()
+    const ct = (activeDash?.containers ?? []).find((c: DashContainer) => String(c.title ?? '').trim().toLowerCase() === want || String(c.id).toLowerCase() === want)
+    const k: 'report' | 'screen' = kind === 'report' ? 'report' : 'screen'
+    if (!ct) { navigate(k, String(name ?? ''), Object.fromEntries(Object.entries(params ?? {}).map(([a, v]) => [a, String(v ?? '')]))); return }
+    setSlots(prev => ({ ...prev, [ct.id]: { kind: k, name: String(name ?? '').trim(), params: params ?? {}, key: Date.now() } }))
+  }
   return (
+    <DashOpenInCtx.Provider value={openInFn}>
     <div style={{ display: 'flex', flexDirection: 'column', height: '100%', overflow: 'hidden', background: '#f3f4f6' }}>
       <style>{`@keyframes csspin{to{transform:rotate(360deg)}} @keyframes overlayPop{from{transform:scale(.95);opacity:0}to{transform:scale(1);opacity:1}}`}</style>
 
@@ -756,7 +837,7 @@ body{margin:0;background:#f0f2f7;font-family:system-ui,-apple-system,'Segoe UI',
                   const dash = dashboards.find(d => d.id === activeId)
                   if (dash && app) {
                     const pv: Record<string,any> = {}; dash.params.forEach(p => { pv[p.key] = p.value })
-                    runDashboardQuery(app, expandComp.sql, pv).then(r => {
+                    runDashboardQuery(app, expandComp.sql, withAppVars(expandComp.sql, pv, (svc as any)?.variables)).then(r => {
                       const updated = { ...expandComp, loading: false, data: parseCompData(expandComp.type, r.data?.rows ?? []) }
                       setExpandComp(updated)
                     }).catch(() => {})
@@ -932,7 +1013,7 @@ body{margin:0;background:#f0f2f7;font-family:system-ui,-apple-system,'Segoe UI',
                       const pv: Record<string,any> = {}; dash.params.forEach(p => { pv[p.key] = p.value })
                       const dashKey = _safeName(dash.name || dash.id)
                       const compKey = _safeName(comp.title || comp.id)
-                      runDashboardQuery(app, comp.sql, pv).then(r => {
+                      runDashboardQuery(app, comp.sql, withAppVars(comp.sql, pv, (svc as any)?.variables)).then(r => {
                         const rows = r.data?.rows ?? []
                         // Update only this component in the cache file (merge)
                         getDashCache(app, dashKey).then(existing => {
@@ -971,6 +1052,19 @@ body{margin:0;background:#f0f2f7;font-family:system-ui,-apple-system,'Segoe UI',
                     <span style={{ fontSize: ct.titleSize ?? 13, fontWeight: ct.titleBold ? 700 : 600, color: ct.titleColor ?? '#374151' }}>{ct.title}</span>
                   </div>
                 )}
+                {slots[ct.id] ? (
+                  <div key={`slot-${slots[ct.id].key}`} style={{ flex: 1, minHeight: 0, display: 'flex', flexDirection: 'column' }}>
+                    <div style={{ display: 'flex', alignItems: 'center', gap: 8, padding: '4px 10px', background: '#f8fafc', borderBottom: '1px solid #eef0f3', fontSize: 11.5, color: '#6b7280', flexShrink: 0 }}>
+                      <span style={{ fontWeight: 600, color: '#374151' }}>{slots[ct.id].name}</span>
+                      <span style={{ marginLeft: 'auto', cursor: 'pointer', fontWeight: 700, color: '#6b7280' }} title="Close"
+                        onClick={() => setSlots(prev => { const n = { ...prev }; delete n[ct.id]; return n })}>✕ Close</span>
+                    </div>
+                    <div style={{ flex: 1, minHeight: 0, overflow: 'auto', display: 'flex', flexDirection: 'column' }}>
+                      <Pane kind={slots[ct.id].kind} name={slots[ct.id].name}
+                        feed={{ mode: slots[ct.id].kind === 'report' ? 'load' : (slots[ct.id].params?._recid != null ? 'load' : 'new'), params: slots[ct.id].params, key: slots[ct.id].key }} />
+                    </div>
+                  </div>
+                ) : (
                 <div style={{ flex: 1, overflow: 'auto', padding: ct.padding ?? 12, display: 'flex', flexWrap: 'wrap', gap: ct.gap ?? 8, alignContent: 'flex-start' }}>
                   {(ct.components ?? []).map((comp: Component) => (
                     <div key={comp.id} style={{ flex: '1 1 200px', minWidth: 180 }}>
@@ -983,12 +1077,14 @@ body{margin:0;background:#f0f2f7;font-family:system-ui,-apple-system,'Segoe UI',
                     <div style={{ width: '100%', textAlign: 'center', padding: 24, color: '#94a3b8', fontSize: 13 }}>No components</div>
                   )}
                 </div>
+                )}
               </div>
             ))}
           </GridLayout>
         )}
       </div>
     </div>
+    </DashOpenInCtx.Provider>
   )
 }
 
@@ -1236,6 +1332,7 @@ function isDarkColor(hex: string): boolean {
 // ── CompCard ──────────────────────────────────────────────────────────────────
 function CompCard({ comp, onRefresh, onReset, onNavigate, chartRefs, dashParams, dashName, preloadedCache, onCacheUpdate, currentUser, appVars, onRelationClick, onDrilldown, onExpand, fullHeight }: { comp: Component; onRefresh: () => void; onReset?: () => void; onNavigate: (type: string, name: string, params?: Record<string,string>, popup?: boolean) => void; chartRefs: React.MutableRefObject<Record<string, any>>; dashParams?: DashParam[]; dashName?: string; preloadedCache?: Record<string, { rows: any[] }> | null; onCacheUpdate?: (data: Record<string, { rows: any[] }>) => void; currentUser?: string; appVars?: Record<string,any>; onRelationClick?: (src: Component, row: any) => void; onDrilldown?: (comp: Component, rowData: any) => void; onExpand?: () => void; fullHeight?: boolean }) {
   const { app: _app } = useAuthStore()
+  const openInCtx = React.useContext(DashOpenInCtx)
   const cardBg = comp.config?.cardBg || '#fff'
   const darkBg = isDarkColor(cardBg)
   const iconColor   = darkBg ? 'rgba(255,255,255,.7)' : '#9ca3af'
@@ -1338,6 +1435,12 @@ function CompCard({ comp, onRefresh, onReset, onNavigate, chartRefs, dashParams,
           ? <div style={{ color: '#ca0c45', fontSize: 11 }}>{comp.error}</div>
           : <CompBody comp={comp} chartRefs={chartRefs} appName={_app || ''} dashName={dashName} dashParams={dashParams} fullHeight={fullHeight} preloadedCache={preloadedCache} onCacheUpdate={onCacheUpdate}
             onRowClick={(rowData: any) => {
+              // KPI Cards: a script action beats the link settings
+              if ((comp.type as string) === 'kpis' && String((comp.config as any)?.kpisAction ?? '').trim()) {
+                const dv: Record<string, any> = {}; dashParams?.forEach((p: DashParam) => { dv[p.key] = p.value })
+                runKpiAction((comp.config as any).kpisAction, rowData, { openIn: openInCtx, onNavigate, vars: { ...(appVars ?? {}), ...(currentUser ? { username: currentUser } : {}) }, dashVars: dv })
+                return
+              }
               // Self-drilldown — re-run this component with clicked row params
               if (comp.config?.drilldown) { onDrilldown?.(comp, rowData); return }
               if (comp.config?.relations?.length) onRelationClick?.(comp, rowData)
@@ -1712,6 +1815,7 @@ function CompBody({ comp, chartRefs, onRowClick, appName, dashName, dashParams, 
     </div>
   ) : null
 
+  if ((type as string) === 'kpis') return <KpiCardsBody config={config} data={data} onRowClick={onRowClick} />
   if (type === 'kpi') {
     const d: any = data || {}; const val = d.value ?? null; const delta = d.delta
     const prefix  = d.prefix != null ? String(d.prefix) : (config.prefix  || '')
@@ -1996,6 +2100,7 @@ function CompBody({ comp, chartRefs, onRowClick, appName, dashName, dashParams, 
 
 // ── TabsComp — renders a tabs dashboard component ────────────────────────────
 function TabsComp({ comp, appName, dashName, dashParams, preloadedCache, onCacheUpdate }: { comp: any; appName: string; dashName?: string; params: Record<string, any>; dashParams?: any[]; preloadedCache?: Record<string, { rows: any[] }> | null; onCacheUpdate?: (data: Record<string, { rows: any[] }>) => void }) {
+  const _tabSvc = useAppService()
   const chartRefs = useRef<Record<string, any>>({})
   const [activeTab, setActiveTab] = useState(0)
   const [tabComps, setTabComps] = useState<Record<number, any>>({})
@@ -2030,7 +2135,7 @@ function TabsComp({ comp, appName, dashName, dashParams, preloadedCache, onCache
 
     const fetchAndSave = () => {
       setLoading(l => ({ ...l, [activeTab]: true }))
-      runDashboardQuery(appName, tab.sql, bindParams)
+      runDashboardQuery(appName, tab.sql, withAppVars(tab.sql, bindParams, (_tabSvc as any)?.variables))
         .then(res => {
           const rows: any[] = res.data?.rows ?? res.data?.data ?? []
           applyRows(rows)

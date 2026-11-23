@@ -15,6 +15,7 @@ import AuditPanel from '../../components/AuditPanel'
 import DPDPAuditPanel from '../../components/DPDPAuditPanel'
 import { dpdpService } from '../../services/DPDPService'
 import { createPortal } from 'react-dom'
+import { readableThemeText } from '../layout/themeTokens'
 
 function getPrimary() {
   const cssVar = getComputedStyle(document.documentElement).getPropertyValue('--css-primary').trim()
@@ -22,41 +23,66 @@ function getPrimary() {
   return (getComputedStyle(document.documentElement).getPropertyValue('--css-primary').trim()) || (window as any).__cssAppPrimary || appService.profile?.theme?.light?.primary || '#0d5eaa'
 }
 
+// ── SVG icon map ──────────────────────────────────────────────────────────────
+function BtnIcon({ name, color, size = 13 }: { name: string; color: string; size?: number }) {
+  const s = { width: size, height: size, flexShrink: 0 as const }
+  const p = { fill: 'none', stroke: color, strokeWidth: 2.5, strokeLinecap: 'round' as const, strokeLinejoin: 'round' as const }
+  switch (name) {
+    case 'new': return <svg viewBox="0 0 24 24" style={s} {...p}><path d="M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8z"/><polyline points="14 2 14 8 20 8"/><line x1="12" y1="11" x2="12" y2="17"/><line x1="9" y1="14" x2="15" y2="14"/></svg>
+    case 'search': return <svg viewBox="0 0 24 24" style={s} {...p}><circle cx="11" cy="11" r="8"/><line x1="21" y1="21" x2="16.65" y2="16.65"/></svg>
+    case 'save': return <svg viewBox="0 0 24 24" style={s} {...p}><path d="M19 21H5a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h11l5 5v11a2 2 0 0 1-2 2z"/><polyline points="17 21 17 13 7 13 7 21"/><polyline points="7 3 7 8 15 8"/></svg>
+    case 'savenew': return <svg viewBox="0 0 24 24" style={s} {...p}><path d="M19 21H5a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h11l5 5v11a2 2 0 0 1-2 2z"/><polyline points="17 21 17 13 7 13 7 21"/><line x1="12" y1="3" x2="12" y2="8"/><line x1="9.5" y1="5.5" x2="14.5" y2="5.5"/></svg>
+    case 'attach': return <svg viewBox="0 0 24 24" style={s} {...p}><path d="M21.44 11.05l-9.19 9.19a6 6 0 0 1-8.49-8.49l9.19-9.19a4 4 0 0 1 5.66 5.66l-9.2 9.19a2 2 0 0 1-2.83-2.83l8.49-8.48"/></svg>
+    case 'delete': return <svg viewBox="0 0 24 24" style={s} {...p}><polyline points="3 6 5 6 21 6"/><path d="M19 6l-1 14H6L5 6"/><path d="M10 11v6"/><path d="M14 11v6"/><path d="M9 6V4h6v2"/></svg>
+    case 'audit': return <svg viewBox="0 0 24 24" style={s} {...p}><path d="M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8z"/><polyline points="14 2 14 8 20 8"/><line x1="16" y1="13" x2="8" y2="13"/><line x1="16" y1="17" x2="8" y2="17"/><polyline points="10 9 9 9 8 9"/></svg>
+    case 'dpdp': return <svg viewBox="0 0 24 24" style={s} {...p}><path d="M12 22s8-4 8-10V5l-8-3-8 3v7c0 6 8 10 8 10z"/></svg>
+    case 'cancel': return <svg viewBox="0 0 24 24" style={s} {...p}><circle cx="12" cy="12" r="10"/><line x1="4.93" y1="4.93" x2="19.07" y2="19.07"/></svg>
+    case 'listview': return <svg viewBox="0 0 24 24" style={s} {...p}><line x1="8" y1="6" x2="21" y2="6"/><line x1="8" y1="12" x2="21" y2="12"/><line x1="8" y1="18" x2="21" y2="18"/><line x1="3" y1="6" x2="3.01" y2="6"/><line x1="3" y1="12" x2="3.01" y2="12"/><line x1="3" y1="18" x2="3.01" y2="18"/></svg>
+    default: return null
+  }
+}
+
 // ── Toolbar button ────────────────────────────────────────────────────────────
-function Btn({ label, icon, onClick, disabled = false, danger = false, active = false, title }: {
+function Btn({ label, icon, onClick, disabled = false, danger = false, active = false, title, shortcut }: {
   label: string; icon?: string; onClick: () => void
   disabled?: boolean; danger?: boolean; active?: boolean; title?: string
+  /** Keyboard shortcut shown in the tooltip, e.g. 'Alt+N' (the key itself is wired in FormToolbar) */
+  shortcut?: string
 }) {
   const primary = getPrimary()
+  const primaryText = readableThemeText(primary)   // theme colour darkened until it reads on white
   const isMobile = window.innerWidth <= 900
+  const customTheme = document.documentElement.classList.contains('css-custom-theme')
+  const labelColor = disabled ? '#d1d5db' : danger ? '#dc2626' : active ? primaryText : customTheme ? primaryText : '#374151'
+  const iconColor  = disabled ? '#d1d5db' : danger ? '#dc2626' : active ? primaryText : customTheme ? primaryText : '#6b7280'
   const base: React.CSSProperties = {
     display: 'flex', alignItems: 'center', gap: 5,
     padding: isMobile ? '5px 7px' : '5px 13px', borderRadius: 5,
     border: '1px solid',
-    borderColor: disabled ? '#e5e7eb' : danger ? '#fca5a5' : '#d1d5db',
+    borderColor: disabled ? '#e5e7eb' : danger ? '#fca5a5' : customTheme ? `${primary}40` : '#d1d5db',
     background: disabled ? '#f9fafb' : active ? `${primary}15` : '#fff',
-    color: disabled ? '#d1d5db' : danger ? '#dc2626' : active ? primary : '#374151',
-    fontSize: 12, fontWeight: 500, cursor: disabled ? 'not-allowed' : 'pointer',
+    color: labelColor,
+    fontSize: 12, fontWeight: 600, cursor: disabled ? 'not-allowed' : 'pointer',
     fontFamily: 'Outfit, sans-serif', whiteSpace: 'nowrap' as const,
     transition: 'all .12s', userSelect: 'none' as const,
     flexShrink: 0,
   }
   return (
-    <button disabled={disabled} onClick={onClick} style={base} title={title || label}
+    <button disabled={disabled} onClick={onClick} style={base} title={(title || label) + (shortcut ? ` (${shortcut})` : '')} data-kb={shortcut}
       onMouseEnter={e => {
         if (!disabled) {
           (e.currentTarget as HTMLElement).style.background = danger ? '#fef2f2' : `${primary}12`
-            ; (e.currentTarget as HTMLElement).style.borderColor = danger ? '#fca5a5' : primary
+          ;(e.currentTarget as HTMLElement).style.borderColor = danger ? '#fca5a5' : primary
         }
       }}
       onMouseLeave={e => {
         if (!disabled) {
           (e.currentTarget as HTMLElement).style.background = active ? `${primary}15` : '#fff'
-            ; (e.currentTarget as HTMLElement).style.borderColor = danger ? '#fca5a5' : '#d1d5db'
+          ;(e.currentTarget as HTMLElement).style.borderColor = danger ? '#fca5a5' : customTheme ? `${primary}40` : '#d1d5db'
         }
       }}
     >
-      {icon && <span style={{ fontSize: 13 }}>{icon}</span>}
+      {icon && <BtnIcon name={icon} color={iconColor} />}
       {!isMobile && <span className="css-btn-label">{label}</span>}
     </button>
   )
@@ -144,6 +170,56 @@ export default function FormToolbar({
   const printLabel = (path: string) =>
     String(path ?? '').replace(/\\/g, '/').split('/').pop()?.replace(/\.frx$/i, '') || 'Report'
   const [printReports, setPrintReports] = useState<{ path: string; label: string }[]>([])
+
+  // ── Button shortcuts (Alt+key) ────────────────────────────────────────────
+  // Alt+N New · Alt+S Save & New · Alt+D Delete · Alt+K Cancel record · Alt+L List View
+  // (Search keeps F3 / Ctrl+F below). A key only works while its button is on screen AND
+  // enabled — kbRef is refreshed on every render from the same conditions as the JSX.
+  // Alt+C is taken by the Calculator, so Cancel uses Alt+K.
+  const kbRef = useRef<Record<string, (() => void) | null>>({})
+  const tbRef = useRef<HTMLDivElement>(null)
+  useEffect(() => {
+    const onAlt = (e: KeyboardEvent) => {
+      if (!e.altKey || e.ctrlKey || e.metaKey || e.shiftKey) return
+      const fn = kbRef.current[e.code]
+      if (!fn) return                      // button hidden / disabled → leave the key alone
+      // Open tabs stay mounted (hidden): only the toolbar that is really on screen may react,
+      // and only while its own button is rendered and enabled.
+      const btn = tbRef.current?.querySelector<HTMLButtonElement>(`button[data-kb="Alt+${e.code.replace('Key', '')}"]`)
+      if (!btn || btn.disabled || btn.getClientRects().length === 0) return
+      e.preventDefault(); e.stopPropagation()
+      fn()
+    }
+    window.addEventListener('keydown', onAlt, true)
+    return () => window.removeEventListener('keydown', onAlt, true)
+  }, [])
+
+  // ── Keyboard shortcuts ────────────────────────────────────────────────────
+  // F3 or Ctrl+F → Search (when search is enabled and no input/textarea focused)
+  useEffect(() => {
+    const onKey = (e: KeyboardEvent) => {
+      // only the toolbar on screen, and only while its Search button is shown and enabled
+      const sb = tbRef.current?.querySelector<HTMLButtonElement>('button[data-kb="F3"]')
+      if (!sb || sb.disabled || sb.getClientRects().length === 0) return
+      const tag = (document.activeElement as HTMLElement)?.tagName?.toLowerCase()
+      const isEditing = tag === 'input' || tag === 'textarea' || (document.activeElement as HTMLElement)?.isContentEditable
+      if (e.key === 'F3' && !e.ctrlKey && !e.altKey && !e.metaKey) {
+        // F3: always trigger search (even if editing — mirrors browser find)
+        if (svc.enableSearch && svc.permCanView && onSearch) {
+          e.preventDefault()
+          onSearch()
+        }
+      } else if (e.key === 'f' && e.ctrlKey && !e.altKey && !e.metaKey && !isEditing) {
+        // Ctrl+F: trigger search only when not editing a field
+        if (svc.enableSearch && svc.permCanView && onSearch) {
+          e.preventDefault()
+          onSearch()
+        }
+      }
+    }
+    document.addEventListener('keydown', onKey, true)
+    return () => document.removeEventListener('keydown', onKey, true)
+  }, [onSearch, svc.enableSearch, svc.permCanView])
 
   // Fetch available print reports on mount, filter by appName + formName
   useEffect(() => {
@@ -600,10 +676,23 @@ export default function FormToolbar({
 
   const isMobile = window.innerWidth <= 900
 
+  const toggleListView = () => {
+    onListView?.()
+    svc.setFormMode(svc.formMode === 'page' ? 'list' : 'page')
+  }
+  // Same visible + enabled conditions as the buttons below. List mode hides the whole row.
+  kbRef.current = svc.formMode === 'list' ? {} : {
+    KeyN: svc.enableNew && !lockedByOther && svc.permCanNew ? handleNew : null,
+    KeyS: svc.enableSave && svc.isNew && svc.permCanNew && svc.canSave && !svc.isSaving && !lockedByOther ? handleSaveAndNew : null,
+    KeyD: svc.enableDelete && svc.permCanDelete && !svc.isCancelled && svc.canDelete && !svc.isDeleting && !lockedByOther ? handleDelete : null,
+    KeyK: !!(schema as any).allowCancel && !svc.isNew && !svc.isCancelled && svc.permCanEdit && svc.canCancel && !svc.isCancelling && !lockedByOther ? handleCancelRecord : null,
+    KeyL: svc.enableListView && svc.permCanView ? toggleListView : null,
+  }
+
   return (
     <>
       {/* ── Toolbar row ── */}
-      <div className="css-form-toolbar" style={{
+      <div ref={tbRef} className="css-form-toolbar" style={{
         display: 'flex', alignItems: 'center',
         flexWrap: isMobile ? 'nowrap' : 'wrap',
         padding: isMobile ? '0 6px' : '0 16px',
@@ -614,7 +703,10 @@ export default function FormToolbar({
 
         {/* Title — hidden on mobile */}
         {!isMobile && (
-          <span className="css-toolbar-title" style={{ fontSize: 15, fontWeight: 700, color: '#111', whiteSpace: 'nowrap' }}>
+          <span className="css-toolbar-title" style={{ fontSize: 15, fontWeight: 700, color: '#111', whiteSpace: 'nowrap', display: 'flex', alignItems: 'center', gap: 6 }}>
+            {(schema as any).captionIcon && (
+              <span style={{ color: getPrimary(), fontSize: 16, lineHeight: 1, flexShrink: 0 }}>{(schema as any).captionIcon}</span>
+            )}
             {schema.caption}
           </span>
         )}
@@ -695,21 +787,21 @@ export default function FormToolbar({
 
         {/* Action buttons — hidden in list mode (ListView has its own toolbar) */}
         {svc.formMode !== 'list' && <>
-        {svc.enableNew && <Btn icon="📄" label="New" onClick={handleNew} disabled={!!lockedByOther || !svc.permCanNew} />}
+        {svc.enableNew && <Btn icon="new" label="New" shortcut="Alt+N" onClick={handleNew} disabled={!!lockedByOther || !svc.permCanNew} />}
         {/* View=false hides Search */}
-        {svc.enableSearch && svc.permCanView && <Btn icon="🔍" label="Search" onClick={() => onSearch?.()} />}
+        {svc.enableSearch && svc.permCanView && <Btn icon="search" label="Search" shortcut="F3" onClick={() => onSearch?.()} />}
 
         {svc.enableSave && (
           <>
             {/* Edit=false disables Save on loaded records; New=false disables Save on new records */}
-            <Btn icon="💾" label="Save" onClick={handleSave}
+            <Btn icon="save" label="Save" onClick={handleSave}
               disabled={!svc.canSave || svc.isSaving || !!lockedByOther
                 || (!svc.isNew && !svc.permCanEdit)
                 || (svc.isNew && !svc.permCanNew)}
               active={!lockedByOther && !!(svc.modified && svc.canSave)}
               data-form-save-btn />
             {svc.isNew && svc.permCanNew && (
-              <Btn icon="💾" label="Save & New" onClick={handleSaveAndNew}
+              <Btn icon="savenew" label="Save & New" shortcut="Alt+S" onClick={handleSaveAndNew}
                 disabled={!svc.canSave || svc.isSaving || !!lockedByOther || !svc.permCanNew}
                 active={!lockedByOther && !!(svc.modified && svc.canSave)}
               />
@@ -719,7 +811,7 @@ export default function FormToolbar({
 
         {schema.buttons.showAttachment && svc.enableAttachment && (
           <Btn
-            icon="📎"
+            icon="attach"
             label={(() => {
               const pendingCount = stagedFromService().length
               return pendingCount > 0 && svc.recid <= 0
@@ -740,21 +832,21 @@ export default function FormToolbar({
         )}
 
         {schema.auditLog && !svc.isNew && svc.recid > 0 && (
-          <Btn icon="📋" label="Audit" onClick={() => setAuditOpen(true)} />
+          <Btn icon="audit" label="Audit" onClick={() => setAuditOpen(true)} />
         )}
         {schema.dpdpAudit && !svc.isNew && svc.recid > 0 && (
-          <Btn icon="🛡️" label="DPDP" onClick={() => setDpdpOpen(true)} />
+          <Btn icon="dpdp" label="DPDP" onClick={() => setDpdpOpen(true)} />
         )}
 
         {!!(schema as any).allowCancel && !svc.isNew && !svc.isCancelled && svc.permCanEdit && (
-          <Btn icon="⛔" label="Cancel" onClick={handleCancelRecord}
+          <Btn icon="cancel" label="Cancel" shortcut="Alt+K" onClick={handleCancelRecord}
             title={!svc.cancelControl ? 'Cancel is not allowed for this record (Cancel Expression)' : undefined}
             disabled={!svc.canCancel || svc.isCancelling || !!lockedByOther} danger />
         )}
 
         {/* cancelled record = audit trail of a cancelled transaction: no Delete */}
         {svc.enableDelete && svc.permCanDelete && !svc.isCancelled && (
-          <Btn icon="🗑️" label="Delete" onClick={handleDelete}
+          <Btn icon="delete" label="Delete" shortcut="Alt+D" onClick={handleDelete}
             disabled={!svc.canDelete || svc.isDeleting || !!lockedByOther} danger />
         )}
 
@@ -768,12 +860,7 @@ export default function FormToolbar({
         })()}
 
         {svc.enableListView && svc.permCanView && (
-          <Btn icon="📋" label="ListView"
-            onClick={() => {
-              onListView?.()
-              svc.setFormMode(svc.formMode === 'page' ? 'list' : 'page')
-            }}
-          />
+          <Btn icon="listview" label="ListView" shortcut="Alt+L" onClick={toggleListView} />
         )}
         </>}
       </div>

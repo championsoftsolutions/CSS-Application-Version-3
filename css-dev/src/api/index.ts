@@ -70,6 +70,8 @@ export const frxTicket   = (app: string, form: string, name: string, server: str
 export const frxDelete   = (app: string, form: string, name: string) =>
   api.delete(`/api/app-users/${app}/frx/${encodeURIComponent(form)}/${encodeURIComponent(name)}`)
 export const getForms   = (app: string)               => api.get(`/api/app-users/${app}/forms`)
+/** All data table names in use, with the form (tscreen) that owns each one */
+export const getTableNames = (app: string)            => api.get(`/api/app-users/${app}/tablenames`)
 export const execPlugin = (app: string, id: string, action: string, param: any) =>
   api.post(`/api/plugins/${app}/${encodeURIComponent(id)}/execute`, { action, param })
 export const getPlugins = ()                           => api.get(`/api/plugins`)
@@ -111,6 +113,21 @@ export const executeSQL = (app: string, sql: string, paramTypes?: Record<string,
 export const executeSQLWithParams = (app: string, sql: string, params: Record<string, any>) =>
   api.post(`/api/app-users/${app}/selectparam`, { sql, params })
 
+// Run a non-SELECT statement (INSERT / UPDATE / DELETE / DDL) — { status, rowCount, command }
+// The server rejects SELECT here; use executeSQLWithParams for those.
+// NOTE: this auto-commits — each call is its own transaction.
+export const execNonQuery = (app: string, sql: string, params: Record<string, any> = {}) =>
+  api.post(`/api/app-users/${app}/execute`, { sql, params })
+
+// Run several statements on one connection inside ONE transaction.
+// dryRun = true → the server rolls back at the end, so you see what the script
+// WOULD do without keeping it. Used by the SQL Editor's manual-commit mode.
+export const execBatch = (
+  app: string,
+  statements: { sql: string; params?: Record<string, any> }[],
+  dryRun = false,
+) => api.post(`/api/app-users/${app}/execute-batch`, { statements, dryRun })
+
 export const getAppProps  = (app: string)             => api.get(`/api/v3/app/appprops/${app}`)
 /** Table Partition: what converting the existing form tables would do / what blocks it */
 export const getPartitionStatus = (app: string, form: string) => api.get(`/api/app-users/${app}/form/${encodeURIComponent(form)}/partition-status`)
@@ -141,3 +158,8 @@ export const saveCView    = (app: string, view: any)         => api.put(`/api/da
 export const deleteCView  = (app: string, viewid: string)   => api.delete(`/api/dashboard/cviews/${app}/${viewid}`)
 export const runCViewSQL  = (app: string, sql: string, params: Record<string, any> = {}, limit = 50000) =>
   api.post(`/api/dashboard/query/${app}`, { sql, params, limit })
+
+// ── Planning Board API ────────────────────────────────────────────────────────
+export const getPlanBoards   = (app: string)                    => api.get(`/api/dashboard/planboards/${app}`)
+export const savePlanBoard   = (app: string, board: any)        => api.put(`/api/dashboard/planboards/${app}`, board)
+export const deletePlanBoard = (app: string, boardid: string)   => api.delete(`/api/dashboard/planboards/${app}/${boardid}`)

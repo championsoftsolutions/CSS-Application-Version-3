@@ -14,12 +14,13 @@ import ReactDOM from 'react-dom'
 
 import React, { useState, useEffect, useRef, useCallback, useMemo, useContext } from 'react'
 import { createPortal } from 'react-dom'
-import { IField, IDocument, EXPR_BUILTINS as FS_EXPR_BUILTINS, optLabelCol } from '../service/FormService'
+import { IField, IDocument, EXPR_BUILTINS as FS_EXPR_BUILTINS, optLabelCol, resolveFillColVal, localYmd } from '../service/FormService'
 import { appService } from '../../services/AppService'
 import { queryData, apiInstance } from '../../api'
 import { useFormState, FormServiceContext } from '../service/FormContext'
 import toast from 'react-hot-toast'
 import { isPasteDownKey, gridCellOf, pasteTargets, copyCellValue, applyFillFields } from '../layout/gridPaste'
+import { ensureReadable } from '../layout/themeTokens'
 import FormPreview from '../FormPreview'
 import jsQR from 'jsqr'
 
@@ -57,31 +58,42 @@ function resolveThemeTokens(style?: React.CSSProperties): React.CSSProperties | 
   }
   let resolved: React.CSSProperties | undefined
   for (const [key, value] of Object.entries(style)) {
-    if (typeof value === 'string' && value in tokenMap) {
-      if (!resolved) resolved = { ...style }
-      ;(resolved as any)[key] = tokenMap[value]
+    if (typeof value === 'string') {
+      // Exact match: "{ theme.primary }" → color value
+      // Embedded match: "3px solid {theme.primary}" → "3px solid #4f46e5"
+      let replaced = value
+      for (const [token, color] of Object.entries(tokenMap)) {
+        if (replaced.includes(token)) replaced = replaced.split(token).join(color)
+      }
+      if (replaced !== value) {
+        if (!resolved) resolved = { ...style }
+        ;(resolved as any)[key] = replaced
+      }
     }
   }
   return resolved ?? style
 }
 
 // ── Base styles ───────────────────────────────────────────────────────────────
-const BORDER_COLOR = '#d0d8e4'
+// One control style for every field type (text, number, date, select trigger…), driven
+// by the --pf-* tokens in index.css: the app's form font, a size held to 12.5–14px, a
+// neutral slate border, 6px radius, and a focus ring instead of a jumping left border.
+const BORDER_COLOR = '#cbd5e1'
 const base = (): React.CSSProperties => ({
   width: '100%',
-  padding: '7px 10px',
+  padding: '6px 10px',
   borderTop:    `1px solid ${BORDER_COLOR}`,
   borderRight:  `1px solid ${BORDER_COLOR}`,
   borderBottom: `1px solid ${BORDER_COLOR}`,
   borderLeft:   `1px solid ${BORDER_COLOR}`,
-  borderRadius: 4,
-  fontSize: 13,
-  fontFamily: 'Outfit, sans-serif',
+  borderRadius: 6,
+  fontSize: 'var(--pf-ctl-size, 13px)' as any,
+  fontFamily: 'var(--pf-font)' as any,
   background: '#fff',
-  color: '#1a2a3a',
+  color: '#0f172a',
   outline: 'none',
   boxSizing: 'border-box' as const,
-  transition: 'border-left .15s',
+  transition: 'border-color .15s, box-shadow .15s',
 })
 
 const borderlessSty: React.CSSProperties = {
@@ -90,28 +102,37 @@ const borderlessSty: React.CSSProperties = {
 }
 
 const readonlySty: React.CSSProperties = {
-  background: '#e8edf5', color: '#374151', cursor: 'default', fontWeight: 500,
+  background: '#f1f5f9', color: '#334155', cursor: 'default', fontWeight: 500,
   overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap',
 }
 
 const errorSty: React.CSSProperties = {
-  borderTop:    `1px solid ${BORDER_COLOR}`,
-  borderRight:  `1px solid ${BORDER_COLOR}`,
-  borderBottom: `1px solid ${BORDER_COLOR}`,
-  borderLeft:   '5px solid #dc2626',
+  borderTop:    '1px solid #dc2626',
+  borderRight:  '1px solid #dc2626',
+  borderBottom: '1px solid #dc2626',
+  borderLeft:   '1px solid #dc2626',
+  background:   '#fffafa',
 }
 
 function focusEl(el: HTMLElement, primary: string, hasError: boolean) {
   if (hasError) return
-  el.style.border     = `1px solid ${primary}`
-  el.style.borderLeft = `5px solid ${primary}`
-  el.style.boxShadow  = ''
+  // Preserve any custom borderRight set via field.styles.control
+  const customRight = el.dataset.customBorderRight
+  el.style.borderTop    = `1px solid ${primary}`
+  el.style.borderBottom = `1px solid ${primary}`
+  el.style.borderLeft   = `1px solid ${primary}`
+  el.style.borderRight  = customRight ?? `1px solid ${primary}`
+  el.style.boxShadow    = /^#[0-9a-f]{6}$/i.test(primary) ? `0 0 0 3px ${primary}26` : '0 0 0 3px rgba(37,99,235,.15)'
 }
 
 function blurEl(el: HTMLElement, hasError = false) {
-  el.style.border     = hasError ? '1px solid #dc2626' : `1px solid ${BORDER_COLOR}`
-  el.style.borderLeft = hasError ? '5px solid #dc2626' : `1px solid ${BORDER_COLOR}`
-  el.style.boxShadow  = ''
+  // Preserve any custom borderRight set via field.styles.control
+  const customRight = el.dataset.customBorderRight
+  el.style.borderTop    = hasError ? '1px solid #dc2626' : `1px solid ${BORDER_COLOR}`
+  el.style.borderBottom = hasError ? '1px solid #dc2626' : `1px solid ${BORDER_COLOR}`
+  el.style.borderLeft   = hasError ? '1px solid #dc2626' : `1px solid ${BORDER_COLOR}`
+  el.style.borderRight  = customRight ?? (hasError ? '1px solid #dc2626' : `1px solid ${BORDER_COLOR}`)
+  el.style.boxShadow    = ''
 }
 
 // ── Error message display ─────────────────────────────────────────────────────
@@ -313,6 +334,35 @@ function fieldNeedsOptions(field: IField): boolean {
 //   2. Option object → fall back to .value (FK id)
 //   3. Plain primitive + isReference field with loaded options → look up FK id
 //   4. Plain primitive → use directly
+/**
+ * Does the SQL compare :param against a NAME column? e.g. "locname = :locid".
+ * resolveParam sends the FK id for any param ending in "id" — wrong when the SQL
+ * compares it to a text name column (aprde Previous Process: locname = :locid sent
+ * 10000000005111, the fetch was then treated as unresolved and never ran → "No results").
+ */
+function sqlComparesToNameColumn(sql: string, paramName: string): boolean {
+  if (!sql || !paramName) return false
+  const p = paramName.replace(/[^\w]/g, '')
+  const left  = new RegExp(`([\\w.]+)\\s*(?:=|<>|!=|\\bin\\s*\\()\\s*:${p}\\b`, 'gi')
+  const right = new RegExp(`:${p}\\b\\s*(?:=|<>|!=)\\s*([\\w.]+)`, 'gi')
+  const cols: string[] = []
+  for (const m of sql.matchAll(left))  cols.push(m[1])
+  for (const m of sql.matchAll(right)) cols.push(m[1])
+  return cols.length > 0 && cols.every(c => /name$/i.test(c.split('.').pop() ?? ''))
+}
+
+/** resolveParam, but a *id param compared to a name column gets the option's label */
+function resolveParamForSql(
+  paramName: string, raw: any, sql: string,
+  fieldOptionsLookup?: Record<string, any[]>, fieldSchemas?: IField[],
+): any {
+  if (raw && typeof raw === 'object' && !Array.isArray(raw) && 'value' in raw &&
+      paramName.toLowerCase().endsWith('id') && raw.label != null && sqlComparesToNameColumn(sql, paramName)) {
+    return raw.label
+  }
+  return resolveParam(paramName, raw, fieldOptionsLookup, fieldSchemas)
+}
+
 function resolveParam(
   paramName: string,
   raw: any,
@@ -462,12 +512,41 @@ export function useFieldOptions(
   // of the old IO) — forget them so nothing is auto-selected from them before they reload
   const newFormCountOpt = ctx?.newFormCount ?? 0
   const firstNewFormCount = useRef(newFormCountOpt)
-  useEffect(() => {
-    if (newFormCountOpt === firstNewFormCount.current) return
-    if (paramNames0.length) setOptions([])
-  }, [newFormCountOpt])  // eslint-disable-line react-hooks/exhaustive-deps
+  // Track current options length via ref so newFormCount effect can read it synchronously
+  // without capturing stale closure values.
+  const optionsLenRef = useRef(options.length)
+  optionsLenRef.current = options.length
   const [loading, setLoading] = useState(false)
   const [forceReload, setForceReload] = useState(0)
+  useEffect(() => {
+    if (newFormCountOpt === firstNewFormCount.current) return
+    // Reset option cache refs on New form — same as openRecordCount does for openForm.
+    // Without this, static SQL fields keep adoptedPreloadRef=true and loadedForSnapshot
+    // from the previous record, so the fetch effect returns early ("already loaded")
+    // and the dropdown shows only the previous record's filtered options (e.g. "1 recently").
+    adoptedPreloadRef.current = false
+    loadedForSnapshotRef.current = '__NONE__'
+    fetchStateRef.current = { fetching: false, snapshot: '' }
+    if (paramNames0.length) {
+      setOptions([])
+    } else if (field.selectMode === 'sql' && sqlStr0 && !hasRowParamsForPreload) {
+      // Static SQL field (no params): refs reset above won't trigger the fetch effect
+      // because refs are not React state. Use optionsLenRef (always current) to check
+      // if stale options exist from previous record (Load→New). If yes, clear and force
+      // fetch re-run. If empty (menu new form), normal fetch flow handles it fine.
+      if (optionsLenRef.current > 0) {
+        setOptions([])
+        // Delay forceReload so resolveHiddenAutoSelectFields() can complete first.
+        // Company/branch fieldOptions must be ready before the SQL fetch runs,
+        // otherwise :company param resolves to the raw string instead of the option
+        // object and the SQL returns only 1 filtered row instead of the full list.
+        const timer = setTimeout(() => {
+          setForceReload(n => n + 1)
+        }, 300)
+        return () => clearTimeout(timer)
+      }
+    }
+  }, [newFormCountOpt])  // eslint-disable-line react-hooks/exhaustive-deps
   const [liveLoadedTerm, setLiveLoadedTerm] = useState('')  // term that produced current options
 
   const sqlStr = field.sql?.sql ?? ''
@@ -637,7 +716,7 @@ export function useFieldOptions(
 
   const bindParamSnapshot = paramNames
     .map(k => {
-      const val = normalizeParam(resolveParam(k, resolveWithRelated(k, mergedValues[k]), fieldOptionsForSnapshot, fieldSchemas))
+      const val = normalizeParam(resolveParamForSql(k, resolveWithRelated(k, mergedValues[k]), sqlStr, fieldOptionsForSnapshot, fieldSchemas))
       // Also encode whether the param field's options are loaded — this makes the snapshot
       // change when company options arrive even if the param value string stays the same.
       // e.g. company param = "Champion Soft Solutions" both before and after resolution,
@@ -710,6 +789,10 @@ export function useFieldOptions(
     if (adoptedPreloadRef.current) return
     // Skip adoption when a manual reload is in progress
     if (loadedForSnapshotRef.current === '__FORCE_RELOAD__') return
+    // Skip adoption when forceReload > 0 — a Load→New re-fetch is in progress.
+    // The cache may hold stale options from resolveHiddenAutoSelectFields re-populating
+    // fieldOptions after _initNew cleared them. The SQL fetch will set the correct options.
+    if (forceReload > 0) return
     // Row-param fields (e.g. tdssection depends on :natofpay, which differs per row)
     // must NEVER adopt the global ctx.fieldOptions cache — that cache holds whichever
     // row last resolved this field name, so row 2 could adopt row 1's options (e.g.
@@ -722,9 +805,13 @@ export function useFieldOptions(
     loadedForSnapshotRef.current = stableSnapshot
     setOptions(ctxFieldOptions)
     setLoading(false)
-  }, [ctxFieldOptions?.length])
+  }, [ctxFieldOptions?.length, forceReload])  // eslint-disable-line react-hooks/exhaustive-deps
 
   const openRecordCount = (ctx as any)?.openRecordCount ?? 0
+  // true while a saved record is being opened. The option fetch is skipped during
+  // openForm, so the effect must re-run when it ends — otherwise a field whose params
+  // did not change (grid "Previous Process") never loaded its list after Load.
+  const isOpeningRecord = !!(ctx as any)?._isOpenForm
 
   // ── Reset cache refs on record navigation ────────────────────────────────────
   // When a new record is opened (openRecordCount changes), reset ALL cache refs
@@ -764,7 +851,7 @@ export function useFieldOptions(
       const isResolved = curVal && typeof curVal === 'object' && !Array.isArray(curVal) && 'value' in curVal
       if (isResolved && !ctx?.pendingSelectValues?.[field.name]) {
         const existingOpt = { value: (curVal as any).value, label: (curVal as any).label ?? (curVal as any).value, ...(curVal as any) }
-        setOptions([existingOpt])
+        setOptions(markValueOnly([existingOpt]))
         loadedForSnapshotRef.current = stableSnapshot
         setLoading(false)
         return () => { _cancelled = true }
@@ -844,7 +931,7 @@ export function useFieldOptions(
           const _freshLivePT: Record<string, string> = {}
           const _appVarKeySet = new Set(Object.keys(appVars ?? {}))
           for (const _k of paramNames) {
-            _freshLiveP[_k] = resolveParam(_k, resolveWithRelated(_k, mergedValues[_k]), _freshFieldOpts, fieldSchemas)
+            _freshLiveP[_k] = resolveParamForSql(_k, resolveWithRelated(_k, mergedValues[_k]), sqlStr, _freshFieldOpts, fieldSchemas)
             // Default null appVar boolean params to false
             if ((_freshLiveP[_k] === null || _freshLiveP[_k] === undefined) && _appVarKeySet.has(_k)) {
               const _lk = _k.toLowerCase()
@@ -999,7 +1086,9 @@ export function useFieldOptions(
     // If a script's loadDatasource() is in-flight for this field, wait for it to complete
     // and adopt its result — prevents duplicate fetch when field.hidden=false triggers
     // SmartField to mount before the script's await resolves.
-    if (!hasRowParams && (ctx as any)?._loadDsInFlight?.has(field.name)) {
+    // Skip _loadDsInFlight adoption when forceReload > 0 — Load→New re-fetch must
+    // bypass stale in-flight results from resolveHiddenAutoSelectFields.
+    if (!hasRowParams && forceReload === 0 && (ctx as any)?._loadDsInFlight?.has(field.name)) {
       const existingPromise = (ctx as any)?._inflightPromises?.get(field.name)
       if (existingPromise) {
         setLoading(true)
@@ -1033,7 +1122,9 @@ export function useFieldOptions(
     // Applies both during openForm AND when a script has pre-populated the cache via
     // loadDatasource() before the field becomes visible — prevents duplicate network calls.
     // Row-param fields are excluded (hasRowParams check above) to avoid cross-row stale data.
-    if (!hasRowParams) {
+    // Skip cache adoption when forceReload > 0 (e.g. Load→New triggered re-fetch) —
+    // the cache may hold stale options from the previous record's script setOption() call.
+    if (!hasRowParams && forceReload === 0) {
       const cached = ctx?.fieldOptions?.[field.name]
       if (cached?.length) {
         adoptedPreloadRef.current = true
@@ -1093,7 +1184,7 @@ export function useFieldOptions(
         // Select+isReference fields: resolve label vs FK value based on field type
         // If param field is Select+isReference, the stored value may be a FK option object
         // Use label for character SQL columns, value for numeric FK columns
-        let resolvedVal = resolveParam(key, rawVal, fieldOptionsLookup, fieldSchemas)
+        let resolvedVal = resolveParamForSql(key, rawVal, sqlStr, fieldOptionsLookup, fieldSchemas)
 
         // If resolved value is still an option object, extract based on fieldType
         if (resolvedVal && typeof resolvedVal === 'object' && 'value' in resolvedVal) {
@@ -1147,7 +1238,8 @@ export function useFieldOptions(
           // and field needs label resolution (isReference + character param type in SQL)
           return false
         })
-      if (hasUnresolved) return () => { _cancelled = true }
+      // (clear the spinner — the effect re-runs when the param resolves)
+      if (hasUnresolved) { setLoading(false); return () => { _cancelled = true } }
 
       const isMissing = (k: string, v: any) => {
         if (typeof v === 'boolean') return false      // false is valid
@@ -1319,8 +1411,6 @@ export function useFieldOptions(
       // It may be true from a previous load (preloaded or fetched) — if we're
       // fetching fresh now (params changed), the new result must be applied.
       adoptedPreloadRef.current = false
-      fetchStateRef.current = { fetching: true, snapshot: stableSnapshot }
-      // _cancelled declared at effect scope above
       liveParamsRef.current = { params, paramTypes }
       const liveExtra = isLive ? { search: '', searchCols: searchColsFor, limit: 50 } : undefined
 
@@ -1331,10 +1421,16 @@ export function useFieldOptions(
       // because each row may have different param values (e.g. :alie differs per row).
       // Using ctx.fetchFieldOptions would return a cached result from another row's fetch.
       const _useCtxFetch = ctx && !isLive && !hasRowParams
-      // Skip during openForm to avoid duplicate calls before server FK resolution completes
+      // Skip during openForm to avoid duplicate calls before server FK resolution completes.
+      // Do NOT mark the snapshot as "fetching" here: nothing is fetched, and the guard
+      // above would then skip the real fetch after openForm (same params) — the field
+      // stayed on "Loading…" forever on a loaded record (aprde Req No, Previous Process).
       if (ctx?._isOpenForm && _useCtxFetch) {
+        setLoading(false)
         return () => { _cancelled = true }
       }
+      fetchStateRef.current = { fetching: true, snapshot: stableSnapshot }
+      // _cancelled declared at effect scope above
       // forceReload (dropdown opened) — clear in-flight so fresh fetch fires
       if (forceReload > 0 && (ctx as any)?._loadDsInFlight?.has(field.name)) {
         ;(ctx as any)._loadDsInFlight.delete(field.name)
@@ -1384,13 +1480,20 @@ export function useFieldOptions(
         })
         .finally(() => { if (!_cancelled) setLoading(false) })
     }
-    return () => { _cancelled = true }  // cancel pending fetch on unmount/re-run
+    return () => {
+      _cancelled = true  // cancel pending fetch on unmount/re-run
+      // This fetch's result will now be discarded — release the "fetching" mark so the
+      // re-run (same params) fetches again instead of skipping and spinning forever.
+      if (fetchStateRef.current.fetching && fetchStateRef.current.snapshot === stableSnapshot) {
+        fetchStateRef.current = { fetching: false, snapshot: '' }
+      }
+    }
   // stableSnapshot only changes when param values actually change (not on every render)
   // pendingKey re-triggers when openForm populates pendingSelectValues for live-search fields
   // openRecordCount re-triggers when a new record is opened (e.g. ListView row click) so
   // stale cache refs (reset in the openRecordCount effect above) cause a fresh fetch.
   // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [sqlStr, appName, field.selectMode, stableSnapshot, forceReload, pendingKey, openRecordCount])
+  }, [sqlStr, appName, field.selectMode, stableSnapshot, forceReload, pendingKey, openRecordCount, isOpeningRecord])
 
   // reload() — clears cache refs and triggers a fresh SQL fetch
   const reload = useCallback(() => {
@@ -1409,6 +1512,22 @@ export function useFieldOptions(
     ctx?._inflightPromises?.delete(field.name)
     setForceReload(n => n + 1)
   }, [ctx, field.name])
+
+  // Load → New: a list that only holds the loaded record's value (see markValueOnly) is not
+  // a real option list. On New, fetch the real one — otherwise the dropdown that opens on New
+  // showed just the old value (Order Type: only "EXPORT ORDER") and single-option fields
+  // (Season) never got their list back to auto-select from.
+  const valueOnlyNowRef = useRef(false)
+  valueOnlyNowRef.current = isValueOnly(options)
+  const newFormSeenRef = useRef(newFormCountOpt)
+  useEffect(() => {
+    if (newFormSeenRef.current === newFormCountOpt) return
+    newFormSeenRef.current = newFormCountOpt
+    if (!valueOnlyNowRef.current || isLive) return
+    // after the New reset (and resolveHiddenAutoSelectFields) has run
+    const t = setTimeout(() => reload(), 350)
+    return () => clearTimeout(t)
+  }, [newFormCountOpt])  // eslint-disable-line react-hooks/exhaustive-deps
 
   // liveSearch(term) — server-side search for live-search fields (debounced by caller).
   const liveSearch = useCallback(async (term: string) => {
@@ -1435,6 +1554,14 @@ export function useFieldOptions(
   // crossGrid: the options depend on another grid's rows → never share them via ctx.fieldOptions
   return { options, loading, reload, liveSearch, isLive, liveLoadedTerm, crossGrid: crossGridParamNames.length > 0 }
 }
+
+// ── Value-only option lists ───────────────────────────────────────────────────
+// When a record is opened, a SQL select whose value is already resolved shows a list
+// holding ONLY that value (the full list loads when the dropdown opens). Such a list is
+// marked so it is never mistaken for the real options (auto-select, New).
+const VALUE_ONLY = Symbol('cssValueOnlyOptions')
+function markValueOnly<T extends object>(arr: T[]): T[] { (arr as any)[VALUE_ONLY] = true; return arr }
+function isValueOnly(arr: unknown): boolean { return !!(arr && (arr as any)[VALUE_ONLY]) }
 
 // ── useAutoSelect — auto-pick the first option when field.autoSelect=true ─────
 // Fires onChange once when options resolve and no value is set yet.
@@ -1480,9 +1607,30 @@ export function useAutoSelect(
   // Re-run when the first option's value changes, not only when the count
   // changes — covers options arriving/replacing with the same length.
   const firstVal = options.length ? String((options[0] as any)?.value ?? '') : ''
+  // Values of the header fields this list's SQL depends on. The pick below is skipped while
+  // one of them is still empty (headerParamEmpty); without re-running when it fills in, a
+  // list that arrived a moment BEFORE its parameter was set was never auto-picked — e.g.
+  // Accessories Opening Stock: Styleno (← :iono1, set by expression to GENERAL) stayed
+  // "— Select —" with exactly one option. Depending on load timing, so it came and went.
+  const headerParamSig = (() => {
+    const sql = String((field as any)?.sql?.sql ?? '')
+    if (!sql || !ctx) return ''
+    const names = [...new Set((sql.match(/:([A-Za-z_]\w*)/g) ?? []).map(x => x.slice(1).toLowerCase()))]
+    const vals: Record<string, any> = (ctx as any).values ?? {}
+    return names.map(n => {
+      const k = Object.keys(vals).find(x => x.toLowerCase() === n)
+      const v = k === undefined ? undefined : vals[k]
+      return v && typeof v === 'object' && !Array.isArray(v) ? String(v.value ?? '') : String(v ?? '')
+    }).join('|')
+  })()
 
   useEffect(() => {
     if (!field.autoSelect) return
+    // Load → New: a loaded record shrinks each SQL select's list to just its own value.
+    // That one-option list is not "exactly one choice" — auto-picking from it carried the
+    // PREVIOUS record's value into the new one (Order Entry: Merch Manager, Port of
+    // Loading, Pay Term, Style No …). Only a real fetched list is auto-picked from.
+    if (isValueOnly(options)) return
     // Suppress autoSelect during openForm — value resolution is handled by
     // GridSelectLoad (matches existing DB value). autoSelect only fires for:
     //   1. New records (newFormCount increments)
@@ -1503,7 +1651,9 @@ export function useAutoSelect(
     const primitive = (current === null || current === undefined) ? '' : String(current)
     if (primitive !== '' && options.some(o => String((o as any).value) === primitive)) return
     onChange(field.name, options[0])
-  }, [options.length, firstVal, field.autoSelect, field.name, newFormCount, rowKey])
+  // valueOnly: re-run when the record's value-only list is replaced by the real list —
+  // both can be one identical option (Season "SS26"), so length/firstVal do not change
+  }, [options.length, firstVal, field.autoSelect, field.name, newFormCount, rowKey, isValueOnly(options), headerParamSig])
 }
 
 // ── useFieldEvents ───────────────────────────────────────────────────────────
@@ -1547,6 +1697,14 @@ export interface FieldProps {
   borderless?: boolean               // true inside grid cells — no border
   controlStyles?: React.CSSProperties // from field.styles.control
   validationError?: string           // schema validation expression error from SmartField
+  /**
+   * The grid row that owns this field is read-only (Row Validation / a row
+   * override). A sub-button field deliberately keeps `disabled` and `readOnly`
+   * false so the button stays clickable, so that pair cannot carry this — and
+   * without it the sub grid opened from a locked row came up fully editable.
+   * The sub grid still opens; it opens for viewing.
+   */
+  subReadonly?: boolean
 }
 
 // ── ReadPretty display — shows value without an input ────────────────────────
@@ -1652,6 +1810,7 @@ export function TextInput({ field, value, onChange, disabled, readOnly, borderle
   const v = value ?? ''
   const isRO = readOnly || disabled // field.readonly handled via disabled by SmartField
   const sty  = { ...base(), ...(error ? errorSty : {}), ...(borderless ? borderlessSty : {}), ...(isRO ? readonlySty : {}), ...(controlStyles ?? {}) }
+  const customBorderRight = controlStyles?.borderRight ? String(controlStyles.borderRight) : undefined
 if (field.multiLine) {
     return (
       <>
@@ -1659,6 +1818,7 @@ if (field.multiLine) {
           value={v} disabled={disabled} readOnly={isRO}
           placeholder=""
           rows={3}
+          data-custom-border-right={customBorderRight}
           style={{ ...sty, resize: 'vertical', lineHeight: 1.5 }}
           onChange={e => { const tv = applyTextCase(e.target.value, field.textCase); onInput(tv); onChange(field.name, tv) }}
           onBlur={e => { blurEl(e.currentTarget, !!error); onBlur(e.target.value); onBlurEvent?.() }}
@@ -1675,6 +1835,7 @@ if (field.multiLine) {
         type={field.isPassword ? 'password' : 'text'}
         value={v} disabled={disabled} readOnly={isRO}
         placeholder=""
+        data-custom-border-right={customBorderRight}
         style={sty}
         title={isRO && v ? String(v) : undefined}
         onChange={e => { const tv = field.isPassword ? e.target.value : applyTextCase(e.target.value, field.textCase); onInput(tv); onChange(field.name, tv) }}
@@ -1699,8 +1860,8 @@ export function NumberInput({ field, value, onChange, disabled, readOnly, border
   useEffect(() => setLocal(value ?? ''), [value])
 
   const isRO = readOnly || disabled // field.readonly handled via disabled by SmartField
-  // const sty = { ...base(), ...(isRO ? readonlySty : {}), ...(error ? errorSty : {}), textAlign: 'right' as const, ...(borderless ? borderlessSty : {}), ...(controlStyles ?? {}) }
-  const sty = { ...base(), ...(error ? errorSty : {}), textAlign: 'right' as const, ...(borderless ? borderlessSty : {}), ...(isRO ? readonlySty : {}), ...(controlStyles ?? {}), appearance: 'textfield' as any, MozAppearance: 'textfield' as any }
+  const baseSty = { ...base(), ...(error ? errorSty : {}), textAlign: 'right' as const, ...(borderless ? borderlessSty : {}), ...(isRO ? readonlySty : {}), ...(controlStyles ?? {}) }
+  const sty = isRO ? baseSty : { ...baseSty, appearance: 'textfield' as any, MozAppearance: 'textfield' as any }
 
   // Readonly: show formatted value, not raw input
   if (isRO) {
@@ -1709,7 +1870,7 @@ export function NumberInput({ field, value, onChange, disabled, readOnly, border
       : isNaN(n) ? String(value)
       : n.toLocaleString(undefined, { minimumFractionDigits: dec, maximumFractionDigits: dec })
     return (
-      <span style={{ ...sty, display: 'block', cursor: 'default', userSelect: 'text' }}>
+      <span style={{ ...sty, display: 'block', cursor: 'default', userSelect: 'text', ...(controlStyles?.borderRight ? { borderRight: controlStyles.borderRight } : {}) }}>
         {display}
       </span>
     )
@@ -1739,7 +1900,9 @@ export function NumberInput({ field, value, onChange, disabled, readOnly, border
           if (!isNaN(n) && e.target.value !== '') {
             const rounded = round(n)
             setLocal(rounded)
-            onChange(field.name, rounded)
+            // only a real change goes to the form: a plain tab-through must not mark the field
+            // user-modified (that froze isCalculated:false fields such as rate)
+            if (rounded !== (value === '' || value == null ? null : Number(value))) onChange(field.name, rounded)
           }
           onBlur(e.target.value)
           onBlurEvent?.()
@@ -1807,7 +1970,7 @@ export function DateInput({ field, value, onChange, disabled, readOnly, borderle
   const isRO = readOnly || disabled // field.readonly handled via disabled by SmartField
   const dateSty: React.CSSProperties = (type === 'date' || type === 'datetime-local')
     ? { padding: '0 6px', height: 'var(--css-field-height, 32px)', boxSizing: 'border-box' as const } : {}
-  const sty  = { ...base(), ...(isRO ? readonlySty : {}), ...(error ? errorSty : {}), ...(borderless ? borderlessSty : {}), ...dateSty, ...(controlStyles ?? {}), ...(isRO ? { background: '#e8edf5', opacity: 1, WebkitTextFillColor: '#374151' } : {}) }
+  const sty  = { ...base(), ...(isRO ? readonlySty : {}), ...(error ? errorSty : {}), ...(borderless ? borderlessSty : {}), ...dateSty, ...(controlStyles ?? {}), ...(isRO ? { background: '#f1f5f9', opacity: 1, color: '#334155', WebkitTextFillColor: '#334155' } : {}) }   // same as every read-only field
 
   return (
     <>
@@ -1955,15 +2118,38 @@ function evalDCExpr(
 ): any {
   if (!expr?.trim()) return true
   try {
-    const unwrap = (v: any) => {
+    // What an expression reads under a plain field name.
+    //
+    // A reference field (isReference, a SQL-backed Select) holds {value, label}:
+    // value is the foreign key, label is the text on screen. Unwrapping to value
+    // alone meant "destcountry == 'GERMANY'" compared a countrymasterid against
+    // a country name and was never true, while a static list field like combosub
+    // — which has no id behind it — worked. The designer writes what the screen
+    // shows, so the label is what the plain name reads, and the id stays
+    // available as "_destcountry". This is the same shape grid event scopes use.
+    //
+    // A binary field stored the Oracle way ('T' / 'F' / 'Y' / 'N') reads as a
+    // real boolean, so "appr == false" behaves as written.
+    const exprVal = (v: any) => {
       if (v === null || v === undefined) return ''
-      if (typeof v === 'object' && !Array.isArray(v) && 'value' in v) return v.value ?? ''
+      if (typeof v === 'object' && !Array.isArray(v) && 'value' in v)
+        return (v as any).label ?? (v as any).value ?? ''
+      if (v === 'T' || v === 't' || v === 'Y' || v === 'y') return true
+      if (v === 'F' || v === 'f' || v === 'N' || v === 'n') return false
       return v
+    }
+    const put = (src: Record<string, any>) => {
+      for (const k of Object.keys(src)) {
+        scope[k] = exprVal(src[k])
+        const raw = src[k]
+        if (raw && typeof raw === 'object' && !Array.isArray(raw) && 'value' in raw)
+          scope[`_${k}`] = (raw as any).value      // the id, for expressions that want it
+      }
     }
     const scope: Record<string, any> = {}
     // formValues (lowest priority), then parent rowData (overrides)
-    for (const k of Object.keys(formValues)) scope[k] = unwrap(formValues[k])
-    for (const k of Object.keys(rowData))    scope[k] = unwrap(rowData[k])
+    put(formValues)
+    put(rowData)
     // Pop-grid aggregates: rows, rowCount, column totals.
     // Each column exposed as both plain name (e.g. ccvalue) and total<n> (e.g. totalCcvalue).
     // Plain name only added if not already claimed by formValues/rowData.
@@ -2078,7 +2264,7 @@ const SG_EXPR_BUILTINS: Record<string, any> = {
     return Array.from({ length }, () => chars[Math.floor(Math.random() * chars.length)]).join('')
   },
   now():   string { return new Date().toISOString() },
-  today(): string { return new Date().toISOString().slice(0, 10) },
+  today(): string { return localYmd() },
   year():  number { return new Date().getFullYear() },
   upper(s: string): string { return String(s ?? '').toUpperCase() },
   lower(s: string): string { return String(s ?? '').toLowerCase() },
@@ -2111,7 +2297,9 @@ function sgEvalRowExpr(expression: string, row: Record<string, any>, allRows?: a
         rowValues[`${k}_value`] = (id  === null || id  === undefined || id  === '') ? 0 : (isNaN(Number(id))  ? id  : Number(id))
       } else {
         const flat = v
-        rowValues[k] = (flat === null || flat === undefined || flat === '') ? 0 : (isNaN(Number(flat)) ? flat : Number(flat))
+        rowValues[k] = (flat === null || flat === undefined || flat === '') ? 0
+          : (typeof flat === 'string' && /^-?0\d/.test(flat.trim())) ? flat   // "00123" is a code, not 123
+          : (isNaN(Number(flat)) ? flat : Number(flat))
       }
     }
     // getRowValue(fieldName, rowIndex) — reads another popgrid row's field value
@@ -2455,8 +2643,10 @@ function subGridDateText(raw: any, f: any): string {
 const isDoneKey = (e: { altKey: boolean; ctrlKey: boolean; metaKey: boolean; key: string }) =>
   (e.altKey && !e.ctrlKey && e.key.toLowerCase() === 'o') || ((e.ctrlKey || e.metaKey) && e.key === 'Enter')
 
-function SubGridDialog({ open, onClose, onDone, onSetback, onRefresh, onClear, onSnapshot, dcName, rowData, parentDoc, rowIdx: parentRowIdx }: {
+function SubGridDialog({ open, onClose, onDone, onSetback, onRefresh, onClear, onSnapshot, dcName, rowData, parentDoc, rowIdx: parentRowIdx, readonly }: {
   open: boolean; onClose: () => void; dcName: string
+  /** the parent row is locked (Row Validation) — open the sub grid for viewing */
+  readonly?: boolean
   onSetback?: (updates: Record<string, any>, rowIdx: number) => void
   onRefresh?: () => void
   onClear?:   () => void
@@ -2485,7 +2675,7 @@ function SubGridDialog({ open, onClose, onDone, onSetback, onRefresh, onClear, o
   const dlgIdRef = useRef(0)
   // Read-only form or read-only DC → no Done shortcut (the dialog is only for viewing)
   const readonlyRef = useRef(false)
-  readonlyRef.current = !!(svc.readonly || (doc as any)?.readonly)
+  readonlyRef.current = !!(svc.readonly || (doc as any)?.readonly || readonly)
   useEffect(() => {
     if (!open) return
     const id = ++_subGridSeq; dlgIdRef.current = id; _openSubGrids.push(id)
@@ -2705,19 +2895,48 @@ function SubGridDialog({ open, onClose, onDone, onSetback, onRefresh, onClear, o
 
     setActiveRow(0)
     svc.setActiveRowIndex(dcName, 0)
-    // Focus the first editable cell of the first data row.
-    // Target tbody tr:first-child to skip the header and any toolbar inputs.
+    // Focus the first editable visible cell of the first data row.
+    // Skip: disabled, readonly, hidden (display:none / visibility:hidden / type=hidden),
+    //        tabindex="-1", and cells whose parent td is hidden.
+    // Double rAF: first rAF waits for dialog to render, second for inputs to mount.
+    let frame2: number
     const frame = requestAnimationFrame(() => {
-      const firstRowCell = dialogRef.current?.querySelector<HTMLElement>(
-        'tbody tr:first-child td input:not([disabled]):not([tabindex="-1"]), ' +
-        'tbody tr:first-child td select:not([disabled])'
-      )
-      firstRowCell?.focus()
-      if (firstRowCell && firstRowCell.tagName === 'INPUT') {
-        (firstRowCell as HTMLInputElement).select()
-      }
+      frame2 = requestAnimationFrame(() => {
+        const tbody = dialogRef.current?.querySelector<HTMLElement>('tbody')
+        if (!tbody) return
+        const firstTr = tbody.querySelector<HTMLElement>('tr:first-child')
+        if (!firstTr) return
+        // Iterate td by td (column order) so COMBO (select) in col 1 wins over
+        // AAA (input) in col 2 — querySelectorAll type-order would put all inputs first.
+        const isVisible = (el: HTMLElement, root: HTMLElement): boolean => {
+          let node: HTMLElement | null = el
+          while (node && node !== root) {
+            const st = getComputedStyle(node)
+            if (st.display === 'none' || st.visibility === 'hidden' || node.hidden) return false
+            node = node.parentElement
+          }
+          return true
+        }
+        let firstEditable: HTMLElement | undefined
+        for (const td of Array.from(firstTr.querySelectorAll<HTMLElement>('td'))) {
+          const el = td.querySelector<HTMLElement>(
+            'input:not([disabled]):not([tabindex="-1"]):not([type="hidden"]):not([readonly]), ' +
+            'select:not([disabled]):not([tabindex="-1"]), ' +
+            '[tabindex="0"]:not(.sgrid-del-btn):not([disabled])'
+          )
+          if (!el) continue
+          if (el.tagName === 'INPUT' && (el as HTMLInputElement).readOnly) continue
+          if (!isVisible(el, firstTr)) continue
+          firstEditable = el
+          break
+        }
+        firstEditable?.focus()
+        if (firstEditable?.tagName === 'INPUT') {
+          (firstEditable as HTMLInputElement).select()
+        }
+      })
     })
-    return () => cancelAnimationFrame(frame)
+    return () => { cancelAnimationFrame(frame); cancelAnimationFrame(frame2) }
   }, [open])
 
   // ── Register _fillHandlers for this pop-grid DC ───────────────────────────
@@ -2919,7 +3138,10 @@ function SubGridDialog({ open, onClose, onDone, onSetback, onRefresh, onClear, o
   // even when rows is empty (prevents ReferenceError in popOkControl expressions).
   ;(rows as any)._fields = doc.fields ?? []
 
-  const isDisabled = svc.readonly || doc.readonly
+  // `readonly` comes from the parent row: Row Validation locked the row that
+  // owns the sub button, so everything the dialog offers — Add Row, the delete
+  // column, every cell, Done — follows the one gate below.
+  const isDisabled = svc.readonly || doc.readonly || !!readonly
 
   // ── Field order: group items order, excluding PK and system fields ─────────
   const pkFieldName    = `${doc.tableName}id`
@@ -2980,8 +3202,7 @@ function SubGridDialog({ open, onClose, onDone, onSetback, onRefresh, onClear, o
           if (val && typeof val === 'object' && !Array.isArray(val)) {
             doc.fields.filter(f => f.modeOfEntry === 'Fill' && f.fillSource === fieldName && f.fillTarget)
               .forEach(ff => {
-                const colVal = ff.fillTarget! in val ? (val as any)[ff.fillTarget!]
-                  : Object.entries(val).find(([k]) => k.toLowerCase() === ff.fillTarget!.toLowerCase())?.[1]
+                const colVal = resolveFillColVal(val as any, ff.fillTarget!)
                 if (colVal !== undefined) updated = { ...updated, [ff.name]: colVal }
               })
           } else if (val === null || val === undefined) {
@@ -3099,6 +3320,10 @@ function SubGridDialog({ open, onClose, onDone, onSetback, onRefresh, onClear, o
     svc.setActiveRowIndex(doc.name, rows.length)
     svc.runSchemeActions(18, doc.name)                      // OnRowAdd
     ;(svc as any).fireDCEvent?.(doc.name, 'onRowAdd')
+    // Apply Fill fields for the new row (modeOfEntry=Fill fillSource→fillTarget)
+    // e.g. combo expr=color → chkfild/test1 fillSource=combo fillTarget=CHK
+    const _newRowIdx = newAllPopRows.length - 1
+    void (svc as any)._applyRowFillFields?.(doc.name, doc.tableName, _newRowIdx)
   }
 
   const deleteRow = (idx: number) => {
@@ -3372,6 +3597,9 @@ function SubGridDialog({ open, onClose, onDone, onSetback, onRefresh, onClear, o
                             }}
                             disabled={!(f as any).allowSubButton && (isDisabled || !!f.readonly || !!(rowOverride?.fieldOverrides?.[f.name]?.readonly) || (f.exprMode === 'expr' && f.isCalculated !== false))}
                             readOnly={(f as any).allowSubButton ? false : (!!f.readonly || !!(rowOverride?.fieldOverrides?.[f.name]?.readonly) || (f.exprMode === 'expr' && f.isCalculated !== false))}
+                            // carries down a level: a sub grid opened from a locked
+                            // row of THIS dialog is read-only too
+                            subReadonly={rowReadonly}
                             appName={svc.appName}
                             formValues={svc.values}
                             appVars={svc.appVars}
@@ -3664,7 +3892,7 @@ function ResizeHandle({ col, onResize }: { col: string; onResize: (col: string, 
   )
 }
 
-export function CSSSelect({ field, value, onChange, disabled, readOnly, options = [], loading, onReload, rowData, parentDoc, rowIdx, onFocusEvent, onBlurEvent, validationError, onLiveSearch, liveSearch: liveSearchOn, liveLoadedTerm, controlStyles }: FieldProps & {
+export function CSSSelect({ field, value, onChange, disabled, readOnly, subReadonly, options = [], loading, onReload, rowData, parentDoc, rowIdx, onFocusEvent, onBlurEvent, validationError, onLiveSearch, liveSearch: liveSearchOn, liveLoadedTerm, controlStyles }: FieldProps & {
   options?: OptionType[]; loading?: boolean; onReload?: () => void
   onLiveSearch?: (term: string) => void; liveSearch?: boolean; liveLoadedTerm?: string
 }) {
@@ -3676,7 +3904,12 @@ export function CSSSelect({ field, value, onChange, disabled, readOnly, options 
   // Do NOT re-read field.readonly here — SmartField already bakes it into disabled,
   // and reading it directly would bypass script overrides (e.g. branch.readonly = false
   // on a field that has schema readonly=true would still show as readonly).
-  const isRO = readOnly || disabled
+  //       subReadonly = the grid row that owns this field is locked. A field
+  //       carrying a sub button is handed disabled=false / readOnly=false on
+  //       purpose, so the button stays usable — which left the SELECT ITSELF
+  //       editable on a locked row. subReadonly closes the control while the
+  //       sub button, rendered outside this flag, still opens for viewing.
+  const isRO = readOnly || disabled || !!subReadonly
 
   // Auto-select is handled by SmartField (the only caller of CSSSelect) via
   // handleProgrammaticChange — removed the duplicate call here that used to race
@@ -3690,6 +3923,9 @@ export function CSSSelect({ field, value, onChange, disabled, readOnly, options 
   // Safe context access — CSSSelect may render outside FormServiceProvider
   const _formSvc       = useContext(FormServiceContext)
   const _isFormRO = isRO || !!(_formSvc as any)?.readonly
+  // What the SUB GRID should obey. A read-only parent row must carry into the
+  // dialog it opens, otherwise Row Validation locks the row but not its detail.
+  const _subRO = _isFormRO || !!subReadonly
   const popDoc         = _formSvc?.schema?.documents?.find(d => d.name === popDCName) as any
   const autoOpen       = !!popDoc?.asAutoOpen
 
@@ -3931,6 +4167,11 @@ export function CSSSelect({ field, value, onChange, disabled, readOnly, options 
         }
         return String((value as any).label)
       }
+      // Non-reference Select storing plain text (grid "Previous Process" = 'ACC PURCHASE'):
+      // show the saved text even before/without the option list (it showed "— Select —").
+      if (!field.isReference && (typeof value === 'string' || typeof value === 'number') && String(value).trim() !== '') {
+        return String(value)
+      }
       return ''
     }
     // Show all displayField columns joined by ' | '
@@ -4097,7 +4338,8 @@ export function CSSSelect({ field, value, onChange, disabled, readOnly, options 
     // Use actual rendered height if provided, else estimate conservatively
     const dropHeight = actualDropHeight ?? Math.min(300, spaceAbove, 300)
     const showAbove = spaceBelow < (actualDropHeight ?? 220) && spaceAbove > spaceBelow
-    const dropWidth = Math.max(effW, rect.width)
+    // never wider than the screen (a designer popup width ran off a phone's right edge)
+    const dropWidth = Math.min(Math.max(effW, rect.width), window.innerWidth - 16)
     const clampedLeft = Math.min(rect.left, window.innerWidth - dropWidth - 8)
     setDropPos({
       top: showAbove ? Math.max(4, rect.top - (actualDropHeight ?? Math.min(dropHeight, spaceAbove - 4)) - 4) : rect.bottom + 4,
@@ -4257,13 +4499,13 @@ export function CSSSelect({ field, value, onChange, disabled, readOnly, options 
         </div>
       )}
       {openSub && allowSubButton && popDCName && (
-        <SubGridDialog open={openSub} onClose={handleClose}
-          onDone={_isFormRO ? undefined : () => { restoreParentRow(); setOpenSub(false); setTimeout(() => { onBlurEvent?.() }, 0) }}
+        <SubGridDialog open={openSub} onClose={handleClose} readonly={_subRO}
+          onDone={_subRO ? undefined : () => { restoreParentRow(); setOpenSub(false); setTimeout(() => { onBlurEvent?.() }, 0) }}
           dcName={popDCName} rowData={rowData} parentDoc={parentDoc} rowIdx={rowIdx}
           onSnapshot={(rows) => { popRowsSnapshotRef.current = rows }}
-          onSetback={_isFormRO ? undefined : handleSetback}
-          onRefresh={!_isFormRO && _formSvc && field ? () => (_formSvc as any).firePopEvent?.(field.name, 'onRefresh', rowIdx) : undefined}
-          onClear={!_isFormRO && _formSvc && parentDoc && popDCName ? () => {
+          onSetback={_subRO ? undefined : handleSetback}
+          onRefresh={!_subRO && _formSvc && field ? () => (_formSvc as any).firePopEvent?.(field.name, 'onRefresh', rowIdx) : undefined}
+          onClear={!_subRO && _formSvc && parentDoc && popDCName ? () => {
             const popDocSchema = _formSvc.schema?.documents?.find((d: any) => d.name === popDCName)
             const popTbl = (popDocSchema as any)?.tableName
             if (!popTbl) return
@@ -4332,6 +4574,8 @@ export function CSSSelect({ field, value, onChange, disabled, readOnly, options 
           display: 'flex', alignItems: 'center', justifyContent: 'space-between',
           cursor: isRO ? 'default' : 'pointer', userSelect: 'none',
           width: '100%', minWidth: 0,
+          // same height as text/date inputs (34px; grid cells set --pf-select-h smaller)
+          minHeight: 'var(--pf-select-h, var(--css-field-height, 34px))' as any,
           ...(controlStyles ?? {}),
         }}
         onFocus={e => {
@@ -4343,6 +4587,9 @@ export function CSSSelect({ field, value, onChange, disabled, readOnly, options 
               if (!_suppressSelectOpen && !hasValue && !open && !openSub) {
                 setFocused(true)
                 calcDropPos()
+                // Same as opening by click: a 0/1-option list is the previous record's
+                // value (e.g. right after New) — fetch the full list instead of showing it
+                if (options.length <= 1 && !liveSearchOn) onReload?.()
                 setOpen(o => !o)
               }
               focusEl(e.currentTarget as any, primary, !!error)
@@ -4361,9 +4608,9 @@ export function CSSSelect({ field, value, onChange, disabled, readOnly, options 
             }
           }}
       >
-        <span style={{ flex: 1, minWidth: 0, overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap', fontSize: 13 }}>
+        <span style={{ flex: 1, minWidth: 0, overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap', fontSize: 'var(--pf-ctl-size, 13px)' as any }}>
           {displayLabel
-            ? <span style={{ color: '#1a2a3a', fontWeight: controlStyles?.fontWeight, ...(controlStyles?.color ? { color: controlStyles.color } : {}) }}>{ displayLabel}</span>
+            ? <span style={{ color: '#0f172a', fontWeight: controlStyles?.fontWeight, ...(controlStyles?.color ? { color: controlStyles.color } : {}) }}>{ displayLabel}</span>
             : <span style={{ color: '#9ca3af' }}>{loading ? 'Loading…' : '— Select —'}</span>
           }
         </span>
@@ -4636,15 +4883,16 @@ export function CSSSelect({ field, value, onChange, disabled, readOnly, options 
       <SubGridDialog
         open={openSub}
         onClose={handleClose}
-        onDone={_isFormRO ? undefined : () => { restoreParentRow(); setOpenSub(false); setTimeout(() => { onBlurEvent?.() }, 0) }}
+        readonly={_subRO}
+        onDone={_subRO ? undefined : () => { restoreParentRow(); setOpenSub(false); setTimeout(() => { onBlurEvent?.() }, 0) }}
         dcName={popDCName}
         rowData={rowData}
         parentDoc={parentDoc}
         rowIdx={rowIdx}
         onSnapshot={(rows) => { popRowsSnapshotRef.current = rows }}
-        onSetback={_isFormRO ? undefined : handleSetback}
-        onRefresh={!_isFormRO && _formSvc && field ? () => (_formSvc as any).firePopEvent?.(field.name, 'onRefresh', rowIdx) : undefined}
-        onClear={!_isFormRO && _formSvc && parentDoc && popDCName ? () => {
+        onSetback={_subRO ? undefined : handleSetback}
+        onRefresh={!_subRO && _formSvc && field ? () => (_formSvc as any).firePopEvent?.(field.name, 'onRefresh', rowIdx) : undefined}
+        onClear={!_subRO && _formSvc && parentDoc && popDCName ? () => {
           const popDocSchema = _formSvc.schema?.documents?.find((d: any) => d.name === popDCName)
           const popTbl = (popDocSchema as any)?.tableName
           if (!popTbl) return
@@ -6545,27 +6793,29 @@ export function FieldWrapper({ field, children, colspan = 1, rowspan, colStart, 
   const isHorizontal = field.layoutOrientation === 'horizantol'
 
   const captionHasBreak = (field.caption || field.name || '').includes('~')
+  const _fieldLabelPrimary = getPrimary()
   const label = !field.noLabel ? (
     <label className={field.allowEmpty === false ? 'css-label-required' : undefined} style={{
       display: suppressInlineDisplay ? undefined : (captionHasBreak ? 'block' : 'flex'),
       alignItems: captionHasBreak ? undefined : 'center',
-      gap: captionHasBreak ? undefined : 3,
-      fontSize: 'var(--css-form-label-fontsize, var(--css-form-fontsize, 12px))' as any,
-      fontWeight: 'var(--css-form-fontweight, 400)' as any,
-      fontFamily: 'var(--css-form-font, inherit)' as any,
-      color: '#374151',
+      gap: captionHasBreak ? undefined : 4,
+      fontSize: 'var(--pf-label-size, 12px)' as any,
+      fontWeight: 500,
+      fontFamily: 'var(--pf-font)' as any,
+      color: '#475569',
       whiteSpace: captionHasBreak ? 'normal' : 'nowrap',
       ...(!suppressInlineDisplay && (isHorizontal
         ? { minWidth: 120, flexShrink: 0, marginRight: 8 }
-        : { marginBottom: 2 }
+        : { marginBottom: 4 }
       )),
-      ...resolveThemeTokens(field.styles?.label),
+      ...ensureReadable(resolveThemeTokens(field.styles?.label), '#ffffff'),   // readable on any theme
       ...(field.allowEmpty === false
-        ? { fontWeight: '700 !important' as any }
-        : field.styles?.label?.fontWeight
-          ? { fontWeight: `${field.styles.label.fontWeight} !important` as any }
-          : {}),
+        ? { fontWeight: 600, color: '#334155' }
+        : {}),
     }}>
+      {!captionHasBreak && (field as any).captionIcon && (
+        <span style={{ color: _fieldLabelPrimary, fontSize: 12, lineHeight: 1, flexShrink: 0 }}>{(field as any).captionIcon}</span>
+      )}
       {(() => {
         const raw = field.caption || field.name
         if (!raw) return raw
@@ -6604,6 +6854,7 @@ export function FieldWrapper({ field, children, colspan = 1, rowspan, colStart, 
       alignItems: (!suppressInlineDisplay && isHorizontal) ? 'center' : undefined,
       ...resolveThemeTokens(field.styles?.wrapper),
       position: 'relative',
+      ...(field.styles?.label?.fontWeight ? { '--css-form-fontweight': String(field.styles.label.fontWeight) } as any : {}),
     }}>
       {/* Debug: field name badge — visible when Ctrl+Shift+D is active */}
       {typeof window !== 'undefined' && (window as any).__cssDebug && (
@@ -6733,10 +6984,12 @@ function FocusHintHost({ hint, props, children }: { hint: string; props: any; ch
   )
 }
 
-function SmartFieldCore({ field, value, onChange, onProgrammaticChange, disabled, readOnly, appName, formValues, appVars, rowData, parentDoc, borderless, rowIdx }: {
+function SmartFieldCore({ field, value, onChange, onProgrammaticChange, disabled, readOnly, subReadonly, appName, formValues, appVars, rowData, parentDoc, borderless, rowIdx }: {
   field: IField; value: any; onChange: (name: string, val: any) => void
   onProgrammaticChange?: (name: string, val: any) => void
   disabled?: boolean; readOnly?: boolean
+  /** the owning grid row is read-only — a sub grid opened from it opens for viewing */
+  subReadonly?: boolean
   appName?: string; formValues?: Record<string, any>; appVars?: Record<string, any>
   rowData?: Record<string, any>; parentDoc?: IDocument; borderless?: boolean; rowIdx?: number
 }) {
@@ -6958,14 +7211,16 @@ function SmartFieldCore({ field, value, onChange, onProgrammaticChange, disabled
     const runtimeStyle = resolveThemeTokens(override?.style)
     const runtimeColor = override?.color
     if (!base && !runtimeStyle && !runtimeColor) return undefined
-    return {
+    // text always readable on its background, whatever the theme colour (a designer's
+    // {theme.primary} background with fixed white text vanished on light themes)
+    return ensureReadable({
       ...(base ?? {}),
       ...(runtimeStyle ?? {}),
       ...(runtimeColor ? { color: runtimeColor } : {}),
-    }
+    }, (isDisabled || readOnly) ? '#f1f5f9' : '#ffffff')
   })()
   const props: FieldProps = {
-    field, value, onChange: handleChange, disabled: isDisabled, readOnly,
+    field, value, onChange: handleChange, disabled: isDisabled, readOnly, subReadonly,
     appName: app, formValues, rowData, parentDoc, rowIdx, borderless, controlStyles,
     onFocusEvent:    fireOnFocus,
     onBlurEvent:     handleBlurWithValidation,

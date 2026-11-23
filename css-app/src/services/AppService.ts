@@ -36,6 +36,7 @@ export type ApplicationProperties = {
     idleTimeoutNotify: string
     passwordResetDays: string
     notifications:     boolean
+    dpdpEnabled?:      boolean
   }
   startupSql?:        string    // run on the server after login, before parameters / variables
   startupSqlEnabled?: boolean
@@ -251,8 +252,10 @@ export class AppService {
       noOfUsers:        string
       noOfApplications: string
     }
+    customTheme: boolean
   } = {
     companytitle: '', companydescription: '', logoPath: '',
+    customTheme: false,
     allowMobile: false, allowDesktop: false, allowTablet: false,
     messages: [],
     theme: { light: { primary: '#0747bd', secondary: '#ca0c45' }, dark: undefined },
@@ -699,6 +702,13 @@ export class AppService {
       rcaption:     raw.rcaption ?? raw.caption ?? name,
       sqlData:      raw.sqldata  ?? raw.sqlData  ?? '',
       grandTotal:   raw.grandtotal  ?? raw.grandTotal  ?? false,
+      // Σ Position (Report Properties). This object is built key by key, so the
+      // key has to be listed here or the viewer never sees it. 'footer' is the
+      // long-standing behaviour and the fallback for anything unrecognised.
+      grandTotalPos: (props?.grandTotalPos ?? raw.grandTotalPos) === 'header' ? 'header' : 'footer',
+      // Tree View (Report Properties) — key-by-key again, so it has to be listed
+      treeLevelCol:     props?.treeLevelCol ?? raw.treeLevelCol ?? '',
+      treeDefaultLevel: Number(props?.treeDefaultLevel ?? raw.treeDefaultLevel) || 0,
       hiddenCBox:   raw.hiddencbox  ?? raw.hiddenCBox  ?? false,
       rowHeight:    Number(raw.rowheight ?? raw.rowHeight ?? 24),
       loadFormData: raw.loadformdata ?? raw.loadFormData ?? '',
@@ -709,12 +719,14 @@ export class AppService {
       tasks:        parseJ(raw.taskdata    ?? raw.tasks,       []),
       summary:      parseJ(raw.summarydata ?? raw.summary,     []),
       pivot:        parseJ(raw.pivot       ?? props?.pivot,    []),
+      subReports:   props?.subReports ?? (props?.subReport ? [props.subReport] : undefined),
       title1:       raw.title1 ?? props?.title1 ?? '',
       title2:       raw.title2 ?? props?.title2 ?? '',
       title3:       raw.title3 ?? props?.title3 ?? '',
       exportExcel:  props?.exportExcel  ?? false,
       showColumn:   props?.showColumn   ?? false,
       autoFitColumn: props?.autoFitColumn !== false,
+      filterButton: props?.filterButton !== false,
       altRowColor:  props?.altRowColor  ?? false,
       exportMenu:   props?.exportMenu   ?? false,
       viewToggleHidden: props?.viewToggleHidden !== false,
@@ -724,6 +736,19 @@ export class AppService {
       cardRowNo: props?.cardRowNo === true,
       cardCollapse: (['expanded','collapsed'].includes(props?.cardCollapse) ? props.cardCollapse : 'none') as 'none'|'expanded'|'collapsed',
       cardCollapseRow: props?.cardCollapseRow === true,
+      cardsPerRowExpr: typeof props?.cardsPerRowExpr === 'string' ? props.cardsPerRowExpr : '',   // Card view: cards per row expression
+      cardFullRowExpr: typeof props?.cardFullRowExpr === 'string' ? props.cardFullRowExpr : '',   // Card view: full-row card condition
+      cardMergeExpr: typeof props?.cardMergeExpr === 'string' ? props.cardMergeExpr : '',         // Card view: merge records into one card
+      cardMergeDir: (props?.cardMergeDir === 'column' ? 'column' : 'row') as 'row' | 'column',     // merged records: one below the other / side by side
+      cardIndicatorValue:   typeof props?.cardIndicatorValue  === 'string' ? props.cardIndicatorValue  : '',   // Card/Table indicator: filled-amount expression
+      cardIndicatorMax:     typeof props?.cardIndicatorMax    === 'string' ? props.cardIndicatorMax    : '',   // Card/Table indicator: max/total expression
+      cardIndicatorColor:   typeof props?.cardIndicatorColor  === 'string' ? props.cardIndicatorColor  : '',   // Card/Table indicator: filled colour
+      cardIndicatorBgColor: typeof props?.cardIndicatorBgColor=== 'string' ? props.cardIndicatorBgColor: '',   // Card/Table indicator: balance colour
+      cardIndicatorWidth:   Math.max(2, Math.min(20, Number(props?.cardIndicatorWidth) || 6)),                 // Table indicator column width px (2–20, default 6)
+      rowColorRules:        Array.isArray(props?.rowColorRules)
+        ? props.rowColorRules.filter((r: any) => typeof r?.condition === 'string' && typeof r?.color === 'string')
+            .map((r: any) => ({ condition: r.condition.trim(), color: r.color.trim() }))
+        : [],
       paramColumn:  (Number(props?.paramColumn) || 0) as 0|1|2|3|4,
       pagination:   props?.pagination   ?? false,
       perPageCount: ([10,20,50,100].includes(Number(props?.perPageCount)) ? Number(props?.perPageCount) : 20) as 10|20|50|100,
@@ -849,9 +874,16 @@ export class AppService {
       this._notifTimer = setInterval(poll, interval)
     }
 
-    // Mirror Oracle: inject parameters into variables (initialise to null first)
+    // Mirror Oracle: inject parameters into variables (initialise to null first, then set value-type ones)
     this.appProperties.parameters?.forEach((d: any) => {
       this.variables[d.name] = null
+    })
+    // Set valueType:'value' parameters directly (static values — no SQL needed)
+    this.appProperties.parameters?.forEach((d: any) => {
+      const vt = (d.valueType ?? '').toLowerCase()
+      if ((vt === 'value' || vt === 'static') && d.value !== undefined && d.value !== null) {
+        this.variables[d.name] = d.value
+      }
     })
 
     // Resolve valueType:'query' parameters by executing their SQL against the app
@@ -913,7 +945,9 @@ export class AppService {
     await this._loadAppFunctions()
 
     // Init DPDP audit service with current user context
-    dpdpService.init(String(this.variables.appname ?? ''), String(this.variables.username ?? ''))
+    // Only enable if application-level dpdpEnabled flag is set in Security settings
+    const dpdpOn = this.appProperties?.others?.dpdpEnabled ?? false
+    dpdpService.init(String(this.variables.appname ?? ''), String(this.variables.username ?? ''), dpdpOn)
 
     await this.loadMenu()
   }
@@ -951,17 +985,27 @@ export class AppService {
   }
 
   // ── restoreSession — re-hydrate on page refresh ───────────────────────────
-  restoreSession = async (): Promise<boolean> => {
-    const token   = sessionStorage.getItem('css-app-token')
-    const appname = sessionStorage.getItem('css-app-appname')
-    if (token && appname) {
-      this.appName  = appname
-      this.isLogged = true
-      this.variables = { appname }
-      await this.loadMenu()
-      return true
-    }
-    return false
+  // The persisted login (auth store: token, user = { username, ...variables }, app)
+  // survives F5, but this service starts empty — without this, Home asked for
+  // /api/app-users//menu and showed "No pages available".
+  // Replays what completeLogin set up; Home then shows the Parameter window / menu.
+  restoreSession = async (stored?: { token?: string | null; user?: any; app?: string | null }): Promise<boolean> => {
+    const token   = sessionStorage.getItem('css-app-token') || stored?.token || null
+    const appname = sessionStorage.getItem('css-app-appname') || stored?.app || localStorage.getItem('appName') || null
+    if (!token || !appname) return false
+    const user = stored?.user ?? {}
+    this.appName     = appname
+    this.currentUser = user.username
+    this.isLogged    = true
+    this.loginTime   = new Date()
+    this.variables   = { ...user, appname }
+    sessionStorage.setItem('css-app-token',   token)
+    sessionStorage.setItem('css-app-appname', appname)
+    localStorage.setItem('appName',           appname)
+    this.isLoginSubject.next(true)
+    await this.loadApplication()
+    emit('onApplicationLoaded')
+    return true
   }
 
   // ── openApp — opens a form tab by pageName, optionally pre-loading a record ──

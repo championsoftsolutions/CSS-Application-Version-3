@@ -32,6 +32,7 @@ function buildSummary(events: Array<{type:string;name?:string;message?:string;ro
     const nm  = (ev.name||'').toLowerCase()
     if (t === 'sequence') s.sequences.ok++
     else if (t === 'view') s.views.ok++
+    else if (t === 'trigger') { if (nm) s.triggers.ok++ }   // per-trigger events carry a name
     else if (t === 'function') {
       if (/procedure/i.test(msg)) s.procedures.ok++
       else if (/trigger/i.test(msg)) s.triggers.ok++
@@ -132,6 +133,9 @@ export default function ExportImport() {
   const [exporting, setExporting]   = useState<string | null>(null)
   const [importOpen, setImportOpen] = useState(false)
   const [importing, setImporting]   = useState(false)
+  const [connTesting, setConnTesting] = useState(false)
+  const [connSteps, setConnSteps]     = useState<{ name: string; ok: boolean; message: string }[]>([])
+  const [connTestedKey, setConnTestedKey] = useState('')
   const [form, setForm]             = useState(emptyImport)
   const [zipFile, setZipFile]       = useState<File | null>(null)
   const [zipInfo, setZipInfo]       = useState<any>(null)
@@ -225,8 +229,23 @@ export default function ExportImport() {
     } finally { setExporting(null) }
   }
 
+  // Import is allowed only after a successful test of the CURRENT connection details (any edit invalidates it)
+  const connKey = JSON.stringify([form.dbtype, form.server, form.port, form.service, form.user, form.password, form.newUser])
+  const connTested = connTestedKey === connKey
+  const handleConnTest = async () => {
+    setConnTesting(true); setConnSteps([]); setConnTestedKey('')
+    try {
+      const r = await api.post('/api/import/test-connection', form)
+      setConnSteps(r.data.steps || [])
+      if (r.data.success) setConnTestedKey(connKey)
+    } catch (err: any) {
+      setConnSteps([{ name: 'Test', ok: false, message: err.response?.data?.message || err.message }])
+    } finally { setConnTesting(false) }
+  }
+
   const handleImport = async (e: React.FormEvent) => {
     e.preventDefault()
+    if (!connTested) return toast.error('Run Test Connection first')
     if (!zipFile) return toast.error('Select a ZIP file first')
     setImporting(true); setImportResult(null)
     try {
@@ -381,6 +400,7 @@ export default function ExportImport() {
                   start:{icon:'🚀',bg:'#ede9fe',label:'#5b21b6',badge:'#7c3aed'}, sequence:{icon:'🔢',bg:'#fef3c7',label:'#92400e',badge:'#d97706'},
                   table:{icon:'🗃',bg:'#ede9fe',label:'#4c1d95',badge:'#7c3aed'}, ddl:{icon:'🏗',bg:'#f3e8ff',label:'#6b21a8',badge:'#9333ea'},
                   view:{icon:'👁',bg:'#dbeafe',label:'#1e40af',badge:'#3b82f6'}, function:{icon:'⚡',bg:'#fce7f3',label:'#9d174d',badge:'#ec4899'},
+                  trigger:{icon:'🔔',bg:'#ffe4e6',label:'#9f1239',badge:'#f43f5e'}, warn:{icon:'⚠️',bg:'#fffbeb',label:'#92400e',badge:'#f59e0b'},
                   file:{icon:'📄',bg:'#f0fdf4',label:'#166534',badge:'#22c55e'}, pack:{icon:'🗜',bg:'#fff7ed',label:'#9a3412',badge:'#f97316'},
                   done:{icon:'✅',bg:'#dcfce7',label:'#166534',badge:'#16a34a'}, error:{icon:'❌',bg:'#fee2e2',label:'#991b1b',badge:'#dc2626'},
                 }
@@ -390,7 +410,7 @@ export default function ExportImport() {
                 return (
                   <div key={i} style={{ display:'flex', alignItems:'center', gap:10, padding:'7px 20px', borderBottom:'1px solid #f1f5f9', background: i%2===0?'#fff':'#f8fafc', fontSize:13 }}>
                     <span style={{ minWidth:72, textAlign:'center', fontSize:10, fontWeight:700, letterSpacing:.5, padding:'2px 6px', borderRadius:5, textTransform:'uppercase', background:c.bg, color:c.badge }}>{c.icon} {isData?'DATA':isDdl?'DDL':ev.type.toUpperCase()}</span>
-                    <span style={{ flex:1, fontWeight:500, color:c.label, overflow:'hidden', textOverflow:'ellipsis', whiteSpace:'nowrap' }}>{ev.name || ev.message}</span>
+                    <span title={ev.message || ev.name} style={{ flex:1, fontWeight:500, color:c.label, overflow:'hidden', textOverflow:'ellipsis', whiteSpace:(ev.type==='warn'||ev.type==='error')?'normal':'nowrap', wordBreak:(ev.type==='warn'||ev.type==='error')?'break-word':'normal' }}>{(ev.type==='warn'||ev.type==='error') ? (ev.message || ev.name) : (ev.name || ev.message)}</span>
                     {ev.total && ev.count && <span style={{ fontSize:11, color:'#94a3b8', background:'#f1f5f9', borderRadius:20, padding:'1px 8px', flexShrink:0 }}>{ev.count} / {ev.total}</span>}
                     {ev.rows !== undefined && isData && <span style={{ fontSize:11, fontWeight:600, color:ev.rows>0?'#3b82f6':'#94a3b8', background:ev.rows>0?'#dbeafe':'#f1f5f9', borderRadius:20, padding:'1px 8px', flexShrink:0 }}>{ev.rows.toLocaleString()} rows</span>}
                   </div>
@@ -436,13 +456,19 @@ export default function ExportImport() {
                   data:{icon:'🗃',bg:'#dcfce7',label:'#166534',badge:'#22c55e'}, ownership:{icon:'🔑',bg:'#fff7ed',label:'#9a3412',badge:'#f97316'},
                   grants:{icon:'🔓',bg:'#f0f9ff',label:'#075985',badge:'#0ea5e9'}, files:{icon:'📄',bg:'#f0fdf4',label:'#166534',badge:'#22c55e'},
                   scheduler:{icon:'⏱',bg:'#fef9c3',label:'#854d0e',badge:'#ca8a04'}, warn:{icon:'⚠️',bg:'#fffbeb',label:'#92400e',badge:'#f59e0b'},
-                  view:{icon:'👁',bg:'#dbeafe',label:'#1e40af',badge:'#3b82f6'}, done:{icon:'✅',bg:'#dcfce7',label:'#166534',badge:'#16a34a'}, error:{icon:'❌',bg:'#fee2e2',label:'#991b1b',badge:'#dc2626'},
+                  view:{icon:'👁',bg:'#dbeafe',label:'#1e40af',badge:'#3b82f6'},
+                  trigger:{icon:'🔔',bg:'#ffe4e6',label:'#9f1239',badge:'#f43f5e'}, done:{icon:'✅',bg:'#dcfce7',label:'#166534',badge:'#16a34a'}, error:{icon:'❌',bg:'#fee2e2',label:'#991b1b',badge:'#dc2626'},
                 }
                 const c = cfgI[ev.type] || {icon:'▸',bg:'#f1f5f9',label:'#475569',badge:'#94a3b8'}
                 return (
                   <div key={i} style={{ display:'flex', alignItems:'center', gap:10, padding:'7px 20px', borderBottom:'1px solid #f1f5f9', background:i%2===0?'#fff':'#f8fafc', fontSize:13 }}>
                     <span style={{ minWidth:80, textAlign:'center', fontSize:10, fontWeight:700, letterSpacing:.5, padding:'2px 6px', borderRadius:5, textTransform:'uppercase', background:c.bg, color:c.badge }}>{c.icon} {ev.type}</span>
-                    <span style={{ flex:1, fontWeight:500, color:c.label, overflow:'hidden', textOverflow:'ellipsis', whiteSpace:'nowrap' }}>{ev.name || ev.message}</span>
+                    {/* warn / error: the reason is in `message` — never hide it behind the bare name */}
+                    <span title={ev.message || ev.name} style={{ flex:1, fontWeight:500, color:c.label,
+                      overflow:'hidden', textOverflow:'ellipsis',
+                      whiteSpace:(ev.type==='warn'||ev.type==='error')?'normal':'nowrap',
+                      wordBreak:(ev.type==='warn'||ev.type==='error')?'break-word':'normal' }}>
+                      {(ev.type==='warn'||ev.type==='error') ? (ev.message || ev.name) : (ev.name || ev.message)}</span>
                     {ev.total && ev.count && <span style={{ fontSize:11, color:'#94a3b8', background:'#f1f5f9', borderRadius:20, padding:'1px 8px', flexShrink:0 }}>{ev.count}/{ev.total}</span>}
                     {ev.rows !== undefined && ev.type==='data' && <span style={{ fontSize:11, fontWeight:600, color:ev.rows>0?'#3b82f6':'#94a3b8', background:ev.rows>0?'#dbeafe':'#f1f5f9', borderRadius:20, padding:'1px 8px', flexShrink:0 }}>{ev.rows.toLocaleString()} rows</span>}
                   </div>
@@ -456,7 +482,7 @@ export default function ExportImport() {
                   ? <span style={{ fontSize:13, color:'#dc2626', fontWeight:500, flex:1 }}>❌ {importProgress.error}</span>
                   : <div style={{ flex:1 }}><div style={{ fontSize:13, color:'#166534', fontWeight:500, marginBottom:6 }}>✅ Application <strong>{importProgress.result?.lable}</strong> imported — {importProgress.result?.rows?.toLocaleString()} rows across {importProgress.result?.tables} tables</div></div>
                 }
-                <button onClick={() => { const lines = importProgress.events.map(ev => { const type=ev.type.toUpperCase().padEnd(12); const name=(ev.name||ev.message||'').padEnd(45); const extra=ev.total&&ev.count?`${ev.count}/${ev.total}`:ev.rows!==undefined?`${ev.rows} rows`:''; return `${type} ${name} ${extra}` }); const txt=['CSS Platform V3 — Import Log',`App    : ${importProgress.result?.lable || form.lable}`,`Schema : ${importProgress.result?.lable || form.lable}`,`Date   : ${new Date().toISOString()}`,`Tables : ${importProgress.result?.tables ?? '-'}`,`Rows   : ${importProgress.result?.rows?.toLocaleString() ?? '-'}`,'─'.repeat(60),...lines,'─'.repeat(60),`Total events: ${importProgress.events.length}`,importProgress.error?`ERROR: ${importProgress.error}`:'Status: SUCCESS'].join('\n'); const blob=new Blob([txt],{type:'text/plain'}); const url=URL.createObjectURL(blob); const a=document.createElement('a'); a.href=url; a.download=`${importProgress.result?.lable||form.lable}_import_log.txt`; document.body.appendChild(a); a.click(); document.body.removeChild(a); URL.revokeObjectURL(url) }} style={{ border:'1px solid #6366f1', background:'#6366f1', color:'#fff', borderRadius:8, padding:'6px 14px', cursor:'pointer', fontSize:13, fontWeight:500, flexShrink:0 }}>📄 Log</button>
+                <button onClick={() => { const lines = importProgress.events.map(ev => { const type=ev.type.toUpperCase().padEnd(12); const name=((ev.type==='warn'||ev.type==='error' ? (ev.message||ev.name) : (ev.name||ev.message))||'').padEnd(45); const extra=ev.total&&ev.count?`${ev.count}/${ev.total}`:ev.rows!==undefined?`${ev.rows} rows`:''; return `${type} ${name} ${extra}` }); const txt=['CSS Platform V3 — Import Log',`App    : ${importProgress.result?.lable || form.lable}`,`Schema : ${importProgress.result?.lable || form.lable}`,`Date   : ${new Date().toISOString()}`,`Tables : ${importProgress.result?.tables ?? '-'}`,`Rows   : ${importProgress.result?.rows?.toLocaleString() ?? '-'}`,'─'.repeat(60),...lines,'─'.repeat(60),`Total events: ${importProgress.events.length}`,importProgress.error?`ERROR: ${importProgress.error}`:'Status: SUCCESS'].join('\n'); const blob=new Blob([txt],{type:'text/plain'}); const url=URL.createObjectURL(blob); const a=document.createElement('a'); a.href=url; a.download=`${importProgress.result?.lable||form.lable}_import_log.txt`; document.body.appendChild(a); a.click(); document.body.removeChild(a); URL.revokeObjectURL(url) }} style={{ border:'1px solid #6366f1', background:'#6366f1', color:'#fff', borderRadius:8, padding:'6px 14px', cursor:'pointer', fontSize:13, fontWeight:500, flexShrink:0 }}>📄 Log</button>
               </div>
             )}
           </div>
@@ -511,9 +537,22 @@ export default function ExportImport() {
             <Field label="New Schema/Role *"><input value={form.newUser} onChange={set('newUser')} placeholder="pos2" required /></Field>
             <Field label="Schema Password *"><input type="password" value={form.NewPassword} onChange={set('NewPassword')} placeholder="••••••••" required /></Field>
           </div>
+          {connSteps.length > 0 && (
+            <div style={{ marginTop:16, padding:'10px 12px', borderRadius:8, border:'1px solid var(--border)', fontSize:12, lineHeight:1.7 }}>
+              {connSteps.map(x => (
+                <div key={x.name} style={{ color: x.ok ? 'var(--success)' : 'var(--danger, #dc2626)' }}>
+                  {x.ok ? '✔' : '✖'} <strong>{x.name}</strong> — {x.message}
+                </div>
+              ))}
+            </div>
+          )}
           <div style={{ display:'flex', gap:10, justifyContent:'flex-end', marginTop:20 }}>
             <Btn variant="ghost" type="button" onClick={() => setImportOpen(false)}>Cancel</Btn>
-            <Btn type="submit" loading={importing}>⬆ Import Application</Btn>
+            <Btn variant="ghost" type="button" loading={connTesting} onClick={handleConnTest}
+              disabled={!form.server || !form.service || !form.user || !form.password || !form.newUser}>
+              {connTested ? '✔ Tested' : 'Test Connection'}
+            </Btn>
+            <Btn type="submit" loading={importing} disabled={!connTested || !zipFile}>⬆ Import Application</Btn>
           </div>
         </form>
       </Modal>

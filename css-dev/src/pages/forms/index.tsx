@@ -1,7 +1,7 @@
 import { useState, useEffect, useCallback, useRef } from 'react'
 import FormDesigner from './designer'
 import { useAuthStore } from '../../store/auth'
-import { getForms, createForm, saveFormFull, getFormData, deletePage } from '../../api'
+import { getForms, createForm, saveFormFull, getFormData, deletePage, getTableNames } from '../../api'
 import api from '../../api'
 import toast from 'react-hot-toast'
 import { convertOldSchemas } from './convertOldSchema'
@@ -226,7 +226,7 @@ export default function FormsPage() {
     setModalOpen(true)
   }
 
-  const handleCreateForm = (e: React.FormEvent) => {
+  const handleCreateForm = async (e: React.FormEvent) => {
     e.preventDefault()
     const name    = formName.trim().toLowerCase()
     const caption = formCaption.trim()
@@ -247,6 +247,19 @@ export default function FormsPage() {
       setNameError(`"${name}" already exists in ${selectedApp}.cssforms`)
       return
     }
+
+    // The form name becomes the main header table name — block if that table
+    // is already owned by another form.
+    try {
+      const { data } = await getTableNames(selectedApp)
+      const owner = (data?.tables ?? []).find((t: any) =>
+        String(t.tablename ?? '').toLowerCase() === name
+      )
+      if (owner) {
+        setNameError(`Table "${name}" already belongs to form "${owner.tscreen}" — choose a different name`)
+        return
+      }
+    } catch { /* table check unavailable — let the designer catch it on save */ }
 
     setModalOpen(false)
     setDesignerForm({ name, caption })

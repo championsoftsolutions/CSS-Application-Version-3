@@ -160,6 +160,17 @@ export default function PrintDesignerPanel({ form, onFormChange, docs }: Props) 
     const next = [...designs, d]
     setDesigns(next); commit(next); setActiveId(d.id); setSel({ kind: 'page' })
   }
+  /** BUNDLE: an entry that prints several designs of this form one after another as ONE document. */
+  const addBundle = () => {
+    const n = designs.filter(d => Array.isArray(d.bundle)).length + 1
+    let name = `bundle${n}`; let i = n
+    while (designs.some(d => d.name === name)) name = `bundle${++i}`
+    const d = newDesign(name)
+    d.caption = form?.caption ? `${form.caption} - Bundle` : 'Bundle'
+    d.bundle = designs.filter(x => !Array.isArray(x.bundle)).map(x => x.id)   // start with all designs; remove / reorder
+    const next = [...designs, d]
+    setDesigns(next); commit(next); setActiveId(d.id); setSel({ kind: 'page' })
+  }
   const duplicateDesign = () => {
     if (!design) return
     const copy: IPrintDesign = JSON.parse(JSON.stringify(design))
@@ -816,6 +827,67 @@ export default function PrintDesignerPanel({ form, onFormChange, docs }: Props) 
     )
   }
 
+  // ── BUNDLE editor (no canvas — just the list of designs it prints) ──────────
+  if (Array.isArray(design.bundle)) {
+    const ids = design.bundle
+    const normal = designs.filter(d => !Array.isArray(d.bundle))
+    const setIds = (next: string[]) => updateDesign(d => ({ ...d, bundle: next }))
+    const move = (i: number, dir: -1 | 1) => { const j = i + dir; if (j < 0 || j >= ids.length) return; const a = [...ids];[a[i], a[j]] = [a[j], a[i]]; setIds(a) }
+    return (
+      <div style={{ flex: 1, display: 'flex', flexDirection: 'column', minHeight: 0, background: '#f3f4f6' }}>
+        <div style={S.toolbar}>
+          <span style={{ fontSize: 12, fontWeight: 600, color: '#374151' }}>Print design</span>
+          <select value={design.id} onChange={e => { setActiveId(e.target.value); setSel({ kind: 'page' }) }} style={{ ...S.input, width: 200 }}>
+            {designs.map(d => <option key={d.id} value={d.id}>{Array.isArray(d.bundle) ? '📦 ' : ''}{d.caption || d.name} ({d.name})</option>)}
+          </select>
+          <button style={S.btn} onClick={addDesign}>+ New</button>
+          <button style={S.btn} onClick={addBundle}>📦 New bundle</button>
+          <button style={{ ...S.btn, color: '#b91c1c' }} onClick={deleteDesign}>Delete</button>
+        </div>
+        <div style={{ padding: 16, overflowY: 'auto', maxWidth: 720 }}>
+          <div style={{ fontSize: 15, fontWeight: 700, marginBottom: 4 }}>📦 Print bundle</div>
+          <div style={{ fontSize: 12, color: '#6b7280', marginBottom: 14, lineHeight: 1.5 }}>
+            Prints the designs below <b>one after another as one document</b> (each starts on a new page) — e.g. a Personal File:
+            Check List → Appointment Order → Induction. It appears in the form's Print list like any other design.
+            Page size, margins and the page stamp (<code>Page {'{{page}}'} of {'{{pages}}'}</code>, counted over the whole bundle) come from the <b>first</b> design.
+          </div>
+          <div style={{ display: 'flex', gap: 8, marginBottom: 14 }}>
+            <div style={{ flex: 1 }}>
+              <div style={{ fontSize: 11, color: '#6b7280', marginBottom: 2 }}>Caption (shown in the Print list)</div>
+              <input style={S.input} value={design.caption} onChange={e => updateDesign(d => ({ ...d, caption: e.target.value }))} />
+            </div>
+            <div style={{ width: 180 }}>
+              <div style={{ fontSize: 11, color: '#6b7280', marginBottom: 2 }}>Name (for scripts: print('name'))</div>
+              <input style={S.input} value={design.name} onChange={e => updateDesign(d => ({ ...d, name: e.target.value.replace(/[^A-Za-z0-9_]/g, '') }))} />
+            </div>
+          </div>
+          <div style={S.sectionTitle}>Designs in this bundle — printed in this order</div>
+          {!ids.length && <div style={{ fontSize: 12, color: '#9ca3af', margin: '6px 0 10px' }}>Nothing yet — add a design below.</div>}
+          {ids.map((id, i) => {
+            const m = normal.find(d => d.id === id)
+            return (
+              <div key={id + i} style={{ display: 'flex', alignItems: 'center', gap: 6, padding: '6px 8px', background: '#fff', border: '1px solid #e5e7eb', borderRadius: 6, marginBottom: 4 }}>
+                <span style={{ width: 22, textAlign: 'center', fontSize: 12, color: '#6b7280' }}>{i + 1}</span>
+                <span style={{ flex: 1, fontSize: 13, color: m ? '#111827' : '#b91c1c' }}>
+                  {m ? <>{m.caption || m.name} <span style={{ color: '#9ca3af' }}>({m.name})</span></> : 'Design no longer exists — remove it'}
+                </span>
+                <button style={S.mini} disabled={i === 0} onClick={() => move(i, -1)} title="Move up">↑</button>
+                <button style={S.mini} disabled={i === ids.length - 1} onClick={() => move(i, 1)} title="Move down">↓</button>
+                <button style={{ ...S.mini, color: '#b91c1c' }} onClick={() => setIds(ids.filter((_, k) => k !== i))} title="Remove from the bundle">✕</button>
+              </div>
+            )
+          })}
+          <div style={{ marginTop: 8 }}>
+            <select value="" onChange={e => { const v = e.target.value; if (v) setIds([...ids, v]) }} style={{ ...S.input, width: 260 }}>
+              <option value="">＋ Add a design…</option>
+              {normal.map(d => <option key={d.id} value={d.id}>{d.caption || d.name} ({d.name}){ids.includes(d.id) ? ' — already added' : ''}</option>)}
+            </select>
+          </div>
+        </div>
+      </div>
+    )
+  }
+
   const renderBandEls = (band: BandKey) => design[band].elements.map(el => {
     const selected = sel.kind === 'el' && sel.band === band && (sel.id === el.id || multi.includes(el.id))
     const isPrimary = sel.kind === 'el' && sel.band === band && sel.id === el.id
@@ -985,9 +1057,10 @@ export default function PrintDesignerPanel({ form, onFormChange, docs }: Props) 
       <div style={S.toolbar}>
         <span style={{ fontSize: 12, fontWeight: 600, color: '#374151' }}>Print design</span>
         <select value={design.id} onChange={e => { setActiveId(e.target.value); setSel({ kind: 'page' }) }} style={{ ...S.input, width: 200 }}>
-          {designs.map(d => <option key={d.id} value={d.id}>{d.caption || d.name} ({d.name})</option>)}
+          {designs.map(d => <option key={d.id} value={d.id}>{Array.isArray(d.bundle) ? '📦 ' : ''}{d.caption || d.name} ({d.name})</option>)}
         </select>
         <button style={S.btn} onClick={addDesign}>+ New</button>
+        <button style={S.btn} onClick={addBundle} title="One entry that prints several designs together as one document (e.g. Personal File)">📦 New bundle</button>
         <button style={S.btn} onClick={duplicateDesign}>Duplicate</button>
         <select value="" title="Download as a .json file (to another form, app or server)"
           onChange={e => { const v = e.target.value as 'one' | 'all'; e.target.value = ''; if (v) exportDesigns(v) }}
@@ -1506,6 +1579,11 @@ export default function PrintDesignerPanel({ form, onFormChange, docs }: Props) 
                 </div>
               )}
               {!t.sameRow && <Row label="Space above (mm)"><Num value={t.gapBefore ?? 4} onChange={v => updateTable(x => ({ ...x, gapBefore: Math.max(0, v) }))} /></Row>}
+              {tIdx > 0 && !t.sameRow && (t.placement ?? 'body') === 'body' && (
+                <div style={{ marginBottom: 8 }} title="The table (and everything after it) starts on a new page — e.g. a new section of a multi-page document">
+                  <Check label="Start a new page before this table" v={!!t.pageBreakBefore} on={v => updateTable(x => ({ ...x, pageBreakBefore: v }))} />
+                </div>
+              )}
               {t.kind === 'layout' && t.layout ? (<>
               <Row label="Row height (mm, minimum — grows with the text)"><Num value={t.rowHeight} onChange={v => updateTable(x => ({ ...x, rowHeight: Math.max(2, v) }))} /></Row>
               <div style={{ ...S.sectionTitle, marginTop: 10 }}>Layout table</div>

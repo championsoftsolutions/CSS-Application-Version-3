@@ -12,7 +12,7 @@ import { htmlToPdf } from '../form/print/printPdf'
 import toast from 'react-hot-toast'
 import { queryData, selectparam, executeSQL, apiInstance, getFormData } from '../api'
 import { ResizableTooltip } from '../form/components/ResizableTooltip'
-import { EXPR_BUILTINS } from '../form/service/FormService'
+import { EXPR_BUILTINS, rewriteIfExpr } from '../form/service/FormService'
 
 // ── Types ─────────────────────────────────────────────────────────────────────
 // Conditional format rule — matches GroupCondFmt from designer
@@ -24,7 +24,7 @@ interface CondFmtRule {
 
 interface ColDef {
   cname: string; caption: string
-  dataType?: 'numeric' | 'date' | 'image' | 'string' | 'character'
+  dataType?: 'numeric' | 'date' | 'image' | 'string' | 'character' | 'attachment'
   colDecimal?: number; colWith?: number
   alignment?: 'left' | 'center' | 'right'
   applyComma?: boolean   // thousands separator for numbers (default true)
@@ -36,6 +36,7 @@ interface ColDef {
   displayToatl?: boolean; runningTotal?: boolean
   condFormat?: CondFmtRule[]   // new full format from designer
   isManual?: boolean; colexpression?: string
+  freeze?: boolean        // freeze this column (and all to its left) when report opens
   // interaction flags (new)
   allowSort?: boolean; allowFilter?: boolean; allowResize?: boolean; colAction?: string; noRepeat?: boolean; zeroOff?: boolean
   toolTip?: boolean; tooltipValue?: string; tooltipSql?: string
@@ -50,7 +51,278 @@ interface ColDef {
     popupWidth?: number; popupHeight?: number
     mapFields: { lpname: string; lvalue?: string; lcol?: string }[]
   }
+  // Column progress-bar indicator: fills cell background left-to-right (value/max ratio)
+  colIndValue?: string   // expression for filled amount (e.g. grnqty)
+  colIndMax?: string     // expression for total amount   (e.g. qty)
+  colIndColor?: string   // filled color   (default #22c55e green)
+  colIndBgColor?: string // balance color  (default #fca5a5 red)
+  // Prefix / Suffix — static text or JS expression using row columns + rowNo
+  colPrefix?: string     // static prefix  e.g. '₹'
+  colPrefixExpr?: string // conditional    e.g. "amount < 0 ? '(' : ''"
+  colSuffix?: string     // static suffix  e.g. 'kg'
+  colSuffixExpr?: string // conditional    e.g. "runb < 0 ? 'Cr' : 'Dr'"
+  /** Clicking this cell opens the sub report of this name (grid Allow Sub Button). */
+  subReport?: string
+  // Sign display for numeric columns
+  signDisplay?: 'default' | 'always' | 'never' | 'accounting'
+  // 'default'    — normal  (+ve: no sign,  -ve: minus)
+  // 'always'     — always  (+ve: + prefix, -ve: minus)
+  // 'never'      — no sign (absolute value shown)
+  // 'accounting' — +ve: normal,  -ve: wrapped in (brackets)
 }
+// ── Sub Report ────────────────────────────────────────────────────────────────
+// A second query shown as an indented table under every master row (an order
+// and its lines). It runs ONCE for the whole page, not once per row: the rows
+// come back together and are bucketed by the link column on the client.
+/**
+ * Is a cell empty for display purposes? A column that stores a path only when
+ * there is a file often comes back as the TEXT 'null' or a blank, and an <img>
+ * built from that still goes to the network and comes back 404.
+ */
+const isBlankVal = (v: any) =>
+  v === null || v === undefined || String(v).trim() === '' || /^(null|undefined)$/i.test(String(v).trim())
+
+/**
+ * The image paths held in one cell. A column can carry several, separated by
+ * a comma, a semicolon or a newline — one order with two photos, say. Used as
+ * a single src the whole string is requested verbatim and comes back 404, so
+ * it is split and each path rendered on its own.
+ */
+const imgList = (v: any): string[] => {
+  if (isBlankVal(v)) return []
+  const s = String(v).trim()
+  if (s.startsWith('data:')) return [s]          // a base64 image may itself contain commas
+  return s.split(/[,;\n]+/).map(x => x.trim()).filter(x => x && !isBlankVal(x))
+}
+
+/** Comparison used by one Sub Report link pair. Absent = '='. */
+type SubLinkOp = '=' | '<>' | 'like' | '>=' | '>' | '<=' | '<'
+
+/**
+ * Does one link pair hold between a master value and a detail value?
+ * Reads left to right: master <op> sub.
+ *   '='  '<>'          — text compare, as the bucket keys do
+ *   '>' '>=' '<' '<='  — numeric when both sides are numbers, else text
+ *                        (ISO dates sort correctly as text)
+ *   'like'             — the sub value is the pattern, % and _ as in SQL,
+ *                        case-insensitive; a pattern with no wildcard is
+ *                        treated as "contains"
+ */
+function subLinkMatch(mv: any, sv: any, op: SubLinkOp): boolean {
+  const ms = mv === null || mv === undefined ? '' : String(mv)
+  const ss = sv === null || sv === undefined ? '' : String(sv)
+  if (op === '=')  return ms === ss
+  if (op === '<>') return ms !== ss
+  if (op === 'like') {
+    if (!ss) return false
+    const v = ms.toLowerCase(), p = ss.toLowerCase()
+    if (!/[%_]/.test(p)) return v.includes(p)
+    // escape the regex specials first — % and _ are not among them
+    const rx = new RegExp('^' + p.replace(/[.*+?^${}()|[\]\\]/g, '\\$&').replace(/%/g, '.*').replace(/_/g, '.') + '$')
+    return rx.test(v)
+  }
+  const mn = Number(ms), sn = Number(ss)
+  const numeric = ms.trim() !== '' && ss.trim() !== '' && !isNaN(mn) && !isNaN(sn)
+  const c = numeric ? (mn < sn ? -1 : mn > sn ? 1 : 0) : ms.localeCompare(ss)
+  if (op === '>')  return c > 0
+  if (op === '>=') return c >= 0
+  if (op === '<')  return c < 0
+  if (op === '<=') return c <= 0
+  return false
+}
+
+/**
+ * A link pair whose sub side is written `:name` feeds the master value into
+ * the sub query as a parameter. It is never compared to a column of the
+ * result — the result has no such column — so it takes no part in bucketing
+ * or in the match filters.
+ */
+const isFeedPair = (p: { sub?: string }) => p?.sub?.[0] === ':'
+
+/** Does this sub report fetch per opened row rather than once for the page? */
+const isLazySub = (d: { loadOnClick?: boolean; sourceReport?: string }) =>
+  !!d.loadOnClick || !!d.sourceReport?.trim()
+
+interface SubReportDef {
+  /** Identifies this sub report; a column points at it by this name. */
+  name?: string
+  enabled?: boolean
+  sqlData?: string
+  column?: ColDef[]
+  /**
+   * Column pairs that tie a detail row to its master row. Several are normal:
+   * a sub-grid needs the voucher key AND the row link, because subkey/subno
+   * values restart in every voucher.
+   */
+  /**
+   * The sub side is normally a column of the detail result. Written `:name` it
+   * is instead a PARAMETER OF THE SUB QUERY: the master value is sent into the
+   * query under that name rather than compared to a column afterwards. That
+   * needs `loadOnClick`, since one page-level query cannot carry a different
+   * value for each master row.
+   */
+  links?: { master: string; sub: string; op?: SubLinkOp }[]
+  /** Legacy single pair — read when `links` is absent. */
+  linkMaster?: string
+  linkSub?: string
+  caption?: string
+  /** Footer row totalling the sub columns that have Display Total on. */
+  showTotals?: boolean
+  /**
+   * true  — opens when the user clicks the column that carries it (the report
+   *         equivalent of a grid's Allow Sub Button field).
+   * false — always shown under every master row.
+   */
+  collapsed?: boolean
+  /** Hide the whole block for a master row with no detail rows. */
+  hideEmpty?: boolean
+  /** false hides the detail table's column header row. Absent = shown. */
+  showHeader?: boolean
+  /**
+   * Load On Click — run the query when a row is opened instead of once for the
+   * whole page. Only meaningful with `collapsed`. Each opened row gets its own
+   * request and its own cached result; the master row's link values are passed
+   * as parameters named after both the master and the sub column, so the SQL
+   * can narrow itself with `WHERE ... = :<column>`.
+   */
+  loadOnClick?: boolean
+  /**
+   * Instead of its own SQL, run an existing report as the detail: its query,
+   * its columns and its parameters. Always loads per row (one query cannot
+   * carry a different value for each master row), so it behaves as if
+   * `loadOnClick` were on whether or not it is set.
+   */
+  sourceReport?: string
+  /**
+   * One open at a time: opening this sub report under a row closes it under
+   * whichever row had it open before. Applies to opening a single row — an
+   * "all rows" action command still expands every row.
+   */
+  accordion?: boolean
+  /**
+   * Name of the main-report column the detail table lines up under. Empty =
+   * the left edge. Usually the column that opens it, but any column works.
+   */
+  startAtColumn?: string
+  /**
+   * Tallest the detail table may be, in px (Sub Report → Height). Past it the
+   * table scrolls inside itself rather than pushing the master rows apart.
+   * Absent / 0 = as tall as its rows need, the long-standing behaviour.
+   */
+  maxHeight?: number
+}
+
+// ── Sub Report table — the indented detail grid under a master row ───────────
+function SubTable({ cols, rows, themeColor, def, onClose, indent = 22 }: {
+  cols: ColDef[]; rows: any[]; themeColor: string; def: SubReportDef
+  /** Set for a click-to-open sub report, so it can be shut again. */
+  onClose?: () => void
+  /** Left offset in px — lines the table up with the column that opens it. */
+  indent?: number
+}) {
+  const totals: Record<string, number> = {}
+  if (def.showTotals) {
+    for (const c of cols) {
+      if (!c.displayToatl || (c.dataType !== 'numeric' && c.dataType !== 'character')) continue
+      totals[c.cname] = rows.reduce((s, r) => s + parseNum(c.colexpression?.trim() ? evalColVal(c, r) : r[c.cname]), 0)
+    }
+  }
+  const hasTotals = Object.keys(totals).length > 0
+  // Sub Report → Height. 0 / absent keeps the table as tall as its rows need.
+  const capH = Math.max(0, Math.round(Number(def.maxHeight) || 0))
+  const th: React.CSSProperties = {
+    padding: '6px 10px', textAlign: 'left', fontSize: 12, fontWeight: 700, color: '#374151',
+    background: '#eef1f6', borderBottom: '1px solid #d9dee8', whiteSpace: 'nowrap',
+  }
+  return (
+    <div style={{ marginLeft: indent, border: '1px solid #e2e6ee', borderRadius: 6, overflow: 'hidden', background: '#fff', width: 'fit-content', minWidth: 320, maxWidth: '100%' }}>
+      {(def.caption || onClose) && (
+        <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 8,
+          padding: '5px 10px', fontSize: 11.5, fontWeight: 700, color: themeColor,
+          background: themeColor + '0e', borderBottom: '1px solid #e2e6ee' }}>
+          <span>{def.caption}{rows.length ? ` · ${rows.length}` : ''}</span>
+          {onClose && (
+            <span onClick={onClose} title="Close"
+              style={{ cursor: 'pointer', color: '#6b7280', fontSize: 13, lineHeight: 1, padding: '0 2px' }}>✕</span>
+          )}
+        </div>
+      )}
+      {/* Height (Sub Report → Height): past it the detail scrolls inside itself
+          instead of pushing the master rows apart. The caption bar stays above
+          the scroller, and the header / total rows stick inside it. */}
+      <div style={capH > 0
+        ? { maxHeight: capH, overflowY: 'auto', overflowX: 'auto', overscrollBehavior: 'contain' }
+        : undefined}>
+      {/* Widths come from the Sub Report Columns grid. The table hugs its
+          content instead of stretching across the whole report, so a two-column
+          detail does not end up with one column metres wide. */}
+      <table style={{ width: 'auto', minWidth: 320, maxWidth: '100%', borderCollapse: 'collapse', fontSize: 12.5,
+        tableLayout: cols.some(c => c.colWith) ? 'fixed' : 'auto' }}>
+        <colgroup>
+          {cols.map(c => <col key={c.cname} style={c.colWith ? { width: c.colWith } : undefined} />)}
+        </colgroup>
+        {/* Header row — off when Show Header is cleared, for a detail table
+            that reads as a continuation of the master row. */}
+        {def.showHeader !== false && (
+          <thead style={capH > 0 ? { position: 'sticky', top: 0, zIndex: 2 } : undefined}>
+            <tr>{cols.map(c => (
+              <th key={c.cname} style={{ ...th, textAlign: c.alignment ?? (c.dataType === 'numeric' ? 'right' : 'left') }}>
+                {c.caption || c.cname}
+              </th>
+            ))}</tr>
+          </thead>
+        )}
+        <tbody>
+          {rows.map((r, i) => (
+            <tr key={i} style={{ background: i % 2 ? '#fafbfd' : '#fff' }}>
+              {cols.map(c => {
+                const raw = cellExprVal(c, { ...r, rowNo: i })
+                const txt = formatValue(raw, c)
+                const num = c.dataType === 'numeric'
+                return (
+                  <td key={c.cname} style={{ padding: '5px 10px', borderBottom: '1px solid #f1f3f7',
+                    overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap',
+                    textAlign: c.alignment ?? (num ? 'right' : 'left'),
+                    color: c.colorPick && c.colorPick !== '#000000' ? c.colorPick : '#1f2937',
+                    fontVariantNumeric: 'tabular-nums' }}>
+                    {c.dataType === 'image' && imgList(raw).length
+                      ? <span style={{ display: 'inline-flex', gap: 3 }}>
+                          {imgList(raw).map((sv, si) => (
+                            <img key={si} src={sv} alt="" style={{ height: 28, maxWidth: 48, objectFit: 'contain', borderRadius: 4, cursor: 'zoom-in' }}
+                              onClick={e => { e.stopPropagation(); showImagePopup(sv, imgList(raw)) }}
+                              onError={e => { (e.currentTarget as HTMLImageElement).style.display = 'none' }} />
+                          ))}
+                        </span>
+                      : <span title={txt.length > 28 ? txt : undefined}>{txt}</span>}
+                  </td>
+                )
+              })}
+            </tr>
+          ))}
+          {!rows.length && (
+            <tr><td colSpan={cols.length} style={{ padding: '8px 10px', color: '#9ca3af', fontStyle: 'italic' }}>No detail rows</td></tr>
+          )}
+        </tbody>
+        {hasTotals && (
+          <tfoot style={capH > 0 ? { position: 'sticky', bottom: 0, zIndex: 2 } : undefined}>
+            <tr style={{ background: '#eef1f6' }}>
+              {cols.map((c, i) => (
+                <td key={c.cname} style={{ padding: '6px 10px', fontWeight: 700, borderTop: '1px solid #d9dee8', background: '#eef1f6',
+                  textAlign: totals[c.cname] !== undefined ? 'right' : 'left', color: totals[c.cname] !== undefined ? themeColor : '#374151' }}>
+                  {totals[c.cname] !== undefined
+                    ? formatValue(totals[c.cname], { ...c, dataType: 'numeric' as const })
+                    : (i === 0 ? (def.caption ? `Total ${def.caption}` : 'Total') : '')}
+                </td>
+              ))}
+            </tr>
+          </tfoot>
+        )}
+      </table>
+      </div>
+    </div>
+  )
+}
+
 interface ParamDef {
   paramName: string; paramCaption: string; paramDataType: string
   paramModeOfEntry: 'Input' | 'Select' | 'MutiSelect' | 'Button'
@@ -67,12 +339,19 @@ interface ExtraFooterRow  { id: string; caption: string; captionCol: string; ite
 interface GroupDef { groupName: string; displayCol?: string; footerName?: string; footerCol?: string; showCount?: 'header' | 'footer' | 'both'; totalIn?: 'header' | 'footer' | 'both'; extraFooter?: boolean; extraFooterRows?: ExtraFooterRow[]; noRepeat?: boolean; defaultCollapse?: boolean }
 interface ReportData {
   iviewId?: number; rname: string; rcaption: string; sqlData: string
-  grandTotal: boolean; rowHeight?: number
+  grandTotal: boolean
+  /** Where the Grand Total (Σ) row sits. Absent = 'footer', as it has always been. */
+  grandTotalPos?: 'header' | 'footer'
+  rowHeight?: number
   column: ColDef[]; paramData: ParamDef[]; groups: GroupDef[]
   summary?: SummaryRowDef[]   // Summary tab — rows under the Grand Total
   summaryColor?: string
+  subReports?: SubReportDef[] // Sub Report tab — detail tables under a row
+  subReport?: SubReportDef    // legacy single sub report (still read)
   actions?: any[]   // ReportAction[]
-  tasks?: { key: string; caption: string; type: 'Group' | 'Task'; group?: string; action?: string }[]
+  tasks?: { key: string; caption: string; type: 'Group' | 'Task'; group?: string; action?: string; bg?: string; color?: string
+    /** Show Condition — the button appears only while this expression is true. */
+    showCond?: string }[]
   title1: string; title2: string; title3: string; hiddenCBox?: boolean
   exportExcel?: boolean   // show Excel export button (default false)
   exportMenu?: boolean    // Export ▾ menu: Excel, CSV, PDF, JSON, XML, Image (default false)
@@ -83,10 +362,23 @@ interface ReportData {
   cardRowNo?: boolean              // Card view: row number in the card's corner (default false)
   cardCollapse?: 'none' | 'expanded' | 'collapsed'  // Card view: ▾/▸ per card; collapsed = first line only
   cardCollapseRow?: boolean        // ▾/▸ opens / closes all cards of that row together (default false)
+  cardsPerRowExpr?: string         // Card view: expression → cards per row (1–6), overrides cardsPerRow; e.g. rowCount <= 4 ? 1 : 4
+  cardFullRowExpr?: string         // Card view: per-record condition; true → that card takes the full row; e.g. status == 'Pending'
+  cardMergeDir?: 'row' | 'column'  // Card Merge Rows layout: row = one record below the other (default), column = side by side
+  cardIndicatorValue?: string       // Card left-border indicator: expression for the current value (e.g. grnqty)
+  cardIndicatorMax?: string         // Card left-border indicator: expression for the maximum value (e.g. poqty)
+  cardIndicatorColor?: string       // Card left-border indicator: filled / received color (default #22c55e)
+  cardIndicatorBgColor?: string     // Card left-border indicator: balance / remaining color (default #fca5a5)
+  cardMergeExpr?: string           // Card view: per-record condition / key; next records with the same result share one card; e.g. rowNo in (2,3) || rowNo in (6,7,8)
   showColumn?: boolean    // show column visibility panel (default false)
   autoFitColumn?: boolean // auto-fit columns on first run (default true)
+  filterButton?: boolean  // show the Filters button in the toolbar (default true)
   /** First N columns exposed as param1…paramN in task/action scripts (0 = none) */
   paramColumn?: 0 | 1 | 2 | 3 | 4
+  /** Tree View: the numeric column holding each row's depth (1 = top). Empty = off. */
+  treeLevelCol?: string
+  /** Tree View: open down to this depth when the report runs (0 / empty = all). */
+  treeDefaultLevel?: number
   /** Enable pagination */
   pagination?: boolean
   /** Rows per page for pagination (default 20) */
@@ -106,12 +398,18 @@ interface ReportData {
 function formatValue(v: any, col: ColDef): string {
   if (v === null || v === undefined || v === '') return ''
   const dt = col.dataType ?? 'string'
-  if (dt === 'image') return ''  // image cells render <img> directly, not text
+  if (dt === 'image' || dt === 'attachment') return ''  // rendered directly, not as text
   if (dt === 'numeric' || dt === 'character' && typeof v === 'number') {
     const n = typeof v === 'number' ? v : parseFloat(v)
     if (!isNaN(n)) {
       if (n === 0 && col.zeroOff) return ''   // Zero Off — hide zero values
-      return n.toLocaleString('en-IN', { minimumFractionDigits: col.colDecimal ?? 0, maximumFractionDigits: col.colDecimal ?? 2, useGrouping: col.applyComma !== false })
+      const absStr = Math.abs(n).toLocaleString('en-IN', { minimumFractionDigits: col.colDecimal ?? 0, maximumFractionDigits: col.colDecimal ?? 2, useGrouping: col.applyComma !== false })
+      const sign = col.signDisplay ?? 'default'
+      if (sign === 'never')      return absStr
+      if (sign === 'always')     return n < 0 ? `-${absStr}` : `+${absStr}`
+      if (sign === 'accounting') return n < 0 ? `(${absStr})` : absStr
+      // default
+      return n < 0 ? `-${absStr}` : absStr
     }
     return String(v)
   }
@@ -134,15 +432,83 @@ function parseNum(v: any): number {
 }
 
 // Evaluate a column value for a row — uses colexpression if set, else raw field
-function evalColVal(c: { cname: string; colexpression?: string }, r: any): number {
+// Evaluate a string expression against a row (returns string result)
+function evalStrExpr(expr: string, r: any): string {
+  try {
+    const sc = exprRowScope(r)
+    const keys = Object.keys(sc).filter(k => /^[A-Za-z_$][A-Za-z0-9_$]*$/.test(k))
+    // eslint-disable-next-line no-new-func
+    return String(new Function(...keys, `"use strict"; return (${expr})`)(...keys.map(k => sc[k])) ?? '')
+  } catch { return '' }
+}
+// Apply colPrefix/colPrefixExpr + colSuffix/colSuffixExpr to a formatted value string
+function applyColFix(c: ColDef, formatted: string, row: any): string {
+  if (!formatted && formatted !== '0') return formatted
+  const pre  = c.colPrefixExpr?.trim() ? evalStrExpr(c.colPrefixExpr, row) : (c.colPrefix ?? '')
+  const suf  = c.colSuffixExpr?.trim() ? evalStrExpr(c.colSuffixExpr, row) : (c.colSuffix ?? '')
+  return `${pre}${formatted}${suf}`
+}
+
+/**
+ * The scope a column Expression is evaluated in: the report's parameters and the
+ * application variables underneath, the row's own columns on top — so a column
+ * named the same as a parameter still wins, and an expression like "pledger"
+ * (a report parameter) resolves instead of throwing a ReferenceError and
+ * falling back to an empty cell.
+ *
+ * The parameter half lives in a module-level slot rather than being threaded
+ * through every caller: expressions are evaluated from dozens of places (cells,
+ * group totals, grand totals, sub-tables, the print builders) and all of them
+ * run synchronously underneath one report viewer, which refreshes the slot on
+ * each render. printReport/printCards run from click handlers instead, so they
+ * carry the scope on the report object as __exprScope and restore it themselves.
+ */
+let defaultExprScope: Record<string, any> = {}
+function setExprScope(s?: Record<string, any> | null) { defaultExprScope = s ?? {} }
+
+function exprRowScope(r: any, extra?: Record<string, any>): Record<string, any> {
+  const base = extra ?? defaultExprScope
+  const keys = Object.keys(base)
+  if (!keys.length) return r
+  return { ...base, ...r }
+}
+
+function evalColVal(c: { cname: string; colexpression?: string }, r: any, extra?: Record<string, any>): number {
   if (c.colexpression?.trim()) {
     try {
-      const keys = Object.keys(r).filter(k => /^[A-Za-z_$][A-Za-z0-9_$]*$/.test(k))
+      const sc = exprRowScope(r, extra)
+      const keys = Object.keys(sc).filter(k => /^[A-Za-z_$][A-Za-z0-9_$]*$/.test(k))
       // eslint-disable-next-line no-new-func
-      return parseNum(new Function(...keys, `"use strict"; return (${c.colexpression})`)(...keys.map(k => r[k])))
+      return parseNum(new Function(...keys, `"use strict"; return (${c.colexpression})`)(...keys.map(k => sc[k])))
     } catch { return 0 }
   }
   return parseNum(r[c.cname])
+}
+
+/**
+ * A column's value the way the table shows it: the expression result when the
+ * column has one, otherwise the raw cell. evalColVal is the numeric sibling of
+ * this — it forces a number for totals, which is wrong for a character column.
+ */
+function colRawVal(c: { cname: string; colexpression?: string }, r: any, extra?: Record<string, any>): any {
+  if (!c.colexpression?.trim()) return r[c.cname]
+  try {
+    const sc = exprRowScope(r, extra)
+    const keys = Object.keys(sc).filter(k => /^[A-Za-z_$][A-Za-z0-9_$]*$/.test(k))
+    // eslint-disable-next-line no-new-func
+    return new Function(...keys, `"use strict"; return (${c.colexpression})`)(...keys.map(k => sc[k]))
+  } catch { return r[c.cname] }
+}
+
+/**
+ * A cell's value for display or export. A numeric column goes through
+ * evalColVal, which forces a number so formatting and running totals behave;
+ * every other column goes through colRawVal, because forcing a number there
+ * turned a text Expression — a parameter name such as `pledger`, say — into 0.
+ */
+function cellExprVal(c: ColDef, r: any, extra?: Record<string, any>): any {
+  if (!c.colexpression?.trim()) return r[c.cname]
+  return c.dataType === 'numeric' ? evalColVal(c, r, extra) : colRawVal(c, r, extra)
 }
 
 // Normalise a condFormat rule — handles both old format (fontBold/fontItalic/fontUnderline/colorPick)
@@ -180,7 +546,9 @@ function evalCondFmt(col: ColDef, row: any): React.CSSProperties {
         }
       )
 
-      const ok = new Function('row', `"use strict"; try { return !!(${expr}) } catch(e){ return false }`)(row)
+      // Scope includes the report parameters underneath the row, so a rule may
+      // test a parameter the same way a column Expression can.
+      const ok = new Function('row', `"use strict"; try { return !!(${expr}) } catch(e){ return false }`)(exprRowScope(row))
 
       if (ok) return {
         color:           rule.foreColor && rule.foreColor !== '#000000' ? rule.foreColor : undefined,
@@ -376,19 +744,184 @@ function pvSplitRows(rows: any[], split?: Record<string, string>): any[] {
   })
 }
 
+// Open a single attachment file with auth token (fetch → blob URL → new tab)
+async function openAttachment(apiUrl: string) {
+  const token = sessionStorage.getItem('css-app-token') ?? ''
+  try {
+    const res = await fetch(apiUrl, { headers: token ? { Authorization: `Bearer ${token}` } : {} })
+    if (!res.ok) { alert(`Attachment error: ${res.status} ${res.statusText}`); return }
+    const blob = await res.blob()
+    const blobUrl = URL.createObjectURL(blob)
+    const win = window.open(blobUrl, '_blank')
+    setTimeout(() => URL.revokeObjectURL(blobUrl), 60000)
+    if (!win) {
+      const a = document.createElement('a')
+      a.href = blobUrl; a.download = apiUrl.split('/').pop() ?? 'attachment'
+      a.click()
+    }
+  } catch (e) { alert(`Failed to open attachment: ${e}`) }
+}
+
+// Show attachment list popup: fetch folder listing → render files → click to open
+async function showAttachmentList(folderApiUrl: string, themeColor: string) {
+  const token = sessionStorage.getItem('css-app-token') ?? ''
+  // Remove existing popup if any
+  document.getElementById('__att_popup')?.remove()
+
+  // Loading indicator
+  const popup = document.createElement('div')
+  popup.id = '__att_popup'
+  popup.style.cssText = `position:fixed;inset:0;z-index:99999;display:flex;align-items:center;justify-content:center;background:rgba(0,0,0,.45)`
+  popup.innerHTML = `<div style="background:#fff;border-radius:10px;padding:28px 32px;min-width:340px;max-width:520px;box-shadow:0 8px 40px rgba(0,0,0,.22);font-family:'Outfit',sans-serif">
+    <div style="font-weight:700;font-size:15px;color:#111;margin-bottom:16px;display:flex;align-items:center;justify-content:space-between">
+      <span>📎 Attachments</span>
+      <span id="__att_close" style="cursor:pointer;font-size:20px;color:#9ca3af;line-height:1">×</span>
+    </div>
+    <div id="__att_body" style="color:#6b7280;font-size:13px">Loading…</div>
+  </div>`
+  document.body.appendChild(popup)
+  popup.addEventListener('click', e => { if (e.target === popup) popup.remove() })
+  document.getElementById('__att_close')?.addEventListener('click', () => popup.remove())
+
+  try {
+    const res = await fetch(folderApiUrl, { headers: token ? { Authorization: `Bearer ${token}` } : {} })
+    const body = await res.json()
+    const files: { filename: string; size: number; url: string }[] = body?.files ?? []
+    const el = document.getElementById('__att_body')
+    if (!el) return
+    if (!files.length) { el.textContent = 'No attachments found.'; return }
+    el.innerHTML = files.map(f => {
+      const isPdf = /\.pdf$/i.test(f.filename)
+      const isImg = /\.(png|jpe?g|gif|webp|svg|bmp)$/i.test(f.filename)
+      const icon  = isPdf ? '📄' : isImg ? '🖼️' : '📎'
+      const kb    = f.size ? ` (${Math.round(f.size / 1024)} KB)` : ''
+      return `<div class="__att_row" data-url="${f.url}"
+        style="display:flex;align-items:center;gap:10px;padding:9px 12px;border-radius:6px;cursor:pointer;border:1px solid #e5e7eb;margin-bottom:8px;transition:background .12s"
+        onmouseenter="this.style.background='${themeColor}11'" onmouseleave="this.style.background=''"
+      >
+        <span style="font-size:22px;flex-shrink:0">${icon}</span>
+        <div style="min-width:0;flex:1">
+          <div style="font-weight:600;color:#111;font-size:13px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap">${f.filename}</div>
+          <div style="font-size:11px;color:#9ca3af">${kb}</div>
+        </div>
+        <span style="font-size:11px;color:${themeColor};font-weight:600;flex-shrink:0">Open ↗</span>
+      </div>`
+    }).join('')
+    el.querySelectorAll('.__att_row').forEach(row => {
+      row.addEventListener('click', () => {
+        const url = (row as HTMLElement).dataset.url ?? ''
+        openAttachment(url)
+      })
+    })
+  } catch (e) {
+    const el = document.getElementById('__att_body')
+    if (el) el.textContent = `Error: ${e}`
+  }
+}
+
 // full-size image popup (card / table image cells): click or Esc closes
-function showImagePopup(src: string) {
+/**
+ * Full-size view of a cell's image. When the cell holds several, `all` carries
+ * them and the overlay steps through with ← → (or the on-screen arrows),
+ * opening on the one that was clicked.
+ */
+/**
+ * Selected Row Validation (css-dev → Actions → Selected Row Validation).
+ *
+ * Runs once per selected row BEFORE any command, so a bad selection stops the
+ * whole action instead of half of it. Shaped like a pop-grid's Ok Validation:
+ *   true          → that row is fine
+ *   "some text"   → that text is the message, and the action stops
+ *   anything else → a default message
+ *
+ * In scope for each row: its own columns by name, plus
+ *   rowNo      1-based position in the selection
+ *   rowCount   how many rows are selected
+ *   rows       every selected row
+ *   same(col)  true when all selected rows share that column's value
+ *
+ * Returns the message to show, or null when the selection passes. An expression
+ * that throws is reported rather than silently letting the action through — a
+ * validation nobody can see is worse than one that complains.
+ */
+export function checkSelValidation(expr: string | undefined, sel: any[]): string | null {
+  const text = String(expr ?? '').trim()
+  if (!text || !sel.length) return null
+
+  const colOf = (r: any, col: string) => {
+    if (!r || !col) return undefined
+    if (r[col] !== undefined) return r[col]
+    const lo = col.toLowerCase()
+    const k = Object.keys(r).find(k2 => k2.toLowerCase() === lo)
+    return k !== undefined ? r[k] : undefined
+  }
+  const same = (col: string) => {
+    if (sel.length < 2) return true
+    const first = colOf(sel[0], String(col))
+    return sel.every(r => String(colOf(r, String(col)) ?? '') === String(first ?? ''))
+  }
+
+  const body = rewriteIfExpr(text)
+  for (let i = 0; i < sel.length; i++) {
+    const scope: Record<string, any> = {
+      ...EXPR_BUILTINS, ...(sel[i] ?? {}),
+      rowNo: i + 1, rowCount: sel.length, rows: sel, row: sel[i], same,
+    }
+    const keys = Object.keys(scope).filter(k => /^[a-zA-Z_$][a-zA-Z0-9_$]*$/.test(k))
+    let result: any
+    try {
+      // eslint-disable-next-line no-new-func
+      result = new Function(...keys, `"use strict"; return (${body})`)(...keys.map(k => scope[k]))
+    } catch (e: any) {
+      return `Selected Row Validation could not be evaluated: ${e?.message ?? e}`
+    }
+    if (result === true) continue
+    if (typeof result === 'string' && result.trim()) return result
+    if (!result) return `Row ${i + 1} failed the Selected Row Validation.`
+  }
+  return null
+}
+
+function showImagePopup(src: string, all?: string[]) {
   if (!src) return
+  const list = (all ?? []).filter(Boolean)
+  const srcs = list.length ? list : [src]
+  let i = Math.max(0, srcs.indexOf(src))
+
   const overlay = document.createElement('div')
   overlay.style.cssText = 'position:fixed;inset:0;background:rgba(0,0,0,.82);z-index:99999;display:flex;align-items:center;justify-content:center;cursor:zoom-out'
   const img = document.createElement('img')
-  img.src = src
   img.style.cssText = 'max-width:92vw;max-height:90vh;object-fit:contain;border-radius:6px;box-shadow:0 8px 40px rgba(0,0,0,.6);background:#fff'
   overlay.appendChild(img)
+
   const close = () => { overlay.remove(); document.removeEventListener('keydown', onKey) }
-  const onKey = (e: KeyboardEvent) => { if (e.key === 'Escape') close() }
+  let show = () => { img.src = srcs[i] }
+
+  if (srcs.length > 1) {
+    const counter = document.createElement('div')
+    counter.style.cssText = 'position:absolute;top:18px;left:50%;transform:translateX(-50%);color:#fff;font:600 13px Outfit,sans-serif;background:rgba(0,0,0,.45);padding:4px 12px;border-radius:99px'
+    const arrow = (left: boolean) => {
+      const b = document.createElement('div')
+      b.textContent = left ? '‹' : '›'
+      b.style.cssText = `position:absolute;top:50%;${left ? 'left' : 'right'}:18px;transform:translateY(-50%);color:#fff;font-size:44px;line-height:1;cursor:pointer;padding:6px 16px;border-radius:8px;background:rgba(0,0,0,.35);user-select:none`
+      b.addEventListener('click', e => { e.stopPropagation(); step(left ? -1 : 1) })
+      return b
+    }
+    const prev = arrow(true), next = arrow(false)
+    overlay.append(counter, prev, next)
+    const base = show
+    show = () => { base(); counter.textContent = `${i + 1} / ${srcs.length}` }
+  }
+  const step = (d: number) => { i = (i + d + srcs.length) % srcs.length; show() }
+
+  const onKey = (e: KeyboardEvent) => {
+    if (e.key === 'Escape') close()
+    else if (e.key === 'ArrowLeft') step(-1)
+    else if (e.key === 'ArrowRight') step(1)
+  }
   overlay.addEventListener('click', close)
   document.addEventListener('keydown', onKey)
+  show()
   document.body.appendChild(overlay)
 }
 
@@ -397,6 +930,10 @@ function printReport(
   report: any, themeColor: string, groupedRows?: any[], groups?: any[],
   resolveStr?: (s: string) => string, allReportCols?: ColDef[]
 ): string {
+  // Called from a click handler, long after the viewer's render published the
+  // scope — take it back off the report so printed Expressions see the same
+  // parameters the screen did.
+  if (report?.__exprScope) setExprScope(report.__exprScope)
   const cols = allCols  // include all columns (images rendered as <img>)
   const hiddenCols: ColDef[] = (allReportCols ?? []).filter(c => c.hidden && c.dataType === 'numeric')
   const tc   = themeColor
@@ -404,10 +941,15 @@ function printReport(
     const r=parseInt(hex.slice(1,3),16),g=parseInt(hex.slice(3,5),16),b=parseInt(hex.slice(5,7),16)
     return `rgb(${Math.round(r+(255-r)*f)},${Math.round(g+(255-g)*f)},${Math.round(b+(255-b)*f)})`
   }
-  // Format a number with column's decimal places
+  // Format a number with column's decimal places + Sign Display (default / always / never / accounting)
   const fmtNum = (v: number, c: ColDef) => {
     const dec = c.colDecimal ?? (c as any).decimal ?? 2
-    return v.toLocaleString('en-IN', { minimumFractionDigits: dec, maximumFractionDigits: dec, useGrouping: c.applyComma !== false })
+    const absStr = Math.abs(v).toLocaleString('en-IN', { minimumFractionDigits: dec, maximumFractionDigits: dec, useGrouping: c.applyComma !== false })
+    const sign = c.signDisplay ?? 'default'
+    if (sign === 'never')      return absStr
+    if (sign === 'always')     return v < 0 ? `-${absStr}` : `+${absStr}`
+    if (sign === 'accounting') return v < 0 ? `(${absStr})` : absStr
+    return v < 0 ? `-${absStr}` : absStr
   }
 
   // Use module-level evalColVal which handles colexpression correctly
@@ -484,6 +1026,26 @@ function printReport(
   }).join('') + '</tr>'
   sumVals.filter(isHeadSum).forEach(sv => { html += sumRowHtml(sv) })
 
+  // ── Grand total ──────────────────────────────────────────────────────────
+  // Built once here so Σ Position = Header can emit it above the data rows;
+  // Footer (the default) emits the same markup after them.
+  // Report Properties → Grand Total (Σ) governs the printed row as well as the
+  // screen's. Without this check a report with it switched off still printed a
+  // Grand Total, because the row was built from the columns' Display Total alone.
+  const wantGrand = !!report?.grandTotal
+  const grandTotals: Record<string, number> = {}
+  if (wantGrand) cols.forEach(c => { if (c.displayToatl && c.dataType === 'numeric') grandTotals[c.cname] = colSum(c, data) })
+  const grandTotalHtml = !wantGrand ? '' : (() => {
+    let lblDone = false
+    return '<tr>' + cols.map(c => {
+      if (grandTotals[c.cname] !== undefined) return `<td class="tot-n">${grandTotals[c.cname].toLocaleString('en-IN', { minimumFractionDigits: 2, useGrouping: c.applyComma !== false })}</td>`
+      if (!lblDone) { lblDone = true; return '<td class="tot">Grand Total</td>' }
+      return '<td class="tot"></td>'
+    }).join('') + '</tr>'
+  })()
+  const totAtHead = report?.grandTotalPos === 'header'
+  if (totAtHead) html += grandTotalHtml
+
   // Rows
   // ── Data row renderer — two-pass: collect rows, compute spans, emit HTML ─────
   let globalRi = 0
@@ -502,9 +1064,12 @@ function printReport(
       const rsSpan = (sp !== undefined && sp > 1) ? sp : 1
       const rsAttr = rsSpan > 1 ? ` rowspan="${rsSpan}"` : ''
       if (c.dataType === 'image') {
-        const imgPath = String(row[c.cname] ?? '')
-        const fullUrl = imgPath ? (imgPath.startsWith('http') ? imgPath : `${window.location.origin}${imgPath}`) : ''
-        html += `<td${rsAttr} style="text-align:center;padding:2px;vertical-align:top"><img src="${fullUrl}" style="max-height:60px;max-width:80px;object-fit:contain" onerror="this.style.display='none'" /></td>`
+        // a cell may hold several paths — print them side by side
+        const tags = imgList(row[c.cname]).map(pth => {
+          const full = pth.startsWith('http') || pth.startsWith('data:') ? pth : `${window.location.origin}${pth}`
+          return `<img src="${full}" style="max-height:60px;max-width:80px;object-fit:contain" onerror="this.style.display='none'" />`
+        }).join('')
+        html += `<td${rsAttr} style="text-align:center;padding:2px;vertical-align:top;white-space:nowrap">${tags}</td>`
         return
       }
       const rawV = c.colexpression?.trim()
@@ -512,9 +1077,13 @@ function printReport(
         : row[c.cname]
       const isNum = c.dataType === 'numeric'
       const numV  = isNum && rawV !== null && rawV !== undefined && rawV !== '' ? parseNum(rawV) : null
-      const val   = isNum && numV !== null
+      const valRaw = isNum && numV !== null
         ? fmtNum(numV, c)
         : (rawV === null || rawV === undefined || rawV === '' ? '' : formatValue(rawV, c))
+      // Apply prefix / suffix (static or expression)
+      const val = (c.colPrefix || c.colPrefixExpr || c.colSuffix || c.colSuffixExpr)
+        ? applyColFix(c, valRaw, { ...row, rowNo: localRi, [c.cname]: rawV })
+        : valRaw
       // Conditional format
       let bg = '', fg = '', bld = '', itl = '', uln = '', fsz = '', ind = ''
       if (c.condFormat?.length) {
@@ -708,15 +1277,8 @@ function printReport(
   }
 
   flushDataRowBuffer()  // flush remaining rows
-  // Grand total
-  const grandTotals: Record<string,number> = {}
-  cols.forEach(c => { if(c.displayToatl&&c.dataType==='numeric') grandTotals[c.cname]=colSum(c, data) })
-  let lblDone = false
-  html += '<tr>' + cols.map(c => {
-    if(grandTotals[c.cname]!==undefined) return `<td class="tot-n">${grandTotals[c.cname].toLocaleString('en-IN',{minimumFractionDigits:2,useGrouping:c.applyComma!==false})}</td>`
-    if(!lblDone){lblDone=true;return '<td class="tot">Grand Total</td>'}
-    return '<td class="tot"></td>'
-  }).join('') + '</tr>'
+  // Grand total — unless Σ Position already put it above the rows
+  if (!totAtHead) html += grandTotalHtml
   // Report Summary rows (Summary tab) — Position = Footer
   sumVals.filter(sv => !isHeadSum(sv)).forEach(sv => { html += sumRowHtml(sv) })
 
@@ -727,11 +1289,58 @@ function printReport(
   return html
 }
 
+// ── Card view conditions (report "Cards Per Row Condition" / "Full Row Card Condition") ─────────
+// scope: EXPR_BUILTINS + app variables + report parameters + rowCount / width; the full-row test adds the record's columns
+const CARD_IDENT = /^[A-Za-z_$][A-Za-z0-9_$]*$/
+// "rowNo in (2,3)" / "type in ('A','B')" → [2,3].includes(rowNo) (JS "in" on a number would throw)
+const cardInList = (expr: string) => expr.replace(/([A-Za-z_$][A-Za-z0-9_$.]*)\s+in\s*\(([^()]*)\)/g, '[$2].includes($1)')
+function cardEval(expr: string, scope: Record<string, any>): any {
+  const ks = Object.keys(scope).filter(k => CARD_IDENT.test(k))
+  try { return new Function(...ks, `"use strict"; return (${cardInList(expr)})`)(...ks.map(k => scope[k])) } catch { return undefined }   // eslint-disable-line no-new-func
+}
+// per record: how many cards share its row (1–6). Full Row Card Condition true → 1; else the Cards Per Row
+// Condition (can use the record's columns, rowNo = card position 1, 2, 3 …, rowCount, width, parameters); else
+// the fixed Cards Per Row. null when the report has neither condition.
+function cardPerRowFn(report: any, scope: Record<string, any>): ((row: any, rowNo: number) => number) | null {
+  const base = Math.max(1, Math.min(6, Math.round(Number(report?.cardsPerRow) || 1)))
+  const expr = String(report?.cardsPerRowExpr ?? '').trim()
+  const full = String(report?.cardFullRowExpr ?? '').trim()
+  if (!expr && !full) return null
+  return (row: any, rowNo: number) => {
+    const r: Record<string, any> = {}
+    for (const k of Object.keys(row ?? {})) if (!k.startsWith('__')) r[k] = row[k]
+    const sc = { ...scope, ...r, row: r, rowNo }
+    if (full && cardEval(full, sc)) return 1
+    if (expr) { const v = Number(cardEval(expr, sc)); if (Number.isFinite(v) && v >= 1) return Math.min(6, Math.round(v)) }
+    return base
+  }
+}
+// grid tracks that fit every per-row count used (1 & 2 → 2, 2 & 3 → 6 …); a card spans tracks / its count
+// Card Merge Rows Condition: key per record (null = own card). true → one key, so a run of consecutive "true"
+// records shares one card (rowNo in (2,3) || rowNo in (6,7,8) → 2+3 one card, 6+7+8 one card); a text / number
+// result merges consecutive records with the same value. null when the report has no condition.
+function cardMergeKeyFn(report: any, scope: Record<string, any>): ((row: any, rowNo: number) => string | null) | null {
+  const expr = String(report?.cardMergeExpr ?? '').trim()
+  if (!expr) return null
+  return (row: any, rowNo: number) => {
+    const r: Record<string, any> = {}
+    for (const k of Object.keys(row ?? {})) if (!k.startsWith('__')) r[k] = row[k]
+    const v = cardEval(expr, { ...scope, ...r, row: r, rowNo })
+    if (v === null || v === undefined || v === false || v === '' || v === 0) return null
+    return v === true ? '\u0001' : 'v:' + String(v)
+  }
+}
+function cardLcm(ks: number[]): number {
+  const g = (a: number, b: number): number => b ? g(b, a % b) : a
+  return Math.min(60, ks.reduce((l, k) => k > 0 ? l * k / g(l, k) : l, 1))
+}
+
 // ── Print / PDF / Image of the Card view: one card per record, like the screen ─────────
 function printCards(
   data: any[], cols: ColDef[], report: any, themeColor: string,
   resolveStr?: (s: string) => string, allReportCols?: ColDef[], perRow = 1, groupedRows?: any[],
 ): string {
+  if (report?.__exprScope) setExprScope(report.__exprScope)
   const tc = themeColor
   const esc = (x: any) => String(x ?? '').replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;').replace(/"/g, '&quot;')
   const byName = new Map<string, ColDef>((allReportCols ?? cols).map(c => [c.cname, c]))
@@ -752,17 +1361,35 @@ function printCards(
   ].filter(Boolean)
   const altRows = report?.altRowColor === true
   const lighten8 = (hex: string) => { const h = /^#[0-9a-f]{6}$/i.test(hex) ? hex : '#106ebe'; const r = parseInt(h.slice(1,3),16), g = parseInt(h.slice(3,5),16), b = parseInt(h.slice(5,7),16); return `rgb(${Math.round(r+(255-r)*.92)},${Math.round(g+(255-g)*.92)},${Math.round(b+(255-b)*.92)})` }
-  const cardHtml = (row: any, n: number, sp = n) => {   // sp: position in the current group (stripes restart per group)
+  const cardKs: number[] = []
+  // Card Merge Rows: consecutive records with the same merge key → one card (pend = the card being collected)
+  const mergeKey: ((row: any, rowNo: number) => string | null) | null = typeof report?.__cardMerge === 'function' ? report.__cardMerge : null
+  let pend: { rows: any[]; n: number; key: string | null } | null = null
+  const runPush = (into: string[], sp: () => number) => { if (pend) { into.push(cardHtml(pend.rows[0], pend.n, sp(), pend.rows.slice(1))); pend = null } }
+  const addRow = (row: any, rowNo: number, into: string[], sp: () => number) => {
+    const key = mergeKey ? mergeKey(row, rowNo) : null
+    if (key !== null && pend && pend.key === key) { pend.rows.push(row); return }
+    runPush(into, sp); pend = { rows: [row], n: rowNo, key }
+  }
+  const cardHtml = (row: any, n: number, sp = n, more: any[] = []) => {   // sp: position in the current group (stripes restart per group); more: merged records
+    const recParts: string[][] = []   // one list per record (Card Merge Rows: several records in this card)
+    ;[row, ...more].forEach((row: any) => {
     const parts: string[] = []
+    recParts.push(parts)
     cols.forEach((c, ci) => {
-      const rawVal = c.colexpression?.trim() ? evalColVal(c, row) : row[c.cname]
-      const val = formatValue(rawVal, c)
+      const rawVal = cellExprVal(c, row)
+      const valRawFmt = formatValue(rawVal, c)
+      const val = (c.colPrefix || c.colPrefixExpr || c.colSuffix || c.colSuffixExpr)
+        ? applyColFix(c, valRawFmt, { ...row, rowNo: n, [c.cname]: rawVal })
+        : valRawFmt
       const stacked = (c.stackCols ?? []).map(sc => ({ sd: byName.get(sc), v: row[sc] })).filter(x => !isBlank(x.v))
-      const empty = isBlank(rawVal) || (c.dataType !== 'image' && val === '')
+      const empty = isBlank(rawVal) || (c.dataType !== 'image' && valRawFmt === '')
       if (empty && hideEmpty && !stacked.length) return
       let main: string
       if (c.dataType === 'image') {
-        const img = empty ? '' : `<img src="${esc(rawVal)}" style="width:60px;height:60px;object-fit:cover;border-radius:6px;border:1px solid #e5e7eb;flex-shrink:0">`
+        const img = empty ? '' : imgList(rawVal)
+          .map(sv => `<img src="${esc(sv)}" style="width:60px;height:60px;object-fit:cover;border-radius:6px;border:1px solid #e5e7eb;flex-shrink:0">`)
+          .join('')
         // photo with stacked values: photo on the left, the values beside it
         if (stacked.length) {
           const side = stacked.map((x, i) => `<span style="display:block;${i === 0 ? 'font-weight:700;color:#111827' : 'color:#374151;font-size:.92em'};${colStyle(x.sd, row)}">${esc(x.sd ? formatValue(x.v, x.sd) : x.v)}</span>`).join('')
@@ -787,8 +1414,16 @@ function printCards(
       parts.push(`<div class="cr">${cap ? `<span class="cl">${esc(cap)}</span><span class="cc">:</span>` : ''}<span class="cv" style="text-align:${align}">${main}</span></div>`)
       capStk.forEach(x => parts.push(`<div class="cr"><span class="cl">${esc(x.sd!.caption)}</span><span class="cc">:</span><span class="cv" style="${colStyle(x.sd, row)}">${esc(x.sd ? formatValue(x.v, x.sd) : x.v)}</span></div>`))
     })
+    })
     const alt = altRows && (sp - 1) % 2 === 1   // every other card (1st plain, 2nd colored …), same as the screen
-    return `<div class="card${alt ? ' alt' : ''}">${report?.cardRowNo === true ? `<span class="cn">${n}</span>` : ''}${parts.join('')}</div>`
+    // Cards Per Row / Full Row Card Condition per record → span placeholder, filled in once all counts are known
+    const k = typeof report?.__cardPer === 'function' ? report.__cardPer(row, n) : 0
+    if (k) cardKs.push(k)
+    // merged records: Merge Layout "column" → side by side (one column each); "row" → one below the other, dashed line between
+    const mCols = report?.cardMergeDir === 'column' && recParts.length > 1
+    const inner = mCols ? recParts.map(p => `<div class="cmc">${p.join('')}</div>`).join('') : recParts.map(p => p.join('')).join('<div class="cm"></div>')
+    const st = [k ? `grid-column:span {{K${k}}}` : '', mCols ? `grid-template-columns:repeat(${recParts.length},minmax(0,1fr));column-gap:10px` : ''].filter(Boolean).join(';')
+    return `<div class="card${alt ? ' alt' : ''}"${st ? ` style="${st}"` : ''}>${report?.cardRowNo === true ? `<span class="cn">${n}</span>` : ''}${inner}</div>`
   }
   // grand total card (numeric columns with Display Total)
   const totCols = cols.filter(c => c.displayToatl && c.dataType === 'numeric')
@@ -807,15 +1442,15 @@ function printCards(
     const flush = () => { if (buf.length) out += `<div class="grid">${buf.join('')}</div>`; buf = [] }
     for (const row of groupedRows) {
       if (row.__group) {
-        flush(); gp = 0
+        runPush(buf, () => ++gp); flush(); gp = 0
         const gc = byName.get(row.groupColumn)
         const cnt = (row.rows ?? []).length
         const showCnt = row.showCount === 'header' || row.showCount === 'both' || !row.showCount
         out += `<div class="gh l${Math.min(row.level ?? 0, 2)}"><span class="gcl">${esc(gc?.caption || row.groupColumn || '')}:</span> <b>${esc(row.groupValue ?? '')}</b>${showCnt ? ` <span class="gcl">(${cnt})</span>` : ''}</div>`
       } else if (row.__isDataRow) {
-        buf.push(cardHtml(row, ++cn, ++gp))
+        addRow(row, ++cn, buf, () => ++gp)
       } else if (row.__groupTotal) {
-        flush()
+        runPush(buf, () => ++gp); flush()
         const grows: any[] = row.rows ?? []
         const showTot = row.totalIn !== 'header'
         const tcs = cols.filter(c => c.displayToatl && c.dataType === 'numeric')
@@ -827,11 +1462,16 @@ function printCards(
         out += f + '</div>'
       }
     }
-    flush()
+    runPush(buf, () => ++gp); flush()
     body = out + (totals ? `<div class="grid">${totals}</div>` : '')
   } else {
-    body = `<div class="grid">${data.map((r, i) => cardHtml(r, i + 1)).join('')}${totals}</div>`
+    const fl: string[] = []; let fsp = 0
+    data.forEach((r, i) => addRow(r, i + 1, fl, () => ++fsp))
+    runPush(fl, () => ++fsp)
+    body = `<div class="grid">${fl.join('')}${totals}</div>`
   }
+  let gridN = n
+  if (cardKs.length) { gridN = cardLcm(cardKs); body = body.replace(/\{\{K(\d)\}\}/g, (_m, k) => String(gridN / Number(k))) }
   const sumVals: Record<string, any>[] = report?.__summaryVals ?? computeSummary(report?.summary, data, cols, allReportCols ?? cols)
   if (sumVals.length) {
     const sumCol = report?.summaryColor || '#8b1a1a'
@@ -845,9 +1485,12 @@ function printCards(
   body{font-family:Calibri,Arial,sans-serif;font-size:12px;color:#222;padding:10px;-webkit-print-color-adjust:exact;print-color-adjust:exact}
   .t0{background:${tc};color:#fff;font-size:15px;font-weight:bold;text-align:center;padding:6px;border-radius:4px}
   .ts{color:${tc};font-size:12px;text-align:center;padding:3px}
-  .grid{display:grid;grid-template-columns:repeat(${n},minmax(0,1fr));gap:8px;margin-top:8px;align-items:stretch}
+  .grid{display:grid;grid-template-columns:repeat(${gridN},minmax(0,1fr));gap:8px;margin-top:8px;align-items:stretch}
   .card{border:1px solid #d1d5db;border-radius:8px;padding:8px 10px;position:relative;break-inside:avoid;page-break-inside:avoid;background:#fff}
   .card.alt{background:${lighten8(tc)}}
+  .cm{grid-column:1 / -1;border-top:1px dashed #d1d5db;margin:5px 0 3px}
+  .cmc{display:grid;grid-template-columns:max-content auto minmax(0,1fr);column-gap:5px;row-gap:3px;align-content:start;min-width:0}
+  .cmc+.cmc{border-left:1px dashed #d1d5db;padding-left:8px}
   .card.tot{grid-column:1 / -1;border-color:${tc}88;background:#f8fafc}
   .cn{position:absolute;top:6px;right:8px;font-size:9px;color:#9ca3af}
   .ct{font-size:14px;font-weight:700;margin-bottom:4px;padding-right:20px;white-space:pre-wrap;tab-size:13em}
@@ -897,7 +1540,9 @@ function loadXlsxStyle(): Promise<any> {
   })
 }
 
-async function exportExcel(data: any[], allCols: ColDef[], title: string, themeColor: string, titles: string[] = [], groupedRows?: any[], groups?: any[], allReportCols?: ColDef[], summaryVals: Record<string, any>[] = [], summaryColor = '#8b1a1a') {
+async function exportExcel(data: any[], allCols: ColDef[], title: string, themeColor: string, titles: string[] = [], groupedRows?: any[], groups?: any[], allReportCols?: ColDef[], summaryVals: Record<string, any>[] = [], summaryColor = '#8b1a1a',
+  /** Report Properties → Grand Total (Σ). Off: the sheet has no Grand Total row. */
+  grandTotal = true) {
   try {
     const XS = await loadXlsxStyle()
     if (!XS?.utils) throw new Error('xlsx-js-style did not load')
@@ -1004,9 +1649,29 @@ async function exportExcel(data: any[], allCols: ColDef[], title: string, themeC
           : row[c.cname]
         const isNum = c.dataType === 'numeric'
         const numV  = isNum && rawV !== null && rawV !== undefined && rawV !== '' ? parseNum(rawV) : null
-        const displayV = isNum ? (numV !== null ? numV : 0) : (rawV === null || rawV === undefined || rawV === '' ? '' : formatValue(rawV, c))
+        // signDisplay for numeric — accounting mode exports as string with brackets; others export raw number
+        const signMode = c.signDisplay ?? 'default'
+        const hasColFix = !!(c.colPrefix || c.colPrefixExpr || c.colSuffix || c.colSuffixExpr)
+        // If prefix/suffix set OR sign mode forces string → export as string (not raw number)
+        const excelIsNum = isNum && !hasColFix && signMode !== 'accounting' && signMode !== 'always' && signMode !== 'never'
+        // stackSep: split value by separator → join with newline for Excel multi-line cell
+        const hasStack = !isNum && c.stackSep && rawV !== null && rawV !== undefined && rawV !== '' && String(rawV).includes(c.stackSep)
+        const displayVBase = excelIsNum
+          ? (numV !== null ? numV : 0)
+          : isNum && numV !== null
+            ? formatValue(rawV, c)   // always/never/accounting → formatted string
+            : isNum
+              ? 0
+              : hasStack
+                ? String(rawV).split(c.stackSep!).map(t => t.trim()).join('\n')
+                : (rawV === null || rawV === undefined || rawV === '' ? '' : formatValue(rawV, c))
+        // Apply prefix/suffix for string cells (numeric raw-number cells keep as number for Excel formatting)
+        const displayV = !excelIsNum && (c.colPrefix || c.colPrefixExpr || c.colSuffix || c.colSuffixExpr) && displayVBase !== '' && displayVBase !== 0
+          ? applyColFix(c, String(displayVBase), { ...row, rowNo: ri, [c.cname]: rawV })
+          : displayVBase
         rv.push(displayV)
-        let cs = DATA_S(ri % 2, c, isNum)
+        let cs = DATA_S(ri % 2, c, excelIsNum)
+        if (hasStack) cs = { ...cs, alignment: { ...cs.alignment, wrapText: true } as any }
         if (c.condFormat?.length) {
           for (const cf of c.condFormat) {
             if (!cf.condition?.trim()) continue
@@ -1208,8 +1873,10 @@ async function exportExcel(data: any[], allCols: ColDef[], title: string, themeC
     }
     resetAllNoRepeat()  // flush any remaining noRepeat runs
 
-    // Grand total row — computed from raw data (group header rows would double-count)
-    {
+    // Grand total row — computed from raw data (group header rows would double-count).
+    // Skipped entirely when Report Properties → Grand Total (Σ) is off, the same
+    // as the screen and the print.
+    if (grandTotal) {
       const grandTotals: Record<string,number> = {}
       cols.forEach(c => {
         if (c.displayToatl && c.dataType==='numeric')
@@ -1353,6 +2020,49 @@ const trackedSelectparam: typeof selectparam = (app, sql, params) => {
   return selectparam(app, sql, params).finally(() => { paramListLoads.n = Math.max(0, paramListLoads.n - 1) })
 }
 
+/**
+ * A report parameter value as the database wants it. Dates are held as
+ * DD/MM/YYYY on screen; PostgreSQL reads an unqualified date by DateStyle, so
+ * '01/04/2026' is either rejected or read as a different day. The main report
+ * SQL already converts them — a parameter's OWN SQL has to do the same, or a
+ * `:sdate` inside a Select or Input query goes out in the wrong format.
+ */
+function paramForSql(v: any): any {
+  if (Array.isArray(v)) return v.join(',')
+  if (typeof v === 'string') {
+    const dmy = v.match(/^(\d{2})\/(\d{2})\/(\d{4})$/)
+    if (dmy) return `${dmy[3]}-${dmy[2]}-${dmy[1]}`
+  }
+  return v ?? ''
+}
+
+/**
+ * A date parameter holds DD/MM/YYYY. Turn what the database sent into that.
+ *
+ * A DATE column arrives as a bare 'YYYY-MM-DD' and is taken exactly as
+ * written — reading it through Date() would make it UTC midnight and shift it
+ * a day west of Greenwich.
+ *
+ * A timestamp arrives in UTC: node-pg builds the Date in the server's own zone
+ * and res.json() then writes it as UTC, so midnight on 01-04-2026 in IST goes
+ * out as '2026-03-31T18:30:00.000Z'. Slicing the first ten characters off that
+ * gives the day before, so it is parsed and re-read in the browser's zone.
+ *
+ * Anything else (already DD/MM/YYYY, or free text) returns null — leave it be.
+ */
+function toParamDate(v: any): string | null {
+  const s = String(v ?? '').trim()
+  if (!s) return null
+  const bare = s.match(/^(\d{4})-(\d{2})-(\d{2})$/)
+  if (bare) return `${bare[3]}/${bare[2]}/${bare[1]}`
+  if (/^\d{4}-\d{2}-\d{2}[T ]/.test(s)) {
+    const d = new Date(s)
+    if (!isNaN(d.getTime()))
+      return `${String(d.getDate()).padStart(2, '0')}/${String(d.getMonth() + 1).padStart(2, '0')}/${d.getFullYear()}`
+  }
+  return null
+}
+
 
 // ── Live param caption ────────────────────────────────────────────────────────
 // {rtype}                                   → the current value of param rtype (or an app variable)
@@ -1430,7 +2140,38 @@ function ParamField({ p, value, onChange, app, allValues, appVars, onParamChange
   )
 
   useEffect(() => {
-    if (p.paramModeOfEntry === 'Input') return
+    // Input has no list to fill, so its SQL supplies the box's VALUE — a
+    // default straight from the database, which a Parameter Expression cannot
+    // reach (that one only sees app variables and the built-ins). The first
+    // column of the first row is taken, and it re-runs whenever a `:param` the
+    // SQL refers to changes, exactly like a Select list does.
+    if (p.paramModeOfEntry === 'Input') {
+      if (!p.paramSql?.trim()) return
+      let dead = false
+      setLoading(true)
+      const params: Record<string, any> = {}
+      Object.entries(appVars ?? {}).forEach(([k, v]) => { params[k] = paramForSql(v) })
+      Object.entries(allValues ?? {}).forEach(([k, v]) => { params[k] = paramForSql(v) })
+      trackedSelectparam(app, p.paramSql, params).then(res => {
+        if (dead) return
+        const rows: any[] = res.data?.Data?.[0] ?? []
+        const meta: any[] = res.data?.Data?.[1] ?? []
+        if (!rows.length) return                       // no row — leave what is in the box
+        const k1 = meta[0]?.name ?? Object.keys(rows[0] ?? {})[0]
+        const raw = rows[0]?.[k1]
+        if (raw === undefined || raw === null) return
+        if (fed) return                                // a value passed in by a link wins
+        let v = String(raw)
+        // date params hold DD/MM/YYYY — and a timestamp has to be read in the
+        // browser's zone, not sliced, or it lands a day early
+        if (p.paramDataType === 'date') v = toParamDate(raw) ?? v
+        if (String(valueRef.current ?? '') === v) return
+        onChange(v)
+      }).catch((e: any) => {
+        console.warn(`[report param] SQL of "${p.paramName}" failed:`, e?.response?.data?.message ?? e?.message ?? e)
+      }).finally(() => { if (!dead) setLoading(false) })
+      return () => { dead = true }
+    }
 
     // Evaluate paramExpression against app variables to get the preferred default
     const evalExpr = (expr: string): string | undefined => {
@@ -1448,7 +2189,11 @@ function ParamField({ p, value, onChange, app, allValues, appVars, onParamChange
 
     if (p.listType === 'list' && p.paramList) {
       const o = p.paramList.split(',').map(s => ({ label: s.trim(), value: s.trim() }))
-      setOpts(o)
+      // a value passed in by a link that the list does not hold is still shown,
+      // so the box carries what the report will actually run with
+      setOpts(fed && value && !o.some(x => x.value === String(value))
+        ? [{ label: String(value), value: String(value) }, ...o]
+        : o)
       // Use expression value if it matches an option, else first option, else keep current
       if (!value) {
         const preferred = exprDefault ? o.find(x => x.value === exprDefault) : null
@@ -1462,11 +2207,11 @@ function ParamField({ p, value, onChange, app, allValues, appVars, onParamChange
       const params: Record<string, any> = {}
       // Pass all appVars (application variables) — server ignores unused params
       Object.entries(appVars ?? {}).forEach(([k, v]) => {
-        params[k] = Array.isArray(v) ? v.join(',') : (v ?? '')
+        params[k] = paramForSql(v)
       })
       // All current param values (always included — they take precedence)
       Object.entries(allValues ?? {}).forEach(([k, v]) => {
-        params[k] = Array.isArray(v) ? v.join(',') : (v ?? '')
+        params[k] = paramForSql(v)
       })
       trackedSelectparam(app, p.paramSql, params).then(res => {
         const rows: any[] = res.data?.Data?.[0] ?? []
@@ -1489,9 +2234,19 @@ function ParamField({ p, value, onChange, app, allValues, appVars, onParamChange
           const currentInOpts = currentValue !== undefined && currentValue !== null && currentValue !== ''
             ? o.find((x: any) => x.value === String(currentValue) || x.label === String(currentValue))
             : null
-          if (fed && currentInOpts) {
-            // passed in by the link → keep it (over the Parameter Expression / first option); label given → its value
-            if (currentInOpts.value !== String(currentValue)) onChange(currentInOpts.value)
+          if (fed && currentValue !== undefined && currentValue !== null && currentValue !== '') {
+            // Passed in by a link / report action — it wins over the Parameter
+            // Expression and over the first option. A value the list does not
+            // hold is still kept: the list may be filtered by another parameter
+            // that has not settled, or paged by live search. It is added to the
+            // options so the box can show it rather than going blank.
+            if (currentInOpts) {
+              if (currentInOpts.value !== String(currentValue)) onChange(currentInOpts.value)   // label given → its value
+            } else {
+              setOpts(prev => prev.some((x: any) => x.value === String(currentValue))
+                ? prev
+                : [{ label: String(currentValue), value: String(currentValue) }, ...prev])
+            }
           } else if (preferred) {
             // Expression value found in options — use it
             onChange(preferred.value)
@@ -1541,10 +2296,10 @@ function ParamField({ p, value, onChange, app, allValues, appVars, onParamChange
         )
         const params2: Record<string, any> = {}
         Object.entries(appVars ?? {}).forEach(([k, v]) => {
-          if (sqlTokens2.has(k.toLowerCase())) params2[k] = Array.isArray(v) ? v.join(',') : (v ?? '')
+          if (sqlTokens2.has(k.toLowerCase())) params2[k] = paramForSql(v)
         })
         Object.entries(allValues ?? {}).forEach(([k, v]) => {
-          params2[k] = Array.isArray(v) ? v.join(',') : (v ?? '')
+          params2[k] = paramForSql(v)
         })
         setLoading(true)
         trackedSelectparam(app, p.paramSql, params2).then(res => {
@@ -1562,10 +2317,10 @@ function ParamField({ p, value, onChange, app, allValues, appVars, onParamChange
         )
         const params3: Record<string, any> = {}
         Object.entries(appVars ?? {}).forEach(([k, v]) => {
-          if (sqlTokens3.has(k.toLowerCase())) params3[k] = Array.isArray(v) ? v.join(',') : (v ?? '')
+          if (sqlTokens3.has(k.toLowerCase())) params3[k] = paramForSql(v)
         })
         Object.entries(allValues ?? {}).forEach(([k, v]) => {
-          params3[k] = Array.isArray(v) ? v.join(',') : (v ?? '')
+          params3[k] = paramForSql(v)
         })
         // Wrap original SQL to filter by search term on the label column.
         // Strip ORDER BY from the inner query first — Oracle disallows ORDER BY
@@ -2035,9 +2790,11 @@ function ColFilterPopup({ col, colIdx, data, colFilters, numFilters, dateFilters
 // ── Main ReportViewer ─────────────────────────────────────────────────────────
 // ── DrillDown Panel — inline expansion below a data row ──────────────────────
 // ── TaskDropdownBtn — matches old ExcelViewer TaskDropdown ────────────────────
-function TaskDropdownBtn({ label, items, onItemClick, btnStyle }: {
+function TaskDropdownBtn({ label, items, onItemClick, btnStyle, captionOf }: {
   label: string; items: any[]
   onItemClick: (t: any) => void; btnStyle: React.CSSProperties
+  /** A task's caption may be an expression — resolved by the caller. */
+  captionOf?: (t: any) => string
 }) {
   const [open, setOpen] = useState(false)
   const ref = useRef<HTMLDivElement>(null)
@@ -2059,7 +2816,7 @@ function TaskDropdownBtn({ label, items, onItemClick, btnStyle }: {
               style={{ padding:'8px 14px', cursor:'pointer', fontSize:13, color:'#323130', whiteSpace:'nowrap' }}
               onMouseEnter={e => e.currentTarget.style.background='#f3f4f6'}
               onMouseLeave={e => e.currentTarget.style.background='transparent'}>
-              {t.caption}
+              {captionOf ? captionOf(t) : t.caption}
             </div>
           ))}
         </div>
@@ -2092,7 +2849,10 @@ function DrillDownPanel({ info, onClose }: { info: LinkClickInfo; onClose: () =>
         : !page
           ? <div style={{ padding: 24, textAlign: 'center', color: '#9ca3af', fontSize: 13 }}>Failed to load</div>
           : page._pageType === 'Report'
-            ? <ReportViewer report={{ ...page, paramData: (page.paramData ?? []).map((p: any) => ({ ...p, paramDefaultValue: info.params[p.paramName] ?? p.paramDefaultValue })) }} />
+            ? <ReportViewer
+                autoRun
+                feedParams={info.params}
+                report={{ ...page, paramData: (page.paramData ?? []).map((p: any) => ({ ...p, paramDefaultValue: info.params[p.paramName] ?? p.paramDefaultValue })) }} />
             : <div style={{ padding: 16 }}><span style={{ color: '#6b7280', fontSize: 12 }}>Form: {page.name}</span></div>
       }
     </div>
@@ -2124,10 +2884,34 @@ const toIsoDate = (v: any): string => {
 // Select-mode options: fixed list, or SQL (1st column = value, 2nd = label). :name placeholders are
 // filled from app variables < report params < the current row. Cached per query + the values of the
 // placeholders it uses, so a list that doesn't depend on the row is fetched once for the whole report.
-const cellOptCache = new Map<string, Promise<{ value: string; label: string }[]>>()
+const cellOptCache = new Map<string, Promise<CellOption[]>>()
 // Display labels per report row (select → option label, date → DD/MM/YYYY), keyed by the row object;
 // the action scope's { value, label } wrappers use them. Nothing is added to the row's columns.
 const editedLabels = new WeakMap<object, Record<string, string>>()
+/**
+ * The selected option of each editable Select cell, keyed by the row object an
+ * action received. The row's own column keeps the id — changing it to an object
+ * would reach SQL commands and saved values — so the option is published beside
+ * it as `<column>_option`, with `value`, `label` and every column of the
+ * options SQL on it.
+ */
+const selectedOptions = new WeakMap<object, Record<string, CellOption>>()
+function addCellOptions(row: any, opts?: Record<string, CellOption>) {
+  if (!row || !opts || !Object.keys(opts).length) return row
+  selectedOptions.set(row, { ...opts })
+  for (const [col, o] of Object.entries(opts)) {
+    const k = `${col}_option`
+    if (!(k in row)) row[k] = o
+  }
+  return row
+}
+
+/**
+ * One row of an editable Select cell's option list: the id and the display
+ * label a cell needs, plus every column the options SQL returned so an action
+ * can read the whole selected option.
+ */
+type CellOption = { value: string; label: string; [col: string]: any }
 
 function loadCellOptions(app: string, sql: string, values: Record<string, any>) {
   const names = Array.from(new Set((sql.match(/:([a-zA-Z_][a-zA-Z0-9_]*)/g) ?? []).map(m => m.slice(1).toLowerCase())))
@@ -2142,19 +2926,40 @@ function loadCellOptions(app: string, sql: string, values: Record<string, any>) 
       const meta: any[] = res.data?.Data?.[1] ?? []
       const k1 = meta[0]?.name ?? Object.keys(rows[0] ?? {})[0]
       const k2 = meta[1]?.name ?? k1
-      return rows.map(r => ({ value: String(r[k1] ?? ''), label: String(r[k2] ?? '') }))
+      // Every column of the options SQL is kept on the option, in both cases,
+      // so an action can read the whole selected row — the same shape a form's
+      // reference field hands a script. value/label are written last so they
+      // keep their meaning even if the SQL has columns of those names.
+      return rows.map(r => {
+        const o: CellOption = { value: '', label: '' }
+        Object.keys(r).forEach(c => { o[c] = r[c]; o[c.toUpperCase()] = r[c] })
+        o.value = String(r[k1] ?? ''); o.label = String(r[k2] ?? '')
+        return o
+      })
     }).catch(e => { cellOptCache.delete(key); console.warn('[editable cell] options SQL failed:', e?.response?.data?.message ?? e?.message); return [] }))
   }
   return cellOptCache.get(key)!
 }
 
-function SelectCell({ initialValue, onEnter, themeColor, alignment, listType, sql, list, app, values, onLabel }: {
-  initialValue: string; onEnter: (val: any, label?: string) => void; themeColor: string; alignment?: string
+function SelectCell({ initialValue, onEnter, themeColor, alignment, listType, sql, list, app, values, onLabel, onResolve, onOption }: {
+  initialValue: string
+  /** `option` is the whole selected row of the options SQL — actions read it. */
+  onEnter: (val: any, label?: string, option?: CellOption) => void
+  themeColor: string; alignment?: string
   listType?: 'sql' | 'list'; sql?: string; list?: string; app: string; values: Record<string, any>
   onLabel?: (label: string) => void
+  /**
+   * The cell's value arrived as a label rather than an id and the option list
+   * identified it — a column Expression yielding a parameter's text, say.
+   * Reports the id so the row an action receives carries the same value a
+   * chosen option would, instead of the label text.
+   */
+  onResolve?: (value: string, label: string, option?: CellOption) => void
+  /** The option matching the cell's value, as soon as the list has loaded. */
+  onOption?: (option: CellOption | null) => void
 }) {
   const [val, setVal] = useState(String(initialValue ?? ''))
-  const [opts, setOpts] = useState<{ value: string; label: string }[] | null>(
+  const [opts, setOpts] = useState<CellOption[] | null>(
     listType === 'sql' ? null : String(list ?? '').split(',').map(x => x.trim()).filter(Boolean).map(x => ({ value: x, label: x })))
   const [open, setOpen] = useState(false)
   const [q, setQ] = useState('')
@@ -2162,6 +2967,18 @@ function SelectCell({ initialValue, onEnter, themeColor, alignment, listType, sq
   const [pos, setPos] = useState<{ left: number; top?: number; bottom?: number; width: number; maxH: number } | null>(null)
   const cellRef = useRef<HTMLDivElement>(null)
   const listRef = useRef<HTMLDivElement>(null)
+  // React keeps a row's components alive and hands them the next row when the
+  // table re-sorts, filters or recycles a row, and useState only reads its
+  // argument on the first render — so without this the cell went on showing the
+  // party belonging to whichever row used to be in that slot.
+  const seenInit = useRef(String(initialValue ?? ''))
+  useEffect(() => {
+    const next = String(initialValue ?? '')
+    if (next === seenInit.current) return
+    seenInit.current = next
+    setVal(next)
+  }, [initialValue])
+
   const valuesKey = listType === 'sql' ? JSON.stringify(values) : ''
   useEffect(() => {
     if (listType !== 'sql' || !sql?.trim()) return
@@ -2170,11 +2987,30 @@ function SelectCell({ initialValue, onEnter, themeColor, alignment, listType, sq
     return () => { alive = false }
   }, [listType, sql, app, valuesKey])  // eslint-disable-line react-hooks/exhaustive-deps
 
+  // A value that is not an option id may still name one: an Expression column
+  // set from a report parameter holds the party's name, while a cell the user
+  // picked holds its masterid. Matching by label pins both rows to the id, so
+  // the cell shows the right option and an action script reads one value shape.
+  const byLabel = useMemo(() => {
+    const v = String(val ?? '').trim()
+    if (!opts?.length || !v || opts.some(o => o.value === val)) return null
+    const hit = opts.filter(o => String(o.label ?? '').trim().toLowerCase() === v.toLowerCase())
+    return hit.length === 1 ? hit[0] : null      // ambiguous labels are left alone
+  }, [opts, val])
+  useEffect(() => {
+    if (!byLabel) return
+    setVal(byLabel.value)
+    onResolve?.(byLabel.value, byLabel.label, byLabel)
+  }, [byLabel?.value])   // eslint-disable-line react-hooks/exhaustive-deps
+
   // the current value stays selectable even when the list no longer contains it
   const all = opts && val && !opts.some(o => o.value === val) ? [{ value: val, label: val }, ...opts] : (opts ?? [])
   const label = all.find(o => o.value === val)?.label ?? val
   // the row's label for this column is known as soon as the options are — actions fired from any cell use it
   useEffect(() => { if (opts !== null && onLabel) onLabel(label) }, [opts, label])  // eslint-disable-line react-hooks/exhaustive-deps
+  // and so is the option itself, which is what an action reads as <column>_option
+  const option = opts?.find(o => o.value === val) ?? null
+  useEffect(() => { if (opts !== null && onOption) onOption(option) }, [opts, option?.value])  // eslint-disable-line react-hooks/exhaustive-deps
   const ql = q.trim().toLowerCase()
   const shown = (ql ? all.filter(o => o.label.toLowerCase().includes(ql) || o.value.toLowerCase().includes(ql)) : all).slice(0, 300)
 
@@ -2188,7 +3024,8 @@ function SelectCell({ initialValue, onEnter, themeColor, alignment, listType, sq
       : { left, bottom: window.innerHeight - r.top + 2, width, maxH: Math.min(320, above) })
   }
   const openPopup = () => { place(); setQ(''); setHi(Math.max(0, all.findIndex(o => o.value === val))); setOpen(true) }
-  const choose = (v: string) => { setVal(v); setOpen(false); onEnter(v, all.find(o => o.value === v)?.label ?? v) }   // choosing saves at once
+  // choosing saves at once, and hands the action the whole option
+  const choose = (v: string) => { setVal(v); setOpen(false); onEnter(v, all.find(o => o.value === v)?.label ?? v, opts?.find(o => o.value === v)) }
 
   useEffect(() => {
     if (!open) return
@@ -2275,6 +3112,14 @@ function EditableCell({ initialValue, onEnter, themeColor, dataType, alignment, 
   const [val, setVal] = useState(start)
   const [bad, setBad] = useState(false)
   const inputRef = useRef<HTMLInputElement>(null)
+  // the row under this cell can change when the table re-sorts or filters; the
+  // value follows it, instead of keeping the one it was first mounted with
+  const seenInit = useRef(start)
+  useEffect(() => {
+    if (start === seenInit.current) return
+    seenInit.current = start
+    if (document.activeElement !== inputRef.current) setVal(start)   // never while it is being typed in
+  }, [start])
   // numbers align right — a column left at the designer's default 'left' still shows right; 'center' is kept
   const align = isNum ? (String(alignment ?? '').toLowerCase() === 'center' ? 'center' : 'right') : (alignment || 'left')
   const numOk = (v: string) => {
@@ -2556,6 +3401,7 @@ function ReportViewerInner({ report = {} as ReportData, onLinkClick, refreshSign
   // Live snapshot of the inputs printReport() needs — refreshed every render so
   // reportHtml() (called from action scripts) always sees the current data.
   const summaryValsRef = useRef<Record<string, any>[]>([])   // Report Summary rows for print / Excel / reportHtml()
+  const exprScopeRef = useRef<Record<string, any>>({})       // parameters + app variables for column Expressions
   const printArgsRef = useRef<{ data: any[]; cols: any[]; annotated: any[]; grps: any[] }>({ data: [], cols: [], annotated: [], grps: [] })
   const [running,  setRunning]  = useState(false)
   const [error,    setError]    = useState<string|null>(null)
@@ -2592,17 +3438,23 @@ function ReportViewerInner({ report = {} as ReportData, onLinkClick, refreshSign
 
   const allCols = useMemo(() => {
     const base = (report?.column ?? []).filter(c => !c.hidden)
-    // Enforce minimum column width (colWith < 60 treated as character-unit → convert to px)
-    return base.map(c => ({
-      ...c,
-      colWith: c.colWith && c.colWith < 60 ? Math.max(60, c.colWith * 8) : c.colWith
-    }))
+    // colWith is always stored in px by the designer (decodePgTypeModifier converts
+    // DB char-count / precision to px at design time). Use as-is for all dataTypes.
+    return base
   }, [report?.column])
   const [hiddenCols, setHiddenCols] = useState<Set<number>>(new Set())
+  // ref to autoFitAll — set after the function is defined below; used by setColumnHidden
+  const autoFitAllRef = React.useRef<(() => void) | null>(null)
+  // ── Column reorder (runtime, viewer-only) — cnames in display order; null = designer order
+  const [colOrder, setColOrder] = useState<string[] | null>(null)
   const visCols = useMemo(() => {
     const visible = allCols.filter((_, i) => !hiddenCols.has(i))
-    return resolveCaptions(visible)
-  }, [allCols, hiddenCols, resolveCaptions])
+    if (!colOrder?.length) return resolveCaptions(visible)
+    // Columns not in colOrder (e.g. unhidden later) keep their designer order at the end
+    const pos = new Map<string, number>(colOrder.map((n, i) => [n, i] as [string, number]))
+    const ordered = [...visible].sort((a, b) => (pos.get(a.cname) ?? 1e6) - (pos.get(b.cname) ?? 1e6))
+    return resolveCaptions(ordered)
+  }, [allCols, hiddenCols, colOrder, resolveCaptions])
 
   // ── Column resize ──
   const [colWidths,        setColWidths]        = useState<Map<number,number>>(new Map())
@@ -2651,18 +3503,35 @@ function ReportViewerInner({ report = {} as ReportData, onLinkClick, refreshSign
   const [exportOpen, setExportOpen] = useState(false)     // Export ▾ dropdown
   const [exporting, setExporting]   = useState('')
   // Param In Header: collapse / expand (remembered per report; collapsed by default on phones)
-  const phdrKey = `css_rpt_phdr_${(report as any)?.rname ?? ''}`
+  // Opened from a link / report action with its parameters already filled in.
+  // The bar then starts collapsed — the values came from the click, so the
+  // controls are only in the way — and it remembers that choice separately
+  // from how the same report is left when opened on its own.
+  const fedOpen = !!autoRun && !!feedParams && Object.keys(feedParams).length > 0
+  const phdrKey = `css_rpt_phdr_${(report as any)?.rname ?? ''}${fedOpen ? '_fed' : ''}`
   const [paramHdrOpen, setParamHdrOpen] = useState<boolean>(() => {
     try { const v = localStorage.getItem(phdrKey); if (v === '1' || v === '0') return v === '1' } catch {}
+    if (fedOpen) return false
     return window.innerWidth > 640
   })
   const toggleParamHdr = () => setParamHdrOpen(o => { try { localStorage.setItem(phdrKey, o ? '0' : '1') } catch {} ; return !o })
   // Card view: cards per row on desktop (phones ≤ 640 px: always one)
   const cardCollapseMode: string = (report as any)?.cardCollapse ?? 'none'
   const cardCollapsible = cardCollapseMode === 'expanded' || cardCollapseMode === 'collapsed'
+  const cardMergeCol = (report as any)?.cardMergeDir === 'column'   // Card Merge Rows: merged records side by side
+  const cardIndValExpr  = ((report as any)?.cardIndicatorValue   ?? '').trim()
+  const cardIndMaxExpr  = ((report as any)?.cardIndicatorMax     ?? '').trim()
+  const cardIndColor    = ((report as any)?.cardIndicatorColor   ?? '').trim() || '#22c55e'
+  const cardIndBgColor  = ((report as any)?.cardIndicatorBgColor ?? '').trim() || '#fca5a5'
+  const cardIndWidth    = Math.max(2, Math.min(20, Number((report as any)?.cardIndicatorWidth) || 6))  // indicator column width px (default 6)
+  // Row Color Rules: [{ condition: expr, color: hex }] — evaluated per row; first match wins
+  const rowColorRules: { condition: string; color: string }[] =
+    Array.isArray((report as any)?.rowColorRules)
+      ? (report as any).rowColorRules.filter((r: any) => r?.condition?.trim() && r?.color?.trim())
+      : []
   const cardRowTogether = (report as any)?.cardCollapseRow === true   // cards of one grid row open / close together
   let cardClosedNow = false, cardShownOne = false     // scratch while rendering one card
-  const cardCols = narrow ? 1 : Math.max(1, Math.min(6, Math.round(Number((report as any)?.cardsPerRow) || 1)))
+  const cardCols = narrow ? 1 : Math.max(1, Math.min(6, Math.round(Number((report as any)?.cardsPerRow) || 1)))   // Cards Per Row / Full Row conditions: cardSpans below
   const moreRef = useRef<HTMLDivElement>(null)
   useEffect(() => {
     const h = () => setNarrow(window.innerWidth <= 640)
@@ -2707,6 +3576,22 @@ function ReportViewerInner({ report = {} as ReportData, onLinkClick, refreshSign
 
   // ── Frozen columns ──
   const [frozen, setFrozen] = useState(0)
+  // Set initial freeze from column designer property (last column with freeze:true → freeze up to that index)
+  // didInitFreeze prevents the auto-freeze from re-firing on every visCols change (e.g. filter/reorder).
+  // Reset it whenever the report identity changes so a freshly-saved report re-applies its freeze setting.
+  const didInitFreeze = useRef(false)
+  const prevReportKey = useRef<string | undefined>(undefined)
+  useEffect(() => {
+    const key = (report as any)?.rname ?? (report as any)?.iviewId
+    if (key !== prevReportKey.current) { didInitFreeze.current = false; prevReportKey.current = key }
+  }, [(report as any)?.rname, (report as any)?.iviewId])
+  useEffect(() => {
+    if (didInitFreeze.current || !visCols.length) return
+    const lastFreezeIdx = visCols.reduce((last, c, i) => c.freeze ? i : last, -1)
+    // Always mark init done (even when no freeze column) so right-click freeze isn't overwritten
+    didInitFreeze.current = true
+    if (lastFreezeIdx >= 0) setFrozen(lastFreezeIdx + 1)
+  }, [visCols])
   const [colMenu, setColMenu] = useState<{col:number; x:number; y:number}|null>(null)
   // Global tooltip state — single instance for entire table
   const [activeTooltip, setActiveTooltip] = useState<{col:ColDef; row:any; x:number; y:number}|null>(null)
@@ -2730,6 +3615,33 @@ function ReportViewerInner({ report = {} as ReportData, onLinkClick, refreshSign
   const dragOrigin  = useRef<{x:number;y:number}|null>(null)
   const dragRafRef  = useRef<number>(0)
   const selStartRef = useRef<{r:number;c:number}|null>(null)
+
+  // ── Column reorder: move a column and carry its index-keyed state with it ──
+  // Widths, filters, search text, sort and cell selection are all keyed by the
+  // column's visible index, so every one of them is remapped by the same permutation.
+  const [dragCol, setDragCol] = useState<number|null>(null)   // header being dragged
+  const [dropCol, setDropCol] = useState<number|null>(null)   // header hovered while dragging
+  const mapIdx = useCallback((i: number, from: number, to: number) => {
+    if (i === from) return to
+    if (from < to)  return (i > from && i <= to) ? i - 1 : i
+    return (i >= to && i < from) ? i + 1 : i
+  }, [])
+  const moveCol = useCallback((from: number, to: number) => {
+    if (from === to || from < 0 || to < 0) return
+    const names = visCols.map(c => c.cname)
+    if (from >= names.length || to >= names.length) return
+    const [m] = names.splice(from, 1); names.splice(to, 0, m)
+    setColOrder(names)
+    const remap = <T,>(p: Map<number, T>) => { const o = new Map<number, T>(); p.forEach((v, k) => o.set(mapIdx(k, from, to), v)); return o }
+    setColWidths(remap); setColFilters(remap); setNumFilters(remap); setDateFilters(remap); setColSearchVals(remap)
+    setSortCol(s => (s === null ? s : mapIdx(s, from, to)))
+    setSelectedCells(p => { const o = new Set<string>(); p.forEach(k => { const x = k.lastIndexOf(':'); o.add(`${k.slice(0, x)}:${mapIdx(+k.slice(x + 1), from, to)}`) }); return o })
+    setColMenu(null)
+  }, [visCols, mapIdx])
+  const resetColOrder = useCallback(() => {
+    setColOrder(null); setColWidths(new Map()); setColFilters(new Map()); setNumFilters(new Map())
+    setDateFilters(new Map()); setColSearchVals(new Map()); setSortCol(null); setSelectedCells(new Set()); setColMenu(null)
+  }, [])
 
   // Global mousemove: use elementFromPoint to find exact cell under cursor
   useEffect(() => {
@@ -2780,6 +3692,7 @@ function ReportViewerInner({ report = {} as ReportData, onLinkClick, refreshSign
     return () => window.removeEventListener('keydown', onKey)
   }, [])
   const showCheckbox = !(report?.hiddenCBox ?? false)   // hiddenCBox=false → show, hiddenCBox=true → hide
+  const showIndCol   = !!(cardIndValExpr && cardIndMaxExpr)  // show dedicated 6px indicator column in table view
   const [selectedRows, setSelectedRows] = useState<Set<number>>(new Set())
 
   // Report Properties: Pivot (showPivot) and Chart (showChart) — separate toolbar buttons / tabs.
@@ -2905,6 +3818,10 @@ function ReportViewerInner({ report = {} as ReportData, onLinkClick, refreshSign
   const PV_ALL = '__all__'                                      // dropdown / tab "All": every config of the view, one below the other
   const showAllCfg = pivotPanelOpen && pvActive[pvView] === PV_ALL
   const hasMeasOf = (k: 'pivot' | 'chart') => pvActive[k] === PV_ALL || cfgOf(k).meas.length > 0
+  // Sub Report expand / collapse, for the action command. The real handler is
+  // assigned further down, once subDefs and sortedData exist.
+  const subActionRef = useRef<(cmd: any, eventRow?: any) => void>(() => {})
+
   // ── Report action: setView / getView / getViewConfig (script) and the View command ──
   // curViewRef: the view on screen — also updated at once by setView, so a getView() right after it reads the new one
   const cfgNameOf = (k: 'pivot' | 'chart', id: string) => id === PV_ALL ? 'All' : (() => { const d = viewListOf(k).find(x => x.id === id); return String(d?.name || d?.caption || id || '') })()
@@ -2951,13 +3868,34 @@ function ReportViewerInner({ report = {} as ReportData, onLinkClick, refreshSign
   // re-renders copies of the rows, so these survive re-renders; cleared when the data is reloaded.
   const cellEditsRef  = useRef(new Map<number, Record<string, any>>())
   const cellLabelsRef = useRef(new Map<number, Record<string, string>>())
-  const editedRowFor = (row: any, idx: number, col?: string, val?: any, lbl?: string) => {
-    const edits = { ...(cellEditsRef.current.get(idx) ?? {}) }
-    const labels = { ...(cellLabelsRef.current.get(idx) ?? {}) }
+  // Select-cell values resolved from a label to the option's id (see SelectCell
+  // → onResolve). Not user edits: they never mark the row dirty and a real edit
+  // always wins over them.
+  const cellResolvedRef = useRef(new Map<number, Record<string, any>>())
+  // The option each editable Select cell currently holds — the whole row of its
+  // options SQL. Actions read it as <column>_option.
+  const cellOptionsRef = useRef(new Map<number, Record<string, CellOption>>())
+  // Cell edits live in refs, which do not re-render. A cell whose options SQL
+  // names another cell (":test1") would therefore keep its first option list
+  // for ever. Bumping this on every edit re-renders the row, the SQL values are
+  // rebuilt, and the dependent list reloads.
+  const [cellTick, setCellTick] = useState(0)
+  const editedRowFor = (row: any, idx: number, col?: string, val?: any, lbl?: string, opt?: CellOption) => {
+    const key = ridOf(row, idx)
+    const edits = { ...(cellEditsRef.current.get(key) ?? {}) }
+    const labels = { ...(cellLabelsRef.current.get(key) ?? {}) }
     if (col !== undefined) { edits[col] = val; if (lbl !== undefined) labels[col] = lbl }
-    cellEditsRef.current.set(idx, edits); cellLabelsRef.current.set(idx, labels)
-    const out = { ...row, ...edits }
+    cellEditsRef.current.set(key, edits); cellLabelsRef.current.set(key, labels)
+    if (col !== undefined && opt) {
+      const opts = { ...(cellOptionsRef.current.get(key) ?? {}) }; opts[col] = opt
+      cellOptionsRef.current.set(key, opts)
+    }
+    setCellTick(t => t + 1)   // dependent cells re-read their options SQL
+    // label-resolved Select cells underneath, so the other cells of this row
+    // carry ids here too — a real edit on top
+    const out = { ...row, ...(cellResolvedRef.current.get(key) ?? {}), ...edits }
     editedLabels.set(out, labels)             // the action scope's { value, label } wrappers read these
+    addCellOptions(out, cellOptionsRef.current.get(idx))
     return out
   }
   const runReport = useCallback(async (params: Record<string,any>, page = 1) => {
@@ -3003,7 +3941,13 @@ function ReportViewerInner({ report = {} as ReportData, onLinkClick, refreshSign
         setHasMoreRows(fetched.length > ps)
         fetched = fetched.slice(0, ps)   // trim the extra probe row
       }
-      cellEditsRef.current.clear(); cellLabelsRef.current.clear()   // fresh data → no pending cell edits
+      cellEditsRef.current.clear(); cellLabelsRef.current.clear(); cellResolvedRef.current.clear(); cellOptionsRef.current.clear()   // fresh data → no pending cell edits
+      // Every row gets an identity of its own. A cell edit used to be filed
+      // under the row's position in the sorted list, so typing in the column
+      // search re-ordered the list and the edit landed on whichever row had
+      // moved into that slot. __rid rides along through grouping, sorting and
+      // filtering because those all copy or reorder the row, never renumber it.
+      fetched = fetched.map((r, i) => (r && typeof r === 'object' && !Array.isArray(r)) ? { ...r, __rid: i } : r)
       setRows(fetched)
       setCurrentPage(page)
       setExecuted(true); setSelectedCells(new Set()); setSelectedRows(new Set())
@@ -3028,7 +3972,7 @@ function ReportViewerInner({ report = {} as ReportData, onLinkClick, refreshSign
   // Runs all actions matching the given event.
   // Script context exposes: param vars, setColumnHidden, setColumnStyle, setParamValue, runQuery
   const executeActions = useCallback(async (
-    event: 'OnParameterDone' | 'OnClick',
+    event: 'OnParameterDone' | 'OnClick' | 'OnPivotOpen' | 'OnPivotClose' | 'OnChartOpen' | 'OnChartClose' | 'OnRefresh' | 'OnExcel' | 'OnPrint' | 'OnCollapse' | 'OnExpand',
     params?: Record<string, any>,
     eventRow?: any,
     actionName?: string   // if set, run only this action (for task buttons)
@@ -3052,9 +3996,47 @@ function ReportViewerInner({ report = {} as ReportData, onLinkClick, refreshSign
           allCols.forEach((c, i) => { if (names.includes(c.cname)) hidden ? s.add(i) : s.delete(i) })
           return s
         })
+        // Re-fit after column visibility change (if autoFitColumn is on)
+        if (report?.autoFitColumn !== false) {
+          setTimeout(() => autoFitAllRef.current?.(), 60)
+        }
       },
       setColumnStyle: (colName: string, style: Record<string, any>) => {
-        setColStyleOverrides(prev => ({ ...prev, [colName]: style }))
+        if (colName === '*') {
+          // Apply to all visible (hidden=false) columns
+          setColStyleOverrides(prev => {
+            const next = { ...prev }
+            allCols.forEach(c => { next[c.cname] = { ...(next[c.cname] ?? {}), ...style } })
+            return next
+          })
+        } else {
+          setColStyleOverrides(prev => ({ ...prev, [colName]: style }))
+        }
+      },
+      // ── Grouping helpers ─────────────────────────────────────────────────────
+      // setGroup(colName)          — add a group on colName (if not already grouped)
+      // setGroup(colName, options) — add with options: { displayCol (Show In Group), footerName, footerCol, showCount, totalIn, noRepeat, defaultCollapse }
+      // removeGroup(colName)       — remove the group for colName
+      // clearGroups()              — remove all dynamic groups
+      setGroup: (colName: string, opts?: Partial<GroupDef>) => {
+        setDynGroups(prev => {
+          const base = prev ?? (report?.groups ?? [])
+          // Don't add duplicate
+          if (base.some((g: GroupDef) => g.groupName === colName)) return base
+          return [...base, { groupName: colName, ...(opts ?? {}) }]
+        })
+        setCollapsedGroups(new Set())
+      },
+      removeGroup: (colName: string) => {
+        setDynGroups(prev => {
+          const base = prev ?? (report?.groups ?? [])
+          return base.filter((g: GroupDef) => g.groupName !== colName)
+        })
+        setCollapsedGroups(new Set())
+      },
+      clearGroups: () => {
+        setDynGroups([])
+        setCollapsedGroups(new Set())
       },
       setParamValue: (paramName: string, value: any) => {
         liveParams[paramName] = value
@@ -3150,9 +4132,31 @@ function ReportViewerInner({ report = {} as ReportData, onLinkClick, refreshSign
       setView: (view: any, config?: any) => setViewRef.current(view, config),
       getView: () => curViewRef.current.view,
       getViewConfig: () => curViewRef.current.config,
+      // ── Popup window ──────────────────────────────────────────────────────
+      // closePopup() — close the popup this report is shown in. When the link
+      // that opened it had "Refresh On Close", the parent report reruns its SQL.
+      // Harmless when the report is not in a popup (nothing listens).
+      closePopup: () => { window.dispatchEvent(new CustomEvent('css:closePopup')); if (onBack) onBack() },
+      // refreshParent('data' | 'page') — reload the report/form behind this popup
+      refreshParent: (mode?: any) => window.dispatchEvent(new CustomEvent('css:refreshParent', { detail: { mode: String(mode ?? 'data') } })),
       // prevParams: param values from the PREVIOUS Apply (before current Apply)
       prevParams: { ...prevParamsRef.current },
       getPrevParam: (name: string) => prevParamsRef.current[name],
+      // formatDate(v) — a date value as the report shows it, DD/MM/YYYY, read in
+      // the viewer's own time zone. formatDate(v, 'iso') gives YYYY-MM-DD for a
+      // SQL comparison; both avoid the day-early trap of slicing the timestamp.
+      formatDate: (v: any, mode?: string) => {
+        if (v === null || v === undefined || v === '') return ''
+        const d = v instanceof Date ? v : new Date(v)
+        if (isNaN(d.getTime())) return String(v)
+        const dd = String(d.getDate()).padStart(2, '0'), mm = String(d.getMonth() + 1).padStart(2, '0')
+        return mode === 'iso' ? `${d.getFullYear()}-${mm}-${dd}` : `${dd}/${mm}/${d.getFullYear()}`
+      },
+      // selectedOption(row, 'test1') — the option an editable Select cell holds:
+      // { value, label, …every column of its options SQL }. The same object the
+      // row carries as test1_option; null when the cell has no option.
+      selectedOption: (row: any, col: string) =>
+        (row && (selectedOptions.get(row)?.[col] ?? row[`${col}_option`])) ?? null,
       callApi: (method: string, url: string, body?: any) =>
         apiInstance.request({ method: (method || 'GET').toUpperCase(), url, data: body })
           .then((r: any) => r.data).catch((e: any) => { console.warn('[callApi]', e?.message ?? e); return null }),
@@ -3167,7 +4171,7 @@ function ReportViewerInner({ report = {} as ReportData, onLinkClick, refreshSign
       reportHtml: () => {
         try {
           const a = printArgsRef.current
-          return printReport(a.data, a.cols, { ...report, __summaryVals: summaryValsRef.current }, themeColor, a.annotated, a.grps, resolveStr, report?.column) || ''
+          return printReport(a.data, a.cols, { ...report, __summaryVals: summaryValsRef.current, __exprScope: exprScopeRef.current }, themeColor, a.annotated, a.grps, resolveStr, report?.column) || ''
         } catch (e) { console.warn('[reportHtml]', e); return '' }
       },
       // reportPdf() — render the report Print HTML to a PDF, returned as a
@@ -3178,7 +4182,7 @@ function ReportViewerInner({ report = {} as ReportData, onLinkClick, refreshSign
         let holder: HTMLDivElement | null = null
         try {
           const a = printArgsRef.current
-          const full = printReport(a.data, a.cols, { ...report, __summaryVals: summaryValsRef.current }, themeColor, a.annotated, a.grps, resolveStr, report?.column) || ''
+          const full = printReport(a.data, a.cols, { ...report, __summaryVals: summaryValsRef.current, __exprScope: exprScopeRef.current }, themeColor, a.annotated, a.grps, resolveStr, report?.column) || ''
           const styleM = full.match(/<style[^>]*>([\s\S]*?)<\/style>/i)
           const bodyM  = full.match(/<body[^>]*>([\s\S]*?)<\/body>/i)
           holder = document.createElement('div')
@@ -3221,7 +4225,15 @@ function ReportViewerInner({ report = {} as ReportData, onLinkClick, refreshSign
         Object.entries(params.CURRENT_ROW).map(([k, v]) => [
           k,
           (v !== null && v !== undefined && typeof v !== 'object')
-            ? Object.assign(Object.create({ valueOf() { return v }, toString() { return String(v) } }), { value: v, label: editedLabels.get(params.CURRENT_ROW)?.[k] ?? String(v ?? '') })
+            // An editable Select cell also carries its selected option, so the
+            // wrapper gets that option's columns too: col.label, col.mname and
+            // the rest, while the wrapper itself still reads as the id.
+            ? Object.assign(
+                Object.create({ valueOf() { return v }, toString() { return String(v) } }),
+                selectedOptions.get(params.CURRENT_ROW)?.[k] ?? {},
+                { value: v, label: editedLabels.get(params.CURRENT_ROW)?.[k]
+                    ?? selectedOptions.get(params.CURRENT_ROW)?.[k]?.label
+                    ?? String(v ?? '') })
             : v
         ])
       ) : {}),
@@ -3272,6 +4284,7 @@ function ReportViewerInner({ report = {} as ReportData, onLinkClick, refreshSign
           eachrow:'Each Row', variable:'Variable', message:'Message',
           expression:'Script', sql:'SQL', api:'API', link:'Link',
           post:'Post', refresh:'Refresh', plugin:'Plugin', view:'View',
+          close:'Close Popup',
         }
         setActionProgress({
           label: `${typeLabels[cmd.type] ?? cmd.type}${cmd.title && cmd.title !== cmd.type ? ': ' + cmd.title : ''}`,
@@ -3338,6 +4351,27 @@ function ReportViewerInner({ report = {} as ReportData, onLinkClick, refreshSign
           } else {
             window.location.reload()
           }
+          continue
+        }
+
+        // Close command: close the popup this report is shown in,
+        // optionally refreshing the report / form behind it first.
+        if (cmd.type === 'close') {
+          const refresh = cmd.closeRefresh ?? 'none'   // 'none' | 'data' | 'page'
+          if (refresh !== 'none') {
+            window.dispatchEvent(new CustomEvent('css:refreshParent', { detail: { mode: refresh } }))
+          }
+          // css:closePopup — Home.tsx closes the tab-level popup (and honours Refresh On Close)
+          window.dispatchEvent(new CustomEvent('css:closePopup'))
+          // onBack — this report sits in its own page / drill-down overlay
+          if (onBack) onBack()
+          continue
+        }
+
+        // Sub Report command: expand / collapse a sub report — under the row
+        // that fired the action, or under every row on the page.
+        if (cmd.type === 'subreport') {
+          subActionRef.current(cmd, eventRow)
           continue
         }
 
@@ -3513,9 +4547,22 @@ function ReportViewerInner({ report = {} as ReportData, onLinkClick, refreshSign
             const k  = Object.keys(r).find(k2 => k2.toLowerCase() === lo)
             return k !== undefined ? r[k] : undefined
           }
+          // Target Field = SelectedRow with several rows ticked: a map field that
+          // names a GRID field ("<table>.<field>") takes one value per selected
+          // row, so three selected rows open the form with three grid rows. A
+          // header param has no dot and still takes the first row's value — a
+          // form has one header. A static value stays scalar and repeats on
+          // every row. One selected row behaves exactly as before.
+          const rowSet: any[] = params?.SELECTED_ROWS?.length
+            ? params.SELECTED_ROWS
+            : (srcRow ? [srcRow] : [])
           const linkParams: Record<string, any> = {}
           ;(cmd.linkMapFields ?? []).forEach((mf: any) => {
             if (!mf.lpname) return
+            if (mf.lcol && String(mf.lpname).includes('.') && rowSet.length > 1) {
+              linkParams[mf.lpname] = rowSet.map(r => findRowVal(r, mf.lcol) ?? null)
+              return
+            }
             const colVal = mf.lcol ? findRowVal(srcRow, mf.lcol) : undefined
             if (colVal !== undefined) {
               linkParams[mf.lpname] = colVal
@@ -3524,6 +4571,15 @@ function ReportViewerInner({ report = {} as ReportData, onLinkClick, refreshSign
               linkParams[mf.lpname] = resolveLinkValue(String(mf.lvalue ?? ''), [liveParams, appliedParams, (svc as any)?.variables, (svc as any)?.appVars])
             }
           })
+
+          // lcate === 'load': FormPreview looks for _recid to load an existing record.
+          // If the designer did not explicitly map a field named _recid, use the first
+          // map-field value so the form opens the correct record without forcing the
+          // designer to add a redundant _recid mapping.
+          if ((cmd.linkLcate ?? 'open') === 'load' && !('_recid' in linkParams)) {
+            const firstMf = (cmd.linkMapFields ?? []).find((mf: any) => mf.lpname && !String(mf.lpname).includes('.'))
+            if (firstMf) linkParams['_recid'] = linkParams[firstMf.lpname]
+          }
 
           const info: LinkClickInfo = {
             ltype,
@@ -3985,7 +5041,7 @@ function ReportViewerInner({ report = {} as ReportData, onLinkClick, refreshSign
               // Step D: exprMode:'expr' fields (2 passes for chained deps like prefix→docid)
               // Inject EXPR_BUILTINS equivalents so today(), concat(), toNum() etc. work
               const postExprBuiltins: Record<string, any> = {
-                today: () => new Date().toISOString().slice(0, 10),
+                today: () => ((d: Date) => `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, "0")}-${String(d.getDate()).padStart(2, "0")}`)(new Date()),
                 now: () => new Date().toISOString(),
                 concat: (...args: any[]) => args.map(a => {
                   if (a === null || a === undefined) return ''
@@ -4277,6 +5333,14 @@ function ReportViewerInner({ report = {} as ReportData, onLinkClick, refreshSign
       params[mf.lpname] = resolveVal(mf.lvalue ?? '', mf.lcol)
     })
 
+    // lcate === 'load': FormPreview looks for params._recid.
+    // If the designer did not map a _recid field explicitly, use the first
+    // non-grid (no dot) map-field value so the form loads the correct record.
+    if (link.lcate === 'load' && !('_recid' in params)) {
+      const firstMf = (link.mapFields ?? []).find(mf => mf.lpname && !String(mf.lpname).includes('.'))
+      if (firstMf) params['_recid'] = params[firstMf.lpname]
+    }
+
     const openType = link.openType ?? (link.popUp ? 'Popup' : 'Tab')
     const info: LinkClickInfo = { ltype: link.ltype, name: targetName, lcate: link.lcate, openType, popUp: openType === 'Popup', refOnClose: link.refOnClose, params, rowIndex,
       popupWidth: link.popupWidth, popupHeight: link.popupHeight }
@@ -4302,11 +5366,61 @@ function ReportViewerInner({ report = {} as ReportData, onLinkClick, refreshSign
     }
   }, [onLinkClick, svc, drillDown, appliedParams])
 
-  const handleApply = (extraOverrides?: Record<string, any>) => {
+  /**
+   * Hidden Input parameters whose value comes from SQL.
+   *
+   * A visible Input runs its SQL inside the parameter's own component, which a
+   * hidden parameter never renders — so its SQL never ran and the box kept the
+   * Parameter Expression's value, or nothing. The same query runs here instead,
+   * before the report does, so the first run already has the right value.
+   *
+   * Parameters fed in by a link or a report action keep the value they were
+   * given, exactly as the visible path leaves a fed value alone. Each query is
+   * given the values resolved so far, so one hidden parameter can depend on
+   * another declared before it.
+   */
+  const resolveHiddenSqlParams = useCallback(async (base: Record<string, any>) => {
+    const hidden = (report?.paramData ?? []).filter((p: ParamDef) =>
+      p.paramHidden && p.paramModeOfEntry === 'Input' && String(p.paramSql ?? '').trim())
+    // no app yet (a tab restored before the session settles) → nothing to query
+    if (!hidden.length || !app) return base
+    const appName: string = app     // narrowed once, so the await loop keeps it
+    const fed = new Set(Object.keys(feedParams ?? {}).map(k => k.toLowerCase()))
+    const out = { ...base }
+    for (const p of hidden) {
+      if (fed.has(String(p.paramName).toLowerCase())) continue
+      try {
+        const sqlParams: Record<string, any> = {}
+        Object.entries(svc?.variables ?? {}).forEach(([k, v]) => { sqlParams[k] = paramForSql(v) })
+        Object.entries(out).forEach(([k, v]) => { sqlParams[k] = paramForSql(v) })
+        const res = await trackedSelectparam(appName, p.paramSql, sqlParams)
+        const rows: any[] = res.data?.Data?.[0] ?? []
+        const meta: any[] = res.data?.Data?.[1] ?? []
+        if (!rows.length) continue                    // no row — leave what is there
+        const k1 = meta[0]?.name ?? Object.keys(rows[0] ?? {})[0]
+        const raw = rows[0]?.[k1]
+        if (raw === undefined || raw === null) continue
+        // a date param holds DD/MM/YYYY, and a timestamp is read in the
+        // browser's zone rather than sliced, or it lands a day early
+        out[p.paramName] = p.paramDataType === 'date'
+          ? (toParamDate(raw) ?? String(raw))
+          : String(raw)
+      } catch (e: any) {
+        console.warn(`[param] hidden Input SQL for "${p.paramName}" failed:`, e?.message ?? e)
+      }
+    }
+    return out
+  }, [report?.paramData, app, svc?.variables, feedParams])
+
+  const handleApply = async (extraOverrides?: Record<string, any>) => {
     // Guard: if called directly as onClick handler, extraOverrides = SyntheticEvent — ignore it
     const overrides = (extraOverrides && typeof extraOverrides === 'object' && !('nativeEvent' in extraOverrides) && !('bubbles' in extraOverrides))
       ? extraOverrides : undefined
-    const merged = { ...paramValues, ...(overrides ?? {}) }
+    // A hidden Input's SQL usually reads the visible parameters — "select
+    // companyid from company where companyname = :comp". It has to run again
+    // on every Apply, or it would keep the value worked out when the report
+    // opened while :comp has since changed.
+    const merged = await resolveHiddenSqlParams({ ...paramValues, ...(overrides ?? {}) })
     // Exclude Button-type params from localStorage (they hold no serializable value)
     const buttonParamNames = new Set(
       (report?.paramData ?? []).filter((p: any) => p.paramModeOfEntry?.toLowerCase() === 'button').map((p: any) => p.paramName)
@@ -4339,6 +5453,30 @@ function ReportViewerInner({ report = {} as ReportData, onLinkClick, refreshSign
     })
   }
 
+  /**
+   * The parameters are settled without the user pressing Apply — opened from a
+   * link / report action, pushed in by a master screen, or every parameter
+   * hidden. Does what Apply does: record them as the applied set (sub reports
+   * and `:param` links read that), fire OnParameterDone, and run with whatever
+   * the actions left behind. Without this an OnParameterDone action never
+   * fired on these paths, and a link-opened report ran its sub reports with no
+   * parameters at all.
+   */
+  const startWithParams = useCallback((p: Record<string, any>) => {
+    setAppliedParams(p)
+    setCurrentPage(1)
+    executeActions('OnParameterDone', p)
+      .then(finalParams => {
+        const out = finalParams && Object.keys(finalParams).length ? finalParams : p
+        // an action may have changed a parameter — keep the bar and the applied
+        // set in step with what actually runs
+        if (safeStringify(out) !== safeStringify(p)) { safeSetParamValues(out); setAppliedParams(out) }
+        runReport(out, 1)
+      })
+      .catch(() => runReport(p, 1))
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [executeActions, runReport])
+
   // ── Param-In-Header auto-run: once, after the change has settled ──────────
   // A change can cascade (dependent lists reload and pick their first value). Wait until no
   // parameter list is loading and nothing changed for 350 ms, then run once with the final
@@ -4366,52 +5504,84 @@ function ReportViewerInner({ report = {} as ReportData, onLinkClick, refreshSign
   const visibleParams = (report?.paramData ?? []).filter(p =>
     !p.paramHidden && (report?.paraminheader || p.paramModeOfEntry !== 'Button')
   )
+
+  /**
+   * The toolbar's Filters button, which reopens the parameter dialog. There has
+   * to be something to show in it, and a report whose parameters already sit in
+   * a bar of their own does not need it — on top of that the designer can turn
+   * it off (Report Properties → Filter Button), for a report meant to be read
+   * exactly as its parameters were set. Absent means on, so every report that
+   * predates the property keeps its button.
+   */
+  const showFilterBtn =
+    visibleParams.length > 0 && !report?.paraminheader && (report as any)?.filterButton !== false
+
   useEffect(() => {
     // Detail of a page relation: params arrive via feedParams/feedSignal — wait for the master.
     // A report WITHOUT parameters has nothing to wait for → it runs at once like a normal report.
     if (external && (report?.paramData ?? []).length > 0) return
-    if (autoRun) {
-      // Merge feedParams into report params — match case-insensitively against paramName
-      const base = initParams(true)
-      safeSetParamValues(withFeed(base))   // the param bar shows the passed values
-      if (feedParams && Object.keys(feedParams).length) {
-        const paramNames = (report?.paramData ?? []).map((p: any) => p.paramName as string)
-        Object.entries(feedParams).forEach(([k, v]) => {
-          // Exact match first, then case-insensitive
-          if (k in base) { base[k] = v }
-          else {
-            const match = paramNames.find(n => n.toLowerCase() === k.toLowerCase())
-            if (match) base[match] = v
-          }
-        })
+    let dead = false
+    // async: a hidden Input parameter's SQL has to come back before the report
+    // runs, or the first run would use a value that is about to change
+    ;(async () => {
+      if (autoRun) {
+        // Merge feedParams into report params — match case-insensitively against paramName
+        let base = initParams(true)
+        if (feedParams && Object.keys(feedParams).length) {
+          const paramNames = (report?.paramData ?? []).map((p: any) => p.paramName as string)
+          Object.entries(feedParams).forEach(([k, v]) => {
+            // Exact match first, then case-insensitive
+            if (k in base) { base[k] = v }
+            else {
+              const match = paramNames.find(n => n.toLowerCase() === k.toLowerCase())
+              if (match) base[match] = v
+            }
+          })
+        }
+        base = await resolveHiddenSqlParams(base)
+        if (dead) return
+        safeSetParamValues(base)   // the param bar shows the passed values
+        startWithParams(base)
+        return
       }
-      runReport(base, 1); return
-    }
-    if (visibleParams.length > 0) {
-      if (report?.paraminheader) {
-        // paraminheader mode — show inline params; run once when their lists have loaded and
-        // auto-selected (a run with half-filled defaults would be thrown away a moment later)
-        const p = initParams()
-        safeSetParamValues(p)
-        scheduleAutoRun()
+      if (visibleParams.length > 0) {
+        if (report?.paraminheader) {
+          // paraminheader mode — show inline params; run once when their lists have loaded and
+          // auto-selected (a run with half-filled defaults would be thrown away a moment later)
+          const p = await resolveHiddenSqlParams(initParams())
+          if (dead) return
+          safeSetParamValues(p)
+          scheduleAutoRun()
+        } else {
+          // the modal only shows the visible ones, so the hidden SQL still has
+          // to run — its value is what Apply will send along with them
+          const p = await resolveHiddenSqlParams(initParams())
+          if (dead) return
+          safeSetParamValues(p)
+          setParamModalOpen(true)
+        }
       } else {
-        setParamModalOpen(true)
+        // All params hidden — initialise appliedParams so refresh/action commands use correct values
+        const p = await resolveHiddenSqlParams(initParams())
+        if (dead) return
+        safeSetParamValues(p)
+        startWithParams(p)
       }
-    } else {
-      // All params hidden — initialise appliedParams so refresh/action commands use correct values
-      const p = initParams()
-      safeSetParamValues(p)
-      setAppliedParams(p)
-      runReport(p, 1)
-    }
+    })()
+    return () => { dead = true }
   }, [])
 
   // ── Run with params pushed in from a master screen (Screen → Report relation) ──
   useEffect(() => {
     if (!feedSignal) return
-    const p = { ...initParams(true), ...(feedParams || {}) }
-    safeSetParamValues(p); setAppliedParams(p)
-    runReport(p, 1)
+    let dead = false
+    ;(async () => {
+      const p = await resolveHiddenSqlParams({ ...initParams(true), ...(feedParams || {}) })
+      if (dead) return
+      safeSetParamValues(p)
+      startWithParams(p)
+    })()
+    return () => { dead = true }
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [feedSignal])
 
@@ -4438,6 +5608,239 @@ function ReportViewerInner({ report = {} as ReportData, onLinkClick, refreshSign
     })
   }, [rows, globalSearch, colFilters, numFilters, dateFilters, colSearchVals, visCols, report])
 
+  // ── Sub Reports ──────────────────────────────────────────────────────────
+  // Detail queries shown under a master row. Each runs ONCE for the whole page
+  // and its rows are bucketed by the link column, so a report with 200 orders
+  // still costs one query per sub report, not 200.
+  const subDefs: SubReportDef[] = useMemo(() => {
+    const list = (report as any)?.subReports as SubReportDef[] | undefined
+    const legacy = (report as any)?.subReport as SubReportDef | undefined
+    const all = list?.length ? list : (legacy ? [legacy] : [])
+    return all
+      .map((d, i) => {
+        const pairs = (d.links?.length ? d.links : (d.linkMaster && d.linkSub ? [{ master: d.linkMaster, sub: d.linkSub }] : []))
+          .filter(p => p?.master && p?.sub)
+        return { ...d, name: d.name || `sub${i + 1}`, links: pairs }
+      })
+      .filter(d => d.enabled && (d.sqlData?.trim() || d.sourceReport?.trim()) && d.links.length)
+  }, [report])
+  const subOn = subDefs.length > 0
+
+  // name → { rows, cols, byKey, busy, error }
+  const [subData, setSubData] = useState<Record<string, {
+    rows: any[]; cols: ColDef[]; byKey: Map<string, any[]>; busy: boolean; error: string
+  }>>({})
+  // which (row, sub report) pairs the user has opened
+  const [subOpen, setSubOpen] = useState<Set<string>>(new Set())
+  /**
+   * Sub reports opened for EVERY row by the action command's All Rows. Held by
+   * name, not by row index, so it survives a re-run — an OnParameterDone action
+   * fires before the new data arrives, so an index-keyed set would be wiped by
+   * the rows it was meant to expand.
+   */
+  const [subOpenAll, setSubOpenAll] = useState<Set<string>>(new Set())
+  /** Rows closed by hand while their sub report is open for all rows. */
+  const [subClosed, setSubClosed] = useState<Set<string>>(new Set())
+  /** The sub report name an open-key belongs to — keys are `<rowIndex>:<name>`. */
+  const subKeyName = (k: string) => k.slice(k.indexOf(':') + 1)
+  /** Is this row's sub report showing? All Rows wins unless the row was closed by hand. */
+  const subIsOpen = useCallback((origIdx: number, d: SubReportDef) => {
+    const k = `${origIdx}:${d.name}`
+    return subOpenAll.has(d.name!) ? !subClosed.has(k) : subOpen.has(k)
+  }, [subOpen, subOpenAll, subClosed])
+  /**
+   * Open / close one row's sub report. `want` = true / false / 'toggle'.
+   * With Accordion on, opening also closes the same sub report wherever else
+   * it was open, so only one row shows its detail at a time.
+   */
+  const setSubRowOpen = useCallback((origIdx: number, d: SubReportDef, want: boolean | 'toggle') => {
+    const k = `${origIdx}:${d.name}`
+    // While All Rows is on, a click records an exception for this row instead
+    // of adding to the per-row set, so the rest stay open.
+    if (subOpenAll.has(d.name!)) {
+      setSubClosed(prev => {
+        const open = want === 'toggle' ? prev.has(k) : want
+        const next = new Set(prev)
+        if (open) next.delete(k); else next.add(k)
+        return next
+      })
+      return
+    }
+    setSubOpen(prev => {
+      const open = want === 'toggle' ? !prev.has(k) : want
+      const next = new Set(prev)
+      if (!open) { next.delete(k); return next }
+      if (d.accordion) for (const e of prev) if (subKeyName(e) === d.name) next.delete(e)
+      next.add(k)
+      return next
+    })
+  }, [subOpenAll])
+  /**
+   * The master side of a link pair. A name written `:like_this` is a report
+   * parameter (falling back to an app variable), so a sub report can be tied
+   * to the date range or the company the user picked, not only to a column of
+   * the row. Anything else is a column of the master row.
+   */
+  const linkMasterVal = useCallback((row: any, master: string) =>
+    master?.[0] === ':'
+      ? (appliedParams?.[master.slice(1)] ?? svc?.variables?.[master.slice(1)])
+      : row?.[master], [appliedParams, svc?.variables])
+  /** The bucket key of a master row — its '=' link pairs joined, matching the buckets built above. */
+  const masterKey = useCallback((row: any, d: SubReportDef) =>
+    (d.links ?? []).filter(p => (p.op ?? '=') === '=' && !isFeedPair(p))
+      .map(p => String(linkMasterVal(row, p.master) ?? '')).join('\u0001'), [linkMasterVal])
+  /**
+   * Cache key for a Load On Click result: the sub report plus the link values
+   * sent as its parameters — that is exactly what makes the query unique.
+   * Keying by row index instead would show one record's details under another
+   * as soon as the report is sorted or filtered.
+   */
+  const subRowKey = useCallback((row: any, d: SubReportDef) =>
+    `${d.name}\u0001` + (d.links ?? []).map(p => String(linkMasterVal(row, p.master) ?? '')).join('\u0001'), [linkMasterVal])
+  /**
+   * The detail rows of one master row: its bucket, then narrowed by the link
+   * pairs that use an operator other than '=' (those cannot be bucketed).
+   */
+  const subMatch = useCallback((cand: any[], row: any, d: SubReportDef) => {
+    const cmp = (d.links ?? []).filter(p => (p.op ?? '=') !== '=' && !isFeedPair(p))
+    if (!cmp.length) return cand
+    return cand.filter(r => cmp.every(p => subLinkMatch(linkMasterVal(row, p.master), r?.[p.sub], p.op!)))
+  }, [linkMasterVal])
+  /**
+   * Load On Click rows are fetched for one master row, so the query has
+   * normally narrowed them already. The links are still applied as a safety
+   * net — but only the pairs whose sub column is actually in the result, so a
+   * SQL that does not select its key column is left alone rather than emptied.
+   */
+  const subRowMatch = useCallback((cand: any[], row: any, d: SubReportDef) => {
+    if (!cand.length) return cand
+    const usable = (d.links ?? []).filter(p => Object.prototype.hasOwnProperty.call(cand[0], p.sub))
+    if (!usable.length) return cand
+    return cand.filter(r => usable.every(p => subLinkMatch(linkMasterVal(row, p.master), r?.[p.sub], p.op ?? '=')))
+  }, [linkMasterVal])
+
+  // ── Load On Click ────────────────────────────────────────────────────────
+  // Per-row results for sub reports that do not fetch with the page.
+  // Keyed `<rowIndex>:<name>`, like subOpen.
+  const [subRowData, setSubRowData] = useState<Record<string, {
+    rows: any[]; cols: ColDef[]; busy: boolean; error: string
+  }>>({})
+  const subLazy = subDefs.some(isLazySub)
+
+  // ── Source report ────────────────────────────────────────────────────────
+  // A sub report can borrow an existing report instead of carrying its own
+  // SQL: its query, its columns and its parameters. Loaded once per report
+  // name and shared by every row.
+  const [subSrc, setSubSrc] = useState<Record<string, {
+    sqlData: string; column: ColDef[]; busy: boolean; error: string
+  }>>({})
+  useEffect(() => {
+    const names = [...new Set(subDefs.map(d => d.sourceReport?.trim()).filter(Boolean) as string[])]
+    const todo = names.filter(n => !subSrc[n])
+    if (!todo.length || !svc) return
+    setSubSrc(p => { const n = { ...p }; for (const r of todo) n[r] = { sqlData: '', column: [], busy: true, error: '' }; return n })
+    for (const r of todo) {
+      Promise.resolve(svc.loadPageData(r, 'report'))
+        .then((rep: any) => setSubSrc(p => ({ ...p, [r]: {
+          sqlData: String(rep?.sqlData ?? ''),
+          column: (rep?.column ?? []) as ColDef[],
+          busy: false,
+          error: rep?.sqlData ? '' : `Report "${r}" has no SQL`,
+        } })))
+        .catch((e: any) => setSubSrc(p => ({ ...p, [r]: {
+          sqlData: '', column: [], busy: false,
+          error: e?.response?.data?.message || e?.message || `Report "${r}" could not be loaded`,
+        } })))
+    }
+  }, [subDefs, subSrc, svc])
+  /** The SQL and columns a sub report runs with — its own, or the report it borrows. */
+  const subSource = useCallback((d: SubReportDef) => {
+    const r = d.sourceReport?.trim()
+    if (!r) return { sql: d.sqlData ?? '', cols: d.column ?? [], busy: false, error: '' }
+    const src = subSrc[r]
+    return {
+      sql: src?.sqlData ?? '',
+      // columns defined on the sub report win, so captions can be overridden
+      cols: (d.column?.length ? d.column : src?.column) ?? [],
+      busy: !src || !!src.busy,
+      error: src?.error ?? '',
+    }
+  }, [subSrc])
+  /**
+   * Bumped whenever a new run invalidates the per-row results. A reply is kept
+   * only while its generation is still current. This is NOT an effect-cleanup
+   * flag: the fetch effect watches the very state it writes, so it re-runs (and
+   * would "clean up") the instant a request is launched — a cleanup flag would
+   * throw away every reply and leave the row loading for ever.
+   */
+  const subGenRef = useRef(0)
+
+  useEffect(() => {
+    if (!subOn || !app || !rows.length) { setSubData({}); return }
+    let dead = false
+    // Load On Click sub reports are left out — they fetch per row, on opening.
+    const eager = subDefs.filter(d => !isLazySub(d))
+    if (!eager.length) { setSubData({}); return }
+    setSubData(prev => {
+      const next = { ...prev }
+      for (const d of eager) next[d.name!] = { rows: [], cols: [], byKey: new Map(), busy: true, error: '' }
+      return next
+    })
+    for (const d of eager) {
+      selectparam(app, d.sqlData!, appliedParams)
+        .then(res => {
+          if (dead) return
+          const body: any = res?.data ?? res
+          if (body?.status === false) {
+            setSubData(p => ({ ...p, [d.name!]: { rows: [], cols: [], byKey: new Map(), busy: false, error: body?.message || 'Sub report query failed' } }))
+            return
+          }
+          const rws: any[] = body?.Data?.[0] ?? body?.rows ?? []
+          const meta: any[] = body?.Data?.[1] ?? []
+          const defined = (d.column ?? []).filter(c => !c.hidden)
+          const cols: ColDef[] = defined.length
+            ? defined
+            : (meta.length
+                ? meta.map((m: any) => ({ cname: String(m.name), caption: String(m.name) }))
+                : Object.keys(rws[0] ?? {}).map(k => ({ cname: k, caption: k })))
+          // Composite key over the '=' pairs — every one takes part, so detail
+          // rows of one voucher never leak into another voucher's row. Pairs
+          // with any other operator cannot be keyed; they are applied per row
+          // at render (subMatch). With no '=' pair at all every row lands in
+          // one bucket and the operators do all the work.
+          const eq = d.links!.filter(l => (l.op ?? '=') === '=' && !isFeedPair(l))
+          const byKey = new Map<string, any[]>()
+          for (const r of rws) {
+            let k = ''
+            if (eq.length) {
+              const parts = eq.map(l => String(r?.[l.sub] ?? ''))
+              if (parts.some(v => !v)) continue   // a row missing a link value belongs nowhere
+              k = parts.join('\u0001')
+            }
+            const b = byKey.get(k); if (b) b.push(r); else byKey.set(k, [r])
+          }
+          setSubData(p => ({ ...p, [d.name!]: { rows: rws, cols, byKey, busy: false, error: '' } }))
+        })
+        .catch((e: any) => {
+          if (dead) return
+          setSubData(p => ({ ...p, [d.name!]: { rows: [], cols: [], byKey: new Map(), busy: false, error: e?.response?.data?.message || e?.message || 'Sub report failed' } }))
+        })
+    }
+    return () => { dead = true }
+  }, [subOn, app, subDefs, appliedParams, rows])
+
+  // A new run / new parameters invalidate every per-row result, and the row
+  // indices the open set is keyed by no longer mean the same rows.
+  useEffect(() => {
+    if (!subLazy) return
+    subGenRef.current++          // anything still in flight belongs to the old run
+    setSubRowData(p => Object.keys(p).length ? {} : p)
+    // the per-row sets are keyed by row index, which no longer means the same
+    // records; subOpenAll is by name, so it carries over on purpose
+    setSubOpen(p => p.size ? new Set() : p)
+    setSubClosed(p => p.size ? new Set() : p)
+  }, [subLazy, app, subDefs, appliedParams, rows])
+
   const sortedData = useMemo(() => {
     if (sortCol===null||!sortDir) return filteredData
     const col = visCols[sortCol]; if (!col) return filteredData
@@ -4447,6 +5850,149 @@ function ReportViewerInner({ report = {} as ReportData, onLinkClick, refreshSign
       return sortDir==='asc' ? String(v1??'').localeCompare(String(v2??'')) : String(v2??'').localeCompare(String(v1??''))
     })
   }, [filteredData, sortCol, sortDir, visCols])
+
+  // Fetch the sub reports that load on click. Watching the open set covers
+  // every way a row can be opened — the chip, the action command, Expand All —
+  // without each of them having to know about loading. A key that already has
+  // an entry (busy, loaded or failed) is never fetched twice, so opening a row
+  // again is free; at most 20 go out per pass, so Expand All on a long report
+  // drains over a few passes instead of firing hundreds of requests at once.
+  useEffect(() => {
+    if (!subLazy || !app) return
+    if (!subOpen.size && !subOpenAll.size) return
+    // Walk the rows that are open rather than the open-key set, so All Rows is
+    // covered too. Results are keyed by their link values, so two rows that
+    // ask the same question share one request.
+    const pending: { k: string; d: SubReportDef; row: any }[] = []
+    const seen = new Set<string>()
+    outer: for (const d of subDefs) {
+      if (!isLazySub(d)) continue
+      // a borrowed report has to arrive before anything can be asked of it
+      if (d.sourceReport?.trim() && !subSource(d).sql) continue
+      for (let i = 0; i < sortedData.length; i++) {
+        const row = sortedData[i]
+        if (!row || !subIsOpen(i, d)) continue
+        const k = subRowKey(row, d)
+        if (subRowData[k] || seen.has(k)) continue
+        seen.add(k)
+        pending.push({ k, d, row })
+        if (pending.length >= 20) break outer
+      }
+    }
+    if (!pending.length) return
+    const gen = subGenRef.current
+    setSubRowData(p => {
+      const n = { ...p }
+      for (const x of pending) n[x.k] = { rows: [], cols: [], busy: true, error: '' }
+      return n
+    })
+    for (const { k, d, row } of pending) {
+      // the master row's link values, under both column names, so the SQL can
+      // narrow itself with `WHERE ordmasid = :ordmasid` either way round
+      const linkParams: Record<string, any> = {}
+      for (const l of d.links ?? []) {
+        const v = paramForSql(linkMasterVal(row, l.master))
+        // a `:param` master is already in appliedParams under its bare name
+        if (l.master?.[0] !== ':') linkParams[l.master] = v
+        // the sub side names the parameter the query reads — `:pledger` binds pledger
+        linkParams[isFeedPair(l) ? l.sub.slice(1) : l.sub] = v
+      }
+      const src = subSource(d)
+      selectparam(app, src.sql, { ...appliedParams, ...linkParams })
+        .then(res => {
+          if (gen !== subGenRef.current) return   // a newer run replaced this one
+          const body: any = res?.data ?? res
+          if (body?.status === false) {
+            setSubRowData(p => ({ ...p, [k]: { rows: [], cols: [], busy: false, error: body?.message || 'Sub report query failed' } }))
+            return
+          }
+          const rws: any[] = body?.Data?.[0] ?? body?.rows ?? []
+          const meta: any[] = body?.Data?.[1] ?? []
+          const defined = (src.cols ?? []).filter(c => !c.hidden)
+          const cols: ColDef[] = defined.length
+            ? defined
+            : (meta.length
+                ? meta.map((m: any) => ({ cname: String(m.name), caption: String(m.name) }))
+                : Object.keys(rws[0] ?? {}).map(kk => ({ cname: kk, caption: kk })))
+          setSubRowData(p => ({ ...p, [k]: { rows: rws, cols, busy: false, error: '' } }))
+        })
+        .catch((e: any) => {
+          if (gen !== subGenRef.current) return
+          setSubRowData(p => ({ ...p, [k]: { rows: [], cols: [], busy: false, error: e?.response?.data?.message || e?.message || 'Sub report failed' } }))
+        })
+    }
+    // no cleanup flag here — see subGenRef
+  }, [subLazy, app, subDefs, subOpen, subOpenAll, subIsOpen, subRowKey, linkMasterVal, subSource, subRowData, sortedData, appliedParams])
+
+  // ── Sub Report action command ─────────────────────────────────────────────
+  // Expand / Collapse / Toggle a sub report (or all of them) for the row that
+  // fired the action, or for every row on the page.
+  //   cmd.subName  — sub report name · '' or '*' = all sub reports
+  //   cmd.subMode  — 'expand' | 'collapse' | 'toggle'   (default 'toggle')
+  //   cmd.subScope — 'row' | 'all'                      (default 'row')
+  // Accordion is honoured on the single-row path; an explicit "All rows"
+  // expand beats it, since the user asked for every row.
+  subActionRef.current = (cmd: any, eventRow?: any) => {
+    const target = String(cmd?.subName ?? '').trim()
+    const mode: 'expand' | 'collapse' | 'toggle' = cmd?.subMode ?? 'toggle'
+    const scope: 'row' | 'all' = cmd?.subScope ?? 'row'
+    const defs = subDefs.filter(d => !target || target === '*' || d.name === target)
+    if (!defs.length) return
+
+    if (scope === 'row') {
+      // The row index the open-keys use is the sortedData index, carried as
+      // __originalIndex on grouped rows and found by identity otherwise.
+      const oi = eventRow?.__originalIndex
+      const idx = typeof oi === 'number' && oi >= 0 ? oi : sortedData.indexOf(eventRow)
+      if (idx < 0) return
+      for (const d of defs) setSubRowOpen(idx, d, mode === 'toggle' ? 'toggle' : mode === 'expand')
+      return
+    }
+
+    // All Rows is held by name, so it keeps working across a re-run and does
+    // not depend on how many rows the next run brings back.
+    const names = defs.map(d => d.name!)
+    setSubOpenAll(prev => {
+      const next = new Set(prev)
+      for (const n of names) {
+        const open = mode === 'toggle' ? !prev.has(n) : mode === 'expand'
+        if (open) next.add(n); else next.delete(n)
+      }
+      return next
+    })
+    // the per-row state for those sub reports is replaced by the All Rows one
+    const ofNames = (k: string) => names.includes(subKeyName(k))
+    setSubOpen(prev => {
+      if (![...prev].some(ofNames)) return prev
+      return new Set([...prev].filter(k => !ofNames(k)))
+    })
+    setSubClosed(prev => {
+      if (![...prev].some(ofNames)) return prev
+      return new Set([...prev].filter(k => !ofNames(k)))
+    })
+  }
+
+  // Card view conditions: "Cards Per Row Condition" (rowCount / width / parameters → 1–6) and
+  // "Full Row Card Condition" (per record → that card alone in its row). Phones stay at one card per row.
+  // What a column Expression can see besides the row: the applied parameters and
+  // the application variables. Built once per change, not per cell.
+  const exprScope = useMemo(
+    () => ({ ...(svc?.variables ?? {}), ...(appliedParams ?? {}) }),
+    [svc?.variables, appliedParams])
+  // Published for every column-Expression evaluator in this module (cells, group
+  // and grand totals, sub tables, conditional formatting). Set on each render,
+  // not only when the memo changes, so a second report tab re-rendering in
+  // between cannot leave its parameters behind in the slot.
+  setExprScope(exprScope)
+  exprScopeRef.current = exprScope
+
+  const cardScope = useMemo(() => ({
+    ...EXPR_BUILTINS, ...(svc?.variables ?? {}), ...(paramValues ?? {}),
+    getParamValue: (n: string) => paramValues?.[n],
+    rowCount: sortedData.length, width: window.innerWidth,
+  }), [sortedData, paramValues, svc?.variables, narrow])   // eslint-disable-line react-hooks/exhaustive-deps
+  const cardPerRow = useMemo(() => cardPerRowFn(report, cardScope), [report, cardScope])
+  const cardMergeKey = useMemo(() => cardMergeKeyFn(report, cardScope), [report, cardScope])
 
   // Default Collapse (report property) — collapse all top-level groups once when
   // data first loads. Re-arms when a new run clears the data, so a refresh
@@ -4475,7 +6021,14 @@ function ReportViewerInner({ report = {} as ReportData, onLinkClick, refreshSign
   }, [sortedData, groups, report])
 
   // Execute tooltip SQL — replace :paramname placeholders from row values
-  const openTooltip = useCallback(async (col: ColDef, row: any, x: number, y: number) => {
+  // rowNo     = 0-based row number of the clicked row (same as column expressions)
+  // colValue  = the tooltip-enabled column's own computed value (colexpression / running total applied)
+  // colText   = that value as shown on screen (formatted + prefix/suffix)
+  // The column's own cname is also overridden with colValue, so :mycolumn in the SQL
+  // gets the computed value even for manual / expression / running-total columns.
+  const openTooltip = useCallback(async (
+    col: ColDef, row: any, x: number, y: number, rowNo?: number, colValue?: any, colText?: string,
+  ) => {
     setActiveTooltip({ col, row, x, y })
     setTooltipContent('')
     setTooltipTableData(null)
@@ -4483,37 +6036,207 @@ function ReportViewerInner({ report = {} as ReportData, onLinkClick, refreshSign
     setTooltipFetched(false)
     const tooltipValue = col.tooltipValue ?? (col.expression ?? '')
     const tooltipSql   = col.tooltipSql   ?? (col.colConditional ?? '')
+    // Row context shared by the SQL params and the {placeholder} template
+    const ctx: Record<string, any> = {
+      ...row,
+      rowNo:    rowNo ?? 0,
+      colValue: colValue !== undefined ? colValue : row[col.cname],
+      colText:  colText  !== undefined ? colText  : formatValue(row[col.cname], col),
+      colName:  col.cname,
+      ...(colValue !== undefined ? { [col.cname]: colValue } : {}),
+    }
+    // Line breaks in the template: chr(13) / chr(10) (SQL style), literal \n, or <br>
+    const fill = (tpl: string, extra?: Record<string, any>) =>
+      tpl
+        .replace(/\bchr\s*\(\s*(?:13|10)\s*\)/gi, '\n')   // chr(13) / chr(10) → new line
+        .replace(/\\n/g, '\n')                             // literal \n     → new line
+        .replace(/<br\s*\/?>/gi, '\n')                     // <br>           → new line
+        .replace(/\{(\w+)\}/g, (_: string, k: string) => String((extra?.[k] ?? ctx[k]) ?? ''))
+        .replace(/\r\n?/g, '\n')                           // CR inside a value (SQL chr(13)) → new line
+        .replace(/[ \t]*\n[ \t]*/g, '\n')                  // tidy spaces around each break
     try {
       if (tooltipSql) {
-        const params: Record<string,any> = { ...appliedParams, ...row }
+        const params: Record<string,any> = { ...appliedParams, ...ctx }
         const result = await queryData(app ?? '', tooltipSql, params)
-        const data: any[] = result?.data ?? result ?? []
+        // API shape: { status, rows, rowCount } inside the axios `data` envelope — same as every other queryData call
+        const body: any = result?.data ?? result
+        if (body?.status === false) { setTooltipContent(`_${body?.message || 'Query failed'}_`); return }
+        const data: any[] = body?.rows ?? body?.Data?.[0] ?? body?.data ?? (Array.isArray(body) ? body : [])
         if (!data.length) {
           setTooltipContent('_No data found._')
         } else if (data.length === 1 && tooltipValue) {
-          setTooltipContent(tooltipValue.replace(/\{(\w+)\}/g, (_: string, k: string) => String(data[0][k] ?? row[k] ?? '')))
+          setTooltipContent(fill(tooltipValue, data[0]))
         } else {
-          if (tooltipValue) setTooltipTableTitle(tooltipValue.replace(/\{(\w+)\}/g, (_: string, k: string) => String(row[k] ?? '')))
+          if (tooltipValue) setTooltipTableTitle(fill(tooltipValue))
           setTooltipTableData(data)
         }
       } else if (tooltipValue) {
-        setTooltipContent(tooltipValue.replace(/\{(\w+)\}/g, (_: string, k: string) => String(row[k] ?? '')))
+        setTooltipContent(fill(tooltipValue))
       }
     } catch { setTooltipContent('_Error loading tooltip._') }
     finally { setTooltipFetched(true) }
   }, [appliedParams, app])
 
+  /**
+   * A row's identity: stable while the user sorts, filters or searches, unlike
+   * its position. Falls back to the position for a row that predates it (a
+   * synthetic group row, say) so nothing breaks.
+   */
+  const ridOf = useCallback((row: any, fallback: number): number =>
+    (row && typeof row.__rid === 'number') ? row.__rid : fallback, [])
+
+  /** Checked rows, by identity — so a sort or a column search cannot move a tick. */
+  const allRids = useCallback(() => new Set(sortedData.map((r: any, i: number) => ridOf(r, i))), [sortedData, ridOf])
+  const allSelected = useMemo(
+    () => sortedData.length > 0 && sortedData.every((r: any, i: number) => selectedRows.has(ridOf(r, i))),
+    [sortedData, selectedRows, ridOf])
+
+  /**
+   * The row an action receives, and the scope its column Expressions are
+   * evaluated in — built together, because one feeds the other.
+   *
+   * `out` is the row: the raw SQL columns, anything typed or picked in an
+   * editable cell, every manual / Expression column computed, and every
+   * remaining report column as null so an expression can test it instead of
+   * failing on an unknown name. A Select column holds the option's id there,
+   * because that is what a SQL command or a saved value needs.
+   *
+   * `view` is the same row seen the way the user sees it, and is what the
+   * Expressions read: a Select column is its LABEL, with the id still at
+   * <column>_value. That is what makes `mname == test1` compare a party name
+   * with a party name, and it matches the rest of the platform, where an
+   * expression reads a reference field's label first.
+   */
+  const buildActionRow = useCallback((row: any, idx: number) => {
+    const key = ridOf(row, idx)
+    const edits    = key >= 0 ? cellEditsRef.current.get(key) : undefined
+    const resolved = key >= 0 ? cellResolvedRef.current.get(key) : undefined
+    const cLabels  = key >= 0 ? cellLabelsRef.current.get(key) : undefined
+    const cOpts    = key >= 0 ? cellOptionsRef.current.get(key) : undefined
+    const cols: any[] = report?.column ?? []
+
+    const out: any = { ...row, ...(edits ?? {}) }
+    // the ids a Select cell resolved from a label go in before the Expressions
+    // run, so both halves of the row agree from the start
+    if (resolved) for (const [k, v] of Object.entries(resolved)) if (!edits || !(k in edits)) out[k] = v
+
+    const view: any = { ...out }
+    const relabel = (c: any) => {
+      if (!c?.cname || !c.editableCell || c.cellEditMode !== 'select') return
+      const lbl = cLabels?.[c.cname] ?? cOpts?.[c.cname]?.label
+      if (lbl === undefined || lbl === null || lbl === '') return
+      view[`${c.cname}_value`] = out[c.cname]
+      out[`${c.cname}_value`]  = out[c.cname]
+      view[c.cname] = lbl
+    }
+    cols.forEach(relabel)
+
+    // Manual / Expression columns, in designer order, each visible to the next —
+    // so an Expression may name a column added by hand earlier in the list.
+    for (const c of cols) {
+      if (!c?.cname || c.cname in out) continue
+      const v = colRawVal(c, view, exprScope) ?? null
+      out[c.cname] = v
+      view[c.cname] = v
+      relabel(c)
+    }
+
+    // A date column arrives from the server as a full timestamp, and it is the
+    // UTC one: "2025-04-20T18:30:00.000Z" is 21/04/2025 here, so a script that
+    // slices the first ten characters lands a day early. The reading on screen
+    // is published beside it as <column>_text, and as the column's label.
+    const dateLabels: Record<string, string> = {}
+    for (const c of cols) {
+      if (c?.dataType !== 'date' || !c.cname) continue
+      const dv = out[c.cname]
+      if (dv === null || dv === undefined || dv === '') continue
+      const txt = formatValue(dv, c)
+      if (!txt) continue
+      dateLabels[c.cname] = txt
+      const k = `${c.cname}_text`
+      if (!(k in out))  out[k]  = txt
+      if (!(k in view)) view[k] = txt
+    }
+    const labels = { ...dateLabels, ...(cLabels ?? undefined) }
+    if (Object.keys(labels).length) editedLabels.set(out, labels)   // action scopes read these for {value,label}
+    addCellOptions(out, cOpts)
+    addCellOptions(view, cOpts)
+    delete out.__rid; delete view.__rid   // internal only — never in a script's row
+    return { out, view }
+  }, [report?.column, exprScope, ridOf])
+
+  /**
+   * One build per row per render pass: a cell asks for the view, the options SQL
+   * of a Select cell asks for the row, and an action asks again — all of which
+   * would otherwise re-evaluate every Expression of the row each time.
+   */
+  const actionRowCache = useMemo(
+    () => new Map<number, { out: any; view: any; src: any }>(),
+    [sortedData, report?.column, exprScope, cellTick])
+
+  const actionRowPair = useCallback((row: any, idx: number) => {
+    const key = ridOf(row, idx)
+    if (key < 0) return buildActionRow(row, idx)
+    const hit = actionRowCache.get(key)
+    if (hit && hit.src === row) return hit
+    const pair = { ...buildActionRow(row, idx), src: row }
+    actionRowCache.set(key, pair)
+    return pair
+  }, [buildActionRow, actionRowCache, ridOf])
+
+  const enrichActionRow = useCallback((row: any, idx: number) =>
+    row ? actionRowPair(row, idx).out : row, [actionRowPair])
+
+  /** The row as a column Expression should read it — Select cells as labels. */
+  const exprRowFor = useCallback((row: any, idx: number) =>
+    row ? actionRowPair(row, idx).view : row, [actionRowPair])
+
+  /**
+   * What a cell shows.
+   *
+   * A value the user typed or picked wins over the column's Expression. Without
+   * that the Expression was re-evaluated on every render, so scrolling a row out
+   * of the window and back threw the edit away and the cell snapped back to the
+   * Expression's value.
+   */
+  const cellValueFor = useCallback((c: ColDef, row: any, idx: number, rowNo: number) => {
+    const key = ridOf(row, idx)
+    const edits = key >= 0 ? cellEditsRef.current.get(key) : undefined
+    if (edits && c.cname in edits) return edits[c.cname]
+    return cellExprVal(c, { ...exprRowFor(row, idx), rowNo }, exprScope)
+  }, [exprRowFor, exprScope, cellTick, ridOf])   // eslint-disable-line react-hooks/exhaustive-deps
+
+  /**
+   * The values an editable cell's options SQL binds its `:name` parameters to.
+   *
+   * A Select cell holds the option's id, but a WHERE clause written against
+   * another cell compares against what the user sees — `b.mname = :test1` —
+   * which is the rule the rest of the platform follows for reference fields.
+   * So a Select column binds its LABEL here, and its id stays available as
+   * `:<column>_value` (and `:<column>_option`, the whole option).
+   */
+  const cellSqlValues = useCallback((row: any, idx: number) =>
+    ({ ...(svc?.variables ?? {}), ...appliedParams, ...exprRowFor(row, idx) }),
+    [svc?.variables, appliedParams, exprRowFor])
+
   const runAction = useCallback(async (actionName: string, currentRow?: any) => {
     const action = (report?.actions ?? []).find((a: any) => a.name === actionName)
     if (!action) return
     const field = (action.field ?? 'None').toLowerCase()
-    const sel   = currentRow
+    const sel   = (currentRow
       ? [currentRow]
-      : Array.from(selectedRows).map((i: any) => sortedData[i as number]).filter(Boolean)
+      : sortedData.filter((r: any, i: number) => selectedRows.has(ridOf(r, i)))
+    ).map((r: any) => enrichActionRow(r, r?.__originalIndex ?? -1))
     setActionProgress({ label: 'Starting…', current: 0, total: action.commands?.length ?? 1 })
     try {
       if (sel.length > 0) {
         if (field === 'currentrow' && sel.length > 1) { alert('Please select 1 Record only.'); return }
+        // Selected Row Validation — checked before any command runs, so a bad
+        // selection stops the whole action rather than half of it.
+        if (field === 'selectedrow') {
+          const msg = checkSelValidation(action.selValidation, sel)
+          if (msg) { toast.error(msg); return }
+        }
         await executeActions('OnClick', { ...appliedParams, SELECTED_ROWS: sel, CURRENT_ROW: sel[0] }, sel[0], actionName)
         if (action.refreshOnSave) runReport(appliedParams, 1)
       } else {
@@ -4527,7 +6250,7 @@ function ReportViewerInner({ report = {} as ReportData, onLinkClick, refreshSign
     } finally {
       setActionProgress(null)
     }
-  }, [report?.actions, selectedRows, sortedData, appliedParams, executeActions, runReport])
+  }, [report?.actions, selectedRows, sortedData, appliedParams, executeActions, runReport, enrichActionRow, ridOf])
 
   // ── Grouped rows ──
   const groupedRows = useMemo(() => buildGroupRows(sortedData, groups, collapsedGroups), [sortedData, groups, collapsedGroups])
@@ -4625,14 +6348,85 @@ function ReportViewerInner({ report = {} as ReportData, onLinkClick, refreshSign
     return rows
   }, [groupedRows, groups, report?.column])
 
-  // Keep the print-args snapshot current (used by the reportHtml() script helper).
-  printArgsRef.current = { data: sortedData, cols: visCols, annotated: annotatedRows, grps: groups }
+  // ── Tree view ─────────────────────────────────────────────────────────────
+  // A report whose SQL already returns the rows in tree order, each carrying
+  // its depth in a numeric column (Report Properties → Tree Level Column).
+  // Nothing is re-sorted or re-grouped here: a row has children when the row
+  // after it is one level deeper, and collapsing one hides everything under it
+  // until a row at its own level or shallower comes along.
+  const treeLevelCol = String((report as any)?.treeLevelCol ?? '').trim()
+  const treeOn = !!treeLevelCol && (report?.column ?? []).some((c: ColDef) => c.cname === treeLevelCol)
+  const [treeClosed, setTreeClosed] = useState<Set<number>>(new Set())
+  const treeLevelOf = useCallback(
+    (r: any) => (treeOn ? Math.max(0, Math.round(Number(r?.[treeLevelCol]) || 0)) : 0),
+    [treeOn, treeLevelCol])
+
+  /** Every depth present, for the level buttons. */
+  const treeDepths = useMemo(() => {
+    if (!treeOn) return [] as number[]
+    const s = new Set<number>()
+    for (const r of sortedData) { const l = treeLevelOf(r); if (l > 0) s.add(l) }
+    return [...s].sort((a, b) => a - b)
+  }, [treeOn, sortedData, treeLevelOf])
+
+  /** Close every row at or below `level` (0 / undefined opens everything). */
+  const treeToLevel = useCallback((level: number) => {
+    if (!treeOn || level <= 0) { setTreeClosed(new Set()); return }
+    const next = new Set<number>()
+    sortedData.forEach((r, i) => { if (treeLevelOf(r) >= level) next.add(i) })
+    setTreeClosed(next)
+  }, [treeOn, sortedData, treeLevelOf])
+
+  // Report Properties → Tree Default Level, applied to each fresh result set
+  const treeSeeded = useRef<any>(null)
+  useEffect(() => {
+    if (!treeOn || treeSeeded.current === sortedData) return
+    treeSeeded.current = sortedData
+    const lv = Math.max(0, Math.round(Number((report as any)?.treeDefaultLevel) || 0))
+    treeToLevel(lv)
+  }, [treeOn, sortedData, treeToLevel, report])
+
+  /** rows kept, plus which of them can be opened and which are closed */
+  const treeRows = useMemo(() => {
+    if (!treeOn) return annotatedRows
+    // a data row has children when the next data row sits one level deeper
+    const levels = annotatedRows.map((r: any) => (r.__isDataRow ? treeLevelOf(r) : -1))
+    const out: any[] = []
+    let hideBelow = -1            // hide rows deeper than this level; -1 = nothing hidden
+    for (let i = 0; i < annotatedRows.length; i++) {
+      const r = annotatedRows[i]
+      const lv = levels[i]
+      if (lv < 0) { out.push(r); continue }           // group header / total — always kept
+      if (hideBelow >= 0 && lv > hideBelow) continue  // under a closed parent
+      hideBelow = -1
+      let kids = false
+      for (let j = i + 1; j < annotatedRows.length; j++) {
+        if (levels[j] < 0) continue
+        kids = levels[j] > lv
+        break
+      }
+      const closed = treeClosed.has(r.__originalIndex)
+      out.push(kids ? { ...r, __treeKids: true, __treeLv: lv, __treeClosed: closed } : { ...r, __treeLv: lv })
+      if (kids && closed) hideBelow = lv
+    }
+    return out
+  }, [treeOn, annotatedRows, treeClosed, treeLevelOf])
+
+  const toggleTreeRow = useCallback((originalIndex: number) => {
+    setTreeClosed(prev => {
+      const next = new Set(prev)
+      next.has(originalIndex) ? next.delete(originalIndex) : next.add(originalIndex)
+      return next
+    })
+  }, [])
+
+  // printArgsRef updated after runningTotals (see below)
 
   // ── Client-side pagination slice ──
   // When eachPageCall=false we already have all rows — just slice the grouped display.
   // When eachPageCall=true the server returns one page at a time, groupedRows IS the page.
   const pagedGroupedRows = useMemo(() => {
-    if (!usePagination || eachPageCall) return annotatedRows
+    if (!usePagination || eachPageCall) return treeRows
 
     // Page membership must be computed from ALL data rows (sortedData), not
     // annotatedRows — collapsed groups hide their children from annotatedRows,
@@ -4649,7 +6443,7 @@ function ReportViewerInner({ report = {} as ReportData, onLinkClick, refreshSign
     // (groupDataIndices is pre-memoized above — no rebuild needed here)
 
     const result: any[] = []
-    for (const r of annotatedRows) {
+    for (const r of treeRows) {
       if (r.__isDataRow) {
         if (pageSet.has(r.__originalIndex)) result.push(r)
       } else if (r.__group) {
@@ -4664,7 +6458,34 @@ function ReportViewerInner({ report = {} as ReportData, onLinkClick, refreshSign
       }
     }
     return result
-  }, [annotatedRows, groupDataIndices, usePagination, eachPageCall, currentPage, pageSize])
+  }, [treeRows, annotatedRows, groupDataIndices, usePagination, eachPageCall, currentPage, pageSize])
+
+  // Card Merge Rows: runs of consecutive records with the same merge key (rowNo = 1, 2, 3 … in screen order);
+  // runs: leader index → its records · skip: the merged records after the leader (no card of their own)
+  const cardMerge = useMemo(() => {
+    if (!cardMergeKey) return null
+    const runs = new Map<number, any[]>(), skip = new Set<number>()
+    let m = 0, lead = -1, leadKey: string | null = null
+    pagedGroupedRows.slice(0, cardLimit).forEach((r: any, i: number) => {
+      if (r.__group || r.__groupTotal) { lead = -1; leadKey = null; return }
+      const key = cardMergeKey(r, ++m)
+      if (key !== null && lead >= 0 && key === leadKey) { runs.get(lead)!.push(r); skip.add(i) }
+      else { lead = i; leadKey = key; runs.set(i, [r]) }
+    })
+    return { runs, skip }
+  }, [cardMergeKey, pagedGroupedRows, cardLimit])
+  // Card view: cards per row of every shown card (rowNo = 1, 2, 3 … in screen order) → grid tracks = LCM of the counts
+  const cardSpans = useMemo(() => {
+    if (narrow || !cardPerRow) return null
+    let m = 0
+    const ks: number[] = pagedGroupedRows.slice(0, cardLimit).map((r: any, i: number) => {
+      if (r.__group || r.__groupTotal) return 0
+      ++m
+      return cardMerge?.skip.has(i) ? 0 : cardPerRow(r, m)
+    })
+    return { L: cardLcm(ks), ks }
+  }, [narrow, cardPerRow, pagedGroupedRows, cardLimit, cardMerge])
+  const cardGridN = cardSpans ? cardSpans.L : cardCols
 
   // ── Virtual scrolling — only render visible rows for large datasets ─────────
   // Placed here so pagedGroupedRows is already declared above.
@@ -4741,11 +6562,108 @@ function ReportViewerInner({ report = {} as ReportData, onLinkClick, refreshSign
     return t
   }, [sortedData, visCols, report.grandTotal])
 
+  /**
+   * Totals of the rows the user has ticked, for the status bar. Picking a few
+   * bills then reading their value off the footer is the whole point, so these
+   * use the value each cell actually shows — an edited cell counts as what is
+   * on screen, not as the number that came back from the server.
+   *
+   * The columns are the ones marked Display Total in the designer, the same set
+   * the grand total uses, whether or not the Grand Total row itself is on.
+   */
+  const selTotals = useMemo(() => {
+    const t: Record<string, number> = {}
+    if (!showCheckbox || selectedRows.size === 0) return t
+    const cols = visCols.filter(c => c.displayToatl && (c.dataType === 'numeric' || c.dataType === 'character'))
+    if (!cols.length) return t
+    sortedData.forEach((r: any, i: number) => {
+      if (!selectedRows.has(ridOf(r, i))) return
+      cols.forEach(c => { t[c.cname] = (t[c.cname] ?? 0) + parseNum(cellValueFor(c, r, i, i)) })
+    })
+    return t
+  }, [sortedData, visCols, selectedRows, showCheckbox, cellValueFor, ridOf])
+
+  const fmtTotal = useCallback((k: string, v: number) => {
+    const col = visCols.find(c => c.cname === k)
+    return `${col?.caption || k}: ${v.toLocaleString('en-IN', {
+      minimumFractionDigits: col?.colDecimal ?? 0,
+      maximumFractionDigits: col?.colDecimal ?? 2,
+      useGrouping: col?.applyComma !== false })}`
+  }, [visCols])
+
   // ── Report Summary rows (css-dev Summary tab) ──
   const summaryVals = useMemo(() => computeSummary(report?.summary, sortedData, visCols, report?.column ?? [], { ...((svc as any)?.variables ?? {}), ...appliedParams }),
     [report?.summary, sortedData, visCols, report?.column, appliedParams, svc])
   summaryValsRef.current = summaryVals
   const sumHead = summaryVals.filter(isHeadSum), sumFoot = summaryVals.filter(sv => !isHeadSum(sv))
+
+  // ── Running Total: pre-compute per-row cumulative sums ──────────────────────
+  // runningTotal columns: accumulate value row-by-row; if groups exist → reset per group
+  const runningTotals = useMemo(() => {
+    const rtCols = visCols.filter(c => c.runningTotal && (c.dataType === 'numeric' || c.dataType === 'character'))
+    if (!rtCols.length) return new Map<number, Record<string, number>>()
+    // map: originalIndex → { cname: cumulativeValue }
+    const result = new Map<number, Record<string, number>>()
+    const acc: Record<string, number> = {}
+    rtCols.forEach(c => { acc[c.cname] = 0 })
+    const rows = groups.length ? fullGroupedRows : sortedData.map((r, i) => ({ ...r, __isDataRow: true, __originalIndex: i }))
+    for (const row of rows) {
+      if (row.__group) {
+        // new group → reset accumulators
+        if (groups.length) rtCols.forEach(c => { acc[c.cname] = 0 })
+        continue
+      }
+      if (row.__groupTotal || row.__extraFooter) continue
+      if (!row.__isDataRow) continue
+      const rowIdx = row.__originalIndex as number
+      const snap: Record<string, number> = {}
+      rtCols.forEach(c => {
+        const v = parseNum(c.colexpression?.trim() ? evalColVal(c, { ...row, rowNo: rowIdx }, exprScope) : row[c.cname])
+        acc[c.cname] = (acc[c.cname] ?? 0) + (isNaN(v) ? 0 : v)
+        snap[c.cname] = acc[c.cname]
+      })
+      result.set(rowIdx, snap)
+    }
+    return result
+  }, [sortedData, visCols, groups, fullGroupedRows])
+
+  // Keep the print-args snapshot current (used by the reportHtml() script helper).
+  // Inject running total values so print / PDF see the same computed values as the table view
+  // MUST be after runningTotals declaration (useMemo dependency)
+  /**
+   * Tree View: a closed branch is closed everywhere, not only on screen — what
+   * is printed or sent to Excel is the set the table is showing. Without this a
+   * collapsed trial balance printed every leaf under every group it had hidden.
+   *
+   * Held as the sortedData indices that survive, because the running totals are
+   * keyed by those indices and have to be read before anything is dropped.
+   */
+  const treeVisible = useMemo(() => {
+    if (!treeOn) return null
+    const keep = new Set<number>()
+    for (const r of treeRows) {
+      const oi = (r as any)?.__originalIndex
+      if (typeof oi === 'number' && oi >= 0) keep.add(oi)
+    }
+    return keep
+  }, [treeOn, treeRows])
+
+  /** The annotated rows print and Excel group by — tree-filtered when it is on. */
+  const printAnnotated = treeOn ? treeRows : annotatedRows
+
+  const printData = useMemo(() => {
+    const rtPrintCols = visCols.filter(c => c.runningTotal)
+    const base = !rtPrintCols.length ? sortedData : sortedData.map((row, i) => {
+      const snap = runningTotals.get(i)
+      if (!snap) return row
+      const patch: any = {}
+      rtPrintCols.forEach(c => { if (snap[c.cname] !== undefined) patch[c.cname] = snap[c.cname] })
+      return { ...row, ...patch }
+    })
+    return treeVisible ? base.filter((_, i) => treeVisible.has(i)) : base
+  }, [sortedData, visCols, runningTotals, treeVisible])
+  printArgsRef.current = { data: printData, cols: visCols, annotated: printAnnotated, grps: groups }
+
   // card view: the Summary rows as one full-width card (Header ones above the cards, Footer ones below)
   const sumCard = (list: Record<string, any>[]) => { if (!list.length) return null
               const sc = visCols.filter((c: ColDef) => list.some(sv => summaryCellText(sv[c.cname], c) !== ''))
@@ -4804,16 +6722,29 @@ function ReportViewerInner({ report = {} as ReportData, onLinkClick, refreshSign
       out.push(c)
       ;(c.stackCols ?? []).forEach(sc => { const sd = colByName.get(sc); if (sd && !seen.has(sc)) { seen.add(sc); out.push({ ...sd, hidden: false }) } })
     })
-    return out.filter(c => c.dataType !== 'image')
+    return out.filter(c => c.dataType !== 'image' && c.dataType !== 'attachment')
   }
   const exportExcelNow = () => {
-    dpdpService.logExport(report?.rname ?? 'report', 'Excel', sortedData.length)
+    dpdpService.logExport(report?.rname ?? 'report', 'Excel', treeVisible ? treeVisible.size : sortedData.length)
+    // Inject running total values into data rows for export
+    const rtCols = exportCols().filter(c => c.runningTotal)
+    const withRt = rtCols.length
+      ? sortedData.map((row, i) => {
+          const snap = runningTotals.get(i)
+          if (!snap) return row
+          const patch: any = {}
+          rtCols.forEach(c => { if (snap[c.cname] !== undefined) patch[c.cname] = snap[c.cname] })
+          return { ...row, ...patch }
+        })
+      : sortedData
+    // Tree View: only the rows the table is showing
+    const exportData = treeVisible ? withRt.filter((_, i) => treeVisible.has(i)) : withRt
     exportExcel(
-      sortedData, exportCols(),
+      exportData, exportCols(),
       report?.rcaption ?? report?.rname ?? 'Report',
       themeColor,
       [report?.rcaption ?? report?.rname ?? '', ...[report?.title1, report?.title2, report?.title3].filter(Boolean).map(t => resolveStr(t!))].filter(Boolean) as string[],
-      annotatedRows, groups, report?.column, summaryVals, sumColor)
+      printAnnotated, groups, report?.column, summaryVals, sumColor, !!report?.grandTotal)
   }
   // View Switch One By One → Print / PDF / Image: the table print + every Pivot (table) and Chart (picture) below it
   // One By One without the table: a plain page (title + date) the sections go into
@@ -4885,31 +6816,33 @@ body{margin:0;font-family:'Segoe UI',Arial,sans-serif;color:#111827;background:#
     }
     // the value as data: numbers as numbers, everything else as shown on screen (dates DD/MM/YYYY)
     const cell = (row: any, c: ColDef) => {
-      const v = c.colexpression?.trim() ? evalColVal(c, row) : row[c.cname]
+      const v = cellExprVal(c, exprRowFor(row, (row as any)?.__originalIndex ?? -1), exprScope)
       if (v === null || v === undefined || v === '') return ''
       if (c.dataType === 'numeric') { const n = parseNum(v); return Number.isFinite(n) ? n : v }
       const f = formatValue(v, c); return f === null || f === undefined ? '' : String(f)
     }
-    dpdpService.logExport(report?.rname ?? 'report', fmt.toUpperCase(), sortedData.length)
+    // Tree View: a closed branch stays closed in the file too
+    const dataRows = treeVisible ? sortedData.filter((_, i) => treeVisible.has(i)) : sortedData
+    dpdpService.logExport(report?.rname ?? 'report', fmt.toUpperCase(), dataRows.length)
     setExporting(fmt)
     try {
       if (fmt === 'csv') {
         const q = (x: any) => { const t = String(x ?? ''); return /[",\r\n]/.test(t) ? `"${t.replace(/"/g, '""')}"` : t }
-        const lines = [cols.map(c => q(c.caption || c.cname)).join(','), ...sortedData.map(r => cols.map(c => q(cell(r, c))).join(','))]
+        const lines = [cols.map(c => q(c.caption || c.cname)).join(','), ...dataRows.map(r => cols.map(c => q(cell(r, c))).join(','))]
         save(new Blob(['\ufeff' + lines.join('\r\n')], { type: 'text/csv;charset=utf-8' }), 'csv')
       } else if (fmt === 'json') {
-        const data = sortedData.map(r => Object.fromEntries(cols.map(c => [c.cname, cell(r, c)])))
+        const data = dataRows.map(r => Object.fromEntries(cols.map(c => [c.cname, cell(r, c)])))
         save(new Blob([JSON.stringify({ report: report?.rname ?? '', caption: report?.rcaption ?? '', exportedAt: new Date().toISOString(), rows: data }, null, 2)], { type: 'application/json' }), 'json')
       } else if (fmt === 'xml') {
         const esc = (x: any) => String(x ?? '').replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;').replace(/"/g, '&quot;')
         const tag = (n: string) => { const t = n.replace(/[^A-Za-z0-9_.-]/g, '_'); return /^[A-Za-z_]/.test(t) ? t : '_' + t }
-        const body = sortedData.map(r => `  <row>\n${cols.map(c => `    <${tag(c.cname)}>${esc(cell(r, c))}</${tag(c.cname)}>`).join('\n')}\n  </row>`).join('\n')
+        const body = dataRows.map(r => `  <row>\n${cols.map(c => `    <${tag(c.cname)}>${esc(cell(r, c))}</${tag(c.cname)}>`).join('\n')}\n  </row>`).join('\n')
         save(new Blob([`<?xml version="1.0" encoding="UTF-8"?>\n<report name="${esc(report?.rname ?? '')}" caption="${esc(report?.rcaption ?? '')}">\n${body}\n</report>\n`], { type: 'application/xml' }), 'xml')
       } else {
         // PDF and Image use the report's print layout (same as 🖨 Print)
         // PDF / Image look like the screen: the on-screen columns, stacked values below their main column
         // Card view → the cards; Table view → the table
-        let html = (cardView ? printCards(sortedData, visCols, { ...report, __summaryVals: summaryVals } as any, themeColor, resolveStr, report?.column, (report as any)?.cardsPerRow, groups.length ? annotatedRows : undefined) : printReport(sortedData, visCols, { ...report, __summaryVals: summaryVals } as any, themeColor, annotatedRows, groups, resolveStr, report?.column)) || ''
+        let html = (cardView ? printCards(printData, visCols, { ...report, __summaryVals: summaryVals, __exprScope: exprScope, __cardPer: cardPerRow, __cardMerge: cardMergeKey } as any, themeColor, resolveStr, report?.column, (report as any)?.cardsPerRow, groups.length ? printAnnotated : undefined) : printReport(printData, visCols, { ...report, __summaryVals: summaryVals, __exprScope: exprScope } as any, themeColor, printAnnotated, groups, resolveStr, report?.column)) || ''
         if (!html) throw new Error('nothing to export')
         html = await withOneByOne(html)   // One By One: + every Pivot / Chart
         const widthPx = visCols.reduce((s, c) => s + (Number(c.colWith) || 100), 0)
@@ -4959,10 +6892,16 @@ body{margin:0;font-family:'Segoe UI',Arial,sans-serif;color:#111827;background:#
   // ── Auto-fit all columns ──
   const autoFitAll = () => {
     const canvas = document.createElement('canvas'); const ctx = canvas.getContext('2d'); if (!ctx) return
+    // ref kept in sync so setColumnHidden (defined earlier) can schedule a re-fit
     const newWidths = new Map<number,number>()
     visCols.forEach((col, i) => {
       // Skip image columns — keep their designer-set width unchanged
-      if (col.dataType === 'image') { newWidths.set(i, col.colWith ?? 60); return }
+      if (col.dataType === 'image') {
+        // widen for a cell that carries several photos, so they are not squeezed
+        const most = sortedData.reduce((m, r) => Math.max(m, imgList(r?.[col.cname]).length), 1)
+        newWidths.set(i, col.colWith ?? Math.min(240, 60 * most))
+        return
+      }
       ctx.font = '700 11pt Outfit, sans-serif'
       let max = Math.max(60, ctx.measureText(col.caption || col.cname).width + 40)
       ctx.font = '400 11pt Outfit, sans-serif'
@@ -4976,6 +6915,8 @@ body{margin:0;font-family:'Segoe UI',Arial,sans-serif;color:#111827;background:#
     })
     setColWidths(newWidths)
   }
+  // keep ref in sync so earlier-defined callbacks (setColumnHidden) can call it
+  autoFitAllRef.current = autoFitAll
 
   // ── Filter summary ──
   // Resolve {param} placeholders in any string
@@ -5013,11 +6954,53 @@ body{margin:0;font-family:'Segoe UI',Arial,sans-serif;color:#111827;background:#
   const rptFont       = reportTheme.font        || undefined
   const rptFontSize   = reportTheme.fontSize    || undefined
 
+  // ── Grand total (Σ) row ──────────────────────────────────────────────────
+  // Report Properties → Σ Position: 'footer' (the default, and how every report
+  // behaved before the setting existed) or 'header'. One row definition serves
+  // both; only the divider flips side, so the Σ always sits against the data.
+  const hasGrandTotal = !!report.grandTotal && Object.keys(totals).length > 0
+  const totalPos: 'header' | 'footer' = (report as any).grandTotalPos === 'header' ? 'header' : 'footer'
+  // the footer also carries the Report Summary rows, so it renders for those alone
+  const showTotalRow = (hasGrandTotal && totalPos === 'footer') || sumFoot.length > 0
+  const grandTotalTr = (where: 'header' | 'footer') => {
+    const tint = 'color-mix(in srgb, var(--css-primary,#106ebe) 8%, #fff)'
+    const line = `inset 0 ${where === 'footer' ? '2px' : '-2px'} 0 color-mix(in srgb, var(--css-primary,#106ebe) 27%, #fff)`
+    return (
+      <tr style={{ background: tint, fontWeight: 700 }}>
+        {showIndCol && <td style={{ width: cardIndWidth, minWidth: cardIndWidth, padding: 0, boxShadow: line, background: tint }} />}
+        {showCheckbox && <td style={{ borderTop: 'none', boxShadow: line, padding: '7px 6px', background: tint }} />}
+        {visCols.map((c, ci) => (
+          <td key={c.cname} style={{ padding: '7px 10px', background: tint, textAlign: c.alignment as any ?? (c.dataType === 'numeric' ? 'right' : 'left'), borderTop: 'none', boxShadow: line, color: rptHeaderBg || 'var(--css-primary,#106ebe)', fontWeight: 700, fontSize: 13 }}>
+            {ci === 0 ? 'Total' : totals[c.cname] !== undefined ? formatValue(totals[c.cname], { ...c, dataType: 'numeric' as const }) : ''}
+          </td>
+        ))}
+      </tr>
+    )
+  }
+
+  /** The same Σ block for Card view — first card or last, by the same setting. */
+  const grandTotalCard = (
+    <div style={{ gridColumn: '1 / -1', border: `1px solid ${themeColor}55`, borderRadius: 8, padding: '10px 12px', background: '#f8fafc' }}>
+      <div style={{ fontSize: 13, fontWeight: 700, color: themeColor, marginBottom: 4 }}>Total</div>
+      {visCols.filter((c: ColDef) => totals[c.cname] !== undefined).map((c: ColDef) => (
+        <div key={c.cname} style={{ display: 'flex', gap: 8, alignItems: 'baseline', marginTop: 2 }}>
+          <span style={{ fontSize: 11, color: '#6b7280', minWidth: 90 }}>{c.caption}</span>
+          <span style={{ fontSize: 13, fontWeight: 700, flex: 1, textAlign: (c.alignment || 'right') as any }}>{formatValue(totals[c.cname], { ...c, dataType: 'numeric' as const })}</span>
+        </div>
+      ))}
+    </div>
+  )
+
   // ── Styles ──
   const headerBg = themeColor   // blue report title bar — always app primary color
   const btnS: React.CSSProperties = { padding:'6px 14px', background:'rgba(255,255,255,.2)', color:'white', border:'1px solid rgba(255,255,255,.3)', borderRadius:4, fontSize:13, fontWeight:600, cursor:'pointer', whiteSpace:'nowrap', fontFamily:"'Outfit',sans-serif" }
   const DIVIDER = '1px solid rgba(255,255,255,.25)'
   const FREEZE_BORDER = '2px solid ' + (rptHeaderBg || 'var(--css-primary,#106ebe)') + '88'
+  const fmtCaption = (cap: string): React.ReactNode => {
+    if (!cap.includes('~')) return cap
+    const parts = cap.split('~')
+    return parts.map((s, i) => i === 0 ? <React.Fragment key={i}>{s}</React.Fragment> : <React.Fragment key={i}><br/>{s}</React.Fragment>)
+  }
   const thS = (i: number): React.CSSProperties => ({
     padding:'8px 10px', fontWeight:700, fontSize: rptFontSize || 12, color: rptHeaderColor || '#fff',
     fontFamily: rptFont || undefined,
@@ -5025,7 +7008,7 @@ body{margin:0;font-family:'Segoe UI',Arial,sans-serif;color:#111827;background:#
     borderTop: '2px solid rgba(255,255,255,0.3)',
     borderBottom:'2px solid rgba(255,255,255,0.4)',
     borderRight: i === frozen-1 ? FREEZE_BORDER : '1px solid rgba(255,255,255,0.2)',
-    whiteSpace:'nowrap', cursor:'pointer', userSelect:'none',
+    whiteSpace:'normal', cursor:'pointer', userSelect:'none',
     position: i < frozen ? 'sticky' : 'relative',
     left: i < frozen ? visCols.slice(0,i).reduce((s,_,j)=>s+getColW(j),0)+(showCheckbox?50:0) : 'auto',
     zIndex: i < frozen ? 12 : 2, minWidth: getColW(i), width: getColW(i), maxWidth: getColW(i),
@@ -6040,6 +8023,11 @@ thead th{border-color:rgba(255,255,255,.4)}
           {/* Full ReportViewer — ← in its own header acts as Back, autoRun skips param modal */}
           <ReportViewer
             autoRun
+            // The link's values go in as feedParams, not only as defaults: a
+            // default loses to a Parameter Expression on the target report, so
+            // a drill-down into a report whose Branch has an expression would
+            // quietly run for that branch instead of the one clicked.
+            feedParams={drillDownFull.info.params}
             onBack={() => setDrillDownFull(null)}
             report={{
               ...drillDownFull.page,
@@ -6069,8 +8057,8 @@ thead th{border-color:rgba(255,255,255,.4)}
         </div>
         <div ref={moreRef} style={narrow ? { display:'flex', gap:6, alignItems:'center', position:'relative', marginLeft:'auto' } : { display:'flex', gap:6, alignItems:'center', flexWrap:'wrap' }}>
           {narrow && <>
-            {visibleParams.length>0 && !report?.paraminheader && <button style={btnS} title="Filters" onClick={() => { safeSetParamValues({...appliedParams}); setParamModalOpen(true) }}>🔍</button>}
-            <button style={btnS} title="Refresh" onClick={() => { setCurrentPage(1); runReport(appliedParams, 1) }}>↺</button>
+            {showFilterBtn && <button style={btnS} title="Filters" onClick={() => { safeSetParamValues({...appliedParams}); setParamModalOpen(true) }}>🔍</button>}
+            <button style={btnS} title="Refresh" onClick={() => { executeActions('OnRefresh', appliedParams); setCurrentPage(1); runReport(appliedParams, 1) }}>↺</button>
             <button style={{ ...btnS, padding:'4px 10px', fontSize:16, lineHeight:1, background: moreOpen ? 'rgba(255,255,255,.35)' : btnS.background }} title="More" aria-label="More" aria-expanded={moreOpen}
               onClick={() => setMoreOpen(o => !o)}>⋮</button>
           </>}
@@ -6089,8 +8077,8 @@ thead th{border-color:rgba(255,255,255,.4)}
             onClick={() => { if (narrow) setTimeout(() => setMoreOpen(false), 0) }}>
           {/* Toolbar order: Auto-fit · Refresh (Filters) · Columns · Collapse · Group · Cards · Pivot · Chart · Export · Excel · Print */}
           {report?.autoFitColumn !== false && <button style={btnS} onClick={autoFitAll} title="Auto-fit all columns">📏{narrow ? ' Auto-fit columns' : ''}</button>}
-          <button data-compact-hide style={btnS} onClick={() => { setCurrentPage(1); runReport(appliedParams, 1) }}>↺ Refresh</button>
-          {visibleParams.length>0 && !report?.paraminheader && <button data-compact-hide style={btnS} onClick={() => { safeSetParamValues({...appliedParams}); setParamModalOpen(true) }}>🔍 Filters</button>}
+          <button data-compact-hide style={btnS} onClick={() => { executeActions('OnRefresh', appliedParams); setCurrentPage(1); runReport(appliedParams, 1) }}>↺ Refresh</button>
+          {showFilterBtn && <button data-compact-hide style={btnS} onClick={() => { safeSetParamValues({...appliedParams}); setParamModalOpen(true) }}>🔍 Filters</button>}
           {hasFilters && <button style={btnS} onClick={clearAllFilters}>🔄 Clear Filters</button>}
           {/* Show Column — toggle column visibility panel */}
           {report?.showColumn && (
@@ -6142,8 +8130,8 @@ thead th{border-color:rgba(255,255,255,.4)}
                 // Pivot / Chart open → collapse / expand the pivot's group bands
                 isAllCollapsed={pivotActive ? pvColl.lv[0] === true && !Object.entries(pvColl.key).some(([k, v]) => k.startsWith('0:') && !v) : isAllCollapsed}
                 maxLevel={maxLevel}
-                onCollapse={pivotActive ? (l: number) => pvSetLevels(l, true) : collapseLevel}
-                onExpand={pivotActive ? (l: number) => pvSetLevels(l, false) : expandLevel}
+                onCollapse={pivotActive ? (l: number) => pvSetLevels(l, true) : (l: number) => { executeActions('OnCollapse', appliedParams); collapseLevel(l) }}
+                onExpand={pivotActive ? (l: number) => pvSetLevels(l, false) : (l: number) => { executeActions('OnExpand', appliedParams); expandLevel(l) }}
                 btnS={btnS}
               />
             )
@@ -6180,7 +8168,9 @@ thead th{border-color:rgba(255,255,255,.4)}
                         setPvView(dv); setPivotTab(!has && (dv === 'chart' ? chartUserCfg : pivotUserCfg) ? 'fields' : dv)
                         return
                       }
-                      setPivotPanelOpen(false); return
+                      setPivotPanelOpen(false)
+                      executeActions(kind === 'chart' ? 'OnChartClose' : 'OnPivotClose', appliedParams)
+                      return
                     }
                     const hasMeas = hasMeasOf(kind)   // each view has its own fields
                     setPvView(kind)
@@ -6188,6 +8178,7 @@ thead th{border-color:rgba(255,255,255,.4)}
                     const toFields = !hasMeas && (kind === 'chart' ? chartUserCfg : pivotUserCfg)
                     if (toFields) setPivotSidebarOpen(true)   // nothing configured yet → the field list open to pick from
                     setPivotTab(toFields ? 'fields' : kind)
+                    executeActions(kind === 'chart' ? 'OnChartOpen' : 'OnPivotOpen', appliedParams)
                   }}>
                   {active
                     ? <><svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" style={{ marginRight:4 }}><rect x="3" y="4" width="18" height="16" rx="1"/><line x1="3" y1="10" x2="21" y2="10"/><line x1="3" y1="15" x2="21" y2="15"/><line x1="9" y1="10" x2="9" y2="20"/></svg>Report</>
@@ -6226,10 +8217,12 @@ thead th{border-color:rgba(255,255,255,.4)}
           {report?.exportExcel && (
             <button style={{ ...btnS, background:'rgba(255,255,255,.25)', borderColor:'rgba(255,255,255,.5)' }}
               onClick={() => {
+                executeActions('OnExcel', appliedParams)
                 if (pivotActive) { if (pivotExportRef.current) pivotExportRef.current('excel'); return }
-                dpdpService.logExport(report?.rname ?? 'report', 'Excel', sortedData.length)
+                dpdpService.logExport(report?.rname ?? 'report', 'Excel', treeVisible ? treeVisible.size : sortedData.length)
                 exportExcel(
-                sortedData, (() => {
+                // Tree View: only the rows the table is showing
+                treeVisible ? sortedData.filter((_, i) => treeVisible.has(i)) : sortedData, (() => {
                   const out: ColDef[] = []; const seen = new Set(visCols.map(c => c.cname))
                   visCols.forEach(c => {
                     out.push(c)
@@ -6243,10 +8236,10 @@ thead th{border-color:rgba(255,255,255,.4)}
                   report?.rcaption ?? report?.rname ?? '',
                   ...[report?.title1, report?.title2, report?.title3].filter(Boolean).map(t => resolveStr(t!)),
                 ].filter(Boolean) as string[],
-                  annotatedRows,
+                  printAnnotated,
                   groups,
                   report?.column,
-                  summaryVals, sumColor
+                  summaryVals, sumColor, !!report?.grandTotal
               )}}
               title="Export to Excel (.xls)">
               <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" style={{ marginRight:4 }}><path d="M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8z"/><polyline points="14 2 14 8 20 8"/><line x1="16" y1="13" x2="8" y2="13"/><line x1="16" y1="17" x2="8" y2="17"/></svg>
@@ -6255,7 +8248,7 @@ thead th{border-color:rgba(255,255,255,.4)}
           )}
           {report?.print && (
             <button style={{ ...btnS, background:'rgba(255,255,255,.25)', borderColor:'rgba(255,255,255,.5)' }}
-              onClick={() => { if (pivotActive) { if (pivotExportRef.current) pivotExportRef.current('print'); else toast.error('Build the pivot first'); return }; const h = cardView ? printCards(sortedData, visCols, { ...report, __summaryVals: summaryVals } as any, themeColor, resolveStr, report?.column, (report as any)?.cardsPerRow, groups.length ? annotatedRows : undefined) : printReport(sortedData, visCols, { ...report, __summaryVals: summaryVals } as any, themeColor, annotatedRows, groups, resolveStr, report?.column); if(h) { if (viewSwitch === 'onebyone') withOneByOne(h).then(setPrintHtml).catch(() => setPrintHtml(h)); else setPrintHtml(h) } }}
+              onClick={() => { executeActions('OnPrint', appliedParams); if (pivotActive) { if (pivotExportRef.current) pivotExportRef.current('print'); else toast.error('Build the pivot first'); return }; const h = cardView ? printCards(printData, visCols, { ...report, __summaryVals: summaryVals, __exprScope: exprScope, __cardPer: cardPerRow, __cardMerge: cardMergeKey } as any, themeColor, resolveStr, report?.column, (report as any)?.cardsPerRow, groups.length ? printAnnotated : undefined) : printReport(printData, visCols, { ...report, __summaryVals: summaryVals, __exprScope: exprScope } as any, themeColor, printAnnotated, groups, resolveStr, report?.column); if(h) { if (viewSwitch === 'onebyone') withOneByOne(h).then(setPrintHtml).catch(() => setPrintHtml(h)); else setPrintHtml(h) } }}
               title={pivotActive ? 'Print the pivot' : 'Print report'}>
               <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" style={{ marginRight:5 }}><polyline points="6 9 6 2 18 2 18 9"/><path d="M6 18H4a2 2 0 0 1-2-2v-5a2 2 0 0 1 2-2h16a2 2 0 0 1 2 2v5a2 2 0 0 1-2 2h-2"/><rect x="6" y="14" width="12" height="8"/></svg>
               Print
@@ -6349,7 +8342,88 @@ thead th{border-color:rgba(255,255,255,.4)}
       {/* ── Task Toolbar (matches old ExcelViewer TaskButtons pattern) ───────── */}
       {/* Task bar — always shown: Search left, tasks right */}
       {(() => {
-        const hasTasks = (report?.tasks ?? []).some((t: any) => t.type !== 'Group')
+        // Show Condition (css-dev → Task → Show Condition). Re-read on every
+        // render, so ticking rows or re-running the report can bring a button
+        // in or out. An empty condition always shows; one that cannot be
+        // evaluated is reported once and the button is left visible, because a
+        // button nobody can see is harder to diagnose than a stray one.
+        const taskScope: Record<string, any> = {
+          ...EXPR_BUILTINS,
+          ...((svc as any)?.variables ?? {}), ...((svc as any)?.appVars ?? {}),
+          ...appliedParams,
+          rowCount: sortedData.length,
+          selCount: selectedRows.size,
+          rows: sortedData,
+        }
+        const taskVisible = (t: any): boolean => {
+          const expr = String(t?.showCond ?? '').trim()
+          if (!expr) return true
+          try {
+            const keys = Object.keys(taskScope).filter(k => /^[a-zA-Z_$][a-zA-Z0-9_$]*$/.test(k))
+            // eslint-disable-next-line no-new-func
+            return !!new Function(...keys, `"use strict"; return (${expr})`)(...keys.map(k => taskScope[k]))
+          } catch (e: any) {
+            console.warn(`[task] "${t?.caption}" Show Condition — ${expr}:`, e?.message ?? e)
+            return true
+          }
+        }
+        /**
+         * A task's caption, with {…} resolved against the same scope the Show
+         * Condition uses. So a caption can simply name a report parameter —
+         * "{rtype}" — or decide for itself:
+         *   { rtype === 'Summary' ? 'Detailed' : 'Summary' }
+         * A caption with no braces is returned untouched, and a piece that
+         * cannot be evaluated is left as written rather than blanking the
+         * button, which would leave nothing to click and nothing to diagnose.
+         */
+        const capScope: Record<string, any> = Object.fromEntries(Object.entries(taskScope).map(([k, v]) =>
+          [k, (v && typeof v === 'object' && !Array.isArray(v) && 'value' in v) ? ((v as any).label ?? (v as any).value) : v]))
+        const capKeys = Object.keys(capScope).filter(k => /^[a-zA-Z_$][a-zA-Z0-9_$]*$/.test(k))
+        const taskCaption = (t: any): string => {
+          const text = String(t?.caption ?? '')
+          if (!text.includes('{')) return text
+          // Braces are matched by counting, not by a regex, so a caption may use
+          // a template literal: { selCount ? `Cancel ${selCount}` : 'Cancel all' }.
+          // An unbalanced brace is left exactly as written.
+          let out = '', i = 0
+          while (i < text.length) {
+            const open = text.indexOf('{', i)
+            if (open < 0) { out += text.slice(i); break }
+            out += text.slice(i, open)
+            let depth = 0, j = open
+            for (; j < text.length; j++) {
+              if (text[j] === '{') depth++
+              else if (text[j] === '}') { depth--; if (depth === 0) break }
+            }
+            if (j >= text.length) { out += text.slice(open); break }
+            const k = text.slice(open + 1, j).trim()
+            const raw = text.slice(open, j + 1)
+            if (/^\w+$/.test(k)) {
+              const kk = capKeys.find(x => x.toLowerCase() === k.toLowerCase())
+              const v = kk === undefined ? undefined : capScope[kk]
+              out += (v === undefined || v === null) ? raw : String(v)
+            } else {
+              try {
+                // eslint-disable-next-line no-new-func
+                const v = new Function(...capKeys, `"use strict"; return (${k})`)(...capKeys.map(x => capScope[x]))
+                // an object would print as [object Object] — show its label, or
+                // leave the caption as written so the mistake is visible
+                out += (v === undefined || v === null) ? ''
+                  : (typeof v === 'object' && !(v instanceof Date) && !Array.isArray(v))
+                    ? String((v as any).label ?? (v as any).value ?? raw)
+                    : String(v)
+              } catch (e: any) {
+                console.warn(`[task] caption "${text}" — ${k}:`, e?.message ?? e)
+                out += raw
+              }
+            }
+            i = j + 1
+          }
+          return out
+        }
+
+        const visibleTasks = (report?.tasks ?? []).filter(taskVisible)
+        const hasTasks = visibleTasks.some((t: any) => t.type !== 'Group')
         const nodes: React.ReactNode[] = []
 
         const taskBtnS: React.CSSProperties = {
@@ -6360,8 +8434,10 @@ thead th{border-color:rgba(255,255,255,.4)}
         }
 
         if (hasTasks) {
-          const tasks  = (report!.tasks!).filter((t: any) => t.type !== 'Group')
-          const groups = (report!.tasks!).filter((t: any) => t.type === 'Group')
+          // a hidden Group takes its tasks with it — they have nowhere to live
+          const shownGroups = new Set(visibleTasks.filter((t: any) => t.type === 'Group').map((t: any) => t.caption))
+          const tasks  = visibleTasks.filter((t: any) => t.type !== 'Group' && (!t.group || shownGroups.has(t.group)))
+          const groups = visibleTasks.filter((t: any) => t.type === 'Group')
           const grouped: Record<string, any[]> = {}
           tasks.forEach((t: any) => {
             const g = t.group ? t.group : '__ungrouped__'
@@ -6380,15 +8456,15 @@ thead th{border-color:rgba(255,255,255,.4)}
                   <button key={t.key} style={tStyle} onClick={() => runAction(t.action)}
                     onMouseEnter={e=>{e.currentTarget.style.opacity='0.85'}}
                     onMouseLeave={e=>{e.currentTarget.style.opacity='1'}}>
-                    {t.caption}
+                    {taskCaption(t)}
                   </button>
                 )
               })
             } else {
               const grp = groups.find((x: any) => x.caption === g)
               nodes.push(
-                <TaskDropdownBtn key={g} label={grp?.caption ?? g} items={items}
-                  onItemClick={(t: any) => runAction(t.action)} btnStyle={taskBtnS} />
+                <TaskDropdownBtn key={g} label={grp ? taskCaption(grp) : g} items={items}
+                  onItemClick={(t: any) => runAction(t.action)} btnStyle={taskBtnS} captionOf={taskCaption} />
               )
             }
           })
@@ -6404,6 +8480,18 @@ thead th{border-color:rgba(255,255,255,.4)}
                 style={{ width:'100%', padding:'4px 8px 4px 26px', border:'1px solid #d1d5db', borderRadius:5, fontSize:12, outline:'none', background:'#fff', color:'#111', boxSizing:'border-box' as const }}
                 onFocus={e=>e.currentTarget.style.borderColor=themeColor} onBlur={e=>e.currentTarget.style.borderColor='#d1d5db'} />
             </div>
+            )}
+            {/* Tree view: open the whole report down to a chosen depth */}
+            {treeOn && treeDepths.length > 1 && (
+              <div style={{ display:'flex', alignItems:'center', gap:4, marginLeft:4 }}>
+                <span style={{ fontSize:11, color:'#6b7280', fontWeight:600 }}>Level</span>
+                {treeDepths.slice(0, -1).map(l => (
+                  <button key={l} onClick={() => treeToLevel(l)} title={`Show down to level ${l}`}
+                    style={{ ...taskBtnS, padding:'3px 9px', fontSize:11 }}>{l}</button>
+                ))}
+                <button onClick={() => treeToLevel(0)} title="Expand everything"
+                  style={{ ...taskBtnS, padding:'3px 9px', fontSize:11 }}>All</button>
+              </div>
             )}
             <div style={{ flex:1 }} />
             {/* Task buttons — right */}
@@ -6437,19 +8525,20 @@ thead th{border-color:rgba(255,255,255,.4)}
           /* ── Card view: one card per record (like the form List View on mobile) ── */
           <div style={{ padding:'8px 10px', gap:8, fontFamily: rptFont || undefined,
             // desktop: N cards in a row (report "Cards Per Row"); phones: one card per row
-            ...(cardCols > 1 ? { display:'grid', gridTemplateColumns:`repeat(${cardCols}, minmax(0, 1fr))`, alignItems:'stretch' }   /* cards in a row: same height */ : { display:'flex', flexDirection:'column' }) }}>
+            ...(cardGridN > 1 ? { display:'grid', gridTemplateColumns:`repeat(${cardGridN}, minmax(0, 1fr))`, alignItems:'stretch' }   /* cards in a row: same height */ : { display:'flex', flexDirection:'column' }) }}>
             {sumCard(sumHead)}
+            {hasGrandTotal && totalPos === 'header' && grandTotalCard}
             {pagedGroupedRows.length === 0 && <div style={{ padding:20, textAlign:'center', color:'#9ca3af', fontSize:13, gridColumn:'1 / -1' }}>No records</div>}
             {showCheckbox && sortedData.length > 0 && (
               <div style={{ gridColumn:'1 / -1', display:'flex', alignItems:'center', gap:8, padding:'2px 4px', fontSize:12, color:'#374151' }}>
-                <CssChk checked={selectedRows.size === sortedData.length && sortedData.length > 0} color={themeColor}
-                  onChange={v => setSelectedRows(v ? new Set(sortedData.map((_: any, i: number) => i)) : new Set())} />
+                <CssChk checked={allSelected} color={themeColor}
+                  onChange={v => setSelectedRows(v ? allRids() : new Set())} />
                 <span style={{ cursor:'pointer', userSelect:'none' }}
-                  onClick={() => setSelectedRows(selectedRows.size === sortedData.length ? new Set() : new Set(sortedData.map((_: any, i: number) => i)))}>Select all</span>
+                  onClick={() => setSelectedRows(allSelected ? new Set() : allRids())}>Select all</span>
                 {selectedRows.size > 0 && <span style={{ color: themeColor, fontWeight:600 }}>· {selectedRows.size} selected</span>}
               </div>
             )}
-            {(() => { let n = 0, seg = 0, pos = 0; return pagedGroupedRows.slice(0, cardLimit).map((row: any, ri: number) => {
+            {(() => { let n = 0, seg = 0, sp = 0, line = 0, used = 0; return pagedGroupedRows.slice(0, cardLimit).map((row: any, ri: number) => {
               if (row.__groupTotal) {
                 // Group footer in card view: subtotal (count + Σ of "Display Total" columns) and Extra Footer rows,
                 // the same numbers as the table's footer rows
@@ -6514,7 +8603,7 @@ thead th{border-color:rgba(255,255,255,.4)}
               if (row.__group) {
                 const gc = visCols.find((c: ColDef) => c.cname === (row.labelCol ?? row.groupColumn)) ?? (report?.column ?? []).find((c: ColDef) => c.cname === row.groupColumn)
                 const collapsed = collapsedGroups.has(row.groupKey)
-                seg++; pos = 0          // a group header starts a new run of card rows
+                seg++; sp = 0; line = 0; used = 0   // a group header starts a new run of card rows
                 return (
                   <div key={`cg-${ri}`} onClick={() => toggleGroup(row.groupKey)}
                     style={{ gridColumn:'1 / -1', display:'flex', alignItems:'center', gap:6, padding:`6px 10px 6px ${10 + (row.level ?? 0) * 14}px`, marginTop: ri ? 4 : 0, cursor:'pointer',
@@ -6526,25 +8615,48 @@ thead th{border-color:rgba(255,255,255,.4)}
                 )
               }
               const origIdx = row.__originalIndex ?? ri
-              n++; pos++
+              n++
+              if (cardMerge?.skip.has(ri)) return null   // Card Merge Rows: shown inside the run's first card
+              sp++
+              // Cards Per Row / Full Row Card Condition: this card spans cardGridN / (its cards per row) tracks
+              const span = cardSpans ? cardGridN / (cardSpans.ks[ri] || 1) : 1
+              if (used + span > cardGridN) { line++; used = 0 }   // no room left on this line → the card starts the next one
+              used += span
               // "Same row together": all cards on one line of the grid open / close as one
-              const flipKey = cardRowTogether && cardCols > 1 ? `r${seg}:${Math.floor((pos - 1) / cardCols)}` : `c${origIdx}`
+              const flipKey = cardRowTogether && cardGridN > 1 ? `r${seg}:${line}` : `c${origIdx}`
+              // Card Merge Rows: this card's records; Merge Layout "column" (desktop) → side by side
+              const runRows: any[] = cardMerge?.runs.get(ri) ?? [row]
+              const mergeCols = cardMergeCol && !narrow && runRows.length > 1
+              // Row Colour Rules for the card as a whole. A merged card holds several records,
+              // each of which paints itself below (see runRows.map) — colouring the card from its
+              // first record as well would put that record's colour behind all the others.
+              const cardRuleColor = (() => {
+                if (!rowColorRules.length || runRows.length > 1) return undefined
+                const sc2 = { ...cardScope, ...row, rowNo: origIdx + 1 }
+                for (const rule of rowColorRules) {
+                  try { if (cardEval(rule.condition, sc2)) return rule.color } catch { /* skip */ }
+                }
+                return undefined
+              })()
               return (
                 <div key={`cr-${origIdx}`} onClick={() => { onRowSelect?.(row); onCellClick?.('__card__', { ...row, __card: true }, false) }}
-                  style={{ background: showCheckbox && selectedRows.has(origIdx) ? '#eef3ff'
+                  style={{ background: showCheckbox && selectedRows.has(ridOf(row, origIdx)) ? '#eef3ff'
+                      : cardRuleColor ? cardRuleColor
                       // Alternate Row Color: every other card — 1st plain, 2nd colored, 3rd plain … (any Cards Per Row; restarts after a group header)
-                      : altRows && (pos - 1) % 2 === 1 ? 'color-mix(in srgb, var(--css-primary,#106ebe) 8%, #ffffff)' : '#fff',
-                    border:`1px solid ${showCheckbox && selectedRows.has(origIdx) ? themeColor : '#e5e7eb'}`, borderRadius:8,
-                    padding: showCheckbox ? '10px 12px 10px 36px' : '10px 12px', position:'relative',
+                      : altRows && (sp - 1) % 2 === 1 ? 'color-mix(in srgb, var(--css-primary,#106ebe) 8%, #ffffff)' : '#fff',
+                    border:`1px solid ${showCheckbox && selectedRows.has(ridOf(row, origIdx)) ? themeColor : '#e5e7eb'}`, borderRadius:8,
+                    overflow: cardIndValExpr && cardIndMaxExpr ? 'hidden' : undefined,
+                    padding: showCheckbox ? '10px 12px 10px 36px' : (cardIndValExpr && cardIndMaxExpr ? '10px 12px 10px 16px' : '10px 12px'), position:'relative',
                     // label | : | value grid → every value starts at the same position (longest caption sets the width)
-                    display:'grid', gridTemplateColumns:'max-content auto minmax(0,1fr)', columnGap:6, rowGap:4, alignContent:'start',
+                    display:'grid', gridTemplateColumns: mergeCols ? `repeat(${runRows.length}, minmax(0, 1fr))` : 'max-content auto minmax(0,1fr)', columnGap: mergeCols ? 12 : 6, rowGap:4, alignContent:'start',
                     boxShadow:'0 1px 3px rgba(0,0,0,.06)', cursor: onRowSelect ? 'pointer' : 'default',
+                    ...(span > 1 ? { gridColumn:`span ${span}` } : {}),
                     // a collapsed card keeps its own (short) height instead of stretching to the row
                     ...(cardCollapsible && ((cardCollapseMode === 'collapsed') !== cardFlip.has(flipKey)) ? { alignSelf:'start' } : {}) }}>
                   {/* row checkbox (same selection as the table's checkbox column) */}
                   {showCheckbox && <div style={{ position:'absolute', top:12, left:12 }}>
-                    <CssChk checked={selectedRows.has(origIdx)} color={themeColor}
-                      onChange={v => setSelectedRows(p => { const s = new Set(p); v ? s.add(origIdx) : s.delete(origIdx); return s })} />
+                    <CssChk checked={selectedRows.has(ridOf(row, origIdx))} color={themeColor}
+                      onChange={v => setSelectedRows(p => { const s = new Set(p); const k = ridOf(row, origIdx); v ? s.add(k) : s.delete(k); return s })} />
                   </div>}
                   {(report as any)?.cardRowNo === true && <span style={{ position:'absolute', top:8, right: cardCollapsible ? 30 : 10, fontSize:10, color:'#9ca3af', fontFamily:'var(--mono, monospace)' }}>{n}</span>}
                   {cardCollapsible && (() => {
@@ -6555,8 +8667,43 @@ thead th{border-color:rgba(255,255,255,.4)}
                         cursor:'pointer', fontSize:12, lineHeight:'22px', padding:0, zIndex:1 }}>{closed ? '▸' : '▾'}</button>
                   })()}
                   {(() => { cardClosedNow = cardCollapsible && ((cardCollapseMode === 'collapsed') !== cardFlip.has(flipKey)); cardShownOne = false; return null })()}
+                  {/* Card Left-Border Indicator — absolute, clipped by overflow:hidden */}
+                  {cardIndValExpr && cardIndMaxExpr && (() => {
+                    const sc3 = { ...cardScope, ...row, rowNo: n }
+                    const v3 = Number(cardEval(cardIndValExpr, sc3)) || 0
+                    const m3 = Number(cardEval(cardIndMaxExpr, sc3)) || 0
+                    const p3 = m3 > 0 ? Math.min(100, Math.max(0, (v3 / m3) * 100)) : 0
+                    return <div style={{ position:'absolute', top:0, left:0, bottom:0, width:5,
+                      background:`linear-gradient(to bottom, ${cardIndColor} ${p3}%, ${cardIndBgColor} ${p3}%)` }} />
+                  })()}
+                  {runRows.map((row: any, mi: number) => {
+                    // Card Merge Rows: every merged record of this card, a dashed line before each one after the first
+                    const origIdx = row.__originalIndex ?? (ri + mi)
+                    // Row Colour Rules inside a merged card: a rule is tested against EVERY merged
+                    // record, not only the one the card is built from — otherwise a rule such as
+                    // "ord == 22" never fires once rows 20-26 are merged into one card.
+                    const mergeRuleColor = (() => {
+                      if (!rowColorRules.length || runRows.length < 2) return undefined
+                      const scm = { ...cardScope, ...row, rowNo: origIdx + 1 }
+                      for (const rule of rowColorRules) {
+                        try { if (cardEval(rule.condition, scm)) return rule.color } catch { /* skip */ }
+                      }
+                      return undefined
+                    })()
+                    const tint = mergeRuleColor
+                      ? { background: mergeRuleColor, borderRadius: 6, padding: mergeCols ? '6px 8px' : '4px 8px' }
+                      : null
+                    // column layout: each record its own label | : | value grid; row layout: display contents → the card's grid
+                    // (a coloured record cannot use display:contents — it needs a box of its own to paint)
+                    return <div key={`m${mi}`} style={mergeCols
+                      ? { display:'grid', gridTemplateColumns:'max-content auto minmax(0,1fr)', columnGap:6, rowGap:4, alignContent:'start', minWidth:0, ...(mi > 0 ? { borderLeft:'1px dashed #d1d5db', paddingLeft:10 } : {}), ...tint }
+                      : tint
+                        ? { gridColumn:'1 / -1', display:'grid', gridTemplateColumns:'max-content auto minmax(0,1fr)', columnGap:6, rowGap:4, alignContent:'start', minWidth:0, ...tint }
+                        : { display:'contents' }}>
+                  {mi > 0 && !mergeCols && !cardClosedNow && <div style={{ gridColumn:'1 / -1', borderTop:'1px dashed #d1d5db', margin:'6px 0 2px' }} />}
                   {visCols.map((c: ColDef, ci: number) => {
-                    const rawVal = c.colexpression?.trim() ? evalColVal(c, row) : row[c.cname]
+                    const rawValBase2 = cellValueFor(c, row, origIdx, origIdx)
+                    const rawVal = c.runningTotal ? (runningTotals.get(origIdx)?.[c.cname] ?? rawValBase2) : rawValBase2
                     // empty = null / blank / the text "null" (some DBs return it), or nothing left after formatting (Zero Off)
                     const isBlank = (v: any) => v === null || v === undefined || String(v).trim() === '' || /^(null|undefined)$/i.test(String(v).trim())
                     const empty = isBlank(rawVal) || (c.dataType !== 'image' && formatValue(rawVal, c) === '')
@@ -6565,7 +8712,8 @@ thead th{border-color:rgba(255,255,255,.4)}
                     if (empty && !editable && (report as any)?.cardHideEmpty !== false && !(c.stackCols ?? []).some(sc => !isBlank(row[sc]))) return null
                     if (cardClosedNow) { if (cardShownOne) return null; cardShownOne = true }
                     const isNum = c.dataType === 'numeric'
-                    const val = formatValue(rawVal, c)
+                    const valRaw2 = formatValue(rawVal, c)
+                    const val = (c.colPrefix || c.colPrefixExpr || c.colSuffix || c.colSuffixExpr) ? applyColFix(c, valRaw2, { ...row, rowNo: origIdx, [c.cname]: rawVal }) : valRaw2
                     const cf: any = evalCondFmt(c, row)
                     const colColor = c.colorPick && c.colorPick !== '#000000' ? c.colorPick : undefined
                     const hasLink = !!(c.colLink?.lname && onLinkClick)
@@ -6606,12 +8754,32 @@ thead th{border-color:rgba(255,255,255,.4)}
                       ...(cf.fontSize ? { fontSize: cf.fontSize, lineHeight: 1.25 } : {}), ...(cf.paddingLeft ? { paddingLeft: cf.paddingLeft } : {}),
                     }
                     let content: React.ReactNode
-                    if (c.dataType === 'image') {
+                    if (c.dataType === 'attachment') {
+                      const attPath = empty ? '' : String(rawVal)
+                      const attUrl  = attPath ? `/api/app-users/${app ?? ''}/forms/${attPath}` : ''
+                      const isFolder2 = attPath.endsWith('/attachments') || attPath.endsWith('/attachments/')
+                      const attLabel2 = isFolder2 ? 'Attachments' : (attPath.split('/').pop() ?? attPath)
+                      content = empty ? null : (
+                        <span onClick={e => { e.stopPropagation(); isFolder2 ? showAttachmentList(attUrl, themeColor) : openAttachment(attUrl) }}
+                          style={{ display:'flex', alignItems:'center', gap:5, color: themeColor, fontSize:12, fontWeight:500, cursor:'pointer' }}
+                          title={isFolder2 ? 'Click to view attachments' : attLabel2}>
+                          <span style={{ fontSize:15 }}>📎</span>
+                          <span style={{ overflow:'hidden', textOverflow:'ellipsis', whiteSpace:'nowrap' }}>{attLabel2}</span>
+                        </span>
+                      )
+                    } else if (c.dataType === 'image') {
                       // click → the photo full size (same popup as the table view); Esc / click closes
-                      const img = empty ? null : <img src={String(rawVal)} alt="" title="Click to enlarge"
-                        style={{ width:60, height:60, objectFit:'cover', borderRadius:6, border:'1px solid #e5e7eb', flexShrink:0, cursor:'zoom-in' }}
-                        onClick={e => { e.stopPropagation(); showImagePopup(String(rawVal)) }}
-                        onError={e => { (e.currentTarget as HTMLImageElement).style.display = 'none' }} />
+                      const srcs = empty ? [] : imgList(rawVal)
+                      const img = !srcs.length ? null : (
+                        <span style={{ display:'flex', gap:4, flexShrink:0 }}>
+                          {srcs.map((sv, si) => (
+                            <img key={si} src={sv} alt="" title={srcs.length > 1 ? `Click to enlarge (${si + 1}/${srcs.length})` : 'Click to enlarge'}
+                              style={{ width:60, height:60, objectFit:'cover', borderRadius:6, border:'1px solid #e5e7eb', flexShrink:0, cursor:'zoom-in' }}
+                              onClick={e => { e.stopPropagation(); showImagePopup(sv, srcs) }}
+                              onError={e => { (e.currentTarget as HTMLImageElement).style.display = 'none' }} />
+                          ))}
+                        </span>
+                      )
                       // photo with stacked values (e.g. empid, empname): photo on the left, the values beside it
                       content = lines.length
                         ? <div style={{ display:'flex', alignItems:'center', gap:12 }}>
@@ -6629,9 +8797,19 @@ thead th{border-color:rgba(255,255,255,.4)}
                       content = <div onClick={e => e.stopPropagation()} style={{ border:'1px solid #e5e7eb', borderRadius:6, padding:'4px 8px', background:'#fff' }}>
                         <SelectCell initialValue={String(rawVal ?? '')} themeColor={themeColor} alignment={c.alignment as string}
                           listType={c.cellListType ?? 'list'} sql={c.cellSql} list={c.cellList} app={app ?? ''}
-                          values={{ ...(svc?.variables ?? {}), ...appliedParams, ...row }}
-                          onLabel={lbl => { const m = cellLabelsRef.current.get(origIdx) ?? {}; m[c.cname] = lbl; cellLabelsRef.current.set(origIdx, m) }}
-                          onEnter={(newVal, lbl) => { const ur = editedRowFor(row, origIdx, c.cname, newVal, lbl); if (c.cellEnterAction) runAction(c.cellEnterAction, ur) }} /></div>
+                          // enriched: a manual / expression column, and anything typed into an
+                          // editable cell, are not on the raw SQL row — without this a ":param"
+                          // naming one resolved to empty
+                          values={cellSqlValues(row, origIdx)}
+                          onLabel={lbl => { const m = cellLabelsRef.current.get(ridOf(row, origIdx)) ?? {}; m[c.cname] = lbl; cellLabelsRef.current.set(ridOf(row, origIdx), m) }}
+                          onResolve={(v, lbl) => { const m = cellResolvedRef.current.get(ridOf(row, origIdx)) ?? {}; m[c.cname] = v; cellResolvedRef.current.set(ridOf(row, origIdx), m)
+                                                   const l = cellLabelsRef.current.get(ridOf(row, origIdx)) ?? {}; l[c.cname] = lbl; cellLabelsRef.current.set(ridOf(row, origIdx), l)
+                                                   setCellTick(t => t + 1) }}
+                          onOption={o => { const m = cellOptionsRef.current.get(ridOf(row, origIdx)) ?? {}
+                                           if ((m[c.cname]?.value ?? null) === (o?.value ?? null)) return
+                                           if (o) m[c.cname] = o; else delete m[c.cname]
+                                           cellOptionsRef.current.set(ridOf(row, origIdx), m); setCellTick(t => t + 1) }}
+                          onEnter={(newVal, lbl, opt) => { const ur = editedRowFor(row, origIdx, c.cname, newVal, lbl, opt); if (c.cellEnterAction) runAction(c.cellEnterAction, ur) }} /></div>
                     } else if (editable) {
                       content = <div onClick={e => e.stopPropagation()} style={{ border:'1px solid #e5e7eb', borderRadius:6, padding:'4px 8px', background:'#fff' }}>
                         <EditableCell initialValue={String(rawVal ?? '')} themeColor={themeColor} dataType={c.dataType} alignment={c.alignment as string} decimal={c.decimal}
@@ -6671,6 +8849,8 @@ thead th{border-color:rgba(255,255,255,.4)}
                       </React.Fragment>
                     )
                   })}
+                    </div>
+                  })}
                 </div>
               )
             }) })()}
@@ -6680,17 +8860,7 @@ thead th{border-color:rgba(255,255,255,.4)}
                 Show more ({pagedGroupedRows.length - cardLimit} more)
               </button>
             )}
-            {report.grandTotal && Object.keys(totals).length > 0 && (
-              <div style={{ gridColumn:'1 / -1', border:`1px solid ${themeColor}55`, borderRadius:8, padding:'10px 12px', background:'#f8fafc' }}>
-                <div style={{ fontSize:13, fontWeight:700, color: themeColor, marginBottom:4 }}>Total</div>
-                {visCols.filter((c: ColDef) => totals[c.cname] !== undefined).map((c: ColDef) => (
-                  <div key={c.cname} style={{ display:'flex', gap:8, alignItems:'baseline', marginTop:2 }}>
-                    <span style={{ fontSize:11, color:'#6b7280', minWidth:90 }}>{c.caption}</span>
-                    <span style={{ fontSize:13, fontWeight:700, flex:1, textAlign:(c.alignment || 'right') as any }}>{formatValue(totals[c.cname], { ...c, dataType:'numeric' as const })}</span>
-                  </div>
-                ))}
-              </div>
-            )}
+            {hasGrandTotal && totalPos === 'footer' && grandTotalCard}
             {sumCard(sumFoot)}
           </div>
         ) : (
@@ -6701,8 +8871,9 @@ thead th{border-color:rgba(255,255,255,.4)}
               {hasColGroups ? (() => { grpRendered.clear(); return (
                 <tr>
                   {/* checkbox header — same theme colour as without Merge Group (was a light tint here) */}
+                  {showIndCol && <th rowSpan={2} style={{ width:cardIndWidth, minWidth:cardIndWidth, padding:0, background: rptHeaderBg || 'var(--css-primary,#106ebe)', borderRight:'1px solid rgba(255,255,255,.2)' }} />}
                   {showCheckbox && <th rowSpan={2} style={{ width:50, minWidth:50, padding:'8px 6px', background: rptHeaderBg || 'var(--css-primary,#106ebe)', borderRight:'1px solid rgba(255,255,255,.3)', textAlign:'center', verticalAlign:'middle', position:frozen>0?'sticky':'static', left:0, zIndex:frozen>0?13:3 }}>
-                    <CssChk checked={selectedRows.size===sortedData.length&&sortedData.length>0} onChange={v=>setSelectedRows(v?new Set(sortedData.map((_,i)=>i)):new Set())} color={themeColor} />
+                    <CssChk checked={allSelected} onChange={v=>setSelectedRows(v?allRids():new Set())} color={themeColor} />
                   </th>}
                   {(() => {
                     const cells: React.ReactNode[] = []
@@ -6743,9 +8914,9 @@ thead th{border-color:rgba(255,255,255,.4)}
                           <th key={`ng-${ci}`} rowSpan={2}
                             style={{ ...thS(ci), verticalAlign:'middle', cursor:'default', borderBottom:'none', borderRight: ci===frozen-1 ? FREEZE_BORDER : DIVIDER }}>
                             <div style={{ display:'flex', alignItems:'center', gap:3, position:'relative', paddingRight:22 }}>
-                              <span style={{ overflow:'hidden', textOverflow:'ellipsis', flex:1, cursor: canSort?'pointer':'default' }}
+                              <span style={{ flex:1, cursor: canSort?'pointer':'default', wordBreak:'break-word' }}
                                 onClick={() => canSort && handleSort(ci)}>
-                                {c.caption||c.cname}
+                                {fmtCaption(c.caption||c.cname)}
                               </span>
                               {canSort && isSorted && <span style={{ fontSize:10, color:themeColor }}>{sortDir==='asc'?'↑':'↓'}</span>}
                               {fIcon && <span style={{ fontSize:9, color:'#fbbf24', textShadow:'0 0 4px rgba(0,0,0,0.5)' }}>●</span>}
@@ -6771,9 +8942,12 @@ thead th{border-color:rgba(255,255,255,.4)}
               )})() : null}
               {/* Caption row — skip non-grouped cols (already rendered with rowSpan=2) and checkbox */}
               <tr>
+                {!hasColGroups && showIndCol && (
+                  <th style={{ width:cardIndWidth, minWidth:cardIndWidth, padding:0, background: rptHeaderBg || 'var(--css-primary,#106ebe)', borderRight:'1px solid rgba(255,255,255,.2)' }} />
+                )}
                 {!hasColGroups && showCheckbox && (
                   <th style={{ width:50, minWidth:50, padding:'8px 6px', background: rptHeaderBg || 'var(--css-primary,#106ebe)', borderBottom:'2px solid '+(rptHeaderBg||'var(--css-primary,#106ebe)')+'66', borderRight:'1px solid '+(rptHeaderBg||'var(--css-primary,#106ebe)')+'33', textAlign:'center', position:frozen>0?'sticky':'static', left:0, zIndex:frozen>0?13:3 }}>
-                    <CssChk checked={selectedRows.size===sortedData.length&&sortedData.length>0} onChange={v=>setSelectedRows(v?new Set(sortedData.map((_,i)=>i)):new Set())} color={themeColor} />
+                    <CssChk checked={allSelected} onChange={v=>setSelectedRows(v?allRids():new Set())} color={themeColor} />
                   </th>
                 )}
                 {visCols.map((c,i) => {
@@ -6783,12 +8957,28 @@ thead th{border-color:rgba(255,255,255,.4)}
                   const fIcon     = colFilters.has(i)||numFilters.has(i)||dateFilters.has(i)
                   const canSort   = c.allowSort   !== false
                   const canResize = c.allowResize !== false
+                  // Reorder by dragging the header — off when the report uses column groups
+                  const canReorder = !hasColGroups
                   return (
-                    <th key={c.cname} style={{ ...thS(i), cursor:'default', ...(fIcon ? { outline:'2px solid #fbbf24', outlineOffset:'-2px' } : {}) }}>
+                    <th key={c.cname}
+                      draggable={canReorder}
+                      onDragStart={canReorder ? (e => { setDragCol(i); e.dataTransfer.effectAllowed = 'move'; try { e.dataTransfer.setData('text/plain', String(i)) } catch {} }) : undefined}
+                      onDragOver ={canReorder ? (e => { if (dragCol !== null && dragCol !== i) { e.preventDefault(); e.dataTransfer.dropEffect = 'move'; if (dropCol !== i) setDropCol(i) } }) : undefined}
+                      onDragLeave={canReorder ? (() => setDropCol(d => d === i ? null : d)) : undefined}
+                      onDrop      ={canReorder ? (e => { e.preventDefault(); if (dragCol !== null) moveCol(dragCol, i); setDragCol(null); setDropCol(null) }) : undefined}
+                      onDragEnd   ={canReorder ? (() => { setDragCol(null); setDropCol(null) }) : undefined}
+                      title={canReorder ? 'Drag to reorder' : undefined}
+                      style={{ ...thS(i), cursor:'default',
+                        ...(fIcon ? { outline:'2px solid #fbbf24', outlineOffset:'-2px' } : {}),
+                        ...(dragCol === i ? { opacity:.4 } : {}),
+                        ...(dropCol === i && dragCol !== null && dragCol !== i
+                          ? (dragCol < i ? { boxShadow:`inset -3px 0 0 #fbbf24` } : { boxShadow:`inset 3px 0 0 #fbbf24` })
+                          : {}),
+                      }}>
                       <div style={{ display:'flex', alignItems:'center', gap:3, position:'relative', paddingRight:22 }}>
-                        <span style={{ overflow:'hidden', textOverflow:'ellipsis', flex:1, cursor: canSort?'pointer':'default' }}
+                        <span style={{ flex:1, cursor: canSort?'pointer':'default', wordBreak:'break-word' }}
                           onClick={() => canSort && handleSort(i)}>
-                          {c.caption||c.cname}
+                          {fmtCaption(c.caption||c.cname)}
                         </span>
                         {canSort && isSorted && <span style={{ fontSize:10, color:themeColor }}>{sortDir==='asc'?'↑':'↓'}</span>}
                         {fIcon && <span style={{ fontSize:9, color:'#fbbf24', textShadow:'0 0 4px rgba(0,0,0,0.5)' }}>●</span>}
@@ -6808,6 +8998,7 @@ thead th{border-color:rgba(255,255,255,.4)}
               {/* Column search row — hidden when columnSearch=false */}
               {(report as any)?.columnSearch !== false && (
               <tr style={{ background:'#f5f7fa' }}>
+                {showIndCol && <td style={{ width:cardIndWidth, minWidth:cardIndWidth, padding:0, borderBottom:'1px solid #d1d1d1', background:'#f5f7fa' }} />}
                 {showCheckbox && <td style={{ borderRight:'1px solid '+themeColor+'33', borderBottom:'1px solid #d1d1d1', background:'#f5f7fa', position:frozen>0?'sticky':'static', left:0, zIndex:frozen>0?12:2 }} />}
                 {visCols.map((c,i) => (
                   <td key={c.cname} style={{ padding:'3px 5px', borderRight:'1px solid '+themeColor+'22', borderBottom:'2px solid #d1d1d1', background:'#f5f7fa', minWidth:getColW(i), width:getColW(i), position:i<frozen?'sticky':'static', left:i<frozen?visCols.slice(0,i).reduce((s,_,j)=>s+getColW(j),0)+(showCheckbox?50:0):0, zIndex:i<frozen?11:1 }}>
@@ -6828,6 +9019,7 @@ thead th{border-color:rgba(255,255,255,.4)}
               {/* Report Summary rows — Position = Header: first, fixed with the column header */}
               {sumHead.map((sv, si) => (
                 <tr key={'sumh' + si}>
+                  {showIndCol && <td style={{ width:cardIndWidth, minWidth:cardIndWidth, padding:0, background:'#fff', boxShadow:'inset 0 -1px 0 #e5e7eb' }} />}
                   {showCheckbox && <td style={{ background:'#fff', boxShadow:'inset 0 -1px 0 #e5e7eb' }} />}
                   {visCols.map((c: ColDef) => (
                     <td key={c.cname} style={{ padding:'7px 10px', background:'#fff', boxShadow:'inset 0 -1px 0 #e5e7eb', color: sv.__style?.color || sumColor, fontWeight: sv.__style?.bold ? 700 : 500, fontSize: rptFontSize || 13, whiteSpace:'nowrap', overflow:'hidden', textOverflow:'ellipsis', fontVariantNumeric:'tabular-nums',
@@ -6837,9 +9029,11 @@ thead th{border-color:rgba(255,255,255,.4)}
                   ))}
                 </tr>
               ))}
+              {/* Σ Position = Header: the last row of the sticky head */}
+              {hasGrandTotal && totalPos === 'header' && grandTotalTr('header')}
             </thead>
             <tbody style={{ background:'#fff' }}>
-              {vPaddingTop > 0 && <tr style={{ height: vPaddingTop }}><td colSpan={visCols.length + (showCheckbox ? 1 : 0) + 1} /></tr>}
+              {vPaddingTop > 0 && <tr style={{ height: vPaddingTop }}><td colSpan={visCols.length + (showCheckbox ? 1 : 0) + (showIndCol ? 1 : 0) + 1} /></tr>}
               {(vScrollEnabled ? virtualRows : pagedGroupedRows).map((row, _origRi) => {
                 const ri = (row.__vri !== undefined ? row.__vri : _origRi) as number
                 if (row.__group) {
@@ -6871,6 +9065,7 @@ thead th{border-color:rgba(255,255,255,.4)}
                   const grpBg = row.level===0 ? '#f8f9fa' : '#edf2fb'
                   return (
                     <tr key={`g-${ri}`} style={{ background: row.level===0?'linear-gradient(90deg,#f8f9fa,#fff)':'linear-gradient(90deg,#edf2fb,#f9fbfe)', borderTop:row.level===0?'2px solid #dee2e6':'1px solid #e9ecef', cursor:'pointer' }} onClick={()=>toggleGroup(row.groupKey)}>
+                      {showIndCol && <td style={{ width:cardIndWidth, minWidth:cardIndWidth, padding:0, borderBottom:'1px solid #e0e0e0', background:grpBg }} />}
                       {showCheckbox && <td style={{ padding:'10px 6px', borderBottom:'1px solid #e0e0e0', background:grpBg, textAlign:'center', position:frozen>0?'sticky':'static', left:0, zIndex:5 }} />}
                       {/* Empty individual cells BEFORE labelIdx — no arrow, just spacer */}
                       {visCols.slice(0, labelIdx).map((c: ColDef, ii: number) => {
@@ -6990,6 +9185,7 @@ thead th{border-color:rgba(255,255,255,.4)}
 
                     return (
                       <tr key={efr.id} style={{ background: themeColor + '0d', fontWeight: 600, fontSize: 12, borderTop: '1px dashed ' + themeColor + '44' }}>
+                        {showIndCol && <td style={{ width:cardIndWidth, minWidth:cardIndWidth, padding:0, borderBottom:'1px solid #e0e0e0', background:'transparent' }} />}
                         {showCheckbox && <td style={{ borderBottom: '1px solid #e0e0e0', background: 'transparent', position:frozen>0?'sticky':'static', left:0, zIndex:5 }} />}
                         {visCols.map((c: ColDef, ci: number) => {
                           const val = efrVals[c.cname]
@@ -7014,6 +9210,7 @@ thead th{border-color:rgba(255,255,255,.4)}
                     <React.Fragment key={`gt-${ri}`}>
                       {!skipSubtotalRow && (
                         <tr style={{ fontWeight:700, fontSize:12 }}>
+                          {showIndCol && <td style={{ width:cardIndWidth, minWidth:cardIndWidth, padding:0, borderBottom:'1px solid #e0e0e0', background:'transparent' }} />}
                           {showCheckbox && <td style={{ borderBottom:'1px solid #e0e0e0', background:'transparent', position:frozen>0?'sticky':'static', left:0, zIndex:5 }} />}
                           {visCols.map((c: ColDef, ci: number) => {
                             const leftOff = visCols.slice(0,ci).reduce((s,_,j)=>s+getColW(j),0)+(showCheckbox?50:0)
@@ -7036,19 +9233,45 @@ thead th{border-color:rgba(255,255,255,.4)}
                 }
                 // Data row
                 const origIdx = row.__originalIndex ?? ri
-                const isSel = selectedRows.has(origIdx)
+                const isSel = selectedRows.has(ridOf(row, origIdx))
+                const rowRuleColor = (() => {
+                  if (!rowColorRules.length) return undefined
+                  const sc = { ...cardScope, ...row, rowNo: ri + 1 }
+                  for (const rule of rowColorRules) {
+                    try { if (cardEval(rule.condition, sc)) return rule.color } catch { /* skip */ }
+                  }
+                  return undefined
+                })()
                 const bgRow = isSel ? '#eef3ff'
+                  : rowRuleColor ? rowRuleColor
                   : altRows ? ((stripeOf[ri] ?? ri) % 2 === 1 ? 'color-mix(in srgb, var(--css-primary,#106ebe) 8%, #ffffff)' : '#fff')
                   : origIdx%2===0?'#fff':'#fafafa'
+                // Table Left-Border Indicator
+                const tblIndEl = (() => {
+                  if (!cardIndValExpr || !cardIndMaxExpr) return undefined
+                  const sc = { ...cardScope, ...row, rowNo: ri + 1 }
+                  const v = Number(cardEval(cardIndValExpr, sc)) || 0
+                  const m = Number(cardEval(cardIndMaxExpr, sc)) || 0
+                  const p = m > 0 ? Math.min(100, Math.max(0, (v / m) * 100)) : 0
+                  return <div style={{ position:'absolute', top:0, left:0, bottom:0, width:cardIndWidth,
+                    background:`linear-gradient(to bottom, ${cardIndColor} ${p}%, ${cardIndBgColor} ${p}%)`,
+                    pointerEvents:'none' }} />
+                })()
                 return (
                   <React.Fragment key={ri}>
                   <tr style={{ background: bgRow, cursor: onRowSelect ? 'pointer' : undefined }}
                     onClick={() => onRowSelect?.(row)}
                     onMouseEnter={e=>{ if(!isSel)(e.currentTarget as HTMLElement).style.background='#f3f6fb' }}
                     onMouseLeave={e=>{ if(!isSel)(e.currentTarget as HTMLElement).style.background=bgRow }}>
+                    {/* Table Left-Border Indicator — dedicated narrow column (like checkbox column) */}
+                    {showIndCol && (
+                      <td style={{ padding:0, width:cardIndWidth, minWidth:cardIndWidth, maxWidth:cardIndWidth, borderBottom:'1px solid #e2e8f0', background:'inherit', position:'relative', overflow:'hidden' }}>
+                        {tblIndEl}
+                      </td>
+                    )}
                     {showCheckbox && (
                       <td style={{ padding:'0 6px', textAlign:'center', borderBottom:'1px solid #f0f0f0', borderRight:'1px solid #f3f4f6', background:'inherit', width:50, position:frozen>0?'sticky':'static', left:0, zIndex:5 }}>
-                        <CssChk checked={isSel} onChange={v=>{setSelectedRows(p=>{const s=new Set(p);v?s.add(origIdx):s.delete(origIdx);return s})}} color={themeColor} />
+                        <CssChk checked={isSel} onChange={v=>{setSelectedRows(p=>{const s=new Set(p);const k=ridOf(row,origIdx);v?s.add(k):s.delete(k);return s})}} color={themeColor} />
                       </td>
                     )}
                     {visCols.map((c,ci) => {
@@ -7056,8 +9279,10 @@ thead th{border-color:rgba(255,255,255,.4)}
                       if (row.__skipCols?.has(c.cname)) return null
                       const rowSpanVal = row.__rowSpan?.[c.cname] ?? 1
                       // Evaluate colexpression if present (e.g. "billvalue - dramount")
-                      const rawVal = c.colexpression?.trim() ? evalColVal(c, row) : row[c.cname]
-                      const val       = formatValue(rawVal, c)
+                      const rawValBase = cellValueFor(c, row, origIdx, ri)
+                      const rawVal = c.runningTotal ? (runningTotals.get(origIdx)?.[c.cname] ?? rawValBase) : rawValBase
+                      const valRaw    = formatValue(rawVal, c)
+                      const val       = (c.colPrefix || c.colPrefixExpr || c.colSuffix || c.colSuffixExpr) ? applyColFix(c, valRaw, { ...row, rowNo: ri, [c.cname]: rawVal }) : valRaw
                       const condSt    = evalCondFmt(c, row)
                       const isNumNeg  = (c.dataType==='numeric'||c.dataType==='character') && parseNum(row[c.cname])<0
                       const isCellSel = selectedCells.has(`${origIdx}:${ci}`)
@@ -7071,6 +9296,18 @@ thead th{border-color:rgba(255,255,255,.4)}
                       const baseFontW  = condSt.fontWeight ?? colFontW
                       const baseFontSt = condSt.fontStyle  ?? colFontSt
                       const styleOverride = colStyleOverrides[c.cname] ?? {}
+                      // Column progress-bar indicator background (left-to-right fill)
+                      const colIndBg = (() => {
+                        if (!c.colIndValue?.trim() || !c.colIndMax?.trim()) return baseBg
+                        const sc = { ...cardScope, ...row, rowNo: ri + 1 }
+                        const v = Number(cardEval(c.colIndValue.trim(), sc)) || 0
+                        const m = Number(cardEval(c.colIndMax.trim(), sc)) || 0
+                        const p = m > 0 ? Math.min(100, Math.max(0, (v / m) * 100)) : 0
+                        const fc = c.colIndColor?.trim()   || '#22c55e'
+                        const bc = c.colIndBgColor?.trim() || '#fca5a5'
+                        const base = condSt.backgroundColor ?? 'transparent'
+                        return `linear-gradient(to right, ${fc} ${p}%, ${bc} ${p}%) no-repeat, ${base}`
+                      })()
                       // stacked values below the main value (each formatted like its own column)
                       // Split by (stackSep): "A~B~C" → A, with B and C stacked below (before any stacked columns)
                       const splitParts = c.stackSep && val !== null && val !== undefined && String(val).includes(c.stackSep)
@@ -7157,7 +9394,7 @@ thead th{border-color:rgba(255,255,255,.4)}
                             fontVariantNumeric: 'tabular-nums',   // equal-width digits → amounts padded with figure spaces (chr(8199)) line up
                             verticalAlign: c.dataType === 'image' && rowSpanVal > 1 ? 'top' : 'middle',
                             color:          condSt.color ?? (hasLink ? themeColor : baseColor),   // conditional color wins over the link color
-                            background:     baseBg,
+                            background:     colIndBg,
                             fontWeight:     baseFontW,
                             fontStyle:      baseFontSt,
                             textDecoration: hasLink && !stackVals.length ? 'underline' : condSt.textDecoration,
@@ -7172,57 +9409,127 @@ thead th{border-color:rgba(255,255,255,.4)}
                             zIndex:    ci < frozen ? 4 : (isCellSel ? 3 : 1),
                             ...styleOverride,
                           }}>
+                          {/* Tree view: the first column carries the open/close
+                              chevron. Only a row that has something under it
+                              gets one; the rest keep a matching blank so the
+                              names still line up. */}
+                          {treeOn && ci === 0 && (row.__treeKids
+                            ? <span
+                                onClick={e => { e.stopPropagation(); toggleTreeRow(origIdx) }}
+                                title={row.__treeClosed ? 'Expand' : 'Collapse'}
+                                style={{ display: 'inline-flex', alignItems: 'center', justifyContent: 'center',
+                                  width: 18, height: 18, marginRight: 5, borderRadius: 4,
+                                  border: `1px solid ${themeColor}55`, background: row.__treeClosed ? '#fff' : themeColor + '14',
+                                  color: themeColor, fontSize: 9, lineHeight: 1, fontWeight: 700,
+                                  cursor: 'pointer', userSelect: 'none', verticalAlign: 'middle', flexShrink: 0,
+                                  transition: 'background .12s' }}
+                                onMouseEnter={e => { (e.currentTarget as HTMLElement).style.background = themeColor + '2e' }}
+                                onMouseLeave={e => { (e.currentTarget as HTMLElement).style.background = row.__treeClosed ? '#fff' : themeColor + '14' }}>
+                                {row.__treeClosed ? '▶' : '▼'}
+                              </span>
+                            : <span style={{ display: 'inline-block', width: 18, marginRight: 5, flexShrink: 0 }} />
+                          )}
+                          {/* Allow Sub Button, in a report: this column opens its
+                              sub report for this row — a ▸ chip with the row count */}
+                          {subOn && c.subReport && (() => {
+                            const d = subDefs.find(x => x.name === c.subReport)
+                            if (!d || !d.collapsed) return null
+                            const open = subIsOpen(origIdx, d)
+                            // Load On Click knows no count until the row has been
+                            // opened once — -1 keeps the chip visible and bare.
+                            const lz = isLazySub(d) ? subRowData[subRowKey(row, d)] : undefined
+                            const n = isLazySub(d)
+                              ? (lz && !lz.busy ? subRowMatch(lz.rows, row, d).length : -1)
+                              : subMatch(subData[d.name!]?.byKey.get(masterKey(row, d)) ?? [], row, d).length
+                            if (d.hideEmpty && n === 0) return null
+                            return (
+                              <span
+                                onClick={e => { e.stopPropagation(); setSubRowOpen(origIdx, d, 'toggle') }}
+                                title={open ? `Hide ${d.caption || 'detail'}` : `Show ${d.caption || 'detail'}${n > 0 ? ` (${n})` : ''}`}
+                                style={{ display: 'inline-flex', alignItems: 'center', gap: 3, marginRight: 6, padding: '0 6px', height: 17,
+                                  borderRadius: 9, border: `1px solid ${themeColor}55`, background: open ? themeColor + '1a' : '#fff',
+                                  color: themeColor, fontSize: 10.5, fontWeight: 700, cursor: 'pointer', userSelect: 'none',
+                                  verticalAlign: 'middle', flexShrink: 0 }}>
+                                {open ? '▾' : '▸'}{n > 0 ? n : ''}
+                              </span>
+                            )
+                          })()}
                           {/* Corner triangle indicator — click to open tooltip */}
                           {((c.expression !== null && c.expression !== undefined) || c.toolTip) && (
                             <span
                               onClick={e => {
                                 e.stopPropagation()
                                 const rect = (e.currentTarget as HTMLElement).closest('td')!.getBoundingClientRect()
-                                openTooltip(c, row, rect.right + 6, rect.top)
+                                openTooltip(c, row, rect.right + 6, rect.top, ri, rawVal, val)
                               }}
                               style={{ position:'absolute', top:0, right:0, width:0, height:0, borderStyle:'solid', borderWidth:'0 8px 8px 0', borderColor:`transparent ${themeColor} transparent transparent`, cursor:'pointer', pointerEvents:'all' }}
                               title="Show tooltip"
                             />
                           )}
-                          {c.dataType === 'image' && row[c.cname]
-                            ? <img
-                                src={String(row[c.cname])}
-                                alt=""
-                                style={{
-                                  height: rowSpanVal > 1 ? '100%' : `${rowH - 4}px`,
-                                  width: '100%',
-                                  objectFit: 'contain',
-                                  objectPosition: 'top center',
-                                  display: 'block',
-                                  cursor: 'zoom-in',
-                                }}
-                                onClick={e => {
-                                  e.stopPropagation()
-                                  const src = String(row[c.cname])
-                                  const overlay = document.createElement('div')
-                                  overlay.style.cssText = 'position:fixed;inset:0;background:rgba(0,0,0,.82);z-index:99999;display:flex;align-items:center;justify-content:center;cursor:zoom-out'
-                                  const img = document.createElement('img')
-                                  img.src = src
-                                  img.style.cssText = 'max-width:90vw;max-height:90vh;object-fit:contain;border-radius:6px;box-shadow:0 8px 40px rgba(0,0,0,.6)'
-                                  overlay.appendChild(img)
-                                  overlay.addEventListener('click', () => document.body.removeChild(overlay))
-                                  document.addEventListener('keydown', function esc(ev) { if (ev.key === 'Escape') { document.body.removeChild(overlay); document.removeEventListener('keydown', esc) } })
-                                  document.body.appendChild(overlay)
-                                }}
-                                onError={e => { (e.currentTarget as HTMLImageElement).style.display = 'none' }}
-                              />
+                          {c.dataType === 'attachment' && row[c.cname]
+                            ? (() => {
+                                const attPath = String(row[c.cname])
+                                const attUrl  = `/api/app-users/${app ?? ''}/forms/${attPath}`
+                                const isFolder = attPath.endsWith('/attachments') || attPath.endsWith('/attachments/')
+                                const attLabel = isFolder ? 'Attachments' : (attPath.split('/').pop() ?? attPath)
+                                return (
+                                  <span
+                                    onClick={e => { e.stopPropagation(); isFolder ? showAttachmentList(attUrl, themeColor) : openAttachment(attUrl) }}
+                                    style={{ display:'flex', alignItems:'center', gap:5, color: themeColor, fontSize:12, fontWeight:500, cursor:'pointer' }}
+                                    title={isFolder ? 'Click to view attachments' : attLabel}
+                                  >
+                                    <span style={{ fontSize:16, lineHeight:1, flexShrink:0 }}>📎</span>
+                                    <span style={{ overflow:'hidden', textOverflow:'ellipsis', whiteSpace:'nowrap', flex:1, minWidth:0 }}>{attLabel}</span>
+                                  </span>
+                                )
+                              })()
+                            : c.dataType === 'image' && imgList(row[c.cname]).length
+                            ? (() => {
+                                // A cell may hold several paths — show them side by side,
+                                // each opening full size on its own click.
+                                const srcs = imgList(row[c.cname])
+                                const one = srcs.length === 1
+                                return (
+                                  <div style={{ display: 'flex', gap: 3, alignItems: 'flex-start',
+                                    height: rowSpanVal > 1 ? '100%' : `${rowH - 4}px`, width: '100%' }}>
+                                    {srcs.map((src, si) => (
+                                      <img key={si} src={src} alt=""
+                                        title={one ? undefined : `${si + 1} / ${srcs.length}`}
+                                        style={{ height: '100%', width: one ? '100%' : `${100 / srcs.length}%`,
+                                          objectFit: 'contain', objectPosition: 'top center',
+                                          display: 'block', cursor: 'zoom-in', minWidth: 0 }}
+                                        onClick={e => { e.stopPropagation(); showImagePopup(src, srcs) }}
+                                        onError={e => { (e.currentTarget as HTMLImageElement).style.display = 'none' }}
+                                      />
+                                    ))}
+                                  </div>
+                                )
+                              })()
                             : c.editableCell && c.cellEditMode === 'select'
                               ? <SelectCell
                                   initialValue={String(rawVal ?? '')}
                                   themeColor={themeColor}
+                                  // enriched: a manual / expression column, and anything typed into an
+                                  // editable cell, are not on the raw SQL row — without this a ":param"
+                                  // naming one resolved to empty
                                   alignment={c.alignment as string}
                                   listType={c.cellListType ?? 'list'} sql={c.cellSql} list={c.cellList}
                                   app={app ?? ''}
-                                  values={{ ...(svc?.variables ?? {}), ...appliedParams, ...row }}
-                                  onLabel={lbl => { const m = cellLabelsRef.current.get(origIdx) ?? {}; m[c.cname] = lbl; cellLabelsRef.current.set(origIdx, m) }}
-                                  onEnter={(newVal, lbl) => {
+                                  // enriched: a manual / expression column, and anything
+                                  // typed into an editable cell, are not on the raw SQL
+                                  // row — without this a ":param" naming one came back empty
+                                  values={cellSqlValues(row, origIdx)}
+                                  onLabel={lbl => { const m = cellLabelsRef.current.get(ridOf(row, origIdx)) ?? {}; m[c.cname] = lbl; cellLabelsRef.current.set(ridOf(row, origIdx), m) }}
+                                  onResolve={(v, lbl) => { const m = cellResolvedRef.current.get(ridOf(row, origIdx)) ?? {}; m[c.cname] = v; cellResolvedRef.current.set(ridOf(row, origIdx), m)
+                                                           const l = cellLabelsRef.current.get(ridOf(row, origIdx)) ?? {}; l[c.cname] = lbl; cellLabelsRef.current.set(ridOf(row, origIdx), l)
+                                                           setCellTick(t => t + 1) }}
+                                  onOption={o => { const m = cellOptionsRef.current.get(ridOf(row, origIdx)) ?? {}
+                                                   if ((m[c.cname]?.value ?? null) === (o?.value ?? null)) return
+                                                   if (o) m[c.cname] = o; else delete m[c.cname]
+                                                   cellOptionsRef.current.set(ridOf(row, origIdx), m); setCellTick(t => t + 1) }}
+                                  onEnter={(newVal, lbl, opt) => {
                                     // edits of this row are kept, so later actions of the row see them too
-                                    const updatedRow = editedRowFor(row, origIdx, c.cname, newVal, lbl)
+                                    const updatedRow = editedRowFor(row, origIdx, c.cname, newVal, lbl, opt)
                                     if (c.cellEnterAction) runAction(c.cellEnterAction, updatedRow)
                                   }}
                                 />
@@ -7258,10 +9565,49 @@ thead th{border-color:rgba(255,255,255,.4)}
                     })}
                   </tr>
 
+                  {/* Sub Reports — always-on ones, plus any the user opened
+                      by clicking the column that carries them */}
+                  {subOn && subDefs.map(d => {
+                    const shown = !d.collapsed || subIsOpen(origIdx, d)
+                    if (!shown) return null
+                    // Load On Click reads its own per-row result; the others
+                    // take their bucket out of the one page-level query.
+                    const st = isLazySub(d) ? subRowData[subRowKey(row, d)] : subData[d.name!]
+                    const kids = isLazySub(d)
+                      ? subRowMatch(st?.rows ?? [], row, d)
+                      : subMatch((st as any)?.byKey?.get(masterKey(row, d)) ?? [], row, d)
+                    // a lazy row with no entry yet is about to be fetched — the
+                    // effect that does it runs after this render
+                    const srcSt = d.sourceReport?.trim() ? subSource(d) : null
+                    const busy = !!srcSt?.busy || !!st?.busy || (isLazySub(d) && !st)
+                    const err = srcSt?.error || st?.error || ''
+                    if (d.hideEmpty && !kids.length && !busy) return null
+                    // line the table up with its start column. The cell spans
+                    // the whole row, so the offset counts the leading checkbox
+                    // and indicator columns too.
+                    const openCi = d.startAtColumn ? visCols.findIndex(c => c.cname === d.startAtColumn) : -1
+                    const indent = openCi < 0 ? 22
+                      : (showCheckbox ? 50 : 0) + (showIndCol ? cardIndWidth : 0)
+                        + visCols.slice(0, openCi).reduce((a, _c, j) => a + getColW(j), 0)
+                    return (
+                      <tr key={`sub_${origIdx}_${d.name}`}>
+                        <td colSpan={visCols.length + (showCheckbox ? 1 : 0) + (showIndCol ? 1 : 0)}
+                          style={{ padding: '4px 10px 10px', background: '#f7f9fc', borderBottom: '1px solid #e5e8f0' }}>
+                          {busy
+                            ? <span style={{ fontSize: 12, color: '#9ca3af', marginLeft: indent }}>Loading {d.caption || 'detail'}…</span>
+                            : err
+                              ? <span style={{ fontSize: 12, color: '#b91c1c', marginLeft: indent }}>{err}</span>
+                              : <SubTable cols={st?.cols ?? []} rows={kids} themeColor={themeColor} def={d} indent={indent}
+                                  onClose={d.collapsed ? () => setSubRowOpen(origIdx, d, false) : undefined} />}
+                        </td>
+                      </tr>
+                    )
+                  })}
+
                   {/* DrillDown expanded panel — shown below the clicked row */}
                   {drillDown?.rowIndex === origIdx && drillDown && (
                     <tr key={`dd_${origIdx}`}>
-                      <td colSpan={visCols.length + (showCheckbox ? 1 : 0)}
+                      <td colSpan={visCols.length + (showCheckbox ? 1 : 0) + (showIndCol ? 1 : 0)}
                         style={{ padding: 0, borderBottom: '2px solid #7c3aed20' }}>
                         <DrillDownPanel info={drillDown.info} onClose={() => setDrillDown(null)} />
                       </td>
@@ -7270,23 +9616,21 @@ thead th{border-color:rgba(255,255,255,.4)}
                 </React.Fragment>
               )
               })}
-              {vPaddingBottom > 0 && <tr style={{ height: vPaddingBottom }}><td colSpan={visCols.length + (showCheckbox ? 1 : 0) + 1} /></tr>}
+              {vPaddingBottom > 0 && <tr style={{ height: vPaddingBottom }}><td colSpan={visCols.length + (showCheckbox ? 1 : 0) + (showIndCol ? 1 : 0) + 1} /></tr>}
             </tbody>
-            {/* Grand total */}
-            {((report.grandTotal && Object.keys(totals).length>0) || sumFoot.length > 0) && (
+            {/* Grand total — in the footer by default, in the head when Report
+                Properties → Σ Position is Header. The head is already sticky, so
+                a Σ row placed there stays under the column captions while the
+                rows scroll. Only the divider flips: a line above it in the
+                footer, below it in the head. */}
+            {showTotalRow && (
               <tfoot style={{ position:'sticky', bottom:0, zIndex:10, background:'#fff', boxShadow:'0 -2px 6px rgba(0,0,0,.08)' }}>
                 {/* the whole footer (Total + Report Summary rows) stays fixed at the bottom while the rows scroll */}
-                {report.grandTotal && Object.keys(totals).length>0 && <tr style={{ background: 'color-mix(in srgb, var(--css-primary,#106ebe) 8%, #fff)', fontWeight:700 }}>
-                  {showCheckbox && <td style={{ borderTop:'none', boxShadow:'inset 0 2px 0 color-mix(in srgb, var(--css-primary,#106ebe) 27%, #fff)', padding:'7px 6px', background: 'color-mix(in srgb, var(--css-primary,#106ebe) 8%, #fff)' }} />}
-                  {visCols.map((c,ci) => (
-                    <td key={c.cname} style={{ padding:'7px 10px', background: 'color-mix(in srgb, var(--css-primary,#106ebe) 8%, #fff)', textAlign: c.alignment as any ?? (c.dataType==='numeric'?'right':'left'), borderTop:'none', boxShadow:'inset 0 2px 0 color-mix(in srgb, var(--css-primary,#106ebe) 27%, #fff)', color: rptHeaderBg || 'var(--css-primary,#106ebe)', fontWeight:700, fontSize:13 }}>
-                      {ci===0?'Total':totals[c.cname]!==undefined?formatValue(totals[c.cname],{...c,dataType:'numeric' as const}):''}
-                    </td>
-                  ))}
-                </tr>}
+                {hasGrandTotal && totalPos === 'footer' && grandTotalTr('footer')}
                 {/* Report Summary rows */}
                 {sumFoot.map((sv, si) => (
                   <tr key={'sum' + si} style={{ background:'#fff' }}>
+                    {showIndCol && <td style={{ width:cardIndWidth, minWidth:cardIndWidth, padding:0, boxShadow:'inset 0 1px 0 #e5e7eb', background:'#fff' }} />}
                     {showCheckbox && <td style={{ borderTop:'none', boxShadow:'inset 0 1px 0 #e5e7eb', background:'#fff' }} />}
                     {visCols.map((c: ColDef) => (
                       <td key={c.cname} style={{ padding:'7px 10px', background:'#fff', borderTop:'none', boxShadow:'inset 0 1px 0 #e5e7eb', color: sv.__style?.color || sumColor, fontWeight: sv.__style?.bold ? 700 : 500, fontSize: rptFontSize || 13, whiteSpace:'nowrap', overflow:'hidden', textOverflow:'ellipsis', fontVariantNumeric:'tabular-nums',
@@ -7311,7 +9655,7 @@ thead th{border-color:rgba(255,255,255,.4)}
       {!pivotPanelOpen && paginationEl}
 
       {/* ── Status Bar ───────────────────────────────────────────────────────── */}
-      {!pivotPanelOpen && <div style={{ background:'#f3f2f1', borderTop:'1px solid #d1d1d1', padding:'5px 20px', display:'flex', gap:24, alignItems:'center', fontSize:12, color:'#323130', flexShrink:0 }}>
+      {!pivotPanelOpen && <div style={{ background:'#f3f2f1', borderTop:'1px solid #d1d1d1', padding:'5px 20px', display:'flex', gap:24, alignItems:'center', rowGap:2, flexWrap:'wrap', fontSize:12, color:'#323130', flexShrink:0 }}>
         {stats ? (
           <>
             {/* Cell position: Column Name · Row N */}
@@ -7343,11 +9687,16 @@ thead th{border-color:rgba(255,255,255,.4)}
           <>
             <span>Showing <strong>{usePagination && !eachPageCall ? Math.min(pageSize, filteredData.length - (currentPage-1)*pageSize) : filteredData.length}</strong> of <strong>{filteredData.length}</strong></span>
             {showCheckbox && selectedRows.size>0 && <span style={{ color:themeColor, fontWeight:600 }}>({selectedRows.size} selected)</span>}
+            {Object.keys(selTotals).length>0 && (
+              <span style={{ color:themeColor, fontWeight:700 }}>
+                Selected → {Object.entries(selTotals).map(([k,v]) => fmtTotal(k,v)).join('  ·  ')}
+              </span>
+            )}
             {totalFilterCount>0 && <span style={{ color:themeColor, fontWeight:600 }}>{totalFilterCount} filter(s) active</span>}
             {frozen>0 && <span style={{ color:themeColor, fontWeight:600 }}>{frozen} column(s) frozen</span>}
             {Object.keys(totals).length>0 && (
               <span style={{ color:'#0747bd', fontWeight:600 }}>
-                {Object.entries(totals).map(([k,v])=>{ const col=visCols.find(c=>c.cname===k); return `${col?.caption||k}: ${v.toLocaleString('en-IN',{minimumFractionDigits:col?.colDecimal??0,maximumFractionDigits:col?.colDecimal??2,useGrouping:col?.applyComma!==false})}` }).join('  ·  ')}
+                {Object.entries(totals).map(([k,v]) => fmtTotal(k,v)).join('  ·  ')}
               </span>
             )}
             <div style={{ flex:1 }} />
@@ -7505,6 +9854,14 @@ thead th{border-color:rgba(255,255,255,.4)}
               <div style={{ borderTop:'1px solid #f3f4f6', margin:'2px 0' }} />
               {menuItem('📌', 'Freeze up to here', ci < frozen, false, () => setFrozen(ci + 1))}
               {menuItem('📌', 'Unfreeze All',       frozen > 0,  frozen===0, () => setFrozen(0))}
+              {!hasColGroups && <>
+                <div style={{ borderTop:'1px solid #f3f4f6', margin:'2px 0' }} />
+                {menuItem('◀', 'Move Left',     false, ci === 0,                 () => moveCol(ci, ci - 1))}
+                {menuItem('▶', 'Move Right',    false, ci >= visCols.length - 1, () => moveCol(ci, ci + 1))}
+                {menuItem('⇤', 'Move to First', false, ci === 0,                 () => moveCol(ci, 0))}
+                {menuItem('⇥', 'Move to Last',  false, ci >= visCols.length - 1, () => moveCol(ci, visCols.length - 1))}
+                {colOrder && menuItem('↺', 'Reset Column Order', false, false, resetColOrder)}
+              </>}
             </div>
           </>
         )

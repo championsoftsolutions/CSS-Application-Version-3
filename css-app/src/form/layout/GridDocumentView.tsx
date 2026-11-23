@@ -20,6 +20,19 @@ function optionalSqlParams(sql?: string): Set<string> {
 
 function resolveBindParam(paramName: string, raw: any, docFields: any[] = []): any {
   if (raw === null || raw === undefined) return raw
+  // Array of select options (multiselect / dc2 combo field) — resolve each and join with comma
+  if (Array.isArray(raw)) {
+    const fieldSchema = docFields.find((ff: any) => ff.name?.toLowerCase() === paramName.toLowerCase())
+    const fieldType = fieldSchema?.fieldType ?? 'character'
+    const resolved = raw.map((item: any) => {
+      if (item && typeof item === 'object' && 'value' in item) {
+        if (fieldType === 'character' && item.label !== undefined) return item.label
+        return item.value
+      }
+      return item
+    }).filter((v: any) => v !== null && v !== undefined && v !== '')
+    return resolved.length > 0 ? resolved.join(',') : null
+  }
   if (raw && typeof raw === 'object' && 'value' in raw) {
     const fieldSchema = docFields.find((ff: any) => ff.name?.toLowerCase() === paramName.toLowerCase())
     const fieldType = fieldSchema?.fieldType ?? 'character'
@@ -32,9 +45,10 @@ function resolveBindParam(paramName: string, raw: any, docFields: any[] = []): a
 }
 
 import React, { useCallback, useState, useContext, useEffect, useRef, useMemo } from 'react'
+import { resolveThemeStyles, readableThemeText, textOnTheme } from './themeTokens'
 import { createPortal } from 'react-dom'
 import { useFormState, FormServiceContext } from '../service/FormContext'
-import { IDocument, IField, EXPR_BUILTINS as FS_EXPR_BUILTINS, evalExpr as fsEvalExpr, optLabelCol } from '../service/FormService'
+import { IDocument, IField, EXPR_BUILTINS as FS_EXPR_BUILTINS, evalExpr as fsEvalExpr, optLabelCol, localYmd } from '../service/FormService'
 import { SmartField, FieldHint } from '../fields/FieldComponents'
 import { exportGridToExcel, readGridFile, ImportIssue } from './gridExcel'
 import { isPasteDownKey, gridCellOf, pasteTargets, copyCellValue, applyFillFields } from './gridPaste'
@@ -44,6 +58,35 @@ function getPrimary() {
   const cssVar = getComputedStyle(document.documentElement).getPropertyValue('--css-primary').trim()
   if (cssVar) return cssVar
   return (window as any).__cssAppPrimary || appService?.profile?.theme?.light?.primary || '#0d5eaa'
+}
+
+// ── resolveStyleTokens — {theme.primary}, {theme.tint(12)} … in doc.styles ──
+// Shared with the header / layout so one style syntax works everywhere.
+function resolveStyleTokens(styles: Record<string, any> | undefined, _primary?: string): Record<string, any> {
+  return resolveThemeStyles(styles)
+}
+
+// ── selectParamValue ──────────────────────────────────────────────────────────
+// SQL bind value for a header field, same rule as FormService.resolveParamValue:
+// option object → column named like the param, else its *name column, else the label.
+function selectParamValue(paramName: string, v: any): any {
+  if (v === null || v === undefined) return v
+  if (typeof v !== 'object' || Array.isArray(v) || !('value' in v)) return v
+  const key = paramName.toLowerCase()
+  const keys = Object.keys(v)
+  const exact = keys.find(k => k.toLowerCase() === key)
+  if (exact) return v[exact]
+  const nameKey = keys.find(k => k !== 'value' && k !== 'label' && k.toLowerCase().startsWith(key) && k.toLowerCase().endsWith('name'))
+  if (nameKey) return v[nameKey]
+  return v.label ?? v.value
+}
+
+// Fields whose COMPLETE no-param option list has been loaded, per FormService instance
+const _fullOptions = new WeakMap<object, Set<string>>()
+function fullOptionsLoaded(svc: object): Set<string> {
+  let s = _fullOptions.get(svc)
+  if (!s) { s = new Set(); _fullOptions.set(svc, s) }
+  return s
 }
 
 // ── useGridSelectOptions ──────────────────────────────────────────────────────
@@ -73,7 +116,12 @@ function useGridSelectOptions(doc: IDocument, appName: string) {
   // Load no-param fields once (cached)
   useEffect(() => {
     if (!ctx || !noParamFields.length) return
-    const toLoad = noParamFields.filter(f => (ctx.fieldOptions[f.name] ?? []).length === 0)
+    // "Has options" is not "has the full list": opening a saved record seeds
+    // fieldOptions with only the values used in its rows (e.g. Process = just
+    // ACC PURCHASE), and a later Fill then rejected other valid values
+    // ("Invalid selection … ACC DYEING"). Track full loads per field instead.
+    const loaded = fullOptionsLoaded(ctx)
+    const toLoad = noParamFields.filter(f => !(loaded.has(f.name) && (ctx.fieldOptions[f.name] ?? []).length > 0))
     if (!toLoad.length) return
 
     toLoad.forEach(async f => {
@@ -90,7 +138,10 @@ function useGridSelectOptions(doc: IDocument, appName: string) {
           for (const c of cols) opt[c] = row[c]
           return opt
         })
-        ctx.fieldOptions = { ...ctx.fieldOptions, [f.name]: opts }
+        // keep any already-resolved option objects the full list doesn't contain
+        const extra = (ctx.fieldOptions[f.name] ?? []).filter((e: any) => !opts.some((o: any) => String(o.value) === String(e?.value)))
+        ctx.fieldOptions = { ...ctx.fieldOptions, [f.name]: [...opts, ...extra] }
+        loaded.add(f.name)
         const currentRows = ctx.values[doc.tableName]
         if (Array.isArray(currentRows) && currentRows.length > 0) {
           ctx.setGridRows(doc.tableName, currentRows)
@@ -136,7 +187,7 @@ function useGridSelectOptions(doc: IDocument, appName: string) {
       }
     }
 
-    const handleHeaderParamChange = async (changedFieldName: string, newValue: any) => {
+    const handleHeaderParamChange = async (changedFieldName: string, newValue: any, ...prev: any[]) => {
       // Re-evaluate grid expressions that reference header fields
       const exprFields = doc.fields.filter((f: any) => f.exprMode === 'expr' && f.expression)
       const exprRefsHeader = exprFields.some((f: any) =>
@@ -159,7 +210,12 @@ function useGridSelectOptions(doc: IDocument, appName: string) {
       // But company was already resolved to the same company's option object.
       // Reloading accountname options in this case is wasteful and sends wrong params.
       // Compare the effective (primitive) value — if unchanged, skip entirely.
-      const _oldVal = ctx.values[changedFieldName] ?? ctx.values[changedFieldName.toLowerCase()]
+      // Use the value from BEFORE the change (passed by FormService). ctx.values already
+      // holds the new value here, so reading it made every second change look "unchanged"
+      // and the options were never reloaded (e.g. Group No 004 → 003, then Style Fill).
+      const _oldVal = prev.length
+        ? prev[0]
+        : (ctx.values[changedFieldName] ?? ctx.values[changedFieldName.toLowerCase()])
       const _oldPrim = _oldVal && typeof _oldVal === 'object' && 'value' in _oldVal
         ? String((_oldVal as any).value ?? '')
         : String(_oldVal ?? '')
@@ -206,9 +262,11 @@ function useGridSelectOptions(doc: IDocument, appName: string) {
           for (const m of f.sql!.sql.matchAll(/:([a-zA-Z_][a-zA-Z0-9_]*)/g)) {
             const pName = m[1]
             const v = pName.toLowerCase() === changedFieldName.toLowerCase()
-              ? newVal
+              ? newValue
               : (ctx.values[pName.toLowerCase()] ?? ctx.values[pName] ?? null)
-            bindParams[pName] = v
+            // Same rule as FormService for Select values: matching column, else display text
+            // (sending the FK id / the whole option object matched nothing, e.g. :groupno, :ename)
+            bindParams[pName] = selectParamValue(pName, v)
           }
           const res = await queryData(appName, f.sql!.sql, bindParams)
           const rows: any[] = res.data?.rows ?? res.data?.data ?? []
@@ -291,7 +349,7 @@ function useGridSelectOptions(doc: IDocument, appName: string) {
         for (const m of f.sql!.sql.matchAll(/:([a-zA-Z_][a-zA-Z0-9_]*)/g)) {
           const pName = m[1]
           const v = ctx.values[pName.toLowerCase()] ?? ctx.values[pName]
-          bindParams[pName] = v ?? null
+          bindParams[pName] = selectParamValue(pName, v ?? null)
         }
         if (Object.values(bindParams).every(v => v === null || v === undefined)) return
         const res = await queryData(appName, f.sql!.sql, bindParams)
@@ -326,7 +384,7 @@ const ROW_EXPR_BUILTINS: Record<string, any> = {
     return Array.from({ length }, () => chars[Math.floor(Math.random() * chars.length)]).join('')
   },
   now():   string { return new Date().toISOString() },
-  today(): string { return new Date().toISOString().slice(0, 10) },
+  today(): string { return localYmd() },
   year():  number { return new Date().getFullYear() },
   upper(s: string): string { return String(s ?? '').toUpperCase() },
   lower(s: string): string { return String(s ?? '').toLowerCase() },
@@ -346,17 +404,25 @@ const ROW_EXPR_BUILTINS: Record<string, any> = {
   padStart(val: any, len: number, pad = '0'): string { return String(val ?? '').padStart(len, pad) },
 }
 
-function evalRowExpr(expression: string, row: Record<string, any>, allRows?: any[]): any {
+function evalRowExpr(expression: string, row: Record<string, any>, allRows?: any[], textNames?: Set<string>): any {
   if (!expression) return null
   try {
-    // Numeric fields → coerce to number; other fields → pass as-is
+    // Numeric fields → coerce to number; other fields → pass as-is.
+    // A TEXT (character) field is never coerced: empty stays '' (concat(first,' ',middle,' ',last)
+    // gave "John 0 Smith") and "00123" stays "00123". A string with a leading zero is never
+    // turned into a number for any field either (codes, HSN, pincodes).
     const rowValues: Record<string, any> = {}
     for (const k of Object.keys(row)) {
       const v = row[k]
-      if (v === null || v === undefined || v === '') {
+      if (textNames?.has(k) && (v === null || v === undefined || typeof v !== 'object')) {
+        rowValues[k] = v ?? ''
+      } else if (v === null || v === undefined || v === '') {
         rowValues[k] = 0
-      } else if (typeof v === 'object' && !Array.isArray(v) && ('label' in v || 'value' in v)) {
+      } else if (typeof v === 'string' && /^-?0\d/.test(v.trim())) {
+        rowValues[k] = v
+      } else if (typeof v === 'object' && !Array.isArray(v) && ('label' in v || 'value' in v) && typeof (v as any).sumWhere !== 'function' && !(v as any).__isDCProxy) {
         // Select field stored as {value, label} — unwrap to label for text expressions
+        // Skip DC proxy objects (they have 'value' getter but are not Select options)
         // Also inject _fieldname = raw numeric value (for FK id access)
         const label = (v as any).label ?? (v as any).value ?? ''
         const numVal = Number((v as any).value)
@@ -382,6 +448,10 @@ function evalRowExpr(expression: string, row: Record<string, any>, allRows?: any
       return isNaN(num) ? v : num
     }
     const merged: Record<string, any> = { ...ROW_EXPR_BUILTINS, getRowValue, ...rowValues }
+    if (expression?.includes('sumWhere')) {
+      const dcKeys = Object.keys(merged).filter(k => /^dc\d+$/.test(k))
+      console.log('[evalRowExpr] sumWhere expr:', expression, 'dc keys in merged:', dcKeys, dcKeys.map(k => typeof merged[k]?.sumWhere))
+    }
     // Header fields with empty default (e.g. ogtaxcode2 when not selected) are absent
     // from formValues on a NEW form → "X is not defined". Retry with X = null (max 20).
     for (let attempt = 0; attempt < 20; attempt++) {
@@ -403,6 +473,31 @@ function evalRowExpr(expression: string, row: Record<string, any>, allRows?: any
     }
     return null
   }
+}
+
+// ── Cross-DC param lookup ─────────────────────────────────────────────────────
+// When a SQL param is not found in the current row or header values,
+// look it up from another DC's rows (e.g. fcombo lives in dc2, used in dc4 SQL).
+// Returns comma-joined label string for IN (:param) queries.
+function resolveCrossDCParam(paramName: string, svc: any): string | null {
+  const docs: any[] = svc.schema?.documents ?? []
+  for (const d of docs) {
+    const field = (d.fields ?? []).find((f: any) => f.name?.toLowerCase() === paramName.toLowerCase())
+    if (!field) continue
+    const dcRows: any[] = (svc.values[d.tableName] ?? []) as any[]
+    if (!dcRows.length) continue
+    const vals = dcRows
+      .map((r: any) => {
+        const v = r[field.name] ?? r[field.name?.toUpperCase()]
+        if (!v && v !== 0) return null
+        if (typeof v === 'object' && 'label' in v) return v.label
+        if (typeof v === 'object' && 'value' in v) return String(v.value)
+        return String(v)
+      })
+      .filter((v: any) => v !== null && v !== '' && v !== undefined)
+    if (vals.length > 0) return vals.join(',')
+  }
+  return null
 }
 
 // ── Re-compute all expr fields in a row after any cell change ─────────────────
@@ -493,7 +588,9 @@ function _getDCProxies(svc: any, currentRow?: Record<string, any>): Record<strin
             }
           })
         } else {
-          proxies[d.name] = buildProxy(d.name)
+          const p = buildProxy(d.name)
+          console.log('[dcProxy]', d.name, 'sumWhere:', typeof p?.sumWhere, 'keys:', Object.keys(p ?? {}))
+          proxies[d.name] = p
         }
       }
     }
@@ -512,6 +609,8 @@ function applyRowExpressions(
 ): Record<string, any> {
   const exprFields = fields.filter(f => f.exprMode === 'expr' && f.expression)
   if (!exprFields.length) return row
+  // text fields of this grid — passed through to expressions without number coercion
+  const textNames = new Set(fields.filter(f => f.fieldType === 'character' && !f.isReference).map(f => f.name))
 
   // Multi-pass so chained exprs resolve correctly:
   // e.g. grnqty(user)→qty(isCalculated:false)→qlqty(isCalculated:true)
@@ -564,7 +663,7 @@ function applyRowExpressions(
           _unwrappedUpd[k] = v
         }
       }
-      const result = evalRowExpr(f.expression!, { ..._unwrappedFV, ..._unwrappedUpd, ...dcProxies, $rowIndex: rowIdx }, allRows)
+      const result = evalRowExpr(f.expression!, { ..._unwrappedFV, ..._unwrappedUpd, ...dcProxies, $rowIndex: rowIdx }, allRows, textNames)
       if (result !== null && result !== undefined) {
         const rounded = (f.fieldType === 'numeric' && typeof result === 'number')
           ? parseFloat(result.toFixed(f.fieldDecimal ?? 2))
@@ -617,12 +716,13 @@ const colWidthPx = (colWith?: number) => {
 }
 
 // th is built as a function so it picks up the current primary at render time
-const makeTh = (primary: string): React.CSSProperties => ({
-  padding: '6px 8px', textAlign: 'center', fontSize: 11, fontWeight: 700,
-  color: '#fff', textTransform: 'uppercase', letterSpacing: '0.04em',
-  borderBottom: `2px solid rgba(255,255,255,0.4)`,
-  borderRight: `1px solid rgba(255,255,255,0.25)`,
-  background: primary,
+// Professional table header: light slate band with dark text, not a solid brand-colour bar.
+const makeTh = (_primary: string): React.CSSProperties => ({
+  padding: '8px 10px', textAlign: 'center', fontSize: 11, fontWeight: 600,
+  color: '#334155', textTransform: 'uppercase', letterSpacing: '0.04em',
+  borderBottom: '1px solid #e2e8f0',
+  borderRight: '1px solid #e2e8f0',
+  background: '#f1f5f9',
   whiteSpace: 'nowrap', userSelect: 'none',
 })
 
@@ -655,19 +755,23 @@ function ResizeHandle({ onResizeStart }: { onResizeStart: (clientX: number) => v
     >
       <div style={{
         width: active ? 2 : 1, height: '100%',
-        background: active ? 'rgba(255,255,255,0.85)' : 'rgba(255,255,255,0.25)',
+        // idle: the divider line (the theme header hides it — its column border draws the
+        // line); hover / drag: a strong line in the header's own text tone
+        background: active ? 'var(--pf-grid-head-line-strong, rgba(51,65,85,0.6))' : 'var(--pf-grid-head-handle, rgba(148,163,184,0.45))',
         transition: 'background-color 0.1s, width 0.1s',
       }} />
     </div>
   )
 }
 
-interface Props { doc: IDocument; style?: React.CSSProperties }
+interface Props { doc: IDocument; style?: React.CSSProperties; autoFocus?: boolean }
 
-export default function GridDocumentView({ doc, style }: Props) {
+export default function GridDocumentView({ doc, style, autoFocus: enableAutoFocus = false }: Props) {
   const svc = useFormState()
   const ctx = useContext(FormServiceContext)
   const primary = getPrimary()
+  const _ctRaw = (appService as any).variables?.customTheme ?? (appService.profile as any)?.customTheme
+  const customTheme = _ctRaw === true || _ctRaw === 'true' || _ctRaw === 1 || _ctRaw === '1'
 
   // Resolve {variable} templates in captions using app-level variables
   // Used in both grid column headers and grid document caption
@@ -744,6 +848,24 @@ export default function GridDocumentView({ doc, style }: Props) {
     }
     prevRowCountRef.current = rows.length
   }, [rows.length])
+
+  // Auto-focus first editable cell on form open/load (only for designated first grid DC)
+  useEffect(() => {
+    if (!enableAutoFocus) return
+    if (!rows.length) return
+    const t = setTimeout(() => {
+      const container = scrollRef.current
+      if (!container) return
+      // Find first row
+      const firstTr = container.querySelector<HTMLElement>('tr[data-rowindex="0"]')
+      if (!firstTr) return
+      const firstInput = firstTr.querySelector<HTMLElement>(
+        'input:not([disabled]):not([readonly]), select:not([disabled]), [tabindex="0"]:not(.grid-del-btn)'
+      )
+      firstInput?.focus()
+    }, 80)
+    return () => clearTimeout(t)
+  }, [enableAutoFocus, svc.recid, svc.isNew])
   const [fillDialog, setFillDialog] = useState<{ fill: any } | null>(null)
   const [fillRows, setFillRows]     = useState<any[]>([])
   const [fillLoading, setFillLoading] = useState(false)
@@ -781,6 +903,30 @@ export default function GridDocumentView({ doc, style }: Props) {
   const [fillSize,      setFillSize]        = useState({ w: 680, h: 560 })
   const [fillPos,       setFillPos]         = useState<{ x: number; y: number } | null>(null)
   const FILL_PAGE_SIZE = 15
+
+  // ── Fill popup size from the Fill Data designer props ──────────────────────
+  // popupWidth / popupHeight accept px ("760", "760px"), % of the window ("80%")
+  // or any vw/vh value. Empty → default 680 × 560. The user can still drag-resize.
+  const fillDim = (v: any, axis: number, def: number): number => {
+    if (v === undefined || v === null || String(v).trim() === '') return def
+    const raw = String(v).trim()
+    const n = parseFloat(raw)
+    if (!isFinite(n) || n <= 0) return def
+    if (raw.endsWith('%') || raw.endsWith('vw') || raw.endsWith('vh')) return Math.round(axis * n / 100)
+    return Math.round(n)
+  }
+  // Opening a fill popup → start at the designed size, centred
+  useEffect(() => {
+    const f: any = fillDialog?.fill
+    if (!f) return
+    setFillSize({
+      w: Math.min(fillDim(f.popupWidth,  window.innerWidth,  680), window.innerWidth  - 20),
+      h: Math.min(fillDim(f.popupHeight, window.innerHeight, 560), window.innerHeight - 20),
+    })
+    setFillPos(null)
+    setFillMaximized(false)
+  // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [fillDialog?.fill?.name])
 
   // ── Auto-open trigger for default row (allowEmpty:false) ─────────────────
   // ── Build field display order from group items (mirrors designer tab order) ──
@@ -822,14 +968,51 @@ export default function GridDocumentView({ doc, style }: Props) {
   // group Total rows (grid DC: Group Key Column …) — display only
   const _grp = buildGroupTotals(doc, visibleFields, rows)
 
+  // ── Column freeze ─────────────────────────────────────────────────────────
+  // Designer default: field.freeze. The user can override it from the column header's
+  // right-click menu — "Freeze up to this column" (spreadsheet style: every visible column
+  // from the left up to and including it) or "Unfreeze all". The choice is per user, per
+  // form grid, kept in this browser:
+  //   undefined → designer default · null → nothing frozen · '<field>' → frozen up to it
+  const freezeStoreKey = `css_grid_freeze_${svc.appName}_${(svc.schema?.name ?? '').trim()}_${doc.name}`
+  const [userFreeze, setUserFreezeState] = useState<string | null | undefined>(() => {
+    try { const v = localStorage.getItem(freezeStoreKey); return v === null ? undefined : (v === '' ? null : v) }
+    catch { return undefined }
+  })
+  const setUserFreeze = (v: string | null | undefined) => {
+    setUserFreezeState(v)
+    try {
+      if (v === undefined) localStorage.removeItem(freezeStoreKey)
+      else localStorage.setItem(freezeStoreKey, v ?? '')
+    } catch { /* private mode — the choice just isn't remembered */ }
+  }
+  const userFreezeIdx = typeof userFreeze === 'string' ? visibleFields.findIndex(vf => vf.name === userFreeze) : -1
+  const isFieldFrozen = (f: IField): boolean => {
+    if (userFreeze === undefined || (typeof userFreeze === 'string' && userFreezeIdx < 0)) return !!(f as any).freeze
+    if (userFreeze === null) return false
+    const i = visibleFields.findIndex(vf => vf.name === f.name)
+    return i >= 0 && i <= userFreezeIdx
+  }
+  const designHasFreeze = visibleFields.some((f: any) => f.freeze)
+  const [colMenu, setColMenu] = useState<{ x: number; y: number; field: string | null } | null>(null)
+  useEffect(() => {
+    if (!colMenu) return
+    const close = () => setColMenu(null)
+    const onKey = (e: KeyboardEvent) => { if (e.key === 'Escape') close() }
+    window.addEventListener('mousedown', close)
+    window.addEventListener('scroll', close, true)
+    window.addEventListener('keydown', onKey)
+    return () => { window.removeEventListener('mousedown', close); window.removeEventListener('scroll', close, true); window.removeEventListener('keydown', onKey) }
+  }, [colMenu])
+
   // Compute sticky left offsets for frozen columns — depends on visibleFields
-  const hasFrozenCols = visibleFields.some((f: any) => f.freeze)
+  const hasFrozenCols = visibleFields.some(f => isFieldFrozen(f))
   const getFreezeLeft = (f: IField): number | undefined => {
-    if (!(f as any).freeze) return undefined
+    if (!isFieldFrozen(f)) return undefined
     let left = 48 // S No column width
     for (const vf of visibleFields) {
       if (vf.name === f.name) return left
-      if ((vf as any).freeze) left += getColWidth(vf)
+      if (isFieldFrozen(vf)) left += getColWidth(vf)
     }
     return left
   }
@@ -957,17 +1140,21 @@ export default function GridDocumentView({ doc, style }: Props) {
     const hasSumWhere = doc.fields.some(f =>
       f.exprMode === 'expr' && f.expression && /sumWhere/i.test(f.expression)
     )
+    console.log('[setCell] field:', fieldName, 'rowIdx:', rowIdx, 'hasSumWhere:', hasSumWhere, 'exprFields:', doc.fields.filter(f => f.exprMode === 'expr' && f.expression).map(f => f.name + '=' + f.expression))
 
     const next = rows.map((r, i) => {
       if (i !== rowIdx && !hasSumWhere) return r
 
-      let updated = { ...r, [fieldName]: val }
+      // Only set [fieldName]: val for the edited row; other rows recalculate expressions only
+      let updated = i === rowIdx ? { ...r, [fieldName]: val } : { ...r }
 
       // ── Apply fill logic for grid rows ───────────────────────────────────
       // When a Select field (fill-source) changes and its value is an option
       // object, copy the mapped column into the Fill target field(s).
       // e.g. vchname.fillTarget='VOUCHERCODE' → copies into vchcode
-      if (val && typeof val === 'object' && !Array.isArray(val)) {
+      // (only the EDITED row — with sumWhere every row passes through this map, and the
+      //  edited row's fill / clear must not be copied into the other rows)
+      if (i === rowIdx && val && typeof val === 'object' && !Array.isArray(val)) {
         const fillFields = doc.fields.filter(
           f => f.modeOfEntry === 'Fill' && f.fillSource === fieldName && f.fillTarget
         )
@@ -981,7 +1168,7 @@ export default function GridDocumentView({ doc, style }: Props) {
             updated = { ...updated, [ff.name]: colVal }
           }
         }
-      } else if (val === null || val === undefined) {
+      } else if (i === rowIdx && (val === null || val === undefined)) {
         // Clear fill targets when source is cleared
         const fillFields = doc.fields.filter(
           f => f.modeOfEntry === 'Fill' && f.fillSource === fieldName
@@ -995,7 +1182,7 @@ export default function GridDocumentView({ doc, style }: Props) {
       // e.g. STYLENO uses :iono — when CO NUMBER (iono source) changes in this
       // row, clear STYLENO value so stale data from the old selection is removed.
       const changedFieldName = fieldName.toLowerCase()
-      for (const depField of doc.fields) {
+      for (const depField of (i === rowIdx ? doc.fields : [])) {
         if (depField.name === fieldName) continue
         if (depField.modeOfEntry !== 'Select' && depField.selectMode !== 'sql') continue
         if (!depField.sql?.sql?.trim()) continue
@@ -1012,7 +1199,7 @@ export default function GridDocumentView({ doc, style }: Props) {
 
       // Re-run row expressions after fill is applied
       // Build per-row modified keys from svc.userModifiedFields (e.g. 'fabgrndet.0.grnqty' → 'grnqty')
-      const rowPrefix = `${doc.tableName}.${rowIdx}.`
+      const rowPrefix = `${doc.tableName}.${i}.`   // THIS row's overrides (was the edited row's for every row)
       const modifiedInRow = new Set<string>(
         [...((svc as any).userModifiedFields ?? new Set<string>())]
           .filter((k: string) => k.startsWith(rowPrefix))
@@ -1053,7 +1240,11 @@ export default function GridDocumentView({ doc, style }: Props) {
           try {
             const bindParams: Record<string, any> = {}
             for (const p of sqlParams) {
-              const v = changedRow[p] ?? changedRow[p.toUpperCase()] ?? (svc.values as any)[p] ?? (svc.values as any)[p.toLowerCase()]
+              let v = changedRow[p] ?? changedRow[p.toUpperCase()] ?? (svc.values as any)[p] ?? (svc.values as any)[p.toLowerCase()]
+              // Cross-DC lookup: param may live in another DC (e.g. :fcombo in dc2)
+              if (v === null || v === undefined || v === '') {
+                v = resolveCrossDCParam(p, svc)
+              }
               bindParams[p] = resolveBindParam(p, v, doc.fields)
             }
             // :param* = optional — an empty value is allowed (sent as null), it does not block the SQL
@@ -1095,6 +1286,10 @@ export default function GridDocumentView({ doc, style }: Props) {
         }
       })()
     }
+
+    // Fire exit event for the changed field so onBlur validators (e.g. cparty vs partyid check)
+    // run immediately after the cell value is committed, not only when focus physically leaves.
+    svc.fireFieldEvent(fieldName, 'exit', rowIdx)
 
     // Scheme action: OnRowChange — target is dc name
     svc.runSchemeActions(17, doc.name)
@@ -1151,9 +1346,10 @@ export default function GridDocumentView({ doc, style }: Props) {
     const rowsNow: any[] = (svc.values[doc.tableName] as any[]) ?? rows
     const next = rowsNow.map((r, i) => {
       if (i !== rowIdx && !hasSumWhere) return r
-      const updated = { ...r, [fieldName]: val }
+      // only the target row gets the value; with sumWhere the others just recalculate
+      const updated = i === rowIdx ? { ...r, [fieldName]: val } : { ...r }
       // Build per-row modified keys from svc.userModifiedFields (e.g. 'fabgrndet.0.grnqty' → 'grnqty')
-      const rowPrefix = `${doc.tableName}.${rowIdx}.`
+      const rowPrefix = `${doc.tableName}.${i}.`   // THIS row's overrides (was the edited row's for every row)
       const modifiedInRow = new Set<string>(
         [...((svc as any).userModifiedFields ?? new Set<string>())]
           .filter((k: string) => k.startsWith(rowPrefix))
@@ -1393,6 +1589,10 @@ export default function GridDocumentView({ doc, style }: Props) {
     ;(svc as any).fireDCEvent?.(doc.name, 'onRowAdd')
     // Scheme action: OnRowChange — fires after add so actions can initialise the new row
     svc.runSchemeActions(17, doc.name, newRowIdx)
+    // Apply Fill fields for the new row (modeOfEntry=Fill → fillSource→fillTarget column)
+    // setGridRows above may have set expr fields (e.g. combo) — apply Fill now so
+    // chkfild/test1 get their values without waiting for a user interaction.
+    void (svc as any)._applyRowFillFields?.(doc.name, doc.tableName, newRowIdx)
     // Scroll to bottom (new row visible) AND back to the left edge (first column,
     // e.g. LEDGER NAME) — without this, tabbing out of the last column of a wide
     // grid leaves the view scrolled right, so the new row appears to start at
@@ -2373,6 +2573,10 @@ export default function GridDocumentView({ doc, style }: Props) {
                 if (v === null || v === undefined || v === '') {
                   v = (svc.values as any)[p] ?? (svc.values as any)[p.toLowerCase()]
                 }
+                // Fall back to cross-DC lookup (e.g. :fcombo lives in dc2, used in dc4 SQL)
+                if (v === null || v === undefined || v === '') {
+                  v = resolveCrossDCParam(p, svc)
+                }
                 let bound = resolveBindParam(p, v, doc.fields)
                 const pSchema = doc.fields.find((ff: any) => ff.name?.toLowerCase() === p)
                 if (bound === 0 && pSchema && (pSchema.fieldType ?? 'character') === 'character') bound = null
@@ -2452,7 +2656,7 @@ export default function GridDocumentView({ doc, style }: Props) {
         merged.slice(startIdx).forEach((_: any, offset: number) => {
           const rowIdx = startIdx + offset
           svc.setActiveRowIndex(doc.name, rowIdx)
-          svc.runSchemeActions(18, doc.name, rowIdx)              // OnRowAdd (per row)
+          ;(svc as any)._trackFieldEvent?.(svc.runSchemeActions(18, doc.name, rowIdx))  // OnRowAdd (per row) — tracked so the Fill overlay waits for it
           ;(svc as any).fireDCEvent?.(doc.name, 'onRowAdd')
           for (const f of doc.fields) {
             if (f.name) svc.fireFieldEvent(f.name, 'init', rowIdx)
@@ -2466,7 +2670,7 @@ export default function GridDocumentView({ doc, style }: Props) {
         merged.slice(startIdx).forEach((_: any, offset: number) => {
           const rowIdx = startIdx + offset
           svc.setActiveRowIndex(doc.name, rowIdx)
-          svc.runSchemeActions(17, doc.name, rowIdx)              // OnRowChange (per row)
+          ;(svc as any)._trackFieldEvent?.(svc.runSchemeActions(17, doc.name, rowIdx))  // OnRowChange (per row) — tracked
           ;(svc as any).fireDCEvent?.(doc.name, 'onRowChange')
         })
 
@@ -2527,7 +2731,16 @@ export default function GridDocumentView({ doc, style }: Props) {
   const applyFillRows = async (srcRows: any[], fill: any, existingRows: any[]) => {
     setFillBusy(srcRows.length ? `Filling ${srcRows.length} row${srcRows.length === 1 ? '' : 's'}…` : 'Loading…')
     await new Promise(r => requestAnimationFrame(() => setTimeout(r, 0)))
-    try { return await applyFillRowsInner(srcRows, fill, existingRows) }
+    try {
+      const res = await applyFillRowsInner(srcRows, fill, existingRows)
+      // Per-row OnRowAdd / OnRowChange / field events keep running after the rows are
+      // in (rate lookups etc.); keep the overlay until they settle (max 2 min).
+      if ((svc as any).flushFieldEvents) {
+        setFillBusy('Updating rows…')
+        await Promise.race([(svc as any).flushFieldEvents(10), new Promise(r => setTimeout(r, 120_000))])
+      }
+      return res
+    }
     finally { setFillBusy(null) }
   }
   // The fill's SQL with the overlay on (applyFillRows takes it over; cleared on an error)
@@ -2537,24 +2750,80 @@ export default function GridDocumentView({ doc, style }: Props) {
     catch (e) { setFillBusy(null); throw e }
   }
 
+  // ── Scope for a per-row expression (Row Delete Validation, rowControl) ─────
+  // These expressions are written about the row the user is pointing at, so the
+  // row's OWN columns have to be readable under their bare names — "appr", not
+  // "row.appr" — and they shadow a header field that happens to share a name.
+  //
+  // Values are unwrapped the same way grid event scopes unwrap them:
+  //   • a reference field {value, label} reads as its label ("_name" keeps the id)
+  //   • a boolean stored the Oracle way ('T' / 'F' / 'Y' / 'N') reads as a real
+  //     JS boolean, so "appr == false" behaves the way the designer wrote it.
+  //     Without this an unapproved row holds the string 'F', and 'F' == false
+  //     is false in JS, so the test silently never fires.
+  const exprValue = (v: any): any => {
+    if (v && typeof v === 'object' && !Array.isArray(v) && 'value' in v)
+      return (v as any).label ?? (v as any).value ?? v
+    if (v === 'T' || v === 't' || v === 'Y' || v === 'y' || v === 'true')  return true
+    if (v === 'F' || v === 'f' || v === 'N' || v === 'n' || v === 'false') return false
+    return v
+  }
+  const buildRowExprScope = (rowData: any, rowIdx?: number): Record<string, any> => {
+    const scope: Record<string, any> = { ...FS_EXPR_BUILTINS, ...svc.values }
+    for (const [k, v] of Object.entries(rowData ?? {})) {
+      scope[k] = exprValue(v)
+      // The row's keys arrive in whatever case the server sent. The designer
+      // writes the field name as the schema spells it, so expose a lower-case
+      // alias too rather than let a stray capital make the name unresolvable.
+      const lc = k.toLowerCase()
+      if (!(lc in scope)) scope[lc] = scope[k]
+      if (v && typeof v === 'object' && !Array.isArray(v) && 'value' in v)
+        scope[`_${k}`] = (v as any).value
+    }
+    // Platform row variables (rowNo, rowCount, …) are applied last so a column
+    // cannot accidentally shadow them — this matches every other grid scope.
+    Object.assign(scope, svc.rowPositionVars(doc.name, rowData))
+    scope.row = rowData
+    // Position of the row, for expressions written about the row number itself
+    // (rowno 1-based as the S NO column shows it, rowindex 0-based), plus the
+    // row count, e.g. "rowno == 1 or rowno == rowcount ? false : true".
+    if (rowIdx !== undefined && rowIdx !== null) {
+      scope.rowno = rowIdx + 1
+      scope.rowindex = rowIdx
+    }
+    scope.rowcount = rows.length
+    return scope
+  }
+
   const deleteRow = (idx: number) => {
     // ── Row Delete Validation (deleteControl) ─────────────────────────────────
     if (doc.deleteControl && String(doc.deleteControl).trim()) {
+      const expr = String(doc.deleteControl)
       const rowData = rows[idx] ?? {}
-      const rowScope = {
-        ...FS_EXPR_BUILTINS,
-        ...svc.values,
-        ...svc.rowPositionVars(doc.name, rowData),
-        row: rowData,
-      }
-      try {
-        const allow = fsEvalExpr(doc.deleteControl, rowScope)
-        if (!allow) {
-          toast.error('This row cannot be deleted.')
-          return
-        }
-      } catch (e: any) {
-        console.warn('[deleteControl] expression error:', e?.message)
+      const scope = buildRowExprScope(rowData, idx)
+
+      // Every name the expression mentions, with what it resolved to. evalExpr
+      // swallows its own errors and returns undefined, so without this a typo
+      // or a missing column looks exactly like "this row cannot be deleted".
+      const used = Array.from(new Set(expr.match(/[A-Za-z_$][A-Za-z0-9_$]*/g) ?? []))
+        .filter(k => !['true', 'false', 'null', 'undefined', 'typeof', 'in'].includes(k))
+      const missing = used.filter(k => !(k in scope))
+      const seen = Object.fromEntries(used.map(k => [k, k in scope ? scope[k] : '<not in scope>']))
+
+      const allow = fsEvalExpr(expr, scope)
+      console.info(`[deleteControl] ${doc.name} row ${idx + 1}: "${expr}" → ${JSON.stringify(allow)}`, seen)
+
+      if (missing.length) {
+        // A name the expression cannot see would block every row for ever, which
+        // reads as a broken delete button rather than as a validation. Say which
+        // name it is and let the delete through.
+        console.warn(
+          `[deleteControl] ${doc.name}: ${missing.map(m => `"${m}"`).join(', ')} ` +
+          `not found — available row columns: ${Object.keys(rowData).join(', ') || '(none)'}`,
+        )
+      } else if (!allow) {
+        toast.error('This row cannot be deleted.')
+        return
       }
     }
     // Capture the deleted row data BEFORE removing it
@@ -2564,6 +2833,7 @@ export default function GridDocumentView({ doc, style }: Props) {
     // inside OnRowDelete scripts — previously runSchemeActions fired before
     // setGridRows, so scripts always saw the pre-delete row count.
     const newRows = rows.filter((_, i) => i !== idx)
+    svc._shiftRowStateOnDelete(doc.name, doc.tableName, idx)   // per-row readonly / user-modified follow the rows
     svc.setGridRows(doc.tableName, newRows)
     setActiveRow(prev => prev === idx ? null : prev !== null && prev > idx ? prev - 1 : prev)
 
@@ -2604,19 +2874,29 @@ export default function GridDocumentView({ doc, style }: Props) {
         Without minHeight:0 flex children won't shrink below their content size. */}
     <div style={{ display: 'flex', flexDirection: 'column', overflow: 'hidden',
       flex: 1, minHeight: 0,
-      border: '1px solid #e5e7eb', borderRadius: 6, margin: '8px 16px',
+      // professional card, same as the header panels (spacing comes from the page gap)
+      border: '1px solid var(--pf-card-border, #e2e8f0)', background: '#fff',
+      borderRadius: 8, margin: 0, boxShadow: '0 1px 2px rgba(15, 23, 42, .04)',
       // Note: doc.styles (width, minHeight etc.) are applied by DataContainerLayout wrapper.
       // Only apply non-layout styles here to avoid double-applying width/height.
-      ...Object.fromEntries(Object.entries(doc.styles ?? {}).filter(([k]) =>
+      ...Object.fromEntries(Object.entries(resolveStyleTokens(doc.styles, primary)).filter(([k]) =>
         !['width','height','minWidth','minHeight','maxWidth','maxHeight','flex','flexBasis','margin','padding'].includes(k)
       )),
       ...style }}>
 
       {/* Grid header */}
       <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between',
-        padding: '6px 10px', background: '#f9fafb', borderBottom: '1px solid #e5e7eb' }}>
-        <span style={{ fontSize: 12, fontWeight: 700, color: '#6b7280',
+        padding: '9px 14px',
+        // customTheme: same light theme shade as the header panels; rows stay white
+        background: customTheme && /^#[0-9a-f]{6}$/i.test(primary) ? `${primary}0d` : '#fff',
+        borderBottom: '1px solid #e2e8f0',
+      }}>
+        <span style={{ fontSize: 12, fontWeight: 600,
+          color: '#1e293b',
           textTransform: 'uppercase', letterSpacing: '0.05em' }}>
+          {doc.showTitle && (doc as any).captionIcon && (
+            <span style={{ color: primary, marginRight: 6, textTransform: 'none' }}>{(doc as any).captionIcon}</span>
+          )}
           {doc.showTitle ? (() => {
             // Resolve {VarName} tokens in grid title.
             // Supports: appVars (e.g. {IO_Caption}), form field values (e.g. {buyer}),
@@ -2629,7 +2909,8 @@ export default function GridDocumentView({ doc, style }: Props) {
               return v != null ? String(v) : `{${k}}`
             })
           })() : ''}
-          <span style={{ marginLeft: 8, fontSize: 10, fontWeight: 400, color: '#6b7280',
+          <span style={{ marginLeft: 8, fontSize: 10, fontWeight: 400,
+            color: customTheme ? readableThemeText(primary) : '#6b7280',   // readable on any theme
             fontFamily: 'var(--mono)' }}>{rows.length} rows</span>
         </span>
         <div style={{ display: 'flex', gap: 6, alignItems: 'center' }}>
@@ -2737,9 +3018,12 @@ export default function GridDocumentView({ doc, style }: Props) {
           {!isDisabled && doc.allowNewRow && (
             <button
               onClick={addRow}
-              style={{ padding: '4px 12px', borderRadius: 5, border: 'none',
-                background: primary, color: '#fff', fontSize: 11, fontWeight: 700,
-                cursor: 'pointer', fontFamily: 'var(--font)' }}>
+              style={{ padding: '4px 12px', borderRadius: 5, fontSize: 11, fontWeight: 700,
+                cursor: 'pointer', fontFamily: 'var(--font)',
+                background: primary,
+                color: textOnTheme(primary),   // dark on light themes, white on deep ones
+                border: 'none',
+              }}>
               + Add Row
             </button>
           )}
@@ -2754,9 +3038,9 @@ export default function GridDocumentView({ doc, style }: Props) {
         <table style={{
           width: hasFrozenCols ? 'max-content' : `${doc.tableWidth ?? 100}%`,
           // border-collapse:separate is required for position:sticky on td to work
-          // Use border-spacing:0 + explicit td borders to maintain visual appearance
-          borderCollapse: hasFrozenCols ? 'separate' : 'collapse',
-          borderSpacing: hasFrozenCols ? 0 : undefined,
+          // Also needed for customTheme th border-radius to render
+          borderCollapse: (hasFrozenCols || customTheme) ? 'separate' : 'collapse',
+          borderSpacing: (hasFrozenCols || customTheme) ? 0 : undefined,
           // When frozen cols: use auto layout with explicit col widths via <col> elements
           // When no frozen: use fixed layout with percentage width for performance
           tableLayout: hasFrozenCols ? 'auto' : 'fixed',
@@ -2769,25 +3053,36 @@ export default function GridDocumentView({ doc, style }: Props) {
             ))}
             {!isDisabled && doc.allowDelRow && <col style={{ width: 36, minWidth: 36 }} />}
           </colgroup>
-          <thead style={{ position: 'sticky', top: 0, zIndex: 2 }}>
+          <thead>
             <tr style={{ borderBottom: '2px solid rgba(255,255,255,0.5)' }}>
-              <th style={{ ...makeTh(primary), width: 48, minWidth: 48, textAlign: 'center',
-                position: 'sticky', left: 0, zIndex: 3 }}>S No</th>
-              {visibleFields.map(f => {
+              <th onContextMenu={e => { e.preventDefault(); setColMenu({ x: e.clientX, y: e.clientY, field: null }) }}
+                title="Right-click: freeze columns"
+                style={{ ...makeTh(primary), width: 48, minWidth: 48, textAlign: 'center',
+                position: 'sticky', top: 0, left: 0, zIndex: 3,
+                ...(customTheme ? { borderTopLeftRadius: 7 } : {}),
+              }}>S No</th>
+              {visibleFields.map((f, fi) => {
                 const w = getColWidth(f)
                 const freezeLeft = getFreezeLeft(f)
                 const isFrozen = freezeLeft !== undefined
+                // Last visible column (when no del-row col) gets top-right radius
+                const isLast = fi === visibleFields.length - 1 && (isDisabled || !doc.allowDelRow)
                 return (
-                  <th key={f.name} style={{
+                  <th key={f.name}
+                    onContextMenu={e => { e.preventDefault(); setColMenu({ x: e.clientX, y: e.clientY, field: f.name }) }}
+                    style={{
                     ...makeTh(primary),
                     width: w,
                     minWidth: w,
                     maxWidth: hasFrozenCols ? w : undefined,
                     textAlign: 'center',
-                    position: 'relative',
+                    position: 'sticky',
+                    top: 0,
+                    zIndex: isFrozen ? 3 : 2,
                     boxShadow: isFrozen ? '2px 0 4px rgba(0,0,0,0.2)' : undefined,
                     borderRight: 'none',
-                    ...(isFrozen ? { left: freezeLeft, zIndex: 3, position: 'sticky' } : {}),
+                    ...(isFrozen ? { left: freezeLeft } : {}),
+                    ...(customTheme && isLast ? { borderTopRightRadius: 7 } : {}),
                   }}>
                     <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'center',
                       userSelect: 'none' }}>
@@ -2796,17 +3091,16 @@ export default function GridDocumentView({ doc, style }: Props) {
                       </span>
                       {!f.allowEmpty && <span style={{ color: '#fde68a', marginLeft: 2 }}>*</span>}
                     </div>
-                    {/* Resize handle: the visible white border line IS the drag target.
-                        Positioned against the <th> cell's own right edge (right: 0) so it
-                        lines up exactly with the <td> borders below it — must be a direct
-                        child of <th>, not nested inside the inner flex/content div, or its
-                        right edge measures against the wrong box. */}
+                    {/* Resize handle */}
                     <ResizeHandle onResizeStart={(clientX) => onResizeStart(f.name, clientX, w)} />
                   </th>
                 )
               })}
               {!isDisabled && doc.allowDelRow && (
-                <th style={{ ...makeTh(primary), width: 36, minWidth: 36, textAlign: 'center' }} />
+                <th style={{ ...makeTh(primary), width: 36, minWidth: 36, textAlign: 'center',
+                  position: 'sticky', top: 0, zIndex: 2,
+                  ...(customTheme ? { borderTopRightRadius: 7 } : {}),
+                }} />
               )}
             </tr>
           </thead>
@@ -2823,17 +3117,17 @@ export default function GridDocumentView({ doc, style }: Props) {
               const aRow = activeRow === null ? svc.activeRowIndex[doc.name] : activeRow
               const rowOverride = svc.rowOverrides?.[doc.name]?.[ri]
               const rowStyle = rowOverride?.style ?? {}
+              // A background set by a script (row.setStyle / row.style) is on the <tr>, but the
+              // sticky S NO cell and the frozen columns paint their own background on top of it —
+              // give those cells the same colour so the whole row changes, not just the middle.
+              const rowBg: string | undefined = (rowStyle as any).background ?? (rowStyle as any).backgroundColor
               // ── rowControl: per-row readonly via JS expression ────────────────
               const rowCtrlReadonly = (() => {
                 if (!doc.rowControl || !String(doc.rowControl).trim()) return false
                 try {
-                  const rowScope = {
-                    ...FS_EXPR_BUILTINS,
-                    ...svc.values,
-                    ...svc.rowPositionVars(doc.name, row),
-                    row,
-                  }
-                  return !fsEvalExpr(doc.rowControl, rowScope)
+                  // same scope as Row Delete Validation — the row's own columns
+                  // are readable by name, booleans as real booleans
+                  return !fsEvalExpr(doc.rowControl, buildRowExprScope(row, ri))
                 } catch { return false }
               })()
               const rowReadonly = isDisabled || (rowOverride?.readonly ?? false) || rowCtrlReadonly
@@ -2856,26 +3150,36 @@ export default function GridDocumentView({ doc, style }: Props) {
                   // → move to next row, or add new row if allowNewRow=true
                   if (e.shiftKey || rowReadonly || aRow !== ri) return
                   if (e.key === 'Tab') {
-                    // After tab, scroll the newly focused element into view within the grid container
-                    setTimeout(() => {
+                    // After Tab: scroll the newly focused cell into view inside the grid container
+                    const scrollToFocused = () => {
                       const focused = document.activeElement as HTMLElement
                       const container = scrollRef.current
                       if (!focused || !container) return
+                      if (!container.contains(focused)) return
+                      // Find the parent <td> of the focused input
+                      const td = focused.closest('td') as HTMLElement | null
+                      const target = td ?? focused
                       const containerRect = container.getBoundingClientRect()
-                      const focusedRect = focused.getBoundingClientRect()
-                      // Calculate frozen columns total width
-                      const frozenCols = container.querySelectorAll<HTMLElement>('th[style*="sticky"], th[style*="position: sticky"]')
+                      const targetRect = target.getBoundingClientRect()
+                      // Frozen columns width: all sticky <td> in the same row
+                      const tr = target.closest('tr')
                       let frozenWidth = 0
-                      frozenCols.forEach(col => {
-                        if (getComputedStyle(col).position === 'sticky') frozenWidth += col.offsetWidth
-                      })
-                      // If focused element is hidden behind frozen area or right edge, scroll
-                      if (focusedRect.left < containerRect.left + frozenWidth) {
-                        container.scrollLeft -= (containerRect.left + frozenWidth - focusedRect.left + 8)
-                      } else if (focusedRect.right > containerRect.right) {
-                        container.scrollLeft += (focusedRect.right - containerRect.right + 8)
+                      if (tr) {
+                        tr.querySelectorAll<HTMLElement>('td').forEach(cell => {
+                          if (getComputedStyle(cell).position === 'sticky') frozenWidth += cell.offsetWidth
+                        })
                       }
-                    }, 30)
+                      // Scroll left if behind frozen area
+                      if (targetRect.left < containerRect.left + frozenWidth) {
+                        container.scrollLeft -= (containerRect.left + frozenWidth - targetRect.left + 8)
+                      }
+                      // Scroll right if past right edge
+                      else if (targetRect.right > containerRect.right - 4) {
+                        container.scrollLeft += (targetRect.right - containerRect.right + 12)
+                      }
+                    }
+                    // Double rAF: wait for browser focus + paint to settle
+                    requestAnimationFrame(() => requestAnimationFrame(scrollToFocused))
                   }
                   if (e.key !== 'Tab') return
                   const tr = e.currentTarget as HTMLElement
@@ -2895,26 +3199,18 @@ export default function GridDocumentView({ doc, style }: Props) {
                       // Move to next existing row regardless of allowNewRow
                       setActiveRow(ri + 1)
                       svc.setActiveRowIndex(doc.name, ri + 1)
-                      // Scroll non-frozen area to show first non-frozen column
-                      setTimeout(() => {
+                      // Focus first input in next row + reset scroll to start
+                      requestAnimationFrame(() => {
                         const container = scrollRef.current
                         if (!container) return
-                        // Scroll back to start of non-frozen area
-                        const frozenCols = container.querySelectorAll<HTMLElement>('th')
-                        let frozenWidth = 0
-                        frozenCols.forEach(col => {
-                          if (getComputedStyle(col).position === 'sticky') frozenWidth += col.offsetWidth
-                        })
-                        // Reset scroll to beginning of non-frozen area
                         container.scrollLeft = 0
-                        // Focus first input in next row
                         const rows2 = container.querySelectorAll('tr[data-rowindex]')
                         const nextTr = Array.from(rows2).find(r => r.getAttribute('data-rowindex') === String(ri + 1)) as HTMLElement
                         if (nextTr) {
                           const firstInput = nextTr.querySelector<HTMLElement>('input:not([disabled]), select:not([disabled])')
                           firstInput?.focus()
                         }
-                      }, 50)
+                      })
                     }
                   }
                 }}
@@ -2928,12 +3224,12 @@ export default function GridDocumentView({ doc, style }: Props) {
                 <td style={{ padding: '2px 8px', textAlign: 'center', fontSize: 11,
                   color: '#6b7280', fontFamily: 'var(--mono)',
                   borderRight: '1px solid #e5e7eb', width: 48, minWidth: 48,
-                  position: 'sticky', left: 0, background: ri % 2 === 0 ? '#fff' : '#fafafa',
+                  position: 'sticky', left: 0, background: rowBg ?? (ri % 2 === 0 ? '#fff' : '#fafafa'),
                   zIndex: 1 }}>{ri + 1}</td>
                 {visibleFields.map(f => {
                   const freezeLeft = getFreezeLeft(f)
                   const isFrozen = freezeLeft !== undefined
-                  const bgColor = ri % 2 === 0 ? '#fff' : '#fafafa'
+                  const bgColor = rowBg ?? (ri % 2 === 0 ? '#fff' : '#fafafa')
                   return (
                 <td key={f.name} data-field={f.name} style={{
                   padding: '2px 4px', borderRight: '1px solid #e5e7eb',
@@ -2950,7 +3246,7 @@ export default function GridDocumentView({ doc, style }: Props) {
                     {!(f as any).allowSubButton && (rowReadonly || aRow !== ri) ? <FieldHint field={f} rowData={row} formValues={svc.values} appVars={(svc as any).appVars}>{(() => {
                       const raw = row[f.name]
                       let displayVal: string
-                      if (f.fieldType === 'numeric' && raw != null) {
+                      if (f.fieldType === 'numeric' && raw != null && typeof raw !== 'object') {  // numeric Select {value,label} → label branch
                         displayVal = Number(raw).toLocaleString(undefined, { minimumFractionDigits: f.fieldDecimal ?? 2, maximumFractionDigits: f.fieldDecimal ?? 2 })
                       } else if ((f.fieldType === 'date' || f.fieldType === 'datetime') && raw != null && raw !== '') {
                         // Match the active-row DateInput rendering: DD-MM-YYYY (or with HH:MM for datetime, HH:MM for time-only)
@@ -3039,7 +3335,7 @@ export default function GridDocumentView({ doc, style }: Props) {
                       <SmartField
                         field={f}
                         value={
-                          f.fieldType === 'numeric' && row[f.name] != null
+                          f.fieldType === 'numeric' && row[f.name] != null && typeof row[f.name] !== 'object'
                             ? parseFloat(Number(row[f.name]).toFixed(f.fieldDecimal ?? 2))
                             : row[f.name]
                         }
@@ -3047,6 +3343,9 @@ export default function GridDocumentView({ doc, style }: Props) {
                         onProgrammaticChange={(name, val) => setProgrammaticCell(ri, name, val)}
                         disabled={!(f as any).allowSubButton && (isDisabled || !!f.readonly || !!(rowOverride?.fieldOverrides?.[f.name]?.readonly) || (f.exprMode === 'expr' && f.isCalculated !== false))}
                         readOnly={(f as any).allowSubButton ? false : (!!f.readonly || !!(rowOverride?.fieldOverrides?.[f.name]?.readonly) || (f.exprMode === 'expr' && f.isCalculated !== false))}
+                        // the button stays clickable on a locked row, but what it
+                        // opens must be read-only — disabled/readOnly cannot say so
+                        subReadonly={rowReadonly}
                         appName={svc.appName}
                         formValues={svc.values}
 
@@ -3110,9 +3409,43 @@ export default function GridDocumentView({ doc, style }: Props) {
       </div>
     </div>
 
+    {/* ── Column header right-click menu: Freeze / Unfreeze ── */}
+    {colMenu && createPortal((() => {
+      const fld = colMenu.field ? visibleFields.find(vf => vf.name === colMenu.field) : undefined
+      const cap = fld ? String(resolveGridCaption((ctx?.fieldOverrides?.[fld.name]?.caption ?? fld.caption ?? fld.name) || '')).replace(/~/g, ' ') : ''
+      const frozenUpTo = fld && isFieldFrozen(fld) && (visibleFields.indexOf(fld) === visibleFields.length - 1 || !isFieldFrozen(visibleFields[visibleFields.indexOf(fld) + 1]))
+      const items: { label: string; hint?: string; on: () => void; show: boolean }[] = [
+        { label: `Freeze up to "${cap}"`, hint: 'Columns from the left to this one stay in place while you scroll', show: !!fld && !frozenUpTo, on: () => setUserFreeze(fld!.name) },
+        { label: 'Unfreeze all columns', show: hasFrozenCols, on: () => setUserFreeze(null) },
+        { label: 'Reset to screen default', hint: 'The columns the designer froze', show: userFreeze !== undefined && (designHasFreeze || userFreeze !== null), on: () => setUserFreeze(undefined) },
+      ].filter(i => i.show)
+      const W = 260
+      const left = Math.max(8, Math.min(colMenu.x, window.innerWidth - W - 8))
+      const top = Math.max(8, Math.min(colMenu.y, window.innerHeight - (items.length * 44 + 20)))
+      return (
+        <div onMouseDown={e => e.stopPropagation()} onContextMenu={e => e.preventDefault()}
+          style={{ position: 'fixed', left, top, width: W, zIndex: 4000, background: '#fff', border: '1px solid #e2e8f0',
+            borderRadius: 8, boxShadow: '0 10px 28px rgba(15,23,42,.16)', padding: 4, fontFamily: 'var(--pf-font)' }}>
+          {items.length === 0
+            ? <div style={{ padding: '8px 10px', fontSize: 12, color: '#64748b' }}>Nothing to change</div>
+            : items.map(it => (
+              <button key={it.label} onClick={() => { it.on(); setColMenu(null) }}
+                style={{ display: 'block', width: '100%', textAlign: 'left', padding: '7px 10px', border: 'none', background: 'transparent',
+                  borderRadius: 6, cursor: 'pointer', fontSize: 13, color: '#0f172a' }}
+                onMouseEnter={e => { e.currentTarget.style.background = '#f1f5f9' }}
+                onMouseLeave={e => { e.currentTarget.style.background = 'transparent' }}>
+                {it.label}
+                {it.hint && <div style={{ fontSize: 11, color: '#64748b', marginTop: 1 }}>{it.hint}</div>}
+              </button>
+            ))}
+        </div>
+      )
+    })(), document.body)}
+
     {/* ── FillGrid running: Loading… overlay ── */}
     {fillBusy && createPortal(
-      <div style={{ position: 'fixed', inset: 0, zIndex: 3000, background: 'rgba(15,23,42,.18)', display: 'flex', alignItems: 'center', justifyContent: 'center', cursor: 'progress' }}>
+      // zIndex above popups/modals (a fill inside a popup screen hid the overlay behind it)
+      <div style={{ position: 'fixed', inset: 0, zIndex: 100000, background: 'rgba(15,23,42,.18)', display: 'flex', alignItems: 'center', justifyContent: 'center', cursor: 'progress' }}>
         <style>{`@keyframes cssFillSpin{to{transform:rotate(360deg)}}`}</style>
         <div style={{ display: 'flex', alignItems: 'center', gap: 12, padding: '14px 22px', background: '#fff', borderRadius: 10, boxShadow: '0 10px 30px rgba(0,0,0,.18)', fontSize: 14, fontWeight: 600, color: '#111827' }}>
           <span style={{ width: 20, height: 20, borderRadius: '50%', border: `3px solid ${primary}33`, borderTopColor: primary, animation: 'cssFillSpin .8s linear infinite' }} />
@@ -3302,6 +3635,14 @@ export default function GridDocumentView({ doc, style }: Props) {
         })
       }
 
+      // Column caption → lines. "~" in the Field Mapping caption is a line break,
+      // e.g. "Voucher~Number" shows as two lines.
+      const capLines = (caption: string): string[] =>
+        String(resolveCaption(caption) ?? '').split('~').map(s2 => s2.trim())
+      // Header row height — grows with the tallest caption (16px per line + padding/border)
+      const fillHdrLines = Math.max(1, ...cols.map((m: any) => capLines(m.caption || m.tarField).length))
+      const fillHdrH     = 21 + fillHdrLines * 16
+
       // ── Footer expression evaluator — used in toolbar and tfoot ──────────────
       const computeFillFooter = (targetRows: any[]): string | null => {
         if (!fill.footerExpr?.trim()) return null
@@ -3324,13 +3665,55 @@ export default function GridDocumentView({ doc, style }: Props) {
           for (const [k, v] of Object.entries(svc.values as Record<string,any>)) {
             fv[k.toLowerCase()] = (v && typeof v === 'object' && 'value' in v) ? (v as any).value : v
           }
+          // ── Aggregate helpers: sum(balance), sum('balance'), avg(…), min(…), max(…) ──
+          // A bare column name is already its own column total, so sum(total) returns it unchanged;
+          // a quoted name, or rows, is aggregated over the rows the footer is computed for.
+          const colNums = (name: any): number[] => {
+            const k = String(name ?? '').toLowerCase()
+            const col = cols.find((m: any) => (m.srcField ?? '').toLowerCase() === k || (m.tarField ?? '').toLowerCase() === k)
+            const key = ((col?.srcField ?? name) as string).toLowerCase()
+            return targetRows.map((r: any) => {
+              const raw = (Object.entries(r as Record<string, any>).find(([kk]) => kk.toLowerCase() === key) ?? [])[1]
+              return parseFloat(String(raw ?? ''))
+            }).filter((n: number) => !isNaN(n))
+          }
+          const toNums = (x: any): number[] =>
+            typeof x === 'string'  ? colNums(x)
+            : Array.isArray(x)     ? x.map((v: any) => parseFloat(String(v))).filter((n: number) => !isNaN(n))
+            : isNaN(parseFloat(String(x))) ? [] : [parseFloat(String(x))]
+          const fnSum = (x: any) => toNums(x).reduce((a: number, b: number) => a + b, 0)
+          const fnAvg = (x: any) => { const a = toNums(x); return a.length ? fnSum(a) / a.length : 0 }
+          const fnMin = (x: any) => { const a = toNums(x); return a.length ? Math.min(...a) : 0 }
+          const fnMax = (x: any) => { const a = toNums(x); return a.length ? Math.max(...a) : 0 }
+          // Namespaces — a column and a header field may share a name, so these are never ambiguous:
+          //   hdr.amount  = header / form field      col.balance = that column's total of these rows
+          const hdrNS: Record<string, any> = { ...fv }
+          const colNS: Record<string, any> = { ...csr }
+          // vars() — put it in the Footer Expression to list the names that can be used here
+          const fnVars = () => {
+            const hNames = Object.keys(fv).sort()
+            const cNames = cols.map((m: any) => String(m.srcField ?? '') +
+              (m.tarField && m.tarField !== m.srcField ? ' → ' + m.tarField : ''))
+            console.log('[fill footer] columns (sql → target):', cNames)
+            console.log('[fill footer] header fields:', hNames)
+            const out = 'col: ' + cNames.join(', ') + '  |  hdr: ' + hNames.join(', ')
+            return out.length > 300 ? out.slice(0, 300) + '…' : out
+          }
           const scope: Record<string, any> = { ...fv, ...csr, count: exprCount,
-            rows: targetRows, selected: targetRows, Math, Number, String, parseFloat, parseInt }
+            rows: targetRows, selected: targetRows, Math, Number, String, parseFloat, parseInt,
+            sum: fnSum, avg: fnAvg, min: fnMin, max: fnMax,
+            hdr: hdrNS, col: colNS, vars: fnVars }
           const evalE = (expr: string): string => {
             const ks = Object.keys(scope).filter(k => /^[A-Za-z_$][A-Za-z0-9_$]*$/.test(k))
             const vs = ks.map(k => scope[k])
-            // eslint-disable-next-line no-new-func
-            const res = new Function(...ks, '"use strict"; try { return (' + expr + ') } catch(e) { return "" }')(...vs)
+            let res: any
+            try {
+              // eslint-disable-next-line no-new-func
+              res = new Function(...ks, '"use strict"; return (' + expr + ')')(...vs)
+            } catch (err: any) {
+              // Show the reason instead of a silent blank — a wrong field name is the usual cause
+              return '\u26a0 ' + String(err?.message ?? 'expression error')
+            }
             if (res === null || res === undefined || res === '') return ''
             const n = Number(res)
             return isNaN(n) ? String(res) : n.toLocaleString(undefined, { minimumFractionDigits: 2, maximumFractionDigits: 2 })
@@ -3432,7 +3815,8 @@ export default function GridDocumentView({ doc, style }: Props) {
         const sample = fillRows.slice(0, 500)
         for (const m of cols) {
           ctx2.font = `800 12px ${family}`
-          const cap = String(resolveCaption(m.caption || m.tarField) ?? '').toUpperCase()
+          const capL = capLines(m.caption || m.tarField).map((l: string) => l.toUpperCase())
+          const cap = capL.reduce((a2: string, b2: string) => (ctx2.measureText(b2).width > ctx2.measureText(a2).width ? b2 : a2), '')
           let w = ctx2.measureText(cap).width + cap.length * 12 * 0.04 + 24 + 22   // padding + sort arrow / resize grip
           ctx2.font = `400 13px ${family}`
           for (const r of sample) w = Math.max(w, ctx2.measureText(fillCellText(m, r).text).width + 24 + 8)
@@ -3673,7 +4057,7 @@ export default function GridDocumentView({ doc, style }: Props) {
                   <thead style={{ position: 'sticky', top: 0, zIndex: 2 }}>
                     <tr>
                       {/* Checkbox col */}
-                      <th style={{ width: 44, padding: '8px 10px', background: '#f1f5f9',
+                      <th style={{ width: 44, padding: '8px 10px', background: '#f1f5f9', height: fillHdrH,
                         borderBottom: '2px solid #e2e8f0', textAlign: 'center', position: 'relative' }}>
                         <label style={{ display: 'flex', alignItems: 'center', justifyContent: 'center',
                           width: 16, height: 16, margin: 'auto', cursor: 'pointer',
@@ -3706,7 +4090,8 @@ export default function GridDocumentView({ doc, style }: Props) {
                         return (
                           <th key={m.srcField} style={{ width: cw, padding: '8px 12px', background: '#f1f5f9',
                             borderBottom: '2px solid #e2e8f0', borderRight: '1px solid #e2e8f0',
-                            textAlign: 'left', position: 'relative',
+                            textAlign: 'left', position: 'relative', height: fillHdrH,
+                            verticalAlign: 'bottom', lineHeight: '16px',
                             fontWeight: 800, fontSize: 12, color: isSort ? primary : '#1e293b',
                             textTransform: 'uppercase', letterSpacing: '0.04em',
                             userSelect: 'none', cursor: 'pointer', whiteSpace: 'nowrap' }}
@@ -3719,7 +4104,8 @@ export default function GridDocumentView({ doc, style }: Props) {
                               setFillPage(0)
                             }}
                           >
-                            {resolveCaption(m.caption || m.tarField)}
+                            {capLines(m.caption || m.tarField).map((ln: string, li: number) =>
+                              li === 0 ? ln : [<br key={'br' + li} />, ln])}
                             {isSort && <span style={{ marginLeft: 4 }}>{fillSort!.dir === 'asc' ? '↑' : '↓'}</span>}
                             {/* Resize handle */}
                             <div onMouseDown={e => {
@@ -3736,8 +4122,8 @@ export default function GridDocumentView({ doc, style }: Props) {
                       })}
                     </tr>
                     {/* Per-column filter row — dropdown triggers */}
-                    <tr style={{ position: 'sticky', top: 37, zIndex: 1 }}>
-                      <th style={{ width: 44, background: '#f8fafc', borderBottom: '1px solid #e2e8f0', padding: '4px 6px' }} />
+                    <tr style={{ position: 'sticky', top: fillHdrH, zIndex: 1 }}>
+                      <th className="css-filter-th" style={{ width: 44, background: '#f8fafc', borderBottom: '1px solid #e2e8f0', padding: '4px 6px' }} />
                       {cols.map((m: any) => {
                         const activeVals   = fillColFilters[m.srcField]
                         const activeRange  = fillRangeFilters[m.srcField]
@@ -3784,7 +4170,7 @@ export default function GridDocumentView({ doc, style }: Props) {
                           ? allVals.filter((v: string) => allValLabels[v]?.toLowerCase().includes(colSrch))
                           : allVals
                         return (
-                          <th key={m.srcField} style={{ background: '#f8fafc', borderBottom: '1px solid #e2e8f0',
+                          <th key={m.srcField} className="css-filter-th" style={{ background: '#f8fafc', borderBottom: '1px solid #e2e8f0',
                             borderRight: '1px solid #e2e8f0', padding: '3px 6px', fontWeight: 'normal', position: 'relative' }}>
                             {/* Filter trigger button */}
                             <button

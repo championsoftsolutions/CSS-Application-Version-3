@@ -27,6 +27,8 @@ declare function setVar(key: string, value: any): void;
 declare function getVar(key: string): any;
 declare function alert(message: string): void;
 declare function api(url: string, opts?: RequestInit): Promise<any>;
+/** KPI Cards click action only: the clicked card — card.title, card.value, plus every column of its record, e.g. card.natofgrp */
+declare const card: Record<string, any>;
 declare const toast: { success(msg: string): void; error(msg: string): void; info(msg: string): void };
 declare const svc: { appName: string; values: Record<string, any>; variables: Record<string, any> };
 declare const console: Console;
@@ -43,7 +45,7 @@ const registerPageActionCompletions = (monaco: any) => {
 //   • plain   → holds multiple components (button / text / image / input)
 // Stored in csspages.pagedata as JSON ({ version:2, page, containers }).
 
-type CompType  = 'button' | 'text' | 'image' | 'input' | 'row' | 'select'
+type CompType  = 'button' | 'text' | 'image' | 'input' | 'row' | 'select' | 'kpi'
 type Kind      = 'screen' | 'report' | 'plain' | 'html' | 'iframe'
 interface PageComp {
   id: string; type: CompType; name: string; css: string
@@ -51,6 +53,7 @@ interface PageComp {
   defaultValue?: string   // for type 'input' — initial value
   sql?: string            // for type 'select' — SQL to load options
   action?: string         // for type 'button' — script run on click
+  kpi?: Record<string, any>  // for type 'kpi' — KPI Cards settings (mode, columns, look)
   children?: PageComp[]   // for type 'row'
 }
 interface Container {
@@ -79,7 +82,7 @@ const uid  = () => Math.random().toString(36).slice(2, 9)
 const BLUE = '#0747bd'
 const RED  = '#ca0c45'
 const GREY = '#6b7280'
-const PLAIN_TYPES: CompType[] = ['button', 'text', 'image', 'input', 'select']
+const PLAIN_TYPES: CompType[] = ['button', 'text', 'image', 'input', 'select', 'kpi']
 const LAYOUTS: Layout[] = ['custom', 'tab', 'row', 'column']
 
 // Default page style JSON (a CSS-style object, like Form Styles).
@@ -102,12 +105,292 @@ const newComp = (type: CompType, n: number): PageComp => ({
   label: type === 'button' ? 'Button' : '', value: type === 'text' ? 'Text' : '',
   src: '', inputType: 'text', placeholder: '', defaultValue: '', sql: '',
   action: type === 'button' ? '' : undefined,
+  kpi: type === 'kpi' ? { kpisMode: 'auto', kpisPerRow: 0, kpisMinWidth: 150, kpisGap: 10, kpisMultiColor: true } : undefined,
   children: type === 'row' ? [] : undefined,
 })
 const newRelation = (n: number): Relation => ({
   id: uid(), name: `r${n}`, master: '', detail: '', relateTo: '', autoRefresh: true, detailMode: 'load',
   map: [{ id: uid(), target: '', source: '' }],
 })
+
+// ── KPI Cards settings (Plain container component "kpi") ─────────────────────
+// One SQL → one or many cards. Row mode = a card per record, Column mode = a card
+// per column of the first record, Auto picks by what the query returns.
+function KpiSettingsModal({ cfg, name, onChange, onClose }:
+  { cfg: Record<string, any>; name: string; onChange: (c: Record<string, any>) => void; onClose: () => void }) {
+  const set = (k: string, v: any) => onChange({ ...cfg, [k]: v })
+  // Which fields matter depends on the mode — the others are dimmed so a Row-mode
+  // column is never typed into a Column-mode box (and the other way round).
+  const mode: string = cfg.kpisMode ?? 'auto'
+  const rowOn = mode !== 'column'
+  const colOn = mode !== 'row'
+  const F = ({ label, children, on = true }: any) => (
+    <label style={{ display: 'block', opacity: on ? 1 : 0.4 }}><span style={lbl}>{label}</span>{children}</label>
+  )
+  const Row = ({ n, children }: any) => (
+    <div style={{ display: 'grid', gridTemplateColumns: `repeat(${n}, 1fr)`, gap: 10, marginBottom: 10 }}>{children}</div>
+  )
+  const txt = (k: string, ph = '') => (
+    <input style={inp} value={cfg[k] ?? ''} placeholder={ph} onChange={e => set(k, e.target.value)} />
+  )
+  const num = (k: string, d: number) => (
+    <input type="number" style={inp} value={cfg[k] ?? d} onChange={e => set(k, Number(e.target.value))} />
+  )
+  return (
+    <div style={{ position: 'fixed', inset: 0, zIndex: 9999, display: 'flex', alignItems: 'center', justifyContent: 'center', background: 'rgba(0,0,0,0.35)' }}
+      onClick={e => { if (e.target === e.currentTarget) onClose() }}>
+      <div style={{ background: '#fff', borderRadius: 10, boxShadow: '0 8px 40px rgba(0,0,0,0.18)', width: 720, maxWidth: '95vw', maxHeight: '90vh', overflow: 'auto' }}>
+        <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', padding: '12px 16px', borderBottom: '1px solid #eef0f3', background: '#f9fafb' }}>
+          <div>
+            <span style={{ fontSize: 13, fontWeight: 700, color: '#111827' }}>KPI Cards — </span>
+            <span style={{ fontSize: 12, fontWeight: 600, color: '#0f766e', fontFamily: "'JetBrains Mono', monospace" }}>{name}</span>
+          </div>
+          <button onClick={onClose} style={{ background: 'none', border: 'none', cursor: 'pointer', fontSize: 18, color: '#9ca3af', lineHeight: 1 }}>✕</button>
+        </div>
+        <div style={{ padding: 16 }}>
+          <Row n={3}>
+            <F label="Card mode">
+              <select style={sel} value={cfg.kpisMode ?? 'auto'} onChange={e => set('kpisMode', e.target.value)}>
+                <option value="auto">Auto (1 record → columns)</option>
+                <option value="row">Row — a card per record</option>
+                <option value="column">Column — a card per column</option>
+              </select>
+            </F>
+            <F label="Cards per row (0 = auto fit)">{num('kpisPerRow', 0)}</F>
+            <F label="Min card width (px)">{num('kpisMinWidth', 150)}</F>
+          </Row>
+          <Row n={4}>
+            <F label="Title column (row mode)" on={rowOn}>{txt('kpisLabelCol', '1st column')}</F>
+            <F label="Value column (row mode)" on={rowOn}>{txt('kpisValueCol', 'value / 2nd column')}</F>
+            <F label="Sub label column (row mode)" on={rowOn}>{txt('kpisSubCol', 'optional')}</F>
+            <F label="Delta % column (row mode)" on={rowOn}>{txt('kpisDeltaCol', 'delta')}</F>
+          </Row>
+          <Row n={3}>
+            <F label="Colour column (row mode)" on={rowOn}>{txt('kpisColorCol', 'color')}</F>
+            <F label="Skip columns (column mode)" on={colOn}>{txt('kpisSkipCols', 'id, dept_code')}</F>
+            <F label="Gap between cards (px)">{num('kpisGap', 10)}</F>
+          </Row>
+          <Row n={4}>
+            <F label="Value prefix">{txt('prefix', '₹')}</F>
+            <F label="Value suffix">{txt('suffix', 'pcs')}</F>
+            <F label="Number format">
+              <select style={sel} value={cfg.format ?? 'number'} onChange={e => set('format', e.target.value)}>
+                {['number','full','decimal','thousands','lakh','crores','accounting','auto'].map(v => <option key={v} value={v}>{v}</option>)}
+              </select>
+            </F>
+            <F label="Decimals">{num('decimals', 0)}</F>
+          </Row>
+          <Row n={4}>
+            <F label="Card background"><input type="color" style={{ ...inp, padding: 2, height: 30 }} value={cfg.cardBg || '#ffffff'} onChange={e => set('cardBg', e.target.value)} /></F>
+            <F label="Value colour"><input type="color" style={{ ...inp, padding: 2, height: 30 }} value={cfg.valueColor || '#0d1a3a'} onChange={e => set('valueColor', e.target.value)} /></F>
+            <F label="Title size (px)">{num('titleFontSize', 11)}</F>
+            <F label="Value size (px)">{num('valueFontSize', 22)}</F>
+          </Row>
+          <Row n={3}>
+            <F label="Border position">
+              <select style={sel} value={cfg.kpisBorderPos || (cfg.accentBorder === false ? 'none' : 'left')} onChange={e => set('kpisBorderPos', e.target.value)}>
+                <option value="left">Left</option><option value="right">Right</option><option value="top">Top</option><option value="bottom">Bottom</option><option value="all">All sides</option><option value="none">None</option>
+              </select>
+            </F>
+            <F label="Border colour (blank = card accent)">
+              <div style={{ display: 'flex', gap: 6, alignItems: 'center' }}>
+                <input type="color" style={{ ...inp, padding: 2, height: 30, width: 60 }} value={cfg.kpisBorderColor || '#0747bd'} onChange={e => set('kpisBorderColor', e.target.value)} />
+                <button onClick={() => set('kpisBorderColor', '')} style={{ border: 'none', background: 'none', color: '#6b7280', cursor: 'pointer' }}>✕</button>
+              </div>
+            </F>
+            <F label="Border width (px)">{num('kpisBorderWidth', 3)}</F>
+          </Row>
+          <div style={{ marginTop: 12, border: '1px solid #e5e8f0', borderRadius: 8, padding: 10, display: 'flex', gap: 10, alignItems: 'center', flexWrap: 'wrap' }}>
+            <span style={{ fontSize: 12, fontWeight: 700, color: '#374151' }}>While loading</span>
+            <select style={{ ...sel, width: 170 }} value={cfg.kpisLoading || 'spinner'} onChange={e => set('kpisLoading', e.target.value)}>
+              <option value="spinner">Spinner + text</option>
+              <option value="skeleton">Skeleton cards</option>
+              <option value="none">Nothing</option>
+            </select>
+            {(cfg.kpisLoading || 'spinner') === 'spinner' && (
+              <input style={{ ...inp, width: 200 }} value={cfg.kpisLoadingText ?? ''} placeholder="Loading…" onChange={e => set('kpisLoadingText', e.target.value)} />
+            )}
+          </div>
+          <div style={{ marginTop: 12, border: '1px solid #e5e8f0', borderRadius: 8, padding: 10 }}>
+            <div style={{ fontSize: 12.5, fontWeight: 700, color: '#374151', marginBottom: 6 }}>Title — position and style</div>
+            <div style={{ display: 'flex', gap: 8, alignItems: 'center', flexWrap: 'wrap' }}>
+              <span style={{ fontSize: 11, color: '#6b7280' }}>Position</span>
+              <select style={{ ...sel, width: 150 }} value={cfg.kpisTitlePos || 'top'} onChange={e => set('kpisTitlePos', e.target.value)}>
+                <option value="top">Top</option><option value="bottom">Bottom</option><option value="inside">Inside body (panel)</option>
+              </select>
+              <span style={{ fontSize: 11, color: '#6b7280' }}>Align</span>
+              <select style={{ ...sel, width: 100 }} value={cfg.kpisTitleAlign || ''} onChange={e => set('kpisTitleAlign', e.target.value)}>
+                <option value="">Default</option><option value="left">Left</option><option value="center">Center</option><option value="right">Right</option>
+              </select>
+              <span style={{ fontSize: 11, color: '#6b7280' }}>Case</span>
+              <select style={{ ...sel, width: 120 }} value={cfg.kpisTitleCase || 'upper'} onChange={e => set('kpisTitleCase', e.target.value)}>
+                <option value="upper">UPPERCASE</option><option value="none">As typed</option><option value="lower">lowercase</option><option value="capitalize">Capitalize</option>
+              </select>
+              <span style={{ fontSize: 11, color: '#6b7280' }}>Size</span>
+              <input type="number" min={8} max={40} style={{ ...inp, width: 60 }} value={cfg.titleFontSize ?? ''} placeholder="auto" onChange={e => set('titleFontSize', e.target.value === '' ? undefined : Number(e.target.value))} />
+              <span style={{ fontSize: 11, color: '#6b7280' }}>Letter spacing (px)</span>
+              <input type="number" min={0} max={10} step={0.5} style={{ ...inp, width: 60 }} value={cfg.kpisTitleSpacing ?? ''} placeholder="auto" onChange={e => set('kpisTitleSpacing', e.target.value === '' ? undefined : Number(e.target.value))} />
+            </div>
+            <div style={{ display: 'flex', gap: 10, alignItems: 'center', flexWrap: 'wrap', marginTop: 8 }}>
+              <label style={{ display: 'flex', alignItems: 'center', gap: 5, fontSize: 12, color: '#374151', cursor: 'pointer' }}>
+                <input type="checkbox" checked={cfg.titleBold !== false} onChange={e => set('titleBold', e.target.checked ? undefined : false)} />Bold
+              </label>
+              <label style={{ display: 'flex', alignItems: 'center', gap: 5, fontSize: 12, color: '#374151', cursor: 'pointer' }}>
+                <input type="checkbox" checked={!!cfg.kpisTitleItalic} onChange={e => set('kpisTitleItalic', e.target.checked)} />Italic
+              </label>
+              <span style={{ fontSize: 11, color: '#6b7280' }}>Title colour</span>
+              <input type="color" value={cfg.titleColor || '#6b7280'} onChange={e => set('titleColor', e.target.value)} style={{ width: 32, height: 26, padding: 1, border: '1px solid #d1d5db', borderRadius: 4 }} />
+              <button onClick={() => set('titleColor', '')} title="Default colour" style={{ border: 'none', background: 'none', color: '#6b7280', cursor: 'pointer', fontSize: 11 }}>✕</button>
+              <span style={{ fontSize: 11, color: '#6b7280' }}>Title background</span>
+              <input type="color" value={cfg.kpisTitleBg || '#ffffff'} onChange={e => set('kpisTitleBg', e.target.value)} style={{ width: 32, height: 26, padding: 1, border: '1px solid #d1d5db', borderRadius: 4 }} />
+              <button onClick={() => set('kpisTitleBg', '')} title="No background" style={{ border: 'none', background: 'none', color: '#6b7280', cursor: 'pointer', fontSize: 11 }}>✕</button>
+            </div>
+          </div>
+          {(() => {
+            const lines: any[] = (cfg.kpisLines ?? []) as any[]
+            const setLines = (v: any[]) => set('kpisLines', v)
+            const upd = (i: number, patch: any) => setLines(lines.map((x: any, xi: number) => xi === i ? { ...x, ...patch } : x))
+            const lab: React.CSSProperties = { fontSize: 11, color: '#6b7280' }
+            return (
+              <div style={{ marginTop: 12, border: '1px solid #e5e8f0', borderRadius: 8, padding: 10 }}>
+                <div style={{ display: 'flex', gap: 10, alignItems: 'center', flexWrap: 'wrap' }}>
+                  <span style={{ ...lab, fontWeight: 700, color: '#374151' }}>Card layout</span>
+                  <select style={{ ...sel, width: 300 }} value={cfg.kpisLayout || 'card'} onChange={e => set('kpisLayout', e.target.value)}>
+                    <option value="card">Simple — title, one value, sub label, delta</option>
+                    <option value="panel">Panel — header + coloured body with several lines</option>
+                  </select>
+                </div>
+                {cfg.kpisLayout === 'panel' && (<>
+                  <div style={{ ...lab, margin: '8px 0 4px' }}>Header = Title column (Row mode). Body colour = Colour column / card accent. Each line: label · value column · % column.</div>
+                  {lines.map((ln: any, li: number) => (
+                    <div key={li} style={{ display: 'flex', gap: 6, alignItems: 'center', marginBottom: 5, flexWrap: 'wrap' }}>
+                      <input style={{ ...inp, width: 90 }} value={ln.label ?? ''} placeholder="Label (TASK)" onChange={e => upd(li, { label: e.target.value })} />
+                      <input style={{ ...inp, width: 130 }} value={ln.valueCol ?? ''} placeholder="value column" onChange={e => upd(li, { valueCol: e.target.value })} />
+                      <input style={{ ...inp, width: 130 }} value={ln.pctCol ?? ''} placeholder="% column (optional)" onChange={e => upd(li, { pctCol: e.target.value })} />
+                      <span style={lab}>Decimals</span>
+                      <input type="number" min={0} max={4} style={{ ...inp, width: 56 }} value={ln.decimals ?? 0} onChange={e => upd(li, { decimals: Number(e.target.value) })} />
+                      <button onClick={() => setLines(lines.filter((_: any, xi: number) => xi !== li))} style={{ border: 'none', background: 'none', color: '#dc2626', cursor: 'pointer', fontSize: 14 }}>🗑</button>
+                    </div>
+                  ))}
+                  <div style={{ display: 'flex', gap: 12, alignItems: 'center', flexWrap: 'wrap', marginTop: 4 }}>
+                    <button onClick={() => setLines([...lines, { label: '', valueCol: '', pctCol: '', decimals: 0 }])}
+                      style={{ fontSize: 11.5, padding: '4px 10px', border: '1px dashed #0f766e', borderRadius: 6, background: '#f0fdfa', color: '#0f766e', cursor: 'pointer' }}>+ Add line</button>
+                    <label style={{ display: 'flex', alignItems: 'center', gap: 6, fontSize: 12, color: '#374151', cursor: 'pointer' }}>
+                      <input type="checkbox" checked={!!cfg.kpisHeaderArrow} onChange={e => set('kpisHeaderArrow', e.target.checked)} />Show ▶ on the header
+                    </label>
+                    <span style={lab}>% badge colour</span>
+                    <input type="color" value={cfg.kpisBadgeBg || '#16a34a'} onChange={e => set('kpisBadgeBg', e.target.value)} style={{ width: 32, height: 26, padding: 1, border: '1px solid #d1d5db', borderRadius: 4 }} />
+                  </div>
+                </>)}
+              </div>
+            )
+          })()}
+          <div style={{ marginTop: 12, border: '1px solid #e5e8f0', borderRadius: 8, padding: 10 }}>
+            <div style={{ fontSize: 12.5, fontWeight: 700, color: '#374151', marginBottom: 6 }}>Condition colours — Card background / Value / Title / Border (colour + position)</div>
+            {(() => {
+              const rules: any[] = (cfg.kpisRules ?? []) as any[]
+              const setRules = (v: any[]) => set('kpisRules', v)
+              const updRule = (ri: number, patch: any) => setRules(rules.map((x: any, xi: number) => xi === ri ? { ...x, ...patch } : x))
+              // condition 0 is the rule's own col/op/val; the rest live in rule.more — all joined by rule.join (and / or)
+              const updCond = (ri: number, ci: number, patch: any) => ci < 0
+                ? updRule(ri, patch)
+                : updRule(ri, { more: (rules[ri].more ?? []).map((x: any, xi: number) => xi === ci ? { ...x, ...patch } : x) })
+              const mini: React.CSSProperties = { width: 32, height: 30, padding: 1, border: '1px solid #d1d5db', borderRadius: 4 }
+              const lab: React.CSSProperties = { fontSize: 11, color: '#6b7280' }
+              const clr = (on: boolean): React.CSSProperties => ({ fontSize: 11, border: 'none', background: 'none', color: on ? '#6b7280' : '#d1d5db', cursor: 'pointer' })
+              const condRow = (ri: number, ci: number, cd: any) => (
+                <div key={ci} style={{ display: 'flex', gap: 6, alignItems: 'center', marginBottom: 4, flexWrap: 'wrap' }}>
+                  <span style={{ ...lab, width: 34, textAlign: 'right' }}>{ci < 0 ? 'If' : (rules[ri].join === 'or' ? 'or' : 'and')}</span>
+                  <input value={cd.col || ''} onChange={e => updCond(ri, ci, { col: e.target.value })} style={{ ...inp, width: 100 }} placeholder="value" title="Column to test (blank = the card value, 'title' = card title)" />
+                  <select value={cd.op || '>='} onChange={e => updCond(ri, ci, { op: e.target.value })} style={{ ...sel, width: 86 }}>
+                    {['>','>=','<','<=','=','!=','between','contains'].map(o => <option key={o} value={o}>{o}</option>)}
+                  </select>
+                  <input value={cd.val ?? ''} onChange={e => updCond(ri, ci, { val: e.target.value })} style={{ ...inp, width: 80 }} placeholder="value" />
+                  {cd.op === 'between' && <input value={cd.val2 ?? ''} onChange={e => updCond(ri, ci, { val2: e.target.value })} style={{ ...inp, width: 80 }} placeholder="and" />}
+                  {ci >= 0 && <button title="Remove this condition" onClick={() => updRule(ri, { more: (rules[ri].more ?? []).filter((_: any, xi: number) => xi !== ci) })} style={{ ...clr(true), color: '#dc2626' }}>✕</button>}
+                </div>
+              )
+              return (<>
+                {rules.map((r: any, ri: number) => (
+                  <div key={ri} style={{ border: '1px solid #e5e8f0', borderRadius: 8, padding: 8, marginBottom: 8, background: '#fafbfc' }}>
+                    {condRow(ri, -1, r)}
+                    {(r.more ?? []).map((cd: any, ci: number) => condRow(ri, ci, cd))}
+                    <div style={{ display: 'flex', gap: 6, alignItems: 'center', margin: '2px 0 6px 40px' }}>
+                      <button onClick={() => updRule(ri, { more: [...(r.more ?? []), { col: '', op: '=', val: '' }] })}
+                        style={{ fontSize: 11, padding: '2px 8px', border: '1px dashed #0f766e', borderRadius: 5, background: '#f0fdfa', color: '#0f766e', cursor: 'pointer' }}>+ Add condition</button>
+                      {(r.more ?? []).length > 0 && <>
+                        <span style={lab}>match</span>
+                        <select value={r.join === 'or' ? 'or' : 'and'} onChange={e => updRule(ri, { join: e.target.value })} style={{ ...sel, width: 150 }}>
+                          <option value="and">ALL conditions (and)</option>
+                          <option value="or">ANY condition (or)</option>
+                        </select>
+                      </>}
+                    </div>
+                    <div style={{ display: 'flex', gap: 6, alignItems: 'center', flexWrap: 'wrap', borderTop: '1px dashed #e5e8f0', paddingTop: 6 }}>
+                      <span style={lab}>Bg</span>
+                      <input type="color" value={r.bg || '#ffffff'} onChange={e => updRule(ri, { bg: e.target.value })} style={mini} />
+                      <button onClick={() => updRule(ri, { bg: '' })} title="No background" style={clr(!!r.bg)}>✕</button>
+                      <span style={lab}>Value</span>
+                      <input type="color" value={r.color || '#000000'} onChange={e => updRule(ri, { color: e.target.value })} style={mini} />
+                      <button onClick={() => updRule(ri, { color: '' })} title="No value colour" style={clr(!!r.color)}>✕</button>
+                      <span style={lab}>Title</span>
+                      <input type="color" value={r.titleColor || '#6b7280'} onChange={e => updRule(ri, { titleColor: e.target.value })} style={mini} />
+                      <button onClick={() => updRule(ri, { titleColor: '' })} title="No title colour" style={clr(!!r.titleColor)}>✕</button>
+                      <span style={lab}>Border</span>
+                      <input type="color" value={r.borderColor || '#0747bd'} onChange={e => updRule(ri, { borderColor: e.target.value })} style={mini} />
+                      <button onClick={() => updRule(ri, { borderColor: '' })} title="No border colour" style={clr(!!r.borderColor)}>✕</button>
+                      <select value={r.borderPos || ''} onChange={e => updRule(ri, { borderPos: e.target.value })} style={{ ...sel, width: 130 }} title="Border position for this rule">
+                        <option value="">Position: default</option>
+                        <option value="left">Left</option><option value="right">Right</option><option value="top">Top</option><option value="bottom">Bottom</option><option value="all">All sides</option><option value="none">None</option>
+                      </select>
+                      <button onClick={() => setRules(rules.filter((_: any, xi: number) => xi !== ri))} title="Delete this rule" style={{ marginLeft: 'auto', border: 'none', background: 'none', color: '#dc2626', cursor: 'pointer', fontSize: 14 }}>🗑</button>
+                    </div>
+                  </div>
+                ))}
+                <button onClick={() => setRules([...rules, { col: '', op: '<', val: '0', bg: '#fee2e2', color: '#dc2626' }])}
+                  style={{ fontSize: 11.5, padding: '4px 10px', border: '1px dashed #0f766e', borderRadius: 6, background: '#f0fdfa', color: '#0f766e', cursor: 'pointer' }}>+ Add rule</button>
+              </>)
+            })()}
+            <div style={{ fontSize: 11, color: '#9ca3af', marginTop: 6 }}>Rules are checked top to bottom — the first rule that matches wins. One rule can hold several conditions (all / any). Column blank = the card value; <code>title</code> = card title; or any column of the record.</div>
+          </div>
+          <div style={{ display: 'flex', gap: 16, flexWrap: 'wrap', marginTop: 4 }}>
+            {([['kpisMultiColor', 'A different colour per card'], ['hideDelta', 'Hide the delta badge'], ['hideSubLabel', 'Hide the sub label'], ['kpisSubFormat', 'Format the sub label as a number'], ['kpisDeltaInvert', 'Delta: a rise is bad (red ▲)']] as [string, string][]).map(([k, label]) => (
+              <label key={k} style={{ display: 'flex', alignItems: 'center', gap: 6, fontSize: 12, color: '#374151', cursor: 'pointer' }}>
+                <input type="checkbox" checked={!!cfg[k]} onChange={e => set(k, e.target.checked)} />{label}
+              </label>
+            ))}
+          </div>
+          <div style={{ marginTop: 12, border: '1px solid #e5e8f0', borderRadius: 8, overflow: 'hidden' }}>
+            <div style={{ padding: '8px 10px', background: '#f9fafb', borderBottom: '1px solid #eef0f3', fontSize: 12, fontWeight: 700, color: '#374151' }}>
+              Card click action <span style={{ fontWeight: 400, color: '#9ca3af' }}>— runs when a card is clicked; same helpers as a button action</span>
+            </div>
+            <div style={{ padding: '5px 10px', background: '#f0f9ff', borderBottom: '1px solid #e0f2fe', fontSize: 10.5, color: '#0369a1', lineHeight: 1.6 }}>
+              <b>card</b> = clicked card: <code>card.title</code> · <code>card.value</code> · <code>card.natofgrp</code> (any SQL column). e.g. <code>openReport('ledger', {'{'} grp: card.natofgrp {'}'}, 'plain2')</code> · <code>setVar('grp', card.natofgrp)</code>
+            </div>
+            <div style={{ height: 200 }}>
+              <MonacoEditor height="100%" language="javascript" theme="vs"
+                value={cfg.kpisAction || ''}
+                beforeMount={registerPageActionCompletions}
+                onChange={v => set('kpisAction', v ?? '')}
+                options={{ fontSize: 12.5, fontFamily: "'JetBrains Mono', monospace", lineNumbers: 'on', minimap: { enabled: false }, scrollBeyondLastLine: false, wordWrap: 'on', tabSize: 2, automaticLayout: true, padding: { top: 6, bottom: 6 }, scrollbar: { verticalScrollbarSize: 6 }, fixedOverflowWidgets: true }}
+              />
+            </div>
+          </div>
+          <div style={{ marginTop: 14, padding: 10, background: '#f0fdfa', border: '1px solid #ccfbf1', borderRadius: 8, fontSize: 11, color: '#0f766e', lineHeight: 1.8 }}>
+            <b>Column mode</b> — one record, every column becomes a card:<br/>
+            <code>SELECT COUNT(*) AS orders, SUM(pending) AS pending FROM ordm WHERE comp = :company</code><br/>
+            <b>Row mode</b> — a card per record:<br/>
+            <code>SELECT status AS label, COUNT(*) AS value FROM ordm GROUP BY status</code><br/>
+            <code>:param</code> values come from the page's input / select components.
+          </div>
+        </div>
+        <div style={{ display: 'flex', justifyContent: 'flex-end', gap: 8, padding: '10px 16px', borderTop: '1px solid #eef0f3' }}>
+          <button onClick={onClose} style={{ padding: '7px 16px', borderRadius: 7, border: 'none', background: BLUE, color: '#fff', fontSize: 12.5, fontWeight: 600, cursor: 'pointer' }}>Done</button>
+        </div>
+      </div>
+    </div>
+  )
+}
 
 function cssError(css?: string): string | null {
   const s = (css || '').trim()
@@ -127,7 +410,7 @@ const inp: React.CSSProperties = {
 const lbl: React.CSSProperties = { fontSize: 10.5, fontWeight: 600, color: GREY, marginBottom: 3, display: 'block' }
 const sel: React.CSSProperties = { ...inp, appearance: 'auto' as any }
 const kindColor = (k: Kind) => k === 'screen' ? BLUE : k === 'report' ? RED : k === 'html' ? '#f030f3' : k === 'iframe' ? '#0e7490' : GREY
-const compColor = (t: CompType) => t === 'row' ? '#7c3aed' : t === 'button' ? BLUE : GREY
+const compColor = (t: CompType) => t === 'row' ? '#7c3aed' : t === 'button' ? BLUE : t === 'kpi' ? '#0f766e' : GREY
 
 // Styled on/off toggle switch (replaces plain checkboxes).
 const Toggle = ({ on, onChange, label }: { on: boolean; onChange: (v: boolean) => void; label: string }) => (
@@ -173,6 +456,7 @@ export default function PagesPage() {
   // rname → its columns (hidden ones too: a hidden column stacked in another can still be mapped / related to)
   const [reportCols, setReportCols] = useState<Record<string, { cname: string; caption: string; hidden?: boolean; stackedIn?: string }[]>>({})
   const [openAction, setOpenAction] = useState<string | null>(null)  // button id whose Action editor is open
+  const [openKpi, setOpenKpi]       = useState<string | null>(null)  // kpi component id whose card settings are open
 
   const loadLists = useCallback(async () => {
     if (!app) return
@@ -359,6 +643,15 @@ export default function PagesPage() {
           <input style={{ ...inp, width: rowId ? 180 : undefined, flex: rowId ? undefined : 2, minWidth: rowId ? undefined : 200, fontFamily: "'JetBrains Mono', monospace" }} value={m.sql ?? ''} placeholder="SQL" onChange={e => updComp(cid, m.id, { sql: e.target.value }, rowId)} />
           <input style={{ ...inp, width: 150, fontFamily: "'JetBrains Mono', monospace" }} value={m.defaultValue ?? ''} placeholder="Default: {login_company}" onChange={e => updComp(cid, m.id, { defaultValue: e.target.value }, rowId)} />
         </>}
+        {m.type === 'kpi' && <>
+          <input style={{ ...inp, width: rowId ? 200 : undefined, flex: rowId ? undefined : 2, minWidth: rowId ? undefined : 220, fontFamily: "'JetBrains Mono', monospace" }}
+            value={m.sql ?? ''} placeholder="SELECT count(*) AS orders, ... FROM t WHERE comp = :company"
+            onChange={e => updComp(cid, m.id, { sql: e.target.value }, rowId)} />
+          <button onClick={() => setOpenKpi(openKpi === m.id ? null : m.id)} title="KPI card settings"
+            style={{ background: '#0f766e14', border: '1px solid #0f766e', color: '#0f766e', borderRadius: 6, padding: '4px 9px', fontSize: 11.5, fontWeight: 600, cursor: 'pointer', whiteSpace: 'nowrap' }}>
+            ⚙ Cards
+          </button>
+        </>}
         <input style={{ ...inp, width: 150, fontFamily: "'JetBrains Mono', monospace" }} value={m.css} placeholder="css: color:red;" onChange={e => updComp(cid, m.id, { css: e.target.value }, rowId)} />
         {m.type === 'button' && (
           <button onClick={() => setOpenAction(openAction === m.id ? null : m.id)}
@@ -376,6 +669,13 @@ export default function PagesPage() {
         </>}
         <button onClick={() => { if (openAction === m.id) setOpenAction(null); delComp(cid, m.id, rowId) }} style={{ background: 'none', border: 'none', cursor: 'pointer', color: '#d1d5db', fontSize: 13 }} onMouseEnter={e => (e.currentTarget.style.color = RED)} onMouseLeave={e => (e.currentTarget.style.color = '#d1d5db')}>✕</button>
       </div>
+      {m.type === 'kpi' && openKpi === m.id && (
+        <KpiSettingsModal
+          cfg={m.kpi ?? {}}
+          name={m.name}
+          onChange={(k: Record<string, any>) => updComp(cid, m.id, { kpi: k }, rowId)}
+          onClose={() => setOpenKpi(null)} />
+      )}
       {m.type === 'button' && openAction === m.id && (
         /* ── Action editor modal popup ── */
         <div style={{ position: 'fixed', inset: 0, zIndex: 9999, display: 'flex', alignItems: 'center', justifyContent: 'center', background: 'rgba(0,0,0,0.35)' }}
@@ -507,6 +807,7 @@ export default function PagesPage() {
             if (m.type === 'image')  b.src = m.src
             if (m.type === 'input')  { b.inputType = m.inputType; b.placeholder = m.placeholder; if (m.defaultValue) b.defaultValue = m.defaultValue }
             if (m.type === 'select') { b.placeholder = m.placeholder; b.sql = m.sql; if (m.defaultValue) b.defaultValue = m.defaultValue }
+            if (m.type === 'kpi')    { b.sql = m.sql ?? ''; b.kpi = m.kpi ?? {} }
             if (m.type === 'row')    b.children = (m.children || []).map(buildComp)
             return b
           })
@@ -765,6 +1066,7 @@ export default function PagesPage() {
                           <option value="button">Button</option><option value="text">Text</option>
                           <option value="image">Image</option><option value="input">Input</option>
                           <option value="select">Select (dropdown)</option>
+                          <option value="kpi">KPI Cards (SQL)</option>
                           <option value="row">Row (group)</option>
                         </select>
                       </div>
@@ -781,6 +1083,7 @@ export default function PagesPage() {
                               <option value="button">Button</option><option value="text">Text</option>
                               <option value="image">Image</option><option value="input">Input</option>
                               <option value="select">Select (dropdown)</option>
+                              <option value="kpi">KPI Cards (SQL)</option>
                             </select>
                             <button onClick={() => delComp(c.id, m.id)} style={{ background: 'none', border: 'none', cursor: 'pointer', color: RED, fontWeight: 700 }}>✕</button>
                           </div>

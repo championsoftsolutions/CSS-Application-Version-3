@@ -39,6 +39,7 @@ const notifRoutes    = require('./routes/notifications');
 const { validateLicence } = require('./routes/validateLicence');
 const { router: schedulerRouter, startScheduler } = require('./routes/scheduler');
 const { closePool }  = require('./config/db');
+const thirdPartyRoutes = require('./routes/thirdparty');  // mounted at /api/ngtp
 
 const app  = express();
 const PORT = process.env.PORT || 3000;
@@ -126,6 +127,7 @@ const PLUGIN_BODY_LIMIT  = process.env.BODY_LIMIT_PLUGIN  || '25mb';  // plugin 
 app.use('/api/app-users/:app/form',    express.json({ limit: FORM_BODY_LIMIT }));
 app.use('/api/app-users/:app/forms',   express.json({ limit: UPLOAD_BODY_LIMIT })); // attachments live here
 app.use('/api/v3/app',                 express.json({ limit: FORM_BODY_LIMIT }));   // designer save
+app.use('/api/dashboard',              express.json({ limit: FORM_BODY_LIMIT }));   // cView / dashboard save
 app.use('/api/plugins',                express.json({ limit: PLUGIN_BODY_LIMIT })); // plugin execute payloads (mail attachments etc.)
 app.use('/api/app-users/:app/html-pdf', express.json({ limit: UPLOAD_BODY_LIMIT })); // print HTML → PDF (images inline as base64)
 
@@ -180,9 +182,11 @@ app.use((req, res, next) => {
   const isBeaconLogout = /\/logout$/.test(req.path) && req.query._t
   // FastReport Designer helper upload is exempt — the edit ticket (?t=) is the credential
   const isFrxTicket = /\/frx-ticket\/upload$/.test(req.path) && req.query.t
+  // Third-party OAuth2 token + external executor — Bearer token is the credential
+  const isThirdParty = /^\/api\/ngtp\/(token|ext\/)/.test(req.path)
   if (process.env.CSRF_ENFORCE === 'true' &&
       !['GET','HEAD','OPTIONS'].includes(req.method) &&
-      !isQRLogin && !isBeaconLogout && !isFrxTicket) {
+      !isQRLogin && !isBeaconLogout && !isFrxTicket && !isThirdParty) {
     const cookieToken = req.cookies?.csrf_token
     const headerToken = req.headers['x-csrf-token']
     if (!cookieToken || !headerToken || cookieToken !== headerToken) {
@@ -316,6 +320,7 @@ app.use('/api/chatbot',   chatbotRoutes);
 app.use('/api/audit',          auditRoutes);
 app.use('/api/notifications',  notifRoutes);
 app.use('/api/edit-locks',     require('./routes/editLocks'));   // css-dev: "already open by …"
+app.use('/api/ngtp',           thirdPartyRoutes);  // NexGen Third Party — OAuth2 clients + endpoints + external executor
 
 // ── Static front-end builds ──────────────────────────────────────────────────
 // In production, prefer serving these via nginx. See nginx/css-app.conf.
@@ -413,11 +418,21 @@ app.get('/api/common-files', (req, res) => {
 // ── Secrets safety check ─────────────────────────────────────────────────────
 // Warn if default/insecure secrets are still in use.
 ;(() => {
-  const insecure = ['css-secret', 'secret', 'changeme', 'password', '']
-  const jwtSecret = process.env.JWT_SECRET || ''
-  if (!jwtSecret || insecure.some(s => jwtSecret.toLowerCase().includes(s))) {
-    logger.security('WEAK_SECRET', { field: 'JWT_SECRET', recommendation: 'Rotate immediately before production' })
+  // NOTE: the list must NOT contain '' — "".includes('') is always true, which flagged every
+  // secret as weak on every start and buried the real "missing" case.
+  const insecure = ['css-secret', 'secret', 'changeme', 'change', 'password']
+  const jwtSecret = (process.env.JWT_SECRET || '').trim()
+  const envFile   = path.join(process.env.APP_ROOT || process.cwd(), '.env')
+  if (!jwtSecret) {
+    // Nothing can sign or verify a token without it: admin login, css-app login and every
+    // authenticated route fail. Say exactly which file the server read.
+    console.error(`\x1b[31m[FATAL] JWT_SECRET is not set — login will fail.\x1b[0m`)
+    console.error(`        .env read from: ${envFile}  (exists: ${require('fs').existsSync(envFile)})`)
+    console.error(`        Add a line  JWT_SECRET=<value>  to that file (not commented with #) and restart.`)
     console.warn("   Generate with: node -e \"console.log(require('crypto').randomBytes(64).toString('hex'))\"")
+  } else if (insecure.some(s => jwtSecret.toLowerCase().includes(s))) {
+    logger.security('WEAK_SECRET', { field: 'JWT_SECRET', recommendation: 'Rotate immediately before production' })
+    console.warn("   JWT_SECRET looks like a placeholder. Generate with: node -e \"console.log(require('crypto').randomBytes(64).toString('hex'))\"")
   }
   if (!process.env.DB_ENCRYPT_KEY) {
     console.warn('⚠️  [DPDP] DB_ENCRYPT_KEY not set. PII field encryption disabled.')

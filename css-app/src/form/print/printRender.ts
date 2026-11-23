@@ -831,7 +831,8 @@ export function renderPrintHtml(designIn: IPrintDesign, data: PrintData, opts: R
   // Tables: one per line, or several side by side (sameRow). Each has its own width.
   // Tables grouped in rows; each row prints where its first table is placed
   const place = (t: IPrintTable) => t.placement ?? 'body'
-  const tablesAt = (where: string) => tableRows(design.tables).filter(row => place(row[0].t) === where).map(row => {
+  const tablesAt = (where: string) => tableRows(design.tables).filter(row => place(row[0].t) === where).map((row, ri) => {
+    const out = (() => {
     const widthOf = (t: IPrintTable) => Math.min(contentW, Math.max(10, t.width || contentW))
     const pct = (mm: number) => `${(mm / contentW * 100).toFixed(4)}%`
     if (row.length === 1) return renderTable(design, row[0].t, data, widthOf(row[0].t), row[0].i, false, pct(widthOf(row[0].t)))
@@ -842,6 +843,10 @@ export function renderPrintHtml(designIn: IPrintDesign, data: PrintData, opts: R
     const cells = cellHtml.filter(c => c.html).map(({ t, html }, k) =>
       `<div style="flex:0 1 ${pct(widthOf(t))};${k ? `margin-left:${pct(t.gapLeft ?? 4)};` : ''}min-width:0">${html}</div>`).join('')
     return `<div class="trow" style="display:flex;align-items:flex-start;margin-top:${first.t.gapBefore ?? (first.i === 0 ? 1 : 4)}mm">${cells}</div>`
+    })()
+    // "Page break before" — a body table that starts a new page (never before the very first table)
+    return out && where === 'body' && ri > 0 && row[0].t.pageBreakBefore
+      ? `<div style="break-before:page;page-break-before:always;height:0;overflow:hidden"></div>${out}` : out
   }).join('')
   // Footer = tables placed above its fields + [fields | tables beside them] + tables placed below
   const fAbove = tablesAt('footerAbove'), fBelow = tablesAt('footerBelow')

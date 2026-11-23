@@ -351,6 +351,23 @@ router.post('/createdb', async (req, res) => {
 });
 
 /**
+ * POST /api/v3/app/linkdb/test
+ * Checks (1) superuser login, (2) the schema exists, (3) the schema role password — without changing anything.
+ */
+const { testDbConnection } = require('../services/dbConnTest');
+const testLinkDb = (b) => testDbConnection(b, 'exists');
+
+router.post('/linkdb/test', authenticate, async (req, res) => {
+  const b = req.body || {};
+  const missing = ['server', 'service', 'user', 'password', 'schema'].filter(k => !b[k]);
+  if (missing.length) return res.status(400).json({ success: false, message: `Missing: ${missing.join(', ')}` });
+  try {
+    const steps = await testLinkDb(b);
+    res.json({ success: steps.every(x => x.ok), steps });
+  } catch (e) { res.status(500).json({ success: false, message: e.message }); }
+});
+
+/**
  * POST /api/v3/app/linkdb
  */
 router.post('/linkdb', async (req, res) => {
@@ -1807,8 +1824,8 @@ router.get('/licence/status', authenticate, (req, res) => {
     const { getLicencefile, isLicenceValid, getLicenceMessage } = require('./validateLicence');
     const strip = ({ databaseType, dbid, parent, appServerIP, ...safe }) => safe;
     res.json({
-      developer:   { valid: isLicenceValid('Developer'),   message: getLicenceMessage('Developer'),   data: strip(getLicencefile('Developer')   || {}) },
-      application: { valid: isLicenceValid('Application'), message: getLicenceMessage('Application'), data: strip(getLicencefile('Application') || {}) },
+      developer:   { valid: isLicenceValid('Developer'),   message: isLicenceValid('Developer') ? '' : getLicenceMessage('Developer'),   data: strip(getLicencefile('Developer')   || {}) },
+      application: { valid: isLicenceValid('Application'), message: isLicenceValid('Application') ? '' : getLicenceMessage('Application'), data: strip(getLicencefile('Application') || {}) },
     });
   } catch (err) {
     res.status(500).json({ message: err.message });

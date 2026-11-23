@@ -282,6 +282,7 @@ function convertField(old: any, tScreen: string, dcname: string): IField {
     camera:           bool(pick(old, 'camera')),
     attachPath:       pick(old, 'attachPath', 'attach_path') || undefined,
     imgUpload:        bool(pick(old, 'imgUpload', 'img_upload', 'imageUpload')),
+    showInListView:   bool(pick(old, 'showInListView', 'show_in_list_view')) || undefined,
     liveDate:         bool(pick(old, 'liveDate', 'live_date')),
     liveSearch:       bool(pick(old, 'liveSearch', 'live_search')),
     prefix:           pick(old, 'prefix') || undefined,

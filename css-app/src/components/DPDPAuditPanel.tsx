@@ -124,6 +124,56 @@ export default function DPDPAuditPanel({ open, onClose, app, schema, recid, prim
     } catch { toast.error('Failed to submit request') }
   }
 
+  // ── ERASURE: anonymize PII fields in DB ──────────────────────────────────────
+  const handleErasure = async (requestId: number) => {
+    if (!confirm('⚠️ இந்த record-இன் PII fields நிரந்தரமாக [ERASED] ஆகும். தொடரவா?')) return
+    try {
+      await apiInstance.post(`/api/dpdp/${app}/requests/${requestId}/erasure`, {
+        handled_by: dpdpService.getUsername()
+      })
+      toast.success('✅ PII fields erased successfully')
+      loadLogs()
+    } catch (e: any) {
+      toast.error('Erasure failed: ' + (e?.response?.data?.error || e.message))
+    }
+  }
+
+  // ── PORTABILITY: export record data as JSON download ─────────────────────────
+  const handlePortability = async (requestId: number) => {
+    try {
+      const { data } = await apiInstance.post(`/api/dpdp/${app}/requests/${requestId}/portability`, {
+        handled_by: dpdpService.getUsername()
+      })
+      if (data.status && data.export) {
+        // Trigger JSON download
+        const blob = new Blob([JSON.stringify(data.export, null, 2)], { type: 'application/json' })
+        const url  = URL.createObjectURL(blob)
+        const a    = document.createElement('a')
+        a.href     = url
+        a.download = `data_export_${data.export.screen}_${data.export.recordId}_${Date.now()}.json`
+        a.click()
+        URL.revokeObjectURL(url)
+        toast.success('✅ Data exported and downloaded')
+        loadLogs()
+      }
+    } catch (e: any) {
+      toast.error('Export failed: ' + (e?.response?.data?.error || e.message))
+    }
+  }
+
+  // ── CORRECTION: open form in edit mode ───────────────────────────────────────
+  const handleCorrection = (requestId: number) => {
+    // Close the panel and let parent open the form in edit mode
+    // The form is already open (this panel opens from within a form)
+    toast.success('📝 Record edit mode — PII fields திருத்தவும், பிறகு Save பண்ணவும்')
+    // Mark request as IN_PROGRESS automatically
+    apiInstance.put(`/api/dpdp/${app}/requests/${requestId}`, {
+      status: 'IN_PROGRESS',
+      handled_by: dpdpService.getUsername()
+    }).then(() => loadLogs()).catch(() => {})
+    onClose()
+  }
+
   if (!open) return null
 
   const winStyle: React.CSSProperties = maximized
@@ -236,7 +286,9 @@ export default function DPDPAuditPanel({ open, onClose, app, schema, recid, prim
                           <td style={{ ...td, fontWeight: 600, color: primary }}>{log.username}</td>
                           <td style={td}>{log.purpose}</td>
                           <td style={{ ...td, color: '#6b7280' }}>
-                            {log.pii_fields ? JSON.parse(log.pii_fields).join(', ') : '—'}
+                            {log.pii_fields
+                              ? (() => { try { const p = typeof log.pii_fields === 'string' ? JSON.parse(log.pii_fields) : log.pii_fields; return Array.isArray(p) ? p.join(', ') : String(p) } catch { return log.pii_fields } })()
+                              : '—'}
                           </td>
                           <td style={{ ...td, color: log.outcome === 'SUCCESS' ? '#16a34a' : '#dc2626' }}>{log.outcome}</td>
                         </tr>
@@ -374,6 +426,7 @@ export default function DPDPAuditPanel({ open, onClose, app, schema, recid, prim
                           <th style={th}>Status</th>
                           <th style={th}>Handled By</th>
                           <th style={th}>Notes</th>
+                          <th style={th}>Actions</th>
                         </tr>
                       </thead>
                       <tbody>
@@ -435,6 +488,43 @@ export default function DPDPAuditPanel({ open, onClose, app, schema, recid, prim
                               </td>
                               <td style={td}>{r.handled_by || '—'}</td>
                               <td style={{ ...td, color: '#6b7280' }}>{r.notes || '—'}</td>
+                              <td style={td}>
+                                {/* Action buttons per request type — only when PENDING or IN_PROGRESS */}
+                                {r.status !== 'COMPLETED' && r.status !== 'REJECTED' && (
+                                  <div style={{ display: 'flex', gap: 4 }}>
+                                    {r.request_type === 'ERASURE' && (
+                                      <button
+                                        onClick={() => handleErasure(r.id)}
+                                        title="PII fields-ஐ [ERASED] ஆக்கு"
+                                        style={{ fontSize: 10, padding: '2px 8px', borderRadius: 4,
+                                          border: '1px solid #dc2626', background: '#fef2f2',
+                                          color: '#dc2626', cursor: 'pointer', fontWeight: 700 }}>
+                                        🗑 Erase PII
+                                      </button>
+                                    )}
+                                    {r.request_type === 'PORTABILITY' && (
+                                      <button
+                                        onClick={() => handlePortability(r.id)}
+                                        title="Record data-ஐ JSON-ஆக download பண்ணு"
+                                        style={{ fontSize: 10, padding: '2px 8px', borderRadius: 4,
+                                          border: '1px solid #0891b2', background: '#ecfeff',
+                                          color: '#0891b2', cursor: 'pointer', fontWeight: 700 }}>
+                                        📥 Export JSON
+                                      </button>
+                                    )}
+                                    {r.request_type === 'CORRECTION' && (
+                                      <button
+                                        onClick={() => handleCorrection(r.id)}
+                                        title="Form திறந்து data திருத்து"
+                                        style={{ fontSize: 10, padding: '2px 8px', borderRadius: 4,
+                                          border: '1px solid #d97706', background: '#fffbeb',
+                                          color: '#d97706', cursor: 'pointer', fontWeight: 700 }}>
+                                        ✏️ Edit Record
+                                      </button>
+                                    )}
+                                  </div>
+                                )}
+                              </td>
                             </tr>
                           )
                         })}

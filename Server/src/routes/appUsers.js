@@ -21,6 +21,7 @@ const frxRender = require('../services/frxRender');
 const { convertFr3 } = require('../services/fr3Convert');
 const schemaCache = require('../services/schemaCache');
 const { CSS_SQL, resolveDbType } = require('../services/db_router');
+const { encryptPII, decryptPII } = require('../services/piiEncryption');
 const fs   = require('fs');
 const path = require('path');
 const multer = require('multer');
@@ -59,7 +60,9 @@ function resolveApp(lable) {
   return {
     schemaName: schema,
     host:     parts.host   || 'localhost',
-    port:     parseInt(parts.port || '5432'),
+    // default port follows the database type — a 5432 fallback sent an Oracle app saved
+    // without a port (CView) to the PostgreSQL port, and every connection was dropped
+    port:     parseInt(parts.port || (dbtype === 'oracle' ? '1521' : dbtype === 'mssql' ? '1433' : dbtype === 'mysql' ? '3306' : '5432')),
     database: parts.dbname || 'postgres',
     user:     conn.user,
     password: conn.password,
@@ -495,6 +498,27 @@ async function getClient(lable) {
   const pool   = getPool(lable);
   const client = await pool.connect();
   await client.query(`SET search_path TO "${cfg.schemaName}", public`);
+  // Remember the FIRST failing statement of a transaction. When a caller swallows that error and keeps
+  // going, PostgreSQL answers every later command with 25P02 "current transaction is aborted" — this
+  // lets the save routes show the real cause instead (see _firstTxError).
+  if (!client.__txTrace) {
+    client.__txTrace = true;
+    const _oq = client.query.bind(client);
+    client.query = function (...args) {
+      const t = typeof args[0] === 'string' ? args[0] : (args[0] && args[0].text) || '';
+      if (/^\s*(BEGIN|START\s+TRANSACTION)/i.test(t)) client.__firstErr = null;
+      const r = _oq(...args);
+      if (r && typeof r.then === 'function') {
+        return r.then(x => x, e => {
+          if (e && e.code !== '25P02' && !client.__firstErr && !/^\s*(ROLLBACK|COMMIT)/i.test(t))
+            client.__firstErr = { message: e.message, code: e.code, sql: t.replace(/\s+/g, ' ').slice(0, 300) };
+          throw e;
+        });
+      }
+      return r;
+    };
+  }
+  client.__firstErr = null;
   return client;
 }
 
@@ -503,6 +527,66 @@ async function getClient(lable) {
 // ══════════════════════════════════════════════════════════════════════════════
 
 // ── GET /api/app-users/apps ───────────────────────────────────────────────────
+// Grid DCs of a form: the schema JSON (cssforms.datafile) is authoritative; cssdocuments rows of an
+// imported application can be missing or out of step, so they are only used to fill the gaps.
+const _gridDocsOf = (schema, rows) => {
+  const out = new Map();
+  for (const r of rows ?? []) {
+    const t = String(r.tablename ?? '').trim();
+    if (t) out.set(t.toLowerCase(), { name: String(r.name ?? '').trim(), tablename: t });
+  }
+  for (const d of (schema?.documents ?? [])) {
+    if (!d?.asGrid) continue;
+    const t = String(d.tableName ?? '').trim();
+    if (t && !out.has(t.toLowerCase())) out.set(t.toLowerCase(), { name: String(d.name ?? '').trim(), tablename: t });
+  }
+  return [...out.values()];
+};
+// sdPost may be stored as "" / null / an object by older designer versions — only a real array counts
+const _trimSdPost = (arr) => (Array.isArray(arr) ? arr : []).map(p => p && typeof p === 'object' ? { ...p, ...(typeof p.appName === 'string' ? { appName: p.appName.trim() } : {}), ...(typeof p.sourcePage === 'string' ? { sourcePage: p.sourcePage.trim() } : {}), ...(typeof p.targetPage === 'string' ? { targetPage: p.targetPage.trim() } : {}) } : p)
+
+
+// ── csstrace: stock-trace metadata (one row per Trace Type × traced Post) ────────────────────
+// Written on every form save when Form Properties → Trace = true; cleared when Trace = false / form deleted.
+// Columns: screenname, screencaption, tracetype, scrtablename (1st DC table), postname, traceeffect,
+//          posttablename (Target Form's 1st DC table). Never blocks the form save.
+async function syncCssTrace(app, frm) {
+  try {
+    if (resolveDbType(app) === 'oracle') return;
+    const name = String(frm?.name || '').trim();
+    if (!name) return;
+    await appQuery(app, `DELETE FROM csstrace WHERE TRIM(screenname) = $1`, [name]).catch(() => {});
+    if (!frm.trace) return;
+    await appQuery(app, `CREATE TABLE IF NOT EXISTS csstrace (
+      id bigserial PRIMARY KEY, screenname varchar(100), screencaption varchar(255), tracetype varchar(30),
+      scrtablename varchar(100), postname varchar(100), traceeffect varchar(10), posttablename varchar(100),
+      createdon timestamp DEFAULT now(), updatedon timestamp DEFAULT now())`);
+    const firstTable = (f) => String(((f && f.documents) || []).find(d => d && d.tableName)?.tableName || '').trim();
+    const scrTable = firstTable(frm);
+    const types = (Array.isArray(frm.traceType) ? frm.traceType : [frm.traceType || 'Trace 1']).filter(Boolean);
+    const posts = (Array.isArray(frm.sdPost) ? frm.sdPost : []).filter(p => p && p.trace);
+    const pts = [];
+    for (const p of posts) {
+      let postTable = '';
+      try {
+        const tApp = String(p.appName || '').trim() || app;
+        const { rows } = await appQuery(tApp, `SELECT datafile FROM cssforms WHERE TRIM(name) = $1`, [String(p.targetPage || '').trim()]);
+        if (rows.length && rows[0].datafile) postTable = firstTable(typeof rows[0].datafile === 'string' ? JSON.parse(rows[0].datafile) : rows[0].datafile);
+      } catch { /* leave blank */ }
+      pts.push({ postname: String(p.postName || '').trim(), effect: String(p.traceEffect || 'None'), postTable });
+    }
+    const cap = String(frm.caption || '').trim();
+    for (const t of types) {
+      const list = pts.length ? pts : [{ postname: '', effect: '', postTable: '' }];
+      for (const x of list) {
+        await appQuery(app,
+          `INSERT INTO csstrace (screenname, screencaption, tracetype, scrtablename, postname, traceeffect, posttablename) VALUES ($1,$2,$3,$4,$5,$6,$7)`,
+          [name, cap, t, scrTable, x.postname, x.effect, x.postTable]);
+      }
+    }
+  } catch (e) { console.error('[csstrace] sync failed:', e.message); }
+}
+
 router.get('/apps', (req, res) => {
   try {
     if (!fs.existsSync(DB_JSON)) return res.json({ apps: [] });
@@ -1054,6 +1138,20 @@ router.post('/:app/mfa/reset', authenticate, async (req, res, next) => {
   } catch (err) { next(err); }
 });
 
+// ── Beacon logout grace period ────────────────────────────────────────────────
+// css-app sends a sendBeacon logout on beforeunload — that fires for a page
+// REFRESH as well as for closing the tab. The beacon logout therefore waits a
+// few seconds: a refresh comes straight back with the same session (any
+// authenticated request cancels the pending logout); a real close lets it run.
+const BEACON_LOGOUT_DELAY_MS = parseInt(process.env.BEACON_LOGOUT_DELAY_MS || '15000', 10)
+const _pendingLogouts = new Map()   // `${app}|${username}` → timeout
+function cancelPendingLogout(app, username) {
+  if (!app || !username) return
+  const k = `${String(app).toLowerCase()}|${username}`
+  const t = _pendingLogouts.get(k)
+  if (t) { clearTimeout(t); _pendingLogouts.delete(k) }
+}
+
 // ── POST /api/app-users/:app/logout ───────────────────────────────────────────
 // Removes the logged-in user's cssconnections row(s). Authenticated so the
 // username comes from the JWT (a user can only clear their own connection).
@@ -1086,7 +1184,16 @@ router.post('/:app/logout', async (req, res) => {
     }
     if (username) {
       const _dbtL = resolveDbType(app)
-      await appQuery(app, CSS_SQL.deleteConnection(_dbtL), [username])
+      const doLogout = () => appQuery(app, CSS_SQL.deleteConnection(_dbtL), [username])
+        .catch(e => console.error('[logout] cssconnections delete failed:', e.message))
+      cancelPendingLogout(app, username)
+      if (queryToken && BEACON_LOGOUT_DELAY_MS > 0) {
+        // beacon (tab closed or page refreshed) — wait; a refresh cancels it
+        const k = `${String(app).toLowerCase()}|${username}`
+        _pendingLogouts.set(k, setTimeout(() => { _pendingLogouts.delete(k); doLogout() }, BEACON_LOGOUT_DELAY_MS))
+      } else {
+        await doLogout()
+      }
     }
     res.json({ status: true })
   } catch (err) {
@@ -1103,6 +1210,7 @@ router.get('/:app/session', authenticate, async (req, res) => {
     const { app } = req.params;
     const username = req.user?.username;
     if (!username) return res.status(401).json({ valid: false, reason: 'no_user' });
+    cancelPendingLogout(app, username)   // page came back after a refresh
 
     const { rows } = await appQuery(app,
       `SELECT isactive FROM cssusers WHERE username = $1`, [username]);
@@ -1322,6 +1430,28 @@ router.get('/:app/forms/:name/:recid/attachments/:filename', (req, res) => {
   res.sendFile(filePath);
 });
 
+// ── GET  /api/app-users/:app/forms/:name/:recid/attachments ───────────────────
+// List attachments for a record — declared before authenticate middleware.
+// Auth: app JWT from Authorization header or ?token= query param.
+router.get('/:app/forms/:name/:recid/attachments', (req, res) => {
+  const jwt = require('jsonwebtoken');
+  const authHeader = req.headers['authorization'];
+  const token = (authHeader && authHeader.split(' ')[1]) || req.query.token;
+  if (!token) return res.status(401).json({ message: 'Access token required.' });
+  try { jwt.verify(token, process.env.JWT_SECRET); }
+  catch (err) { return res.status(401).json({ message: err.name === 'TokenExpiredError' ? 'Token expired.' : 'Invalid token.' }); }
+  const { app, name, recid } = req.params;
+  const dir = path.join((process.env.APP_ROOT || process.cwd()), 'data', app, 'upload', name, String(recid));
+  if (!fs.existsSync(dir)) return res.json({ success: true, files: [] });
+  const files = fs.readdirSync(dir)
+    .filter(f => !f.startsWith('.'))
+    .map(f => {
+      const stat = fs.statSync(path.join(dir, f));
+      return { filename: f, size: stat.size, url: `/api/app-users/${app}/forms/${name}/${recid}/attachments/${encodeURIComponent(f)}` };
+    });
+  res.json({ success: true, files });
+});
+
 // ── GET /api/app-users/:app/attachments/share/:shareToken (PUBLIC) ─────────────
 // Download attachment via a short-lived share token (used in emails).
 // Token encodes { app, name, recid, filename, exp }.
@@ -1528,6 +1658,8 @@ router.post('/:app/frx-ticket/upload', express.text({ type: () => true, limit: '
 });
 
 router.use(authenticate);
+// Any authenticated request means the page is alive again (e.g. after a refresh)
+router.use('/:app', (req, res, next) => { cancelPendingLogout(req.params.app, req.user?.username); next() });
 
 // ══════════════════════════════════════════════════════════════════════════════
 // FastReport (.frx) file management for css-dev
@@ -1941,6 +2073,25 @@ router.get('/:app/forms', async (req, res, next) => {
   } catch (err) { next(err); }
 });
 
+// ── GET /:app/tablenames — every data table in use, with its owning form ──────
+// Used by the Form Designer to block duplicate table names across forms.
+router.get('/:app/tablenames', async (req, res, next) => {
+  try {
+    const { rows } = await appQuery(req.params.app,
+      `SELECT DISTINCT TRIM(tablename) AS tablename, TRIM(tscreen) AS tscreen
+       FROM cssdocuments WHERE tablename IS NOT NULL`
+    );
+    const tables = rows.map(r => ({
+      tablename: String(r.TABLENAME ?? r.tablename ?? '').trim().toLowerCase(),
+      tscreen:   String(r.TSCREEN   ?? r.tscreen   ?? '').trim().toLowerCase(),
+    })).filter(t => t.tablename);
+    res.json({ status: true, tables });
+  } catch (err) {
+    // cssdocuments may not exist yet on a fresh app — return empty, don't block saving
+    res.json({ status: true, tables: [] });
+  }
+});
+
 // ── Composite Pages (csspages only; pagetype 'Composite', config in pagedata) ──
 // A Page hosts one or more Screens/Reports. It does NOT create a cssforms row —
 // the pane layout is stored as JSON in csspages.pagedata.
@@ -1948,6 +2099,7 @@ async function ensurePagedataColumn(app) {
   if (ensurePagedataColumn._done.has(app)) return;
   await appQuery(app, `ALTER TABLE csspages ADD COLUMN IF NOT EXISTS pagedata TEXT`);
   await appQuery(app, `ALTER TABLE csspages ADD COLUMN IF NOT EXISTS orientation VARCHAR(20)`).catch(() => {});
+  await appQuery(app, `ALTER TABLE csspages ADD COLUMN IF NOT EXISTS icon VARCHAR(20)`).catch(() => {});
   ensurePagedataColumn._done.add(app);
 }
 ensurePagedataColumn._done = new Set();
@@ -2059,6 +2211,7 @@ router.delete('/:app/pages/:name', authenticate, async (req, res, next) => {
     await appQuery(app, `DELETE FROM cssdocuments WHERE TRIM(tscreen) = $1`, [name]).catch(() => {});
     // cssforms — form schema/datafile
     await appQuery(app, `DELETE FROM cssforms     WHERE TRIM(name)    = $1`, [name]).catch(() => {});
+    await appQuery(app, `DELETE FROM csstrace WHERE TRIM(screenname) = $1`, [name]).catch(() => {});
     // csspages — Screen forms use name='page{name}', pagecat=name
     //            Reports  use name='rpt{rname}',  pagecat=rname
     //            Composite use name=name directly
@@ -2621,12 +2774,118 @@ router.post('/:app/execute', async (req, res, next) => {
 })
 
 
+// ── POST /api/app-users/:app/execute-batch ───────────────────────────────────
+// Run several statements on ONE connection inside ONE transaction — this is what
+// the SQL Editor's manual-commit mode uses.
+//
+// Why a batch and not BEGIN / COMMIT as separate calls: the API runs in cluster
+// mode (src/cluster.js), so consecutive requests land on different workers and a
+// connection checked out by one worker is unreachable from the next. Keeping the
+// whole transaction inside a single request is the only correct option here.
+//
+// body: { statements: [{ sql, params? }], dryRun?: bool }
+//   dryRun → always ROLLBACK at the end, so the caller can see what a script
+//            WOULD do (row counts, and rows from any SELECT) without keeping it.
+// Any failure rolls the whole batch back and reports the statement that broke.
+router.post('/:app/execute-batch', async (req, res, next) => {
+  const app = req.params.app
+  const { statements = [], dryRun = false } = req.body || {}
+  if (!Array.isArray(statements) || !statements.length)
+    return res.status(400).json({ status: false, message: 'statements[] is required.' })
+  if (statements.length > 200)
+    return res.status(400).json({ status: false, message: 'Too many statements in one transaction (max 200).' })
+
+  const MAX_ROWS = 500   // same cap as /selectparam, so a stray SELECT can't flood the response
+
+  // BEGIN / COMMIT are sent as plain SQL. On PostgreSQL that is exact; the
+  // Oracle/MySQL/MSSQL adapters rewrite statements before sending them, so a
+  // COMMIT is not guaranteed to reach the database. Refuse rather than report a
+  // commit that may not have happened.
+  const _dbt = resolveDbType(app)
+  if (_dbt && _dbt !== 'postgres' && _dbt !== 'pg')
+    return res.status(400).json({ status: false, message: `Manual commit is only supported on PostgreSQL (this app runs ${_dbt}). Turn on Auto-commit.` })
+
+  // :name → $1, $2 … (skips PostgreSQL ::casts, same rule as /execute)
+  const bindParams = (rawSql, params = {}) => {
+    const values = []; const map = {}; let idx = 1
+    const sql = rawSql.trim().replace(/;+$/, '').replace(/(?<!:):([a-zA-Z_][a-zA-Z0-9_]*)/g, (_, name) => {
+      if (!(name in map)) {
+        map[name] = idx++
+        const raw = resolveParamVal(name, params)
+        values.push(raw !== null ? raw : null)
+      }
+      return `$${map[name]}`
+    })
+    return { sql, values }
+  }
+
+  let client
+  try {
+    client = await getClient(app)
+  } catch (err) {
+    console.error('[execute-batch:connect]', err.message)
+    return res.status(500).json({ status: false, message: err.message })
+  }
+
+  const results = []
+  try {
+    await client.query('BEGIN')
+    for (let i = 0; i < statements.length; i++) {
+      const st = statements[i] || {}
+      const text = sqlTokens(String(st.sql || ''), req)   // {username} / {appname}
+      if (!text.trim()) { results.push({ ok: true, command: 'NOOP', rowCount: 0 }); continue }
+      const { sql, values } = bindParams(text, st.params || {})
+      try {
+        const r = await client.query(sql, values)
+        const rows = r.rows || []
+        const isSel = rows.length > 0 || /^\s*(select|with|table|values|show)\b/i.test(sql)
+        results.push(isSel
+          ? {
+              ok: true,
+              command: r.command || 'SELECT',
+              rowCount: rows.length,
+              truncated: rows.length > MAX_ROWS,
+              cols: (r.fields || r.metaData || []).map(f => String(f.name || f.NAME || '').toLowerCase()),
+              rows: rows.slice(0, MAX_ROWS),
+            }
+          : { ok: true, command: r.command || 'OK', rowCount: r.rowCount ?? 0 })
+      } catch (err) {
+        await client.query('ROLLBACK').catch(() => {})
+        results.push({ ok: false, error: err.message })
+        return res.json({
+          status: false, committed: false, rolledBack: true,
+          failedAt: i, message: err.message, results,
+        })
+      }
+    }
+    // every statement passed — keep it, unless this was only a preview
+    await client.query(dryRun ? 'ROLLBACK' : 'COMMIT')
+    res.json({ status: true, committed: !dryRun, rolledBack: !!dryRun, results })
+  } catch (err) {
+    await client.query('ROLLBACK').catch(() => {})
+    console.error('[execute-batch]', err.message)
+    res.status(500).json({ status: false, committed: false, rolledBack: true, message: err.message, results })
+  } finally {
+    try { client.release() } catch { /* adapter clients may not need it */ }
+  }
+})
+
+
 // ── POST /api/app-users/:app/activepage — update current page for user ────────
 
 
 router.post('/:app/query', async (req, res, next) => {
   try {
-    const { sql: _sqlRaw0, params = {}, paramTypes = {}, search, searchCols, limit } = req.body;
+    const { sql: _sqlRaw0, params = {}, paramTypes = {}, search, searchCols, limit, fieldname, tsid, _svrQuery } = req.body;
+    // fieldname  = popup/options display query  → PII columns MASKED for display
+    // _svrQuery  = SVR expr field query         → PII columns PLAIN (no mask), ENC-scan enabled
+    //   cname exprMode='sql' uses _svrQuery so WHERE mobileno=:plain triggers ENC-column scan
+    // Auto-detect SVR query: any param value contains masked pattern (digits***digits)
+    // This handles browser-cache cases where old client sends fieldname instead of _svrQuery
+    const _hasMaskedParam = Object.values(params).some(v =>
+      v && typeof v === 'string' && /\d\*+\d/.test(v)
+    );
+    const _isSvrQuery = !!(_svrQuery) || _hasMaskedParam; // SVR expr: skip mask + enable ENC-scan
     // {username} / {appname} → the logged-in user / this app (e.g. {username}_voucher_list)
     const _sqlRaw = sqlTokens(_sqlRaw0, req);
     // Strip optional-param marker (* suffix) — :reqno* is CSS Platform convention, not valid SQL
@@ -2644,6 +2903,8 @@ router.post('/:app/query', async (req, res, next) => {
     let effSql = sql;
     // Auto-inject username/uname from JWT so :username/:uname always resolves
     const jwtUser = req.user?.username || ''
+
+    // Build effective params — auto-inject JWT user
     const effParams = { username: jwtUser, uname: jwtUser, ...params };
     const effTypes  = { ...paramTypes };
     if (typeof search === 'string' && Array.isArray(searchCols) && searchCols.length) {
@@ -2758,7 +3019,190 @@ router.post('/:app/query', async (req, res, next) => {
       return out;
     });
 
-    res.json({ status: true, rows: coercedRows, rowCount: result.rowCount });
+    // ── PII Encrypted-Column WHERE fix ────────────────────────────────────────
+    // When a fill/SVR query returns 0 rows and params contain plain-text values,
+    // the target table may store that column as ENC: (AES-256-GCM encrypted).
+    // Direct WHERE col=:plain fails. We fetch all rows from the table (no WHERE on
+    // encrypted params), decrypt each encrypted column, and filter in JS.
+    // Only attempted when: _isSvrQuery=true AND result empty AND params not empty.
+    let encScanRows = null; // will replace coercedRows if scan finds matches
+    if (_isSvrQuery && coercedRows.length === 0 && Object.keys(params).length > 0) {
+      try {
+        // Extract primary table name from SQL (simple FROM <table> pattern)
+        const tblMatch = sql.match(/FROM\s+"?([a-zA-Z0-9_]+)"?/i);
+        const tblName = tblMatch ? tblMatch[1] : null;
+        if (tblName) {
+          // Fetch all columns from the table (no WHERE) — small lookup tables only
+          const cfg2 = resolveApp(req.params.app);
+          const isNonPg2 = cfg2.dbtype && cfg2.dbtype !== 'postgres' && cfg2.dbtype !== 'pg';
+          // Build SELECT with same columns as original SQL but no WHERE
+          // We use SELECT * FROM table to get all rows and filter in app
+          const scanSql = `SELECT * FROM "${tblName}"`;
+          let scanRows = [];
+          if (!isNonPg2) {
+            const pool2 = getPool(req.params.app);
+            const cli2 = await pool2.connect();
+            try {
+              await cli2.query(`SET search_path TO "${cfg2.schemaName}", public`);
+              const scanResult = await cli2.query(scanSql);
+              scanRows = scanResult.rows || [];
+            } finally { cli2.release(); }
+          }
+          if (scanRows.length > 0) {
+            // Decrypt any ENC: column in each row, then filter against params
+            const decryptedRows = scanRows.map(row => {
+              const r = { ...row };
+              for (const k of Object.keys(r)) {
+                const v = r[k];
+                if (v && String(v).startsWith('ENC:')) {
+                  const plain = decryptPII(String(v));
+                  if (plain) r[k] = plain; // replace with decrypted plain text
+                }
+              }
+              return r;
+            });
+            // Filter rows where ALL plain-text params match decrypted column values
+            const plainParams = Object.entries(params).filter(([, v]) =>
+              v !== null && v !== undefined && String(v).trim() !== ''
+            );
+            const matched = decryptedRows.filter(row =>
+              plainParams.every(([pName, pVal]) => {
+                const colKey = Object.keys(row).find(k => k.toLowerCase() === pName.toLowerCase());
+                if (!colKey) return true; // param not in this table — ignore
+                const rowVal = String(row[colKey]).toLowerCase();
+                const paramVal = String(pVal).toLowerCase();
+                // Direct match (plain vs plain)
+                if (rowVal === paramVal) return true;
+                // Masked param match: "950*****08" → check prefix + suffix digits
+                // Pattern: leading digits + asterisks + trailing digits
+                const maskedMatch = paramVal.match(/^(\d+)\*+(\d+)$/);
+                if (maskedMatch) {
+                  const prefix = maskedMatch[1];
+                  const suffix = maskedMatch[2];
+                  return rowVal.startsWith(prefix) && rowVal.endsWith(suffix);
+                }
+                return false;
+              })
+            );
+            if (matched.length > 0) {
+              // Now re-run the original SQL but replace the encrypted WHERE column with matched PK
+              // OR: just return the matched rows with original SELECT columns applied
+              // Extract SELECT columns from SQL
+              const selMatch = sql.match(/^SELECT\s+([\s\S]+?)\s+FROM\s+/i);
+              if (selMatch) {
+                const selPart = selMatch[1].trim();
+                if (selPart === '*') {
+                  encScanRows = matched;
+                } else {
+                  // Map selected column names
+                  const cols = selPart.split(',').map(c => c.trim().replace(/^"(.+)"$/, '$1'));
+                  encScanRows = matched.map(row => {
+                    const out = {};
+                    for (const col of cols) {
+                      const k = Object.keys(row).find(r => r.toLowerCase() === col.toLowerCase()) ?? col;
+                      out[col] = row[k] ?? null;
+                    }
+                    return out;
+                  });
+                }
+              } else {
+                encScanRows = matched;
+              }
+              console.log(`[query] ENC-scan: ${fieldname} → ${encScanRows.length} rows from ${tblName}`);
+            }
+          }
+        }
+      } catch (scanErr) {
+        console.warn('[query] ENC-scan failed:', scanErr.message);
+      }
+    }
+    // Use scan results if normal SQL returned 0 rows but scan found matches
+    const effectiveRows = encScanRows ?? coercedRows;
+
+    // ── PII Masking for /query results (DPDP Act) ──────────────────────────────
+    // Detect form name from :tsid param (CSS Platform convention) or FROM clause
+    let queryPiiNames = new Set();
+    try {
+      const formNameFromTsid = (params?.tsid || params?.TSID || '');
+
+      // Extract ALL table names from FROM clause and JOINs — try each until schema found
+      let formNamesFromSql = [];
+      if (!formNameFromTsid && sql) {
+        // Match FROM "tableName" or FROM tableName, also JOIN "tableName" etc.
+        const tableRegex = /(?:FROM|JOIN)\s+"?([a-zA-Z0-9_]+)"?/gi;
+        let m;
+        while ((m = tableRegex.exec(sql)) !== null) {
+          formNamesFromSql.push(m[1]);
+        }
+      }
+
+      const candidates = formNameFromTsid
+        ? [formNameFromTsid]
+        : formNamesFromSql;
+
+      for (const candidate of candidates) {
+        if (!candidate) continue;
+        const qSchema = await getSchemaFields(req.params.app, candidate).catch(() => []);
+        const piiFields = qSchema.filter(f => f.isPII === true || f.isPII === 'true').map(f => f.name.toLowerCase());
+        if (piiFields.length) {
+          piiFields.forEach(n => queryPiiNames.add(n));
+        }
+      }
+    } catch (_) { /* schema not found — skip masking */ }
+
+    // Helper: mask a plain-text PII value
+    const maskValue = (s) => {
+      s = String(s);
+      if (s.includes('@')) {
+        const [local, domain] = s.split('@');
+        return local.slice(0, 3) + '***@' + (domain || '');
+      } else if (s.length <= 4) {
+        return '****';
+      } else {
+        return s.slice(0, 3) + '*'.repeat(Math.min(s.length - 5, 5)) + s.slice(-2);
+      }
+    };
+
+    const finalRows = effectiveRows.map(row => {
+      const r = { ...row };
+      for (const k of Object.keys(r)) {
+        const val = r[k];
+        if (val === null || val === undefined) continue;
+        const strVal = String(val);
+
+        // Fill/SVR queries (fieldname present): decrypt ENC: but DON'T mask
+        // Result value used as fill target or as param for another SVR SQL — must be plain text
+        if (_isSvrQuery) {
+          if (strVal.startsWith('ENC:')) {
+            const plain = decryptPII(strVal);
+            if (plain) r[k] = plain;
+          }
+          continue;
+        }
+
+        // Schema-based masking (from tsid or FROM clause)
+        if (queryPiiNames.size && queryPiiNames.has(k.toLowerCase())) {
+          const plain = decryptPII(strVal);
+          if (plain) {
+            r[`_plain_${k}`] = plain; // hidden plain value for fill targets
+            r[k] = maskValue(plain);  // display: masked
+          }
+          continue;
+        }
+
+        // Auto-detect: any ENC: value in result → decrypt + mask (covers reports/joins/popup)
+        if (strVal.startsWith('ENC:')) {
+          const plain = decryptPII(strVal);
+          if (plain) {
+            r[`_plain_${k}`] = plain; // hidden plain value for fill targets
+            r[k] = maskValue(plain);  // display: masked
+          }
+        }
+      }
+      return r;
+    });
+
+    res.json({ status: true, rows: finalRows, rowCount: result.rowCount });
   } catch (err) {
     console.error('[query]', err.message);
     res.status(200).json({ status: false, rows: [], message: err.message });
@@ -2874,13 +3318,22 @@ router.post('/:app/reports', async (req, res, next) => {
     // unknown future fields without losing them.
     const props = JSON.stringify({
       pivot:          b.pivot          ?? [],
+      // Sub Report — the detail query shown under each row (css-app renders it)
+      subReports:     b.subReports     ?? [],
       title1:         b.title1         ?? '',
       title2:         b.title2         ?? '',
       title3:         b.title3         ?? '',
       exportExcel:    toBool(b.exportExcel),
       showColumn:     toBool(b.showColumn),
       autoFitColumn:  b.autoFitColumn  === false ? false : true,
+      filterButton:   b.filterButton   === false ? false : true,
       altRowColor:    toBool(b.altRowColor),
+      // Where the Grand Total (Σ) row sits. 'footer' is how every report
+      // behaved before the setting existed, so anything else falls back to it.
+      grandTotalPos:  b.grandTotalPos === 'header' ? 'header' : 'footer',
+      // Tree View: the depth column, and how deep the report opens
+      treeLevelCol:   typeof b.treeLevelCol === 'string' ? b.treeLevelCol.trim() : '',
+      treeDefaultLevel: Math.max(0, Number(b.treeDefaultLevel) || 0),
       exportMenu:     toBool(b.exportMenu),
       viewToggleHidden: b.viewToggleHidden === false || b.viewToggleHidden === 'false' ? false : true,
       tableCardView:  b.tableCardView === 'card' ? 'card' : 'table',
@@ -2889,6 +3342,19 @@ router.post('/:app/reports', async (req, res, next) => {
       cardRowNo:      toBool(b.cardRowNo),
       cardCollapse:   ['expanded','collapsed'].includes(b.cardCollapse) ? b.cardCollapse : 'none',
       cardCollapseRow: toBool(b.cardCollapseRow),
+      cardsPerRowExpr: typeof b.cardsPerRowExpr === 'string' ? b.cardsPerRowExpr.trim() : '',
+      cardFullRowExpr: typeof b.cardFullRowExpr === 'string' ? b.cardFullRowExpr.trim() : '',
+      cardMergeExpr:   typeof b.cardMergeExpr === 'string' ? b.cardMergeExpr.trim() : '',
+      cardMergeDir:    b.cardMergeDir === 'column' ? 'column' : 'row',
+      cardIndicatorValue:   typeof b.cardIndicatorValue   === 'string' ? b.cardIndicatorValue.trim()   : '',
+      cardIndicatorMax:     typeof b.cardIndicatorMax     === 'string' ? b.cardIndicatorMax.trim()     : '',
+      cardIndicatorColor:   typeof b.cardIndicatorColor   === 'string' ? b.cardIndicatorColor.trim()   : '',
+      cardIndicatorBgColor: typeof b.cardIndicatorBgColor === 'string' ? b.cardIndicatorBgColor.trim() : '',
+      cardIndicatorWidth:   Math.max(2, Math.min(20, Number(b.cardIndicatorWidth) || 6)),
+      rowColorRules:        Array.isArray(b.rowColorRules)
+        ? b.rowColorRules.filter(r => typeof r?.condition === 'string' && typeof r?.color === 'string')
+            .map(r => ({ condition: r.condition.trim(), color: r.color.trim() }))
+        : [],
       paramColumn:    Number(b.paramColumn) || 0,
       paraminheader:     toBool(b.paraminheader),
       paramheaderlayout: b.paramheaderlayout === 'top' ? 'top' : 'left',
@@ -3018,13 +3484,20 @@ router.put('/:app/reports/:iviewId', async (req, res, next) => {
 
     const props = JSON.stringify({
       pivot:           b.pivot          ?? [],
+      // Sub Report — the detail query shown under each row (css-app renders it)
+      subReports:      b.subReports     ?? [],
       title1:          b.title1         ?? '',
       title2:          b.title2         ?? '',
       title3:          b.title3         ?? '',
       exportExcel:     toBool(b.exportExcel),
       showColumn:      toBool(b.showColumn),
       autoFitColumn:   b.autoFitColumn  === false ? false : true,
+      filterButton:    b.filterButton   === false ? false : true,
       altRowColor:     toBool(b.altRowColor),
+      // Where the Grand Total (Σ) row sits — 'footer' unless Header was picked.
+      grandTotalPos:   b.grandTotalPos === 'header' ? 'header' : 'footer',
+      treeLevelCol:    typeof b.treeLevelCol === 'string' ? b.treeLevelCol.trim() : '',
+      treeDefaultLevel: Math.max(0, Number(b.treeDefaultLevel) || 0),
       exportMenu:      toBool(b.exportMenu),
       viewToggleHidden: b.viewToggleHidden === false || b.viewToggleHidden === 'false' ? false : true,
       tableCardView:   b.tableCardView === 'card' ? 'card' : 'table',
@@ -3033,6 +3506,19 @@ router.put('/:app/reports/:iviewId', async (req, res, next) => {
       cardRowNo:       toBool(b.cardRowNo),
       cardCollapse:    ['expanded','collapsed'].includes(b.cardCollapse) ? b.cardCollapse : 'none',
       cardCollapseRow: toBool(b.cardCollapseRow),
+      cardsPerRowExpr: typeof b.cardsPerRowExpr === 'string' ? b.cardsPerRowExpr.trim() : '',
+      cardFullRowExpr: typeof b.cardFullRowExpr === 'string' ? b.cardFullRowExpr.trim() : '',
+      cardMergeExpr:   typeof b.cardMergeExpr === 'string' ? b.cardMergeExpr.trim() : '',
+      cardMergeDir:    b.cardMergeDir === 'column' ? 'column' : 'row',
+      cardIndicatorValue:   typeof b.cardIndicatorValue   === 'string' ? b.cardIndicatorValue.trim()   : '',
+      cardIndicatorMax:     typeof b.cardIndicatorMax     === 'string' ? b.cardIndicatorMax.trim()     : '',
+      cardIndicatorColor:   typeof b.cardIndicatorColor   === 'string' ? b.cardIndicatorColor.trim()   : '',
+      cardIndicatorBgColor: typeof b.cardIndicatorBgColor === 'string' ? b.cardIndicatorBgColor.trim() : '',
+      cardIndicatorWidth:   Math.max(2, Math.min(20, Number(b.cardIndicatorWidth) || 6)),
+      rowColorRules:        Array.isArray(b.rowColorRules)
+        ? b.rowColorRules.filter(r => typeof r?.condition === 'string' && typeof r?.color === 'string')
+            .map(r => ({ condition: r.condition.trim(), color: r.color.trim() }))
+        : [],
       paramColumn:     Number(b.paramColumn) || 0,
       paraminheader:      toBool(b.paraminheader),
       paramheaderlayout:  b.paramheaderlayout === 'top' ? 'top' : 'left',
@@ -4064,6 +4550,7 @@ router.post('/:app/form', async (req, res, next) => {
 
     console.log(`\x1b[32m✅ Form "${caption}" [${name}] saved — tscId: ${tscId}\x1b[0m`);
 
+    await syncCssTrace(app, frmData);
     res.status(201).json({ status: true, error: undefined, data: savedForm });
 
   } catch (err) {
@@ -5130,6 +5617,7 @@ router.put('/:app/form', async (req, res, next) => {
 
     console.log(`\x1b[32m✅ Form "${caption}" [${name}] updated — tscId: ${tscId}\x1b[0m`);
 
+    await syncCssTrace(req.params.app, frmData);
     res.status(200).json({ status: true, error: undefined, data: savedForm });
 
   } catch (err) {
@@ -5253,6 +5741,43 @@ async function getPhysicalColumns(app, tableName) {
   return nameSet;
 }
 
+// ── describeTooLongField — which field caused "value too long" (PG 22001)? ───
+// Postgres' message has no column name. Checks header values (any scalar — a
+// boolean false is stored as the text "false") and every grid table's rows.
+// Returns e.g. 'Field "jobclosure": value "false" is 5 chars, column allows 1.' or null.
+async function describeTooLongField(app, physCols, data) {
+  try {
+    if (!physCols?.types || !data || typeof data !== 'object') return null
+    const varcharRe = /^(?:character varying|varchar|character|char|varchar2|nvarchar2?)\((\d+)\)$/i
+    const tooLong = (types, rowObj) => {
+      for (const col of Object.keys(rowObj)) {
+        const val = rowObj[col]
+        if (val === null || val === undefined || typeof val === 'object') continue
+        const m = varcharRe.exec(types.get(col.toLowerCase()) || '')
+        if (m && String(val).length > parseInt(m[1], 10)) return { col, val: String(val), max: parseInt(m[1], 10) }
+      }
+      return null
+    }
+    let hit = tooLong(physCols.types, data)
+    let where = ''
+    if (!hit) {
+      for (const k of Object.keys(data)) {
+        if (!Array.isArray(data[k]) || !data[k].length) continue
+        const gc = await getPhysicalColumns(app, k).catch(() => null)
+        if (!gc?.types) continue
+        for (let i = 0; i < data[k].length && !hit; i++) {
+          const r = data[k][i]
+          if (r && typeof r === 'object') { hit = tooLong(gc.types, r); if (hit) where = ` (grid ${k}, row ${i + 1})` }
+        }
+        if (hit) break
+      }
+    }
+    if (!hit) return null
+    const shown = hit.val.length > 40 ? hit.val.slice(0, 40) + '…' : hit.val
+    return `Field "${hit.col}"${where}: value "${shown}" is ${hit.val.length} chars, column allows ${hit.max}.`
+  } catch (_) { return null }
+}
+
 // ── coerceForColumn — cast JS value to match DB column type ─────────────────
 // dataType: the raw type string from getPhysicalColumns (e.g. 'varchar2(1)',
 //           'boolean', 'numeric(15,2)', 'timestamp(6)')
@@ -5273,6 +5798,17 @@ function coerceForColumn(value, dataType, dbtype) {
     const isTrue = value === true || s === 't' || s === 'true' || s === 'y'
                 || s === 'yes'  || s === '1';
     return isTrue ? 'T' : 'F';
+  }
+
+  // ── 1-char text columns on other DBs (Postgres varchar(1) / char(1), MySQL, MSSQL) ──
+  // Same idea as Oracle above, but only for real boolean values: a field whose
+  // expression is `false` sent "false" into varchar(1) → "value too long for type
+  // character varying(1)" (Garment aprde.jobclosure). Single characters pass through.
+  if (/^(character varying|varchar|character|char|nvarchar|nchar)\(1\)$/.test(dt)) {
+    const s = String(value).trim().toLowerCase();
+    if (value === true || s === 'true')  return 'T';
+    if (value === false || s === 'false') return 'F';
+    return value;
   }
 
   // ── Numeric types ──────────────────────────────────────────────────────────
@@ -5588,6 +6124,234 @@ async function saveGridRows(app, gridTableName, masterPkCol, masterId, rows, cli
  * Per map is the correct form: a header map never sees grid rows and two maps on the same
  * grid DC each see its rows once.
  */
+/**
+ * SD Map → Condition (`mapControl`).
+ *
+ * The designer offers a JS expression ("empty = always apply", "you can use
+ * form variables"), but this used to be compared to the literal string 'false'
+ * — so anything that was actually an expression, "otype == 'EXPORT ORDER'" or
+ * "qty > 0", was simply a non-empty string that is not 'false', and the map ran
+ * every time. It is evaluated per row now, so a row that fails the condition
+ * contributes nothing to the delta; a header map has one row, which is the same
+ * as skipping the whole map.
+ *
+ * Returns a function (row) => boolean. An empty condition, or one that cannot
+ * be compiled, returns a function that always allows the row: a map silently
+ * doing nothing is harder to notice than one that still runs.
+ */
+/**
+ * Oracle-style `if(cond, trueVal, falseVal)` → `(cond ? trueVal : falseVal)`.
+ *
+ * The same rewrite css-app applies to a form's expressions and to a pop grid's
+ * Ok / Open validation, so a condition written the way the rest of the designer
+ * accepts it also works here. Nesting and quoted strings are handled, so a
+ * comma or a bracket inside '...' is not read as an argument separator.
+ */
+function rewriteIfExpr(expr) {
+  if (!expr || !/\bif\s*\(/.test(expr)) return expr;
+  const parseAt = (s, parenStart) => {
+    let depth = 0, i = parenStart;
+    const args = [];
+    let buf = '';
+    for (; i < s.length; i++) {
+      const ch = s[i];
+      if (ch === "'" || ch === '"') {              // copy a string literal verbatim
+        const q = ch; buf += ch; i++;
+        while (i < s.length && s[i] !== q) { buf += s[i]; i++; }
+        buf += s[i] ?? '';
+      } else if (ch === '(') { depth++; if (depth > 1) buf += ch; }
+      else if (ch === ')') { depth--; if (depth === 0) { args.push(buf); i++; break; } else buf += ch; }
+      else if (ch === ',' && depth === 1) { args.push(buf); buf = ''; }
+      else buf += ch;
+    }
+    const parts = args.map(a => rewriteIfExpr(a.trim()));
+    if (parts.length >= 3) return { text: `(${parts[0]} ? ${parts[1]} : ${parts[2]})`, end: i };
+    if (parts.length === 2) return { text: `(${parts[0]} ? ${parts[1]} : undefined)`, end: i };
+    return { text: `(${parts.join(',')})`, end: i };
+  };
+  let out = '', i = 0;
+  while (i < expr.length) {
+    const m = expr.slice(i).match(/^if\s*\(/);
+    const prevOk = i === 0 || !/[a-zA-Z0-9_$]/.test(expr[i - 1]);
+    if (m && prevOk) {
+      const { text, end } = parseAt(expr, i + m[0].length - 1);
+      out += text; i = end;
+    } else { out += expr[i]; i++; }
+  }
+  return out;
+}
+
+function makeMapControl(mapControl, mapName) {
+  const raw = String(mapControl ?? '').trim();
+  // if(a, b, c) is rewritten to a ternary before anything else looks at it
+  const expr = rewriteIfExpr(raw);
+  if (!expr || expr === 'true') return () => true;
+  if (expr === 'false') return () => false;
+
+  const IDENT = /^[A-Za-z_$][A-Za-z0-9_$]*$/;
+  // the message quotes what the designer actually typed, not the rewrite
+  const warn = (what, msg) =>
+    console.warn(`[sdMap] ${mapName || ''} condition "${raw}" ${what} — running the map:`, msg);
+
+  // The condition arrives in the request body, so it is NEVER handed to new Function / eval
+  // (that allowed any logged-in user to run OS commands). It is parsed into a tree by
+  // parseCondExpr and evaluated against the row only: field names, literals, operators,
+  // ?: and a whitelist of string methods.
+  let ast;
+  try { ast = parseCondExpr(expr); }
+  catch (e) { warn('could not be compiled', e.message); return () => true; }
+
+  let warned = false;
+  return row => {
+    try {
+      const src = row || {};
+      const scope = Object.create(null);
+      const put = (o, onlyNew) => {
+        for (const k of Object.keys(o)) {
+          if (!IDENT.test(k) || k === '__hdr') continue;
+          if (onlyNew && k in scope) continue;
+          const v = o[k];
+          if (v && typeof v === 'object' && !Array.isArray(v) && 'value' in v) {
+            // a Reference field reads as what the screen shows; "_name" keeps the id
+            scope[k] = v.label ?? v.value ?? null;
+            if (!(`_${k}` in o) && !(`_${k}` in scope)) scope[`_${k}`] = v.value;
+          } else {
+            scope[k] = v;
+          }
+        }
+      };
+      put(src, false);
+      // a grid row carries its record's header as __hdr, so a grid map's condition can test
+      // a header field (potype, stktype…); the row's own field always wins
+      if (src.__hdr && typeof src.__hdr === 'object' && !Array.isArray(src.__hdr)) put(src.__hdr, true);
+      return !!evalCondExpr(ast, scope);
+    } catch (e) {
+      if (!warned) { warned = true; warn('failed', e.message); }
+      return true;
+    }
+  };
+}
+
+/**
+ * Safe expression parser for sdMap conditions — no access to JS globals or prototypes.
+ * Grammar: ternary → or → and → equality → relational → additive → multiplicative → unary → postfix → primary
+ * Postfix allows `.length` and calls to the string methods in COND_METHODS only.
+ */
+const COND_METHODS = new Set(['toUpperCase', 'toLowerCase', 'trim', 'includes', 'startsWith', 'endsWith', 'indexOf', 'substring', 'slice']);
+function parseCondExpr(src) {
+  const toks = [];
+  const re = /\s*(?:(\d+(?:\.\d+)?)|('(?:[^'\\]|\\.)*'|"(?:[^"\\]|\\.)*")|([A-Za-z_$][A-Za-z0-9_$]*)|(===|!==|==|!=|<=|>=|&&|\|\||[-+*/%<>!?:().,]))/y;
+  let pos = 0;
+  while (pos < src.length) {
+    if (/^\s*$/.test(src.slice(pos))) break;
+    re.lastIndex = pos;
+    const m = re.exec(src);
+    if (!m) throw new Error(`unexpected character at ${pos}: "${src.slice(pos, pos + 10)}"`);
+    pos = re.lastIndex;
+    if (m[1] !== undefined) toks.push({ t: 'num', v: Number(m[1]) });
+    else if (m[2] !== undefined) toks.push({ t: 'str', v: m[2].slice(1, -1).replace(/\\(.)/g, '$1') });
+    else if (m[3] !== undefined) toks.push({ t: 'id', v: m[3] });
+    else toks.push({ t: 'op', v: m[4] });
+  }
+  let i = 0;
+  const peek = () => toks[i];
+  const isOp = (...ops) => toks[i] && toks[i].t === 'op' && ops.includes(toks[i].v);
+  const expect = (op) => { if (!isOp(op)) throw new Error(`expected "${op}"`); i++; };
+  const bin = (next, ops) => () => {
+    let left = next();
+    while (isOp(...ops)) { const op = toks[i++].v; left = { k: 'bin', op, left, right: next() }; }
+    return left;
+  };
+  const primary = () => {
+    const tk = toks[i++];
+    if (!tk) throw new Error('unexpected end of expression');
+    if (tk.t === 'num' || tk.t === 'str') return { k: 'lit', v: tk.v };
+    if (tk.t === 'id') {
+      if (tk.v === 'true') return { k: 'lit', v: true };
+      if (tk.v === 'false') return { k: 'lit', v: false };
+      if (tk.v === 'null') return { k: 'lit', v: null };
+      if (tk.v === 'undefined') return { k: 'lit', v: undefined };
+      return { k: 'var', name: tk.v };
+    }
+    if (tk.t === 'op' && tk.v === '(') { const e = ternary(); expect(')'); return e; }
+    throw new Error(`unexpected "${tk.v}"`);
+  };
+  const postfix = () => {
+    let node = primary();
+    while (isOp('.')) {
+      i++;
+      const name = toks[i++];
+      if (!name || name.t !== 'id') throw new Error('expected a property name after "."');
+      if (isOp('(')) {
+        if (!COND_METHODS.has(name.v)) throw new Error(`method "${name.v}" is not allowed`);
+        i++;
+        const args = [];
+        if (!isOp(')')) { do { args.push(ternary()); } while (isOp(',') && ++i); }
+        expect(')');
+        node = { k: 'call', obj: node, name: name.v, args };
+      } else {
+        if (name.v !== 'length') throw new Error(`property "${name.v}" is not allowed`);
+        node = { k: 'len', obj: node };
+      }
+    }
+    return node;
+  };
+  const unary = () => {
+    if (isOp('!', '-', '+')) { const op = toks[i++].v; return { k: 'un', op, arg: unary() }; }
+    return postfix();
+  };
+  const mul = bin(unary, ['*', '/', '%']);
+  const add = bin(mul, ['+', '-']);
+  const rel = bin(add, ['<', '<=', '>', '>=']);
+  const eq  = bin(rel, ['==', '!=', '===', '!==']);
+  const and = bin(eq, ['&&']);
+  const or  = bin(and, ['||']);
+  function ternary() {
+    const cond = or();
+    if (!isOp('?')) return cond;
+    i++;
+    const a = ternary(); expect(':');
+    return { k: 'tern', cond, a, b: ternary() };
+  }
+  const ast = ternary();
+  if (i < toks.length) throw new Error(`unexpected "${peek().v}"`);
+  return ast;
+}
+
+function evalCondExpr(n, scope) {
+  switch (n.k) {
+    case 'lit': return n.v;
+    case 'var': return Object.prototype.hasOwnProperty.call(scope, n.name) ? scope[n.name] : undefined;
+    case 'tern': return evalCondExpr(n.cond, scope) ? evalCondExpr(n.a, scope) : evalCondExpr(n.b, scope);
+    case 'un': {
+      const v = evalCondExpr(n.arg, scope);
+      return n.op === '!' ? !v : n.op === '-' ? -v : +v;
+    }
+    case 'len': { const o = evalCondExpr(n.obj, scope); return (typeof o === 'string' || Array.isArray(o)) ? o.length : undefined; }
+    case 'call': {
+      const o = evalCondExpr(n.obj, scope);
+      if (o == null) return undefined;
+      const s = String(o);
+      return String.prototype[n.name].apply(s, n.args.map(a => evalCondExpr(a, scope)));
+    }
+    case 'bin': {
+      if (n.op === '&&') return evalCondExpr(n.left, scope) && evalCondExpr(n.right, scope);
+      if (n.op === '||') return evalCondExpr(n.left, scope) || evalCondExpr(n.right, scope);
+      const l = evalCondExpr(n.left, scope), r = evalCondExpr(n.right, scope);
+      switch (n.op) {
+        /* eslint-disable eqeqeq */
+        case '==': return l == r;   case '!=': return l != r;
+        case '===': return l === r; case '!==': return l !== r;
+        case '<': return l < r;     case '<=': return l <= r;
+        case '>': return l > r;     case '>=': return l >= r;
+        case '+': return l + r;     case '-': return l - r;
+        case '*': return l * r;     case '/': return l / r;   case '%': return l % r;
+      }
+    }
+  }
+  throw new Error('bad expression node');
+}
+
 async function executeSDMapInTx(sourceApp, maps, rows, oldRows, operation, extClient = null) {
   if (!Array.isArray(maps) || !maps.length) return;
 
@@ -5604,11 +6368,12 @@ async function executeSDMapInTx(sourceApp, maps, rows, oldRows, operation, extCl
     const targetApp = (map.appName || '').trim() || sourceApp;
 
     if (!targetApp || !targetTableName || !targetMapField || !sourceMapField || !fields.length) continue;
-    if (mapControl && mapControl.trim() === 'false') continue;
+    const allow = makeMapControl(mapControl, map.name);
 
     // Build deltas: { fkValue: { targetField: { type, newSum, oldSum } } }
     const deltas = {};
     for (const row of mapRows) {
+      if (!allow(row)) continue;
       const fkVal = unwrap(row[sourceMapField]);
       if (fkVal == null || fkVal === '') continue;
       const key = String(fkVal);
@@ -5622,6 +6387,9 @@ async function executeSDMapInTx(sourceApp, maps, rows, oldRows, operation, extCl
     }
     if (operation === 'update' || operation === 'delete') {
       for (const row of mapOldRows) {
+        // the OLD row is tested with its own values, so a row that used to pass
+        // the condition still has its old contribution taken back out
+        if (!allow(row)) continue;
         const fkVal = unwrap(row[sourceMapField]);
         if (fkVal == null || fkVal === '') continue;
         const key = String(fkVal);
@@ -5718,8 +6486,13 @@ async function reverseMapsForRecord(app, formName, id, client) {
     const doc = docs.find(d => d.name === map.sourceDcName);
     if (!doc) { oldRows.push([]); continue; }
     if (doc.asGrid) {
-      if (!gridCache.has(doc.tableName))
-        gridCache.set(doc.tableName, (await client.query(`SELECT * FROM "${doc.tableName}" WHERE "${tableName}id" = $1`, [id])).rows);
+      if (!gridCache.has(doc.tableName)) {
+        const g = (await client.query(`SELECT * FROM "${doc.tableName}" WHERE "${tableName}id" = $1`, [id])).rows;
+        // header for the map Condition (see makeMapControl) — read only when a map has one
+        if (header === undefined && maps.some(m => String(m.mapControl ?? '').trim() && String(m.mapControl).trim() !== 'true'))
+          header = (await client.query(`SELECT * FROM "${tableName}" WHERE "${pkCol}" = $1`, [id])).rows[0] || null;
+        gridCache.set(doc.tableName, header ? g.map(r => ({ ...r, __hdr: header })) : g);
+      }
       oldRows.push(gridCache.get(doc.tableName));
     } else {
       if (header === undefined) header = (await client.query(`SELECT * FROM "${tableName}" WHERE "${pkCol}" = $1`, [id])).rows[0] || null;
@@ -5771,6 +6544,44 @@ router.post('/:app/form/:name', async (req, res, next) => {
     const imageFieldNames = new Set(
       schemaFields.filter(f => f.modeOfEntry === 'Image').map(f => f.name.toLowerCase())
     );
+    // Build PII field name set for encryption
+    // Reference (Select) fields hold a BIGINT FK id — never widen/encrypt them (breaks the FK constraint)
+    const piiFieldNames = new Set(
+      schemaFields.filter(f => (f.isPII === true || f.isPII === 'true') && !(f.isReference && f.sql?.sourceTable)).map(f => f.name.toLowerCase())
+    );
+
+    // Auto-widen PII columns to VARCHAR(100) so encrypted strings (56-80 chars) can be stored.
+    // Applies to ALL PII fields whose current column is narrower than 100 chars
+    // (numeric columns are also converted to VARCHAR since ENC:... is a string).
+    if (piiFieldNames.size && process.env.DB_ENCRYPT_KEY && process.env.DB_ENCRYPT_KEY.length >= 64) {
+      for (const piiCol of piiFieldNames) {
+        const colType = (physCols.types?.get(piiCol) || '').toLowerCase()
+        // Skip if already wide enough varchar/text
+        const isWideEnough = /^(text|clob|nclob)$/.test(colType) ||
+          (/^(varchar|character varying|nvarchar|varchar2|char)/.test(colType) &&
+           parseInt((colType.match(/\d+/) || ['0'])[0], 10) >= 100)
+        if (isWideEnough) continue
+        try {
+          const dbt = physCols.dbtype
+          let alterSql
+          if (dbt === 'oracle') {
+            alterSql = `ALTER TABLE "${tableName}" MODIFY "${piiCol}" VARCHAR2(100)`
+          } else if (dbt === 'mssql') {
+            alterSql = `ALTER TABLE "${tableName}" ALTER COLUMN "${piiCol}" NVARCHAR(100)`
+          } else {
+            alterSql = `ALTER TABLE "${tableName}" ALTER COLUMN "${piiCol}" TYPE VARCHAR(100) USING "${piiCol}"::TEXT`
+          }
+          const _sp = dbt !== 'oracle' && dbt !== 'mssql'
+          if (_sp) await client.query('SAVEPOINT css_pii_widen')
+          try { await client.query(alterSql); if (_sp) await client.query('RELEASE SAVEPOINT css_pii_widen') }
+          catch (e) { if (_sp) await client.query('ROLLBACK TO SAVEPOINT css_pii_widen'); throw e }
+          physCols.types?.set(piiCol, 'varchar(100)')
+          console.log(`[PII] Auto-widened ${tableName}.${piiCol} (was ${colType || 'unknown'}) → VARCHAR(100)`)
+        } catch (alterErr) {
+          console.warn(`[PII] Could not widen ${tableName}.${piiCol}:`, alterErr.message)
+        }
+      }
+    }
 
     const SKIP = new Set([pkCol, 'recid', 'tsid', 'createdon', 'updateon', 'createdby', 'updateby', 'username']);
     const scalarCols = Object.keys(data).filter(k =>
@@ -5790,6 +6601,8 @@ router.post('/:app/form/:name', async (req, res, next) => {
     const colValues = scalarCols.map(c => {
       const raw      = data[c] ?? null;
       const dataType = physCols.types?.get(c.toLowerCase());
+      // For PII fields: encrypt as string (column already widened to VARCHAR above if needed)
+      if (piiFieldNames.has(c.toLowerCase())) return encryptPII(String(raw ?? ''))
       return dataType ? coerceForColumn(raw, dataType, physCols.dbtype) : raw;
     });
     const user      = req.user?.username || req.user?.email || 'user';
@@ -5877,13 +6690,14 @@ router.post('/:app/form/:name', async (req, res, next) => {
     // the main record, all previous posts, and all cross-app posts together.
     const schema = JSON.parse((await appQuery(app, 'SELECT datafile FROM cssforms WHERE TRIM(name) = $1', [name.trim()])
       .then(r => r.rows[0]?.datafile)) || '{}');
-    const sdPosts = schema.sdPost ?? [];
+    const sdPosts = _trimSdPost(schema.sdPost);
     if (sdPosts.length) {
       // Re-fetch saved grid rows with their REAL PKs using the SAME transaction client.
       const savedData = { ...data, recid: id, id };
-      const { rows: gridDocsList } = await client.query(
+      const { rows: gridDocRows } = await client.query(
         'SELECT name, tablename FROM cssdocuments WHERE TRIM(tscreen) = $1 AND asgrid = true', [name.trim()]
       );
+      const gridDocsList = _gridDocsOf(schema, gridDocRows);
       for (const gd of gridDocsList) {
         const gt = gd.tablename.trim();
         const { rows: freshRows } = await client.query(
@@ -5917,26 +6731,18 @@ router.post('/:app/form/:name', async (req, res, next) => {
     // populate err.column. Identify the offending field by checking each column
     // value length against the DB column's character varying limit.
     let enrichedMessage = err.message;
-    if (err.code === '22001' && physCols?.types && typeof data === 'object' && data !== null) {
-      try {
-        const varcharRe = /^character varying\((\d+)\)$/i;
-        for (const col of Object.keys(data)) {
-          const val = data[col];
-          if (typeof val !== 'string') continue;
-          const dbType = physCols.types.get(col.toLowerCase()) || '';
-          const m = varcharRe.exec(dbType);
-          if (m) {
-            const maxLen = parseInt(m[1], 10);
-            if (val.length > maxLen) {
-              enrichedMessage = `Field "${col}" value too long: ${val.length} chars (max ${maxLen}). ${err.message}`;
-              break;
-            }
-          }
-        }
-      } catch (_) { /* ignore */ }
+    if (err.code === '25P02' && client.__firstErr) {
+      const fe = client.__firstErr;
+      enrichedMessage = `${fe.message} [earlier failed statement: ${fe.sql}]`;
+      console.error('[form save] first error in the aborted transaction:', fe);
+    }
+    if (err.code === '22001') {
+      const which = await describeTooLongField(app, physCols, data)
+      if (which) enrichedMessage = `${which} ${err.message}`
     }
 
     console.error('[POST form/:name]', enrichedMessage, { detail: err.detail, hint: err.hint, where: err.where, column: err.column, table: err.table, code: err.code });
+    if (err && err.stack) console.error(err.stack.split('\n').slice(0,6).join('\n'));
     res.status(200).json({ status: false, error: { errMessage: enrichedMessage, detail: err.detail || null, hint: err.hint || null, where: err.where || null, column: err.column || null, table: err.table || null, code: err.code || null } });
   } finally {
     client.release();
@@ -6048,6 +6854,40 @@ router.put('/:app/form/:name', async (req, res, next) => {
     // Process Image-mode fields: base64 data-URL → save to disk → replace with path
     const putSchemaFields = await getSchemaFields(app, name);
     processImageFields(data, putSchemaFields, app, name, recid);
+    // Build PII field name set for encryption on update
+    const putPiiFieldNames = new Set(
+      putSchemaFields.filter(f => (f.isPII === true || f.isPII === 'true') && !(f.isReference && f.sql?.sourceTable)).map(f => f.name.toLowerCase())
+    );
+
+    // Auto-widen PII columns to VARCHAR(100) so encrypted strings can be stored
+    if (putPiiFieldNames.size && process.env.DB_ENCRYPT_KEY && process.env.DB_ENCRYPT_KEY.length >= 64) {
+      for (const piiCol of putPiiFieldNames) {
+        const colType = (physCols.types?.get(piiCol) || '').toLowerCase()
+        const isWideEnough = /^(text|clob|nclob)$/.test(colType) ||
+          (/^(varchar|character varying|nvarchar|varchar2|char)/.test(colType) &&
+           parseInt((colType.match(/\d+/) || ['0'])[0], 10) >= 100)
+        if (isWideEnough) continue
+        try {
+          const dbt = physCols.dbtype
+          let alterSql
+          if (dbt === 'oracle') {
+            alterSql = `ALTER TABLE "${tableName}" MODIFY "${piiCol}" VARCHAR2(100)`
+          } else if (dbt === 'mssql') {
+            alterSql = `ALTER TABLE "${tableName}" ALTER COLUMN "${piiCol}" NVARCHAR(100)`
+          } else {
+            alterSql = `ALTER TABLE "${tableName}" ALTER COLUMN "${piiCol}" TYPE VARCHAR(100) USING "${piiCol}"::TEXT`
+          }
+          const _sp = dbt !== 'oracle' && dbt !== 'mssql'
+          if (_sp) await client.query('SAVEPOINT css_pii_widen')
+          try { await client.query(alterSql); if (_sp) await client.query('RELEASE SAVEPOINT css_pii_widen') }
+          catch (e) { if (_sp) await client.query('ROLLBACK TO SAVEPOINT css_pii_widen'); throw e }
+          physCols.types?.set(piiCol, 'varchar(100)')
+          console.log(`[PII] Auto-widened ${tableName}.${piiCol} (was ${colType || 'unknown'}) → VARCHAR(100)`)
+        } catch (alterErr) {
+          console.warn(`[PII] Could not widen ${tableName}.${piiCol}:`, alterErr.message)
+        }
+      }
+    }
 
     // ── mapfield protection ───────────────────────────────────────────────────
     // Fields marked mapfield:true in the form designer are updated ONLY via
@@ -6082,6 +6922,8 @@ router.put('/:app/form/:name', async (req, res, next) => {
     const colValues  = scalarCols.map(c => {
       const raw      = data[c] ?? null;
       const dataType = physCols.types?.get(c.toLowerCase());
+      // For PII fields: encrypt as string (column already widened to VARCHAR above if needed)
+      if (putPiiFieldNames.has(c.toLowerCase())) return encryptPII(String(raw ?? ''))
       return dataType ? coerceForColumn(raw, dataType, physCols.dbtype) : raw;
     });
 
@@ -6101,14 +6943,15 @@ router.put('/:app/form/:name', async (req, res, next) => {
     // ── Fetch original record BEFORE grid update (needed for sdPost deletedList) ─
     const schemaPut = JSON.parse((await appQuery(app, 'SELECT datafile FROM cssforms WHERE TRIM(name) = $1', [name.trim()])
       .then(r => r.rows[0]?.datafile)) || '{}');
-    const sdPostsPut = schemaPut.sdPost ?? [];
+    const sdPostsPut = _trimSdPost(schemaPut.sdPost);
 
     // Fetch original grid rows for each grid DC (to compute deleted rows after update)
     let originalGridData = {};
     if (sdPostsPut.length) {
-      const { rows: gridDocsPut } = await appQuery(app,
+      const { rows: gridDocRowsPut } = await appQuery(app,
         'SELECT name, tablename FROM cssdocuments WHERE TRIM(tscreen) = $1 AND asgrid = true', [name.trim()]
       );
+      const gridDocsPut = _gridDocsOf(schemaPut, gridDocRowsPut);
       for (const gd of gridDocsPut) {
         const gt = gd.tablename.trim();
         const { rows: origRows } = await appQuery(app,
@@ -6153,23 +6996,14 @@ router.put('/:app/form/:name', async (req, res, next) => {
     await client.query('ROLLBACK');
 
     let enrichedMessage = err.message;
-    if (err.code === '22001' && typeof data === 'object' && data !== null) {
-      try {
-        const varcharRe = /^character varying\((\d+)\)$/i;
-        for (const col of Object.keys(data)) {
-          const val = data[col];
-          if (typeof val !== 'string') continue;
-          const dbType = physCols.types?.get(col.toLowerCase()) || '';
-          const m = varcharRe.exec(dbType);
-          if (m) {
-            const maxLen = parseInt(m[1], 10);
-            if (val.length > maxLen) {
-              enrichedMessage = `Field "${col}" value too long: ${val.length} chars (max ${maxLen}). ${err.message}`;
-              break;
-            }
-          }
-        }
-      } catch (_) { /* ignore */ }
+    if (err.code === '25P02' && client.__firstErr) {
+      const fe = client.__firstErr;
+      enrichedMessage = `${fe.message} [earlier failed statement: ${fe.sql}]`;
+      console.error('[form save] first error in the aborted transaction:', fe);
+    }
+    if (err.code === '22001') {
+      const which = await describeTooLongField(app, physCols, data)
+      if (which) enrichedMessage = `${which} ${err.message}`
     }
 
     console.error('[PUT form/:name]', enrichedMessage, {
@@ -6181,6 +7015,7 @@ router.put('/:app/form/:name', async (req, res, next) => {
       constraint: err.constraint,
       code:       err.code,
     });
+    if (err && err.stack) console.error(err.stack.split('\n').slice(0,6).join('\n'));
     res.status(200).json({
       status: false,
       error: {
@@ -6416,12 +7251,22 @@ router.get('/:app/form/:name/:id', async (req, res, next) => {
     );
     if (!rows[0]) return res.status(404).json({ status: false, error: { errMessage: 'Record not found.' } });
 
+    // Decrypt PII fields before returning to client
+    const getSchemaFieldsForGet = await getSchemaFields(app, name);
+    const getPiiNames = new Set(
+      getSchemaFieldsForGet.filter(f => f.isPII === true || f.isPII === 'true').map(f => f.name.toLowerCase())
+    );
+
     // Also fetch related grid document rows
     const { rows: gridDocs } = await appQuery(app,
       `SELECT name, tablename FROM cssdocuments WHERE TRIM(tscreen) = $1 AND asgrid = true`,
       [name.trim()]
     );
     const record = { ...rows[0] };
+    // Apply decryption to PII fields
+    for (const k of Object.keys(record)) {
+      if (getPiiNames.has(k.toLowerCase())) record[k] = decryptPII(record[k])
+    }
     for (const gd of gridDocs) {
       const gridTable = gd.tablename.trim();
       const fkCol     = `${tableName}id`;
@@ -6657,7 +7502,35 @@ router.post('/:app/form/:name/find', async (req, res, next) => {
       values
     );
 
-    res.json({ status: true, data: rows });
+    // Mask PII fields in list results (DPDP Act — partial mask in list view)
+    const findSchemaFields = await getSchemaFields(app, name);
+    const findPiiNames = new Set(
+      findSchemaFields.filter(f => f.isPII === true || f.isPII === 'true').map(f => f.name.toLowerCase())
+    );
+    const maskedRows = findPiiNames.size
+      ? rows.map(row => {
+          const r = { ...row }
+          for (const k of Object.keys(r)) {
+            if (!findPiiNames.has(k.toLowerCase())) continue
+            const plain = decryptPII(r[k])          // decrypt first
+            if (!plain) continue
+            const s = String(plain)
+            // Mask: show first 3 chars + stars + last 2 chars
+            if (s.includes('@')) {
+              // email: show first 3 of local part + *** + domain
+              const [local, domain] = s.split('@')
+              r[k] = local.slice(0, 3) + '***@' + (domain || '')
+            } else if (s.length <= 4) {
+              r[k] = '****'
+            } else {
+              r[k] = s.slice(0, 3) + '*'.repeat(Math.min(s.length - 5, 5)) + s.slice(-2)
+            }
+          }
+          return r
+        })
+      : rows;
+
+    res.json({ status: true, data: maskedRows });
   } catch (err) {
     console.error('[POST form/:name/find]', err.message);
     res.status(500).json({ status: false, error: { errMessage: err.message } });
@@ -6709,7 +7582,7 @@ async function cancelRecordTree(app, formName, id, client, user, out, later, dep
   }
   out.push({ app, form: formName, id: String(id) })
   const df = JSON.parse((await appQuery(app, 'SELECT datafile FROM cssforms WHERE TRIM(name) = $1', [formName.trim()]).then(x => x.rows[0]?.datafile)) || '{}')
-  for (const post of df.sdPost ?? []) {
+  for (const post of _trimSdPost(df.sdPost)) {
     try {
       const t = await _postTargetIds(app, formName, id, tableName, post)
       if (!t) continue
@@ -6888,7 +7761,7 @@ router.delete('/:app/form/:name/:id', async (req, res, next) => {
     // ── sdPost: delete linked records in target apps ──────────────────────────
     const schemaDel = JSON.parse((await appQuery(app, 'SELECT datafile FROM cssforms WHERE TRIM(name) = $1', [name.trim()])
       .then(r => r.rows[0]?.datafile)) || '{}');
-    const sdPostsDel = schemaDel.sdPost ?? [];
+    const sdPostsDel = _trimSdPost(schemaDel.sdPost);
     if (sdPostsDel.length) {
       const user = req.user?.username || req.user?.email || 'user';
       for (const post of sdPostsDel) {
@@ -7028,8 +7901,8 @@ async function executeSDPostsUpdateInTx(sourceApp, sourceClient, sdPosts, savedD
 
         // Resolve basedOn → sourceIdList + deletedList
         const { rows: srcDocRows } = await appQuery(sourceApp,
-          'SELECT name, tablename, asgrid FROM cssdocuments WHERE TRIM(tscreen) = $1 AND name = $2 LIMIT 1',
-          [srcPage, post.basedOn]
+          'SELECT name, tablename, asgrid FROM cssdocuments WHERE TRIM(tscreen) = $1 AND TRIM(name) = $2 LIMIT 1',
+          [String(srcPage ?? '').trim(), String(post.basedOn ?? '').trim()]
         );
         const basedOnDoc    = srcDocRows[0];
         const basedOnTbl    = basedOnDoc?.tablename?.trim();
@@ -7263,6 +8136,8 @@ async function parsePost(post, sourceData, user, sourceApp) {
   // Resolve basedOn DC name -> tableName using the SOURCE form schema
   // post.sourcePage is the source form name (e.g. "expjl")
   const sourcePage = (post.sourcePage || '').trim();
+  const _nm = v => String(v ?? '').trim().toLowerCase();   // CHAR columns / designer values may carry trailing spaces
+  let srcFormDocs = [];                                     // source form documents (name / tableName / asGrid)
   let basedOnTableName = null;
   if (sourcePage) {
     const { rows: srcSchemaRows } = await appQuery(sourceApp,
@@ -7270,12 +8145,28 @@ async function parsePost(post, sourceData, user, sourceApp) {
     );
     if (srcSchemaRows.length) {
       const srcForm = JSON.parse(srcSchemaRows[0].datafile || '{}');
-      const basedOnDoc = (srcForm.documents || []).find(
-        d => d.name === post.basedOn || d.tableName === post.basedOn
+      srcFormDocs = srcForm.documents || [];
+      const basedOnDoc = srcFormDocs.find(
+        d => _nm(d.name) === _nm(post.basedOn) || _nm(d.tableName) === _nm(post.basedOn)
       );
       if (basedOnDoc) basedOnTableName = basedOnDoc.tableName;
     }
   }
+
+  // Resolve a source DC name (dc1/dc2 …) → { tableName, asGrid }.
+  // The form schema (cssforms.datafile) is the primary source; cssdocuments is only a fallback,
+  // because an imported application may not have its cssdocuments rows in step with the schema.
+  const resolveSrcDoc = async (dcName) => {
+    const key = _nm(dcName);
+    const fromSchema = srcFormDocs.find(d => _nm(d.name) === key || _nm(d.tableName) === key);
+    if (fromSchema) return { tableName: String(fromSchema.tableName || '').trim(), asGrid: !!fromSchema.asGrid };
+    const { rows } = await appQuery(sourceApp,
+      'SELECT tablename, asgrid FROM cssdocuments WHERE TRIM(tscreen) = $1 AND TRIM(name) = $2 LIMIT 1',
+      [sourcePage, String(dcName ?? '').trim()]
+    ).catch(() => ({ rows: [] }));
+    if (!rows.length) return null;
+    return { tableName: String(rows[0].tablename || '').trim(), asGrid: !!rows[0].asgrid };
+  };
   // Fallback: scan sourceData for array key matching dc name or resolved tableName
   let basedOnRows = null;
   let basedOnIsGrid = false;
@@ -7349,7 +8240,7 @@ async function parsePost(post, sourceData, user, sourceApp) {
     for (const mapEntry of maps) {
       const { dcname, rowControl, fields: dcFields = [] } = mapEntry;
       // Find target DC in target form
-      const tarDC = tDocs.find(d => d.name === dcname);
+      const tarDC = tDocs.find(d => _nm(d.name) === _nm(dcname)) || tDocs.find(d => _nm(d.tableName) === _nm(dcname));
       if (!tarDC) {
         console.warn('[parsePost]', post.postName, '| target DC "' + dcname + '" not found in', tDocs.map(d => d.name));
         continue;
@@ -7415,34 +8306,34 @@ async function parsePost(post, sourceData, user, sourceApp) {
         if (isNestedSdc) {
           // New multi-source-DC structure: dcFields = [ { sdcname, rowControl, fields[] }, ... ]
           for (const sdcEntry of dcFields) {
-            const sdcName = sdcEntry.sdcname;  // source form DC name e.g. "dc1", "dc2"
+            const sdcName = String(sdcEntry.sdcname ?? '').trim();  // source form DC name e.g. "dc1", "dc2"
             const rowFields = sdcEntry.fields || [];
             const rControl  = sdcEntry.rowControl;
 
             // Resolve source data for this sdcname
-            // sdcname refers to a DC name → find its tableName from source schema
+            // sdcname refers to a DC name → find its tableName from the source form schema
             let srcRows = null;
-            // Check if sourceData has the sdcname as a direct key (tableName or dcname match)
+            // 1) sourceData may already carry the sdcname itself as a key
             for (const [key, val] of Object.entries(sourceData)) {
               if (!Array.isArray(val)) continue;
-              if (key.toLowerCase() === sdcName.toLowerCase()) { srcRows = val; break; }
+              if (_nm(key) === _nm(sdcName)) { srcRows = val; break; }
             }
-            console.log('[parsePost] sdcName:', sdcName, '| srcRows from direct key:', srcRows ? srcRows.length : 'not found');
-            // If sdcname is a DC name (dc1/dc2), resolve via source schema
+            // 2) DC name (dc1/dc2 …) → tableName from the schema (cssdocuments as fallback)
             if (!srcRows) {
-              const { rows: sdcDocRows } = await appQuery(sourceApp,
-                'SELECT tablename, asgrid FROM cssdocuments WHERE TRIM(tscreen) = $1 AND name = $2 LIMIT 1',
-                [(post.sourcePage || '').trim(), sdcName]
-              ).catch(() => ({ rows: [] }));
-              const sdcDoc = sdcDocRows[0];
-              if (sdcDoc) {
-                const tblKey = sdcDoc.tablename.trim();
-                if (sdcDoc.asgrid && Array.isArray(sourceData[tblKey])) {
-                  srcRows = sourceData[tblKey];
-                } else if (!sdcDoc.asgrid) {
-                  // Header DC — treat sourceData itself as single row
-                  srcRows = [sourceData];
-                }
+              const sdcDoc = await resolveSrcDoc(sdcName);
+              if (!sdcDoc) {
+                console.warn('[parsePost]', post.postName, '| source DC "' + sdcName + '" not found in form', sourcePage,
+                  '| schema DCs:', srcFormDocs.map(d => d.name));
+              } else if (sdcDoc.asGrid) {
+                // Grid DC — match the table key case-insensitively
+                const gKey = Object.keys(sourceData).find(k => _nm(k) === _nm(sdcDoc.tableName) && Array.isArray(sourceData[k]));
+                // No rows saved for this grid → no target rows (never fall back to the header row,
+                // that would post one empty row into the target grid)
+                srcRows = gKey ? sourceData[gKey] : [];
+                console.log('[parsePost]', post.postName, '| sdc', sdcName, '→', sdcDoc.tableName, '| rows:', srcRows.length);
+              } else {
+                // Header DC — treat sourceData itself as single row
+                srcRows = [sourceData];
               }
             }
             // Final fallback — header row
@@ -7547,7 +8438,7 @@ async function cascadeDeleteSDPost(targetApp, targetPage, recordId, pkCol, clien
     ).catch(() => ({ rows: [] }));
     if (!tSchemaRows.length) return;
     const tSchema = JSON.parse(tSchemaRows[0].datafile || '{}');
-    const tSdPosts = tSchema.sdPost ?? [];
+    const tSdPosts = _trimSdPost(tSchema.sdPost);
     if (!tSdPosts.length) return;
 
     for (const post of tSdPosts) {
@@ -7639,16 +8530,17 @@ async function cascadeSDPost(targetApp, targetPage, targetData, id, pkCol, clien
     ).catch(() => ({ rows: [] }));
     if (!tSchemaRows.length) return;
     const tSchema = JSON.parse(tSchemaRows[0].datafile || '{}');
-    const tSdPosts = tSchema.sdPost ?? [];
+    const tSdPosts = _trimSdPost(tSchema.sdPost);
     console.log('[cascadeSDPost]', operation, targetPage.trim(), '| sdPost count:', tSdPosts.length);
     if (!tSdPosts.length) return;
 
     // Build savedData with real PKs
     const savedData = { ...targetData, recid: id, id };
-    const { rows: gridDocsList } = await appQuery(targetApp,
+    const { rows: gridDocRowsC } = await appQuery(targetApp,
       'SELECT name, tablename FROM cssdocuments WHERE TRIM(tscreen) = $1 AND asgrid = true',
       [targetPage.trim()]
     ).catch(() => ({ rows: [] }));
+    const gridDocsList = _gridDocsOf(tSchema, gridDocRowsC);
     const { tableName: tMasterTbl } = await getMasterTablePK(targetApp, targetPage).catch(() => ({ tableName: null }));
     for (const gd of gridDocsList) {
       const gt = gd.tablename.trim();
@@ -7659,7 +8551,7 @@ async function cascadeSDPost(targetApp, targetPage, targetData, id, pkCol, clien
       savedData[gt] = freshRows;
       console.log('[cascadeSDPost] fetched grid', gt, '| rows:', freshRows.length);
     }
-    tSdPosts.forEach(p => { if (!p.sourcePage) p.sourcePage = targetPage; });
+    tSdPosts.forEach(p => { if (!(p.sourcePage || '').trim()) p.sourcePage = targetPage.trim(); });
     console.log('[cascadeSDPost] savedData keys:', Object.keys(savedData), '| vapproval:', savedData.vapproval);
 
     // Execute each sdPost directly using parsePost + saveFormData within the SAME client transaction
@@ -7858,8 +8750,9 @@ router.post('/:app/sdmap', authenticate, async (req, res, next) => {
     }
 
     try {
-      // mapControl: empty or 'true' = always run; 'false' = skip
-      if (mapControl && mapControl.trim() === 'false') {
+      // mapControl: empty = always run; otherwise a JS expression per row
+      const allow = makeMapControl(mapControl, map.name);
+      if (String(mapControl ?? '').trim() === 'false') {
         results.push({ map: map.name, status: 'skipped', reason: 'mapControl=false' });
         continue;
       }
@@ -7871,6 +8764,7 @@ router.post('/:app/sdmap', authenticate, async (req, res, next) => {
       const deltas = {};
 
       for (const row of rows) {
+        if (!allow(row)) continue;
         const fkVal = unwrap(row[sourceMapField]);
         if (fkVal == null || fkVal === '') continue;
         const key = String(fkVal);
@@ -7887,6 +8781,7 @@ router.post('/:app/sdmap', authenticate, async (req, res, next) => {
       // Accumulate old values for update/delete
       if ((operation === 'update' || operation === 'delete') && oldRows.length) {
         for (const row of oldRows) {
+          if (!allow(row)) continue;
           const fkVal = unwrap(row[sourceMapField]);
           if (fkVal == null || fkVal === '') continue;
           const key = String(fkVal);
@@ -8004,7 +8899,7 @@ router.get('/:app/menu', authenticate, async (req, res, next) => {
     await ensurePagedataColumn(req.params.app);
     const { rows } = await appQuery(req.params.app,
       `SELECT name, caption, visible, type, parent, pageord, levelno,
-              pagetype, pagecat, url, pagedata, orientation
+              pagetype, pagecat, url, pagedata, orientation, icon
        FROM csspages
        ORDER BY levelno ASC, pageord ASC`
     );
@@ -8092,9 +8987,10 @@ router.put('/:app/menu', async (req, res, next) => {
                   pagecat  = :b7,
                   pagedata = :b8,
                   url      = :b9,
-                  updateby = :b10,
+                  icon     = :b10,
+                  updateby = :b11,
                   updateon = SYSDATE
-            WHERE TRIM(name) = :b11`,
+            WHERE TRIM(name) = :b12`,
           [
             item.caption,
             item.visible  ?? 'T',
@@ -8105,6 +9001,7 @@ router.put('/:app/menu', async (req, res, next) => {
             item.pagecat  ?? null,
             item.pagedata ?? null,
             item.url      ?? null,
+            item.icon     ?? null,
             user,
             item.name,
           ]
@@ -8121,9 +9018,10 @@ router.put('/:app/menu', async (req, res, next) => {
                   pagecat  = $7,
                   pagedata = $8,
                   url      = $9,
-                  updateby = $10,
+                  icon     = $10,
+                  updateby = $11,
                   updateon = NOW()
-            WHERE name = $11`,
+            WHERE name = $12`,
           [
             item.caption,
             item.visible  ?? 'T',
@@ -8134,6 +9032,7 @@ router.put('/:app/menu', async (req, res, next) => {
             item.pagecat  ?? null,
             item.pagedata ?? null,
             item.url      ?? null,
+            item.icon     ?? null,
             user,
             item.name,
           ]
@@ -8190,7 +9089,7 @@ router.patch('/:app/menu/:name', async (req, res, next) => {
     const user = req.user?.username || req.user?.email || 'admin';
     const fields = [], values = [];
     let idx = 1;
-    const { caption, visible, pagecat, pagetype, pagedata, url, type, orientation } = req.body;
+    const { caption, visible, pagecat, pagetype, pagedata, url, type, orientation, icon } = req.body;
     if (caption     !== undefined) { fields.push(`caption     = $${idx++}`); values.push(caption); }
     if (visible     !== undefined) { fields.push(`visible     = $${idx++}`); values.push(visible); }
     if (pagecat     !== undefined) { fields.push(`pagecat     = $${idx++}`); values.push(pagecat); }
@@ -8199,6 +9098,7 @@ router.patch('/:app/menu/:name', async (req, res, next) => {
     if (url         !== undefined) { fields.push(`url         = $${idx++}`); values.push(url); }
     if (type        !== undefined) { fields.push(`type        = $${idx++}`); values.push(type); }
     if (orientation !== undefined) { fields.push(`orientation = $${idx++}`); values.push(orientation); }
+    if (icon        !== undefined) { fields.push(`icon        = $${idx++}`); values.push(icon); }
     if (!fields.length) return res.status(400).json({ message: 'Nothing to update.' });
     fields.push(`updateby = $${idx++}`); values.push(user);
     fields.push(`updateon = NOW()`);
@@ -8305,25 +9205,7 @@ router.post('/:app/report/print', async (req, res, next) => {
 });
 
 
-// ── GET  /api/app-users/:app/forms/:name/:recid/attachments ───────────────────
-// List all uploaded attachments for a record.
-// Returns: { success, files: [{ filename, size, url }] }
-router.get('/:app/forms/:name/:recid/attachments', (req, res) => {
-  const { app, name, recid } = req.params;
-  const dir = path.join((process.env.APP_ROOT || process.cwd()), 'data', app, 'upload', name, String(recid));
-  if (!fs.existsSync(dir)) return res.json({ success: true, files: [] });
-  const files = fs.readdirSync(dir)
-    .filter(f => !f.startsWith('.'))
-    .map(f => {
-      const stat = fs.statSync(path.join(dir, f));
-      return {
-        filename: f,
-        size: stat.size,
-        url: `/api/app-users/${app}/forms/${name}/${recid}/attachments/${encodeURIComponent(f)}`,
-      };
-    });
-  res.json({ success: true, files });
-});
+// (attachment list route moved before authenticate middleware above — line ~1325)
 
 // (attachment download route moved before authenticate middleware above)
 
@@ -8942,8 +9824,12 @@ router.get('/:app/form/:name/:id/lock', appUserAuth, (req, res) => {
   const { app, name, id } = req.params;
   const key = _lockKey(app, name, id);
   const existing = _recordLocks.get(key);
-  if (!existing) return res.json({ locked: false });
-  res.json({ locked: true, lockedBy: existing.username, lockedAt: existing.lockedAt });
+  if (!existing) return res.json({ locked: false, mine: false });
+  // `mine` — the caller already holds this lock (same user, e.g. the record is open
+  // in their own other tab). Scripts should treat that as "not blocked by someone else".
+  const me = String(req.appUser?.username || '').trim().toLowerCase();
+  const mine = String(existing.username || '').trim().toLowerCase() === me;
+  res.json({ locked: true, mine, lockedBy: existing.username, lockedAt: existing.lockedAt });
 });
 
 // ══════════════════════════════════════════════════════════════════════════════

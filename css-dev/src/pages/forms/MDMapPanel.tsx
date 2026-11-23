@@ -137,7 +137,7 @@ function MDMapEditor({ map, docs, currentApp, onChange }: {
     setLoadingPages(true)
     fetch(`/api/app-users/${effectiveApp}/forms`, { headers: { Authorization: `Bearer ${token}` } })
       .then(r => r.json())
-      .then(d => setPageList((d.forms || []).map((f: any) => ({ label: f.caption || f.name, value: f.name }))))
+      .then(d => setPageList((d.forms || []).map((f: any) => ({ label: f.caption || f.name, value: String(f.name).trim() }))))
       .catch(() => setPageList([]))
       .finally(() => setLoadingPages(false))
   }, [effectiveApp, token])

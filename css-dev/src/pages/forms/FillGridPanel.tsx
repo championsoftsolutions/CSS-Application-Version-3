@@ -204,6 +204,32 @@ export default function FillGridPanel({ form, onFormChange, docs }: Props) {
             ))}
           </div>
 
+          {/* Popup size */}
+          <div style={{ display: 'grid', gridTemplateColumns: 'repeat(4, 1fr)', gap: 16 }}>
+            <div>
+              <Lbl>Popup Width</Lbl>
+              <input style={{ ...inp, borderColor: selected.popupWidth?.trim() ? '#0747bd' : '#d1d5db',
+                background: selected.popupWidth?.trim() ? '#f0f7ff' : '#fff' }}
+                value={selected.popupWidth ?? ''}
+                placeholder="680  |  80%  |  900px"
+                onChange={e => patch({ popupWidth: e.target.value })} />
+              <span style={{ fontSize: 10, color: '#6b7280', marginTop: 3, display: 'block' }}>
+                px, % of screen or vw — empty = 680
+              </span>
+            </div>
+            <div>
+              <Lbl>Popup Height</Lbl>
+              <input style={{ ...inp, borderColor: selected.popupHeight?.trim() ? '#0747bd' : '#d1d5db',
+                background: selected.popupHeight?.trim() ? '#f0f7ff' : '#fff' }}
+                value={selected.popupHeight ?? ''}
+                placeholder="560  |  70%  |  600px"
+                onChange={e => patch({ popupHeight: e.target.value })} />
+              <span style={{ fontSize: 10, color: '#6b7280', marginTop: 3, display: 'block' }}>
+                px, % of screen or vh — empty = 560
+              </span>
+            </div>
+          </div>
+
           {/* Footer Expression */}
           <div>
             <Lbl>Footer Expression</Lbl>
@@ -211,19 +237,29 @@ export default function FillGridPanel({ form, onFormChange, docs }: Props) {
               value={selected.footerExpr ?? ''}
               rows={2}
               onChange={e => patch({ footerExpr: e.target.value })}
-              placeholder="e.g.  sum * 1.18   or   count > 0 ? sum / count : 0"
-              title="Expression evaluated for the Σ footer row. Variables: sum, count, avg, rows[]"
+              placeholder="e.g.  amount - sum(balance)   or   'Balance : {amount - balance}'"
+              title="Expression for the footer / toolbar value. A SQL column name is that column's total for the selected rows; header fields are available by name; helpers: sum() avg() min() max() count rows[]"
               style={{ ...inp, fontFamily: "'JetBrains Mono', monospace", fontSize: 12, resize: 'vertical',
                 lineHeight: 1.6, borderColor: selected.footerExpr?.trim() ? '#0747bd' : '#d1d5db',
                 background: selected.footerExpr?.trim() ? '#f0f7ff' : '#fff' }}
               onFocus={e => e.currentTarget.style.borderColor = '#0747bd'}
               onBlur={e => e.currentTarget.style.borderColor = selected.footerExpr?.trim() ? '#0747bd' : '#d1d5db'}
             />
-            <span style={{ fontSize: 10, color: '#6b7280', marginTop: 3, display: 'block' }}>
-              Variables: <code style={{ background: '#f3f4f6', padding: '1px 4px', borderRadius: 3 }}>sum</code>{' '}
+            <span style={{ fontSize: 10, color: '#6b7280', marginTop: 3, display: 'block', lineHeight: 1.7 }}>
+              SQL column name = that column's total of the selected rows (<code style={{ background: '#f3f4f6', padding: '1px 4px', borderRadius: 3 }}>balance</code>).
+              Header fields by their own name (<code style={{ background: '#f3f4f6', padding: '1px 4px', borderRadius: 3 }}>amount</code>).
+              Helpers: <code style={{ background: '#f3f4f6', padding: '1px 4px', borderRadius: 3 }}>sum()</code>{' '}
+              <code style={{ background: '#f3f4f6', padding: '1px 4px', borderRadius: 3 }}>avg()</code>{' '}
+              <code style={{ background: '#f3f4f6', padding: '1px 4px', borderRadius: 3 }}>min()</code>{' '}
+              <code style={{ background: '#f3f4f6', padding: '1px 4px', borderRadius: 3 }}>max()</code>{' '}
               <code style={{ background: '#f3f4f6', padding: '1px 4px', borderRadius: 3 }}>count</code>{' '}
-              <code style={{ background: '#f3f4f6', padding: '1px 4px', borderRadius: 3 }}>avg</code>{' '}
-              <code style={{ background: '#f3f4f6', padding: '1px 4px', borderRadius: 3 }}>rows[]</code>
+              <code style={{ background: '#f3f4f6', padding: '1px 4px', borderRadius: 3 }}>rows[]</code>.
+              Text + value: <code style={{ background: '#f3f4f6', padding: '1px 4px', borderRadius: 3 }}>{'Selected Balance is : {amount - balance}'}</code>.
+              A column and a header field can share a name — then use{' '}
+              <code style={{ background: '#f3f4f6', padding: '1px 4px', borderRadius: 3 }}>hdr.amount</code> /{' '}
+              <code style={{ background: '#f3f4f6', padding: '1px 4px', borderRadius: 3 }}>col.balance</code>.
+              Not sure of a name? Put <code style={{ background: '#f3f4f6', padding: '1px 4px', borderRadius: 3 }}>{'{vars()}'}</code>{' '}
+              here — the popup lists every usable name (full list in the browser console).
             </span>
           </div>
 
@@ -247,13 +283,15 @@ export default function FillGridPanel({ form, onFormChange, docs }: Props) {
                   value={(selected as any).onRowSelect ?? ''}
                   rows={5}
                   onChange={e => patch({ onRowSelect: e.target.value } as any)}
-                  placeholder={"// runs when a row is ticked — return false or 'message' to refuse it\n// available: row, api, appname, username, vars\nconst r = await api.get('/api/app-users/' + appname + '/form/accpur/' + row.accpurid + '/lock')\nif (r.data.locked && r.data.lockedBy !== username)\n  return 'This record is currently open by ' + r.data.lockedBy"}
+                  placeholder={"// runs when a row is ticked — return false or 'message' to refuse it\n// available: row, api, appname, username, vars\nconst r = await api.get('/api/app-users/' + appname + '/form/accpur/' + row.accpurid + '/lock')\nif (r.data.locked && !r.data.mine)\n  return 'This record is currently open by ' + r.data.lockedBy"}
                   title="Runs when a row is selected (also for Select All). Return false or a message to refuse the row."
                   style={{ width: '100%', boxSizing: 'border-box', fontFamily: "'JetBrains Mono', monospace", fontSize: 12, padding: 8, border: '1px solid #d1d5db', borderRadius: 6, resize: 'vertical' }}
                 />
                 <div style={{ fontSize: 11, color: '#6b7280', marginTop: 4, lineHeight: 1.5 }}>
                   Lock check: use <code>api.get(…/lock)</code> — <b>not</b> <code>api.post</code>, which would lock the record in your name.
                   The row needs the record's id column (e.g. <code>accpurid</code>) in the fill SQL.
+                  Test <code>!r.data.mine</code>, not <code>lockedBy !== username</code>: <code>mine</code> is true when the lock is your own
+                  (same record open in another tab of yours) and that must not block the row.
                 </div>
               </div>
             </div>

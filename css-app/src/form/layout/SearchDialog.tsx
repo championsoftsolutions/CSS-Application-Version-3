@@ -50,6 +50,18 @@ function buildSearchQuery(schema: any, appVars: Record<string, any> = {}): { sql
   const headerFields: any[] = []
   const gridFieldDefs: any[] = []
 
+  // Build a visual order map from masterDoc.groups → items (form layout order)
+  // So Search For list matches the exact field order visible on the form
+  const visualOrderMap = new Map<string, number>()
+  const masterGroups = masterDoc.groups || []
+  let vIdx = 0
+  for (const grp of masterGroups) {
+    for (const item of (grp.items || [])) {
+      const fname = item.name || item.id
+      if (fname && !visualOrderMap.has(fname)) visualOrderMap.set(fname, vIdx++)
+    }
+  }
+
   for (const doc of allDocs) {
     for (const f of (doc.fields || [])) {
       if (seen.has(f.name)) continue
@@ -61,8 +73,18 @@ function buildSearchQuery(schema: any, appVars: Record<string, any> = {}): { sql
         // Grid field: only hidden:false (explicit) AND saveControl:true (real DB column)
         if (f.hidden === false && f.saveControl) gridFieldDefs.push({ ...f, _gridTable: doc.tableName.toLowerCase(), _gridMasterFk: `${tbl}id` })
       }
-      else            headerFields.push(f)
+      else headerFields.push(f)
     }
+  }
+
+  // Sort header fields by visual form order (groups → items sequence)
+  // Fields not in any group keep their original schema order (appended last)
+  if (visualOrderMap.size > 0) {
+    headerFields.sort((a, b) => {
+      const ai = visualOrderMap.has(a.name) ? visualOrderMap.get(a.name)! : 99999
+      const bi = visualOrderMap.has(b.name) ? visualOrderMap.get(b.name)! : 99999
+      return ai - bi
+    })
   }
 
   const selectParts: string[] = [`t1."${pkCol}" AS "${pkCol}"`]
@@ -111,7 +133,8 @@ function buildSearchQuery(schema: any, appVars: Record<string, any> = {}): { sql
     })
   }
 
-  return { sql: baseSql, cols, filterParams, headerColNames: headerFields.map(f => f.name) }
+  const headerColNames = headerFields.map(f => f.name)
+  return { sql: baseSql, cols, filterParams, headerColNames }
 }
 
 // Apply mode operator to SQL expression

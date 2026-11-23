@@ -31,6 +31,9 @@ export default function Applications() {
   const [linkOpen, setLinkOpen] = useState(false)
   const [linkForm, setLinkForm] = useState<LinkForm>(emptyLink)
   const [linking, setLinking]   = useState(false)
+  const [linkTesting, setLinkTesting] = useState(false)
+  const [linkSteps, setLinkSteps]     = useState<{ name: string; ok: boolean; message: string }[]>([])
+  const [linkTestedKey, setLinkTestedKey] = useState('')
   const [maxApps, setMaxApps]   = useState<number>(0)
   const [testing, setTesting]   = useState(false)
   const [testResult, setTestResult] = useState<{ ok: boolean; msg: string } | null>(null)
@@ -113,12 +116,29 @@ export default function Applications() {
     finally { setSaving(false) }
   }
 
+  // Link is allowed only after a successful test of the CURRENT connection details (any edit invalidates it)
+  const linkKey = JSON.stringify([linkForm.dbtype, linkForm.server, linkForm.port, linkForm.service, linkForm.user, linkForm.password, linkForm.schema, linkForm.schemaPassword])
+  const linkTested = linkTestedKey === linkKey
+
+  const handleLinkTest = async () => {
+    setLinkTesting(true); setLinkSteps([]); setLinkTestedKey('')
+    try {
+      const r = await api.post('/api/v3/app/linkdb/test', linkForm)
+      setLinkSteps(r.data.steps || [])
+      if (r.data.success) setLinkTestedKey(linkKey)
+    } catch (err: any) {
+      setLinkSteps([{ name: 'Test', ok: false, message: err.response?.data?.message || err.message }])
+    } finally { setLinkTesting(false) }
+  }
+
   const handleLink = async (e: React.FormEvent) => {
-    e.preventDefault(); setLinking(true)
+    e.preventDefault()
+    if (!linkTested) return toast.error('Run Test Connection first')
+    setLinking(true)
     try {
       await linkDatabase(linkForm)
       toast.success(`Linked schema "${linkForm.schema}" as "${linkForm.lable}"`)
-      setLinkForm(emptyLink); setLinkOpen(false); load()
+      setLinkForm(emptyLink); setLinkSteps([]); setLinkTestedKey(''); setLinkOpen(false); load()
     } catch (err: any) { toast.error(err.response?.data?.message || 'Failed to link database') }
     finally { setLinking(false) }
   }
@@ -158,8 +178,10 @@ export default function Applications() {
         <div style={{ display: 'flex', gap: 32 }}>
           {[
             { label: 'Applications', val: loading ? '—' : maxApps > 0 ? `${apps.length} / ${maxApps}` : String(apps.length), color: maxApps > 0 && apps.length >= maxApps ? '#dc2626' : 'var(--accent)' },
-            { label: 'DB Engines', val: [...new Set(apps.map(a => (a.dbtype||'postgres').toUpperCase()))].join(' · ') || 'PostgreSQL', color: 'var(--success)' },
-            { label: 'Config File', val: 'data/databases.json', color: 'var(--text2)' },
+            // one tile per database engine: how many applications use it
+            ...Object.entries(apps.reduce((m: Record<string, number>, a: any) => {
+              const t = (a.dbtype || 'postgres').toUpperCase(); m[t] = (m[t] || 0) + 1; return m
+            }, {})).map(([t, n]) => ({ label: t, val: loading ? '—' : String(n), color: 'var(--success)' })),
           ].map(s => (
             <div key={s.label}>
               <div style={{ fontSize: 11, color: 'var(--text3)', fontFamily: 'var(--font-mono)', letterSpacing: '0.05em', textTransform: 'uppercase' }}>{s.label}</div>
@@ -355,9 +377,22 @@ export default function Applications() {
               <input type="password" value={linkForm.schemaPassword} onChange={setLink('schemaPassword')} placeholder="••••••••" required />
             </Field>
           </div>
+          {linkSteps.length > 0 && (
+            <div style={{ margin: '0 0 12px', padding: '10px 12px', borderRadius: 8, border: '1px solid var(--border)', fontSize: 12, lineHeight: 1.7 }}>
+              {linkSteps.map(x => (
+                <div key={x.name} style={{ color: x.ok ? 'var(--success)' : 'var(--danger, #dc2626)' }}>
+                  {x.ok ? '✔' : '✖'} <strong>{x.name}</strong> — {x.message}
+                </div>
+              ))}
+            </div>
+          )}
           <div style={{ display: 'flex', gap: 10, justifyContent: 'flex-end', marginTop: 8 }}>
             <Btn variant="ghost" type="button" onClick={() => setLinkOpen(false)}>Cancel</Btn>
-            <Btn type="submit" loading={linking}>Link Database</Btn>
+            <Btn variant="ghost" type="button" loading={linkTesting} onClick={handleLinkTest}
+              disabled={!linkForm.server || !linkForm.service || !linkForm.user || !linkForm.password || !linkForm.schema}>
+              {linkTested ? '✔ Tested' : 'Test Connection'}
+            </Btn>
+            <Btn type="submit" loading={linking} disabled={!linkTested}>Link Database</Btn>
           </div>
         </form>
       </Modal>

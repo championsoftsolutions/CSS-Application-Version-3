@@ -9,7 +9,7 @@ function SimpleMarkdown({ text, themeColor }: { text: string; themeColor: string
   const lines = text.split(/\n/)
 
   // Detect GFM table block: consecutive lines matching |...|...|
-  type Block = { type: 'lines'; items: string[] } | { type: 'table'; rows: string[][] }
+  type Block = { type: 'lines'; items: string[] } | { type: 'table'; rows: string[][]; hasHeader: boolean }
   const blocks: Block[] = []
   let i = 0
   while (i < lines.length) {
@@ -20,8 +20,9 @@ function SimpleMarkdown({ text, themeColor }: { text: string; themeColor: string
     if (isTableLine && nextIsSep) {
       const headerCells = line.split('|').slice(1, -1).map(s => s.trim())
       const tableRows: string[][] = []
-      // Only add header row if it has actual content (skip ||| empty header)
-      if (headerCells.some(c => c.length > 0)) tableRows.push(headerCells)
+      // Only add header row if it has actual content (skip ||| empty header → headerless table)
+      const hasHeader = headerCells.some(c => c.length > 0)
+      if (hasHeader) tableRows.push(headerCells)
       i += 2 // skip header + separator — ALWAYS advance past these
       while (i < lines.length) {
         const dl = lines[i].trim()
@@ -29,7 +30,7 @@ function SimpleMarkdown({ text, themeColor }: { text: string; themeColor: string
         tableRows.push(dl.split('|').slice(1, -1).map(s => s.trim()))
         i++
       }
-      if (tableRows.length) blocks.push({ type: 'table', rows: tableRows })
+      if (tableRows.length) blocks.push({ type: 'table', rows: tableRows, hasHeader })
     } else {
       const last = blocks[blocks.length - 1]
       if (last?.type === 'lines') last.items.push(line)
@@ -74,10 +75,13 @@ function SimpleMarkdown({ text, themeColor }: { text: string; themeColor: string
     <div style={{ lineHeight: 1.7, fontSize: 13, color: '#212529' }}>
       {blocks.map((block, bi) => {
         if (block.type === 'table') {
-          const [header, ...body] = block.rows
-          if (!header) return null
+          // ||| empty header → headerless table: every row is a data row (label | value pairs)
+          const header = block.hasHeader ? block.rows[0] : null
+          const body   = block.hasHeader ? block.rows.slice(1) : block.rows
+          if (!block.rows.length) return null
           return (
-            <table key={bi} style={{ borderCollapse: 'collapse', width: '100%', marginBottom: 8, fontSize: 12 }}>
+            <table key={bi} style={{ borderCollapse: 'collapse', width: '100%', marginBottom: 8, fontSize: 12, borderTop: header ? 'none' : '1px solid #e9ecef' }}>
+              {header && (
               <thead>
                 <tr>
                   {header.map((cell, ci) => (
@@ -87,6 +91,7 @@ function SimpleMarkdown({ text, themeColor }: { text: string; themeColor: string
                   ))}
                 </tr>
               </thead>
+              )}
               <tbody>
                 {body.map((row, ri) => (
                   <tr key={ri} style={{ background: ri % 2 === 0 ? '#fff' : '#f5f7fa' }}
@@ -202,16 +207,24 @@ export const ResizableTooltip: FC<ResizableTooltipProps> = ({
   const [visible, setVisible] = useState(false)
   const [pos,     setPos    ] = useState({ x: 0, y: 0 })
   const [size,    setSize   ] = useState({ w: initWidth, h: initHeight })
+  // Dragged-to position — null until the user moves the window by its title bar
+  const [moved,   setMoved  ] = useState<{ x: number; y: number } | null>(null)
   // Global mode: use external controlled state
   const isGlobal  = externalVisible !== undefined
   const realVisible = isGlobal ? externalVisible! : visible
-  const realPos     = isGlobal ? externalPos! : pos
+  const basePos     = isGlobal ? externalPos! : pos
+  const realPos     = moved ?? basePos
   const realClose   = isGlobal ? (onClose ?? (() => {})) : () => setVisible(false)
 
   const triggerRef  = useRef<HTMLSpanElement>(null)
   const popupRef    = useRef<HTMLDivElement>(null)
   const isResizing  = useRef(false)
   const resizeStart = useRef({ mx: 0, my: 0, w: 0, h: 0 })
+  const isDragging  = useRef(false)
+  const dragStart   = useRef({ mx: 0, my: 0, x: 0, y: 0 })
+
+  // A new anchor (another cell clicked, or reopened) → forget the dragged position
+  useEffect(() => { setMoved(null) }, [basePos.x, basePos.y, realVisible])
 
   const isLoading = externalLoading ?? (realVisible && !content?.trim() && !tableData?.length)
 
@@ -237,7 +250,7 @@ export const ResizableTooltip: FC<ResizableTooltipProps> = ({
     if (!realVisible) return
     const onKey  = (e: KeyboardEvent) => { if (e.key === 'Escape') setVisible(false) }
     const onDown = (e: MouseEvent) => {
-      if (isResizing.current) return
+      if (isResizing.current || isDragging.current) return
       const t = e.target as Node
       if (!popupRef.current?.contains(t) && !triggerRef.current?.contains(t)) realClose()
     }
@@ -245,6 +258,35 @@ export const ResizableTooltip: FC<ResizableTooltipProps> = ({
     document.addEventListener('mousedown', onDown, true)
     return () => { document.removeEventListener('keydown', onKey, true); document.removeEventListener('mousedown', onDown, true) }
   }, [visible])
+
+  // Drag the window by its title bar (mouse + touch). Double-click the bar snaps it back.
+  const onDragDown = (e: React.MouseEvent | React.TouchEvent) => {
+    if ((e.target as HTMLElement).closest('button')) return   // the ✕ button is not a drag handle
+    const pt = 'touches' in e ? e.touches[0] : e
+    e.stopPropagation()
+    isDragging.current = true
+    dragStart.current  = { mx: pt.clientX, my: pt.clientY, x: realPos.x, y: realPos.y }
+    const move = (cx: number, cy: number) => {
+      const nx = dragStart.current.x + cx - dragStart.current.mx
+      const ny = dragStart.current.y + cy - dragStart.current.my
+      // always keep ~80px of the title bar on screen so it can be grabbed again
+      setMoved({
+        x: Math.max(80 - size.w, Math.min(nx, window.innerWidth  - 80)),
+        y: Math.max(0,           Math.min(ny, window.innerHeight - 36)),
+      })
+    }
+    const onMove  = (ev: MouseEvent) => { if (isDragging.current) move(ev.clientX, ev.clientY) }
+    const onTMove = (ev: TouchEvent) => { if (isDragging.current && ev.touches[0]) { ev.preventDefault(); move(ev.touches[0].clientX, ev.touches[0].clientY) } }
+    const onUp = () => {
+      isDragging.current = false
+      document.removeEventListener('mousemove', onMove); document.removeEventListener('mouseup',  onUp)
+      document.removeEventListener('touchmove', onTMove); document.removeEventListener('touchend', onUp)
+    }
+    document.addEventListener('mousemove', onMove)
+    document.addEventListener('mouseup',   onUp)
+    document.addEventListener('touchmove', onTMove, { passive: false })
+    document.addEventListener('touchend',  onUp)
+  }
 
   const onResizeDown = (e: React.MouseEvent) => {
     e.preventDefault(); e.stopPropagation()
@@ -262,10 +304,18 @@ export const ResizableTooltip: FC<ResizableTooltipProps> = ({
   const popup = realVisible ? ReactDOM.createPortal(
     <div ref={popupRef} onMouseDown={e => e.stopPropagation()} style={{ position:'fixed', left:realPos.x, top:realPos.y, width:size.w, height:size.h, zIndex:99999, background:'#fff', border:'1px solid #c8c6c4', borderRadius:8, boxShadow:'0 10px 32px rgba(0,0,0,.18)', display:'flex', flexDirection:'column', overflow:'hidden' }}>
       {/* Title bar */}
-      <div style={{ display:'flex', alignItems:'center', justifyContent:'space-between', padding:'5px 10px', background:`linear-gradient(90deg,${themeColor},${themeColor}dd)`, borderBottom:`1px solid ${themeColor}cc`, flexShrink:0, userSelect:'none' }}>
-        {tableData?.length
-          ? <span style={{ fontSize:11, color:'rgba(255,255,255,.8)', fontWeight:500, background:'rgba(255,255,255,.15)', borderRadius:10, padding:'1px 8px' }}>{tableData.length} record{tableData.length !== 1 ? 's' : ''}</span>
-          : <span />}
+      <div
+        onMouseDown ={onDragDown}
+        onTouchStart={onDragDown}
+        onDoubleClick={() => setMoved(null)}
+        title="Drag to move · double-click to snap back"
+        style={{ display:'flex', alignItems:'center', justifyContent:'space-between', gap:8, padding:'5px 10px', background:`linear-gradient(90deg,${themeColor},${themeColor}dd)`, borderBottom:`1px solid ${themeColor}cc`, flexShrink:0, userSelect:'none', cursor:'move', touchAction:'none' }}>
+        <span style={{ display:'flex', alignItems:'center', gap:7, minWidth:0 }}>
+          <span style={{ color:'rgba(255,255,255,.55)', fontSize:12, letterSpacing:-1, lineHeight:1 }}>⠿</span>
+          {tableData?.length
+            ? <span style={{ fontSize:11, color:'rgba(255,255,255,.8)', fontWeight:500, background:'rgba(255,255,255,.15)', borderRadius:10, padding:'1px 8px' }}>{tableData.length} record{tableData.length !== 1 ? 's' : ''}</span>
+            : null}
+        </span>
         <button onClick={() => realClose()} style={{ background:'rgba(255,255,255,.15)', border:'none', color:'#fff', fontSize:13, cursor:'pointer', padding:'3px 7px', borderRadius:4 }}
           onMouseEnter={e=>e.currentTarget.style.background='rgba(255,255,255,.3)'} onMouseLeave={e=>e.currentTarget.style.background='rgba(255,255,255,.15)'}>✕</button>
       </div>

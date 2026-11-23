@@ -2,12 +2,17 @@ const bcrypt = require('bcryptjs');
 const jwt    = require('jsonwebtoken');
 const db     = require('../config/db');
 
-const signToken = (user) =>
-  jwt.sign(
+const signToken = (user) => {
+  // Fail with a message the admin can act on, not jsonwebtoken's "secretOrPrivateKey must have a value".
+  // (The .env path is logged at startup — it is deliberately not sent to the browser.)
+  if (!(process.env.JWT_SECRET || '').trim())
+    throw new Error('Server misconfigured: JWT_SECRET is not set in the server .env file. Add it and restart the server.');
+  return jwt.sign(
     { id: user.id, email: user.email, role: user.role },
     process.env.JWT_SECRET,
     { expiresIn: process.env.JWT_EXPIRES_IN || '7d' }
   );
+};
 
 // POST /api/auth/register — disabled, users managed via init.js only
 const register = async (_req, res) => {

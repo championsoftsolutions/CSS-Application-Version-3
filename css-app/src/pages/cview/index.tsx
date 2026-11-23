@@ -59,6 +59,7 @@ interface CFilter {
   listboxOrderBy?: 'asc' | 'desc' | 'selected-first' | 'custom'
   listboxOrderValues?: string
   listboxDragSelect?: boolean  // drag to multi-select a range of values (default false)
+  defaultPreset?: string      // daterange default preset key (e.g. 'thisYear', 'currentFY', etc.)
 }
 
 interface CMetric {
@@ -192,6 +193,28 @@ const STATUS_COLORS: Record<string, string> = {
   DUE: '#f59e0b', DELAY: '#f97316', OVERDUE: '#ef4444', 'OVER DUE': '#ef4444', PLANNED: '#8b5cf6',
 }
 
+// ── FitText — a KPI number that shrinks to fit its card ──────────────────────
+// A large value ("2,39,680") was wider than a narrow KPI card and its last digits were cut
+// off. The text starts at the designer's size and steps down (to `min`) until it fits;
+// it re-measures when the card is resized or the value changes.
+function FitText({ size, min = 14, style, children }: { size: number; min?: number; style?: React.CSSProperties; children: React.ReactNode }) {
+  const ref = React.useRef<HTMLDivElement>(null)
+  const [fs, setFs] = React.useState(size)
+  const fit = React.useCallback(() => {
+    const el = ref.current; if (!el) return
+    let s = size; el.style.fontSize = s + 'px'
+    while (s > min && el.scrollWidth > el.clientWidth + 1) { s -= 1; el.style.fontSize = s + 'px' }
+    setFs(s)
+  }, [size, min])
+  React.useLayoutEffect(() => { fit() }, [fit, children])
+  React.useEffect(() => {
+    const el = ref.current; if (!el || typeof ResizeObserver === 'undefined') return
+    const ro = new ResizeObserver(() => fit()); ro.observe(el)
+    return () => ro.disconnect()
+  }, [fit])
+  return <div ref={ref} style={{ ...style, fontSize: fs, whiteSpace: 'nowrap', overflow: 'hidden', maxWidth: '100%' }}>{children}</div>
+}
+
 // ── Helpers ───────────────────────────────────────────────────────────────────
 function fmtNum(n: any, prefix = '', suffix = '', format: 'auto' | 'full' | 'K' | 'L' | 'Cr' = 'auto', decimals?: number): string {
   const v = parseFloat(n)
@@ -205,6 +228,15 @@ function fmtNum(n: any, prefix = '', suffix = '', format: 'auto' | 'full' | 'K' 
   else if (format === 'Cr') s = (v / 1e7).toFixed(d(2)) + 'Cr'
   else s = abs >= 1e7 ? (v / 1e7).toFixed(d(2)) + 'Cr' : abs >= 1e5 ? (v / 1e5).toFixed(d(2)) + 'L' : abs >= 1e3 ? (v / 1e3).toFixed(d(1)) + 'K' : v.toFixed(d(abs < 10 ? 2 : 0))
   return `${prefix}${s}${suffix}`
+}
+// Axis ticks: always enough decimals to keep the steps apart, trailing zeros dropped —
+// with the panel's Decimals = 0 the ticks 1.65Cr and 2.2Cr both printed "2Cr".
+function fmtAxis(n: any, prefix = '', suffix = '', format: any = 'auto'): string {
+  const s = fmtNum(n, '', '', format, 2)
+  const m = s.match(/^(-?[\d,]*)(\.\d+)?(.*)$/)
+  if (!m) return prefix + s + suffix
+  const dec = (m[2] || '').replace(/0+$/, '')
+  return prefix + m[1] + (dec === '.' ? '' : dec) + m[3] + suffix
 }
 
 // AND-outer / OR-inner — matches css-dev exactly
@@ -462,6 +494,62 @@ const CommentPopup = ({ panel, row, onClose, app, filterValues }: CommentPopupPr
   )
 }
 
+// ── Custom Table column resize ────────────────────────────────────────────────
+// Drag a header's right edge to resize a column; double-click the edge to reset.
+// Widths: the user's own (kept per user, per panel in this browser) → else the designer's
+// default (column.width, px, set by dragging in css-dev) → else automatic.
+// Off when the panel's "Column resize" option is switched off (panel.colResize === false).
+const ccolKey = (c: CTableColumn) => c.header || (c.fields || []).join('+')
+function useCustomColWidths(panel: CPanel, storeKey: string | null, extraWidth = 0) {
+  const cols = panel.customColumns || []
+  const enabled = (panel as any).colResize !== false
+  const [userW, setUserW] = React.useState<Record<string, number>>(() => {
+    if (!storeKey) return {}
+    try { return JSON.parse(localStorage.getItem(storeKey) || '{}') || {} } catch { return {} }
+  })
+  const widthOf = (c: CTableColumn): number | undefined =>
+    (enabled ? userW[ccolKey(c)] : undefined) ?? (c.width && c.width >= 30 ? c.width : undefined)
+  const hasWidths = cols.some(c => widthOf(c) !== undefined)
+  const startResize = (e: React.MouseEvent, ci: number) => {
+    e.preventDefault(); e.stopPropagation()
+    const th = (e.currentTarget as HTMLElement).closest('th') as HTMLElement | null
+    if (!th?.parentElement) return
+    // snapshot every column's rendered width → fixed widths from here on, no jump
+    const snap: Record<string, number> = {}
+    Array.from(th.parentElement.children).forEach(h => {
+      const k = (h as HTMLElement).dataset.ccol
+      if (k !== undefined) snap[k] = Math.ceil((h as HTMLElement).getBoundingClientRect().width) + 1   // round UP: a cut-off pixel ellipsised the header
+    })
+    const key = ccolKey(cols[ci]); const startX = e.clientX; const startW = snap[key] ?? 120
+    let latest = snap
+    setUserW(latest)
+    const move = (ev: MouseEvent) => { latest = { ...latest, [key]: Math.max(50, Math.round(startW + ev.clientX - startX)) }; setUserW(latest) }
+    const up = () => {
+      window.removeEventListener('mousemove', move); window.removeEventListener('mouseup', up)
+      document.body.style.cursor = ''; document.body.style.userSelect = ''
+      if (storeKey) try { localStorage.setItem(storeKey, JSON.stringify(latest)) } catch { /* private mode */ }
+    }
+    window.addEventListener('mousemove', move); window.addEventListener('mouseup', up)
+    document.body.style.cursor = 'col-resize'; document.body.style.userSelect = 'none'
+  }
+  const reset = (e: React.MouseEvent) => {
+    e.preventDefault(); e.stopPropagation(); setUserW({})
+    if (storeKey) try { localStorage.removeItem(storeKey) } catch { /* ignore */ }
+  }
+  const total = cols.reduce((s, c) => s + (widthOf(c) ?? 120), 0) + extraWidth
+  const tableStyle: React.CSSProperties = hasWidths
+    ? { width: total, minWidth: '100%', tableLayout: 'fixed' }
+    : { width: '100%' }
+  return { enabled, widthOf, startResize, reset, hasWidths, tableStyle }
+}
+const ColResizeHandle = ({ onMouseDown, onDoubleClick }: { onMouseDown: (e: React.MouseEvent) => void; onDoubleClick: (e: React.MouseEvent) => void }) => (
+  <div onMouseDown={onMouseDown} onDoubleClick={onDoubleClick} onClick={e => e.stopPropagation()}
+    title="Drag to resize · double-click to reset widths"
+    style={{ position: 'absolute', top: 0, right: 0, width: 7, height: '100%', cursor: 'col-resize', zIndex: 3 }}
+    onMouseEnter={e => { e.currentTarget.style.background = 'rgba(255,255,255,.35)' }}
+    onMouseLeave={e => { e.currentTarget.style.background = 'transparent' }} />
+)
+
 interface FlatCustomTableProps { panel: CPanel; data: any[]; renderCell: (row: any, col: CTableColumn) => React.ReactNode; filterValues?: Record<string,any>; clickFilters?: Record<string,any> }
 const FlatCustomTable = memo(({ panel, data, renderCell, filterValues = {}, clickFilters = {} }: FlatCustomTableProps) => {
   const [rowsPerPage, setRowsPerPage] = React.useState(panel.pageSize || 50)
@@ -489,6 +577,7 @@ const FlatCustomTable = memo(({ panel, data, renderCell, filterValues = {}, clic
   const pageRows = sortedData.slice(start, end)
   const cols = panel.customColumns || []
   const hasCommentCol = !!panel.commentCol
+  const cw = useCustomColWidths(panel, app ? `cview_colw_${app}_${panel.id}` : null, hasCommentCol ? 40 : 0)
   const btnStyle = (disabled: boolean): React.CSSProperties => ({
     padding: '3px 10px', borderRadius: 6, border: '1px solid #d1d5db', background: '#fff',
     cursor: disabled ? 'not-allowed' : 'pointer', color: disabled ? '#d1d5db' : '#374151', fontSize: 12,
@@ -499,14 +588,18 @@ const FlatCustomTable = memo(({ panel, data, renderCell, filterValues = {}, clic
     <div style={{ display: 'flex', flexDirection: 'column', flex: 1, minHeight: 0, overflow: 'hidden' }}>
       <div style={{ position: 'relative', border: `1px solid ${panel.tableRowBorder || '#e5e7eb'}`, borderRadius: 6, overflow: 'hidden', flex: 1, minHeight: 0, display: 'flex', flexDirection: 'column' }}>
         <div style={{ overflowX: 'auto', overflowY: 'auto', flex: 1, minHeight: 0 }}>
-          <table style={{ width: '100%', borderCollapse: 'collapse', fontSize: 12 }}>
+          <table style={{ ...cw.tableStyle, borderCollapse: 'collapse', fontSize: 12 }}>
             <thead style={{ position: 'sticky', top: 0, zIndex: 2 }}>
               <tr style={{ background: panel.tableHeaderBg || '#1e293b' }}>
                 {hasCommentCol && (
                   <th style={{ padding:'8px 10px', textAlign:'center', color: panel.tableHeaderColor||'#fff', fontWeight:700, fontSize:11, letterSpacing:'0.06em', width:40, whiteSpace:'nowrap' as const }}></th>
                 )}
                 {cols.map((col, ci) => (
-                  <th key={ci} style={{ padding: '8px 10px', textAlign: (col.align || 'left') as any, fontWeight: 700, color: panel.tableHeaderColor || '#fff', borderRight: '1px solid #334155', whiteSpace: 'nowrap', position: 'sticky', top: 0, background: panel.tableHeaderBg || '#1e293b' }}>{col.header}</th>
+                  <th key={ci} data-ccol={ccolKey(col)} style={{ padding: '8px 10px', textAlign: (col.align || 'left') as any, fontWeight: 700, color: panel.tableHeaderColor || '#fff', borderRight: '1px solid #334155', whiteSpace: 'nowrap', position: 'sticky', top: 0, background: panel.tableHeaderBg || '#1e293b',
+                    ...(cw.widthOf(col) !== undefined ? { width: cw.widthOf(col), overflow: 'hidden', textOverflow: 'ellipsis' } : {}) }}>
+                    {col.header}
+                    {cw.enabled && <ColResizeHandle onMouseDown={e => cw.startResize(e, ci)} onDoubleClick={cw.reset} />}
+                  </th>
                 ))}
               </tr>
             </thead>
@@ -523,7 +616,8 @@ const FlatCustomTable = memo(({ panel, data, renderCell, filterValues = {}, clic
                     </td>
                   )}
                   {cols.map((col, ci) => (
-                    <td key={ci} style={{ padding: '6px 10px', borderRight: `1px solid ${panel.tableCellBorder || '#f1f5f9'}`, textAlign: (col.align || 'left') as any, verticalAlign: 'top' }}>
+                    <td key={ci} style={{ padding: '6px 10px', borderRight: `1px solid ${panel.tableCellBorder || '#f1f5f9'}`, textAlign: (col.align || 'left') as any, verticalAlign: 'top',
+                      ...(cw.hasWidths ? { overflow: 'hidden', overflowWrap: 'anywhere' as const } : {}) }}>
                       {renderCell(row, col)}
                     </td>
                   ))}
@@ -534,7 +628,7 @@ const FlatCustomTable = memo(({ panel, data, renderCell, filterValues = {}, clic
           </table>
         </div>
       </div>
-      <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', padding: '8px 12px', background: '#f9fafb', borderTop: '1px solid #e5e7eb', fontSize: 12, gap: 8, flexShrink: 0 }}>
+      <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', padding: '8px 12px', background: '#f9fafb', borderTop: '1px solid #e5e7eb', fontSize: 12, gap: 8, flexShrink: 0, flexWrap: 'wrap', rowGap: 6 }}>
         <div style={{ color: '#6b7280', whiteSpace: 'nowrap' }}>
           Showing <strong>{total ? start + 1 : 0}</strong>–<strong>{rowsPerPage === -1 ? total : Math.min(end, total)}</strong> of <strong>{total.toLocaleString('en-IN')}</strong>
         </div>
@@ -561,6 +655,7 @@ const GroupedTable = memo(({ panel, data, filterValues = {}, clickFilters = {} }
   const [commentRow, setCommentRow] = React.useState<any|null>(null)
   const { app } = useAuthStore()
   const hasCommentCol = !!panel.commentCol
+  const cw            = useCustomColWidths(panel, app ? `cview_colw_${app}_${panel.id}` : null, hasCommentCol ? 36 : 0)
   const groupMeta     = panel.groupMeta || []
   const [openL1, setOpenL1] = React.useState<Record<string, boolean>>({})
   const [openL2, setOpenL2] = React.useState<Record<string, boolean>>({})
@@ -694,14 +789,18 @@ const GroupedTable = memo(({ panel, data, filterValues = {}, clickFilters = {} }
     <div style={{ display: 'flex', flexDirection: 'column', flex: 1, minHeight: 0, overflow: 'hidden' }}>
       <div style={{ position: 'relative', border: `1px solid ${panel.tableRowBorder || '#e5e7eb'}`, borderRadius: 6, overflow: 'hidden', flex: 1, minHeight: 0, display: 'flex', flexDirection: 'column' }}>
         <div style={{ overflowX: 'auto', overflowY: 'auto', flex: 1, minHeight: 0 }}>
-          <table style={{ width: '100%', borderCollapse: 'collapse', fontSize: 12 }}>
+          <table style={{ ...cw.tableStyle, borderCollapse: 'collapse', fontSize: 12 }}>
             <thead style={{ position: 'sticky', top: 0, zIndex: 2 }}>
               <tr style={{ background: panel.tableHeaderBg || '#1e293b' }}>
                 {hasCommentCol && (
                   <th style={{ width:36, padding:'8px 6px', textAlign:'center', color: panel.tableHeaderColor||'#fff', fontWeight:700, fontSize:11, borderRight:'1px solid #334155' }}></th>
                 )}
                 {cols.map((col, ci) => (
-                  <th key={ci} style={{ padding: '8px 10px', textAlign: (col.align || 'left') as any, fontWeight: 700, color: panel.tableHeaderColor || '#fff', borderRight: '1px solid #334155', whiteSpace: 'nowrap', position: 'sticky', top: 0, background: panel.tableHeaderBg || '#1e293b' }}>{col.header}</th>
+                  <th key={ci} data-ccol={ccolKey(col)} style={{ padding: '8px 10px', textAlign: (col.align || 'left') as any, fontWeight: 700, color: panel.tableHeaderColor || '#fff', borderRight: '1px solid #334155', whiteSpace: 'nowrap', position: 'sticky', top: 0, background: panel.tableHeaderBg || '#1e293b',
+                    ...(cw.widthOf(col) !== undefined ? { width: cw.widthOf(col), overflow: 'hidden', textOverflow: 'ellipsis' } : {}) }}>
+                    {col.header}
+                    {cw.enabled && <ColResizeHandle onMouseDown={e => cw.startResize(e, ci)} onDoubleClick={cw.reset} />}
+                  </th>
                 ))}
               </tr>
             </thead>
@@ -750,7 +849,7 @@ const GroupedTable = memo(({ panel, data, filterValues = {}, clickFilters = {} }
                                 </td>
                               )}
                               {cols.map((col, ci) => (
-                                <td key={ci} style={{ padding: '5px 10px', paddingLeft: ci === 0 ? 32 : 10, borderRight: `1px solid ${panel.tableCellBorder || '#f1f5f9'}`, textAlign: (col.align || 'left') as any, verticalAlign: 'top' }}>
+                                <td key={ci} style={{ padding: '5px 10px', paddingLeft: ci === 0 ? 32 : 10, borderRight: `1px solid ${panel.tableCellBorder || '#f1f5f9'}`, textAlign: (col.align || 'left') as any, verticalAlign: 'top', ...(cw.hasWidths ? { overflow: 'hidden', overflowWrap: 'anywhere' as const } : {}) }}>
                                   {renderCell(row, col)}
                                 </td>
                               ))}
@@ -767,7 +866,7 @@ const GroupedTable = memo(({ panel, data, filterValues = {}, clickFilters = {} }
                           </td>
                         )}
                         {cols.map((col, ci) => (
-                          <td key={ci} style={{ padding: '5px 10px', paddingLeft: ci === 0 ? 24 : 10, borderRight: `1px solid ${panel.tableCellBorder || '#f1f5f9'}`, textAlign: (col.align || 'left') as any, verticalAlign: 'top' }}>
+                          <td key={ci} style={{ padding: '5px 10px', paddingLeft: ci === 0 ? 24 : 10, borderRight: `1px solid ${panel.tableCellBorder || '#f1f5f9'}`, textAlign: (col.align || 'left') as any, verticalAlign: 'top', ...(cw.hasWidths ? { overflow: 'hidden', overflowWrap: 'anywhere' as const } : {}) }}>
                             {renderCell(row, col)}
                           </td>
                         ))}
@@ -781,7 +880,7 @@ const GroupedTable = memo(({ panel, data, filterValues = {}, clickFilters = {} }
           </table>
         </div>
       </div>
-      <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', padding: '8px 12px', background: '#f9fafb', borderTop: '1px solid #e5e7eb', fontSize: 12, gap: 8, flexShrink: 0 }}>
+      <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', padding: '8px 12px', background: '#f9fafb', borderTop: '1px solid #e5e7eb', fontSize: 12, gap: 8, flexShrink: 0, flexWrap: 'wrap', rowGap: 6 }}>
         <div style={{ color: '#6b7280', whiteSpace: 'nowrap' }}>
           Showing <strong>{Math.min(pageStart + 1, totalRows)}</strong>–<strong>{rowsPerPage === -1 ? totalRows : Math.min(pageEnd, totalRows)}</strong> of <strong>{totalRows.toLocaleString('en-IN')}</strong>
         </div>
@@ -930,20 +1029,20 @@ const PanelCard = memo(({ panel, data, loading, clickFilters = {}, filterValues 
               {metrics.map((m, mi) => {
                 const mval = computeMetric(m, data, (panel as any)._panelScope || {})
                 return (
-                  <div key={mi} style={{ fontSize: 28, fontWeight: 800, color: valueColor,
+                  <FitText key={mi} size={28} style={{ fontWeight: 800, color: valueColor,
                     fontFamily: "'Outfit', sans-serif", lineHeight: 1.1,
                     marginBottom: mi < metrics.length - 1 ? 8 : 0 }}>
                     {formatMetricVal(mval, m, panel)}
-                  </div>
+                  </FitText>
                 )
               })}
               {panel.subLabel && <div style={{ fontSize: 12, color: panel.bodyColor || '#9ca3af', marginTop: 6, opacity: 0.75 }}>{panel.subLabel}</div>}
               </>
             ) : (
               <>
-                <div style={{ fontSize: 36, fontWeight: 800, color: valueColor, fontFamily: "'Outfit', sans-serif", lineHeight: 1 }}>
+                <FitText size={36} style={{ fontWeight: 800, color: valueColor, fontFamily: "'Outfit', sans-serif", lineHeight: 1 }}>
                   {fmtNum((data[0] || {})[vc] ?? 0, panel.prefix || '', panel.suffix || '', panel.numFormat || 'auto', panel.decimals)}
-                </div>
+                </FitText>
                 {panel.subLabel && <div style={{ fontSize: 12, color: panel.bodyColor || '#9ca3af', marginTop: 6, opacity: 0.75 }}>{panel.subLabel}</div>}
                 {panel.clickAction && !hasHeader && <div style={{ fontSize: 10, color: '#9ca3af', marginTop: 4, opacity: 0.5 }}>▶ click to filter</div>}
               </>
@@ -995,9 +1094,10 @@ const PanelCard = memo(({ panel, data, loading, clickFilters = {}, filterValues 
               const val   = computeMetric(m, data)
               const badge = computePctBadge(m, data)
               return (
-                <div key={i} style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', marginBottom: i < metrics.length - 1 ? 8 : 0 }}>
+                <div key={i} style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', flexWrap: 'wrap', columnGap: 6, rowGap: 2, marginBottom: i < metrics.length - 1 ? 8 : 0 }}>
                   <span style={{ fontSize: 11, fontWeight: 600, color: panel.bodyColor || '#6b7280', textTransform: 'uppercase', letterSpacing: '0.05em' }}>{m.label}</span>
-                  <div style={{ display: 'flex', alignItems: 'center', gap: 12 }}>
+                  {/* value + badge wrap / tighten in a narrow (phone, two-up) card instead of spilling out */}
+                  <div style={{ display: 'flex', alignItems: 'center', gap: 6, flexWrap: 'wrap', justifyContent: 'flex-end', minWidth: 0, marginLeft: 'auto' }}>
                     <span style={{ fontSize: 15, fontWeight: 800, color: panel.bodyColor || '#111827', fontFamily: "'Outfit', sans-serif" }}>
                       {formatMetricVal(val, m, panel)}
                     </span>
@@ -1256,7 +1356,7 @@ const PanelCard = memo(({ panel, data, loading, clickFilters = {}, filterValues 
             dragSelRef.current = new Set()
           }}>
           {showGrid && <CartesianGrid strokeDasharray="3 3" stroke="#e5e7eb" strokeOpacity={0.8} />}
-          {isHBar ? <><YAxis dataKey={lc} type="category" width={120} tick={{ fontSize: 11 }} label={panel.yAxisLabel?{value:panel.yAxisLabel,angle:-90,position:'insideLeft',fontSize:11}:undefined} /><XAxis type="number" tick={{ fontSize: 11 }} domain={[panel.yAxisMin??'auto',panel.yAxisMax??'auto']} tickFormatter={(v:any) => fmtNum(v, panel.prefix, panel.suffix, panel.numFormat, panel.decimals)} /></>
+          {isHBar ? <><YAxis dataKey={lc} type="category" width={120} tick={{ fontSize: 11 }} label={panel.yAxisLabel?{value:panel.yAxisLabel,angle:-90,position:'insideLeft',fontSize:11}:undefined} /><XAxis type="number" tick={{ fontSize: 11 }} domain={[panel.yAxisMin??'auto',panel.yAxisMax??'auto']} tickFormatter={(v:any) => fmtAxis(v, panel.prefix, panel.suffix, panel.numFormat)} /></>
                   : <>{(panel as any).cyclicDims?.length && panel.seriesCol ? (
               <XAxis dataKey='_xKey' height={52} interval={0}
                 tick={(props: any) => {
@@ -1289,7 +1389,7 @@ const PanelCard = memo(({ panel, data, loading, clickFilters = {}, filterValues 
                 label={panel.xAxisLabel?{value:panel.xAxisLabel,position:'insideBottomRight',offset:0,fontSize:11,fill:'#6b7280'}:undefined}
               />
             )}
-            <YAxis tick={{ fontSize: 11 }} domain={[panel.yAxisMin ?? 0, panel.yAxisMax ?? 'auto']} tickFormatter={(v:any) => fmtNum(v, panel.prefix, panel.suffix, panel.numFormat, panel.decimals)} label={panel.yAxisLabel?{value:panel.yAxisLabel,angle:-90,position:'insideLeft',fontSize:11}:undefined} /></>}
+            <YAxis tick={{ fontSize: 11 }} domain={[panel.yAxisMin ?? 0, panel.yAxisMax ?? 'auto']} tickFormatter={(v:any) => fmtAxis(v, panel.prefix, panel.suffix, panel.numFormat)} label={panel.yAxisLabel?{value:panel.yAxisLabel,angle:-90,position:'insideLeft',fontSize:11}:undefined} /></>}
           {showTip && <Tooltip
             content={(props: any) => {
               if (!props.active || !props.payload?.length) return null
@@ -1706,8 +1806,10 @@ const ListboxFilter = memo(({ filter: f, value, onChange, fillContainer }: Listb
   }, [f.options, f.listboxOrderBy, f.listboxOrderValues, selected])
   const filteredOptions = sortedOptions.filter(o => !search || o.label.toLowerCase().includes(search.toLowerCase()))
 
+  // trimmed, case-insensitive — same as the ticks, so a ticked value always unticks
+  const _same = (a: any, b: any) => String(a ?? '').trim().toLowerCase() === String(b ?? '').trim().toLowerCase()
   const toggle = (val: string) => {
-    const next = selected.includes(val) ? selected.filter(v => v !== val) : [...selected, val]
+    const next = selected.some(v => _same(v, val)) ? selected.filter(v => !_same(v, val)) : [...selected, val]
     onChange(f.paramName, next.length ? next : null)
   }
 
@@ -1827,6 +1929,37 @@ const ListboxFilter = memo(({ filter: f, value, onChange, fillContainer }: Listb
   )
 })
 
+// ── Date Picker filter ────────────────────────────────────────────────────────
+// The date is a DRAFT while the user works the ↑/↓ keys or the calendar; it is applied
+// only on Apply / Enter (Clear removes it, Esc closes unchanged). Applying on every change
+// closed the dropdown — and re-ran the query — after the first ↑/↓ step or keystroke, so a
+// month or day could not be stepped to.
+const DateFilterInput = ({ value, inputStyle, onApply, onClose }: {
+  value: string; inputStyle: React.CSSProperties; onApply: (v: string | null) => void; onClose: () => void
+}) => {
+  const [draft, setDraft] = React.useState(value || '')
+  React.useEffect(() => { setDraft(value || '') }, [value])
+  const apply = () => { onApply(draft || null); onClose() }
+  const btn = (primary: boolean): React.CSSProperties => ({
+    padding: '4px 12px', borderRadius: 6, fontSize: 12, fontWeight: 600, cursor: 'pointer',
+    border: primary ? 'none' : '1px solid #d1d5db', background: primary ? '#0747bd' : '#fff', color: primary ? '#fff' : '#374151',
+  })
+  return (
+    <div style={{ padding: '10px 12px' }}>
+      <input type="date" style={inputStyle} value={draft} autoFocus
+        onChange={e => setDraft(e.target.value)}
+        onKeyDown={e => {
+          if (e.key === 'Enter') { e.preventDefault(); apply() }
+          else if (e.key === 'Escape') { e.preventDefault(); onClose() }
+        }} />
+      <div style={{ display: 'flex', justifyContent: 'flex-end', gap: 6, marginTop: 8 }}>
+        <button type="button" style={btn(false)} onClick={() => { setDraft(''); onApply(null); onClose() }}>Clear</button>
+        <button type="button" style={btn(true)} onClick={apply}>Apply</button>
+      </div>
+    </div>
+  )
+}
+
 interface FilterDropdownProps {
   filter: CFilter; value: any
   onChange: (paramName: string, val: any) => void
@@ -1837,6 +1970,27 @@ const FilterDropdown = memo(({ filter: f, value, onChange }: FilterDropdownProps
   const [popPos, setPopPos] = useState({ top: 0, left: 0, width: 0 })
   const ref     = React.useRef<HTMLDivElement>(null)
   const btnRef  = React.useRef<HTMLButtonElement>(null)
+
+  // Default value for daterange — use designer-set defaultPreset (fallback: thisYear)
+  useEffect(() => {
+    if (f.type === 'daterange' && (value === null || value === undefined)) {
+      const fmt = (d: Date) => `${d.getFullYear()}-${String(d.getMonth()+1).padStart(2,'0')}-${String(d.getDate()).padStart(2,'0')}`
+      const n = new Date(); const y = n.getFullYear()
+      const fy = n.getMonth() >= 3 ? y : y - 1
+      const preset = f.defaultPreset || 'thisYear'
+      const ranges: Record<string, [string,string]> = {
+        thisMonth:    [fmt(new Date(y, n.getMonth(), 1)),   fmt(new Date(y, n.getMonth()+1, 0))],
+        lastMonth:    [fmt(new Date(y, n.getMonth()-1, 1)), fmt(new Date(y, n.getMonth(), 0))],
+        thisQuarter:  (() => { const q=Math.floor(n.getMonth()/3); return [fmt(new Date(y,q*3,1)),fmt(new Date(y,q*3+3,0))] })(),
+        thisYear:     [fmt(new Date(y, 0, 1)),    fmt(new Date(y, 11, 31))],
+        lastYear:     [fmt(new Date(y-1, 0, 1)),  fmt(new Date(y-1, 11, 31))],
+        last12Months: (() => { const f2=new Date(n); f2.setFullYear(f2.getFullYear()-1); f2.setDate(f2.getDate()+1); return [fmt(f2),fmt(n)] })(),
+        currentFY:    [fmt(new Date(fy, 3, 1)),   fmt(new Date(fy+1, 2, 31))],
+        lastFY:       [fmt(new Date(fy-1, 3, 1)), fmt(new Date(fy, 2, 31))],
+      }
+      onChange(f.paramName, ranges[preset] || ranges['thisYear'])
+    }
+  }, [f.paramName, f.type, f.defaultPreset]) // eslint-disable-line react-hooks/exhaustive-deps
 
   useEffect(() => {
     const handler = (e: MouseEvent) => { if (ref.current && !ref.current.contains(e.target as Node)) setOpen(false) }
@@ -1855,12 +2009,18 @@ const FilterDropdown = memo(({ filter: f, value, onChange }: FilterDropdownProps
   const selected: string[] = Array.isArray(value) ? value : (value ? [value] : [])
   const filteredOptions = f.options.filter(o => !search || o.label.toLowerCase().includes(search.toLowerCase()))
 
+  // same comparison as the ticks (trimmed, case-insensitive): an exact compare added a
+  // second copy of a ticked value ("ABC  " from a chart click vs option "ABC") instead of
+  // removing it, so it could never be unticked
+  const _same = (a: any, b: any) => String(a ?? '').trim().toLowerCase() === String(b ?? '').trim().toLowerCase()
   const toggle = (val: string) => {
-    if (f.type === 'select') { onChange(f.paramName, selected[0] === val ? null : val); setOpen(false); return }
-    const next = selected.includes(val) ? selected.filter(v => v !== val) : [...selected, val]
+    if (f.type === 'select') { onChange(f.paramName, selected.length && _same(selected[0], val) ? null : val); setOpen(false); return }
+    const next = selected.some(v => _same(v, val)) ? selected.filter(v => !_same(v, val)) : [...selected, val]
     onChange(f.paramName, next.length ? next : null)
   }
   const clearAll  = () => { onChange(f.paramName, null); setSearch('') }
+  // date range: both sides empty = no filter (not ['',''], which showed two blank chips)
+  const setRange = (from: string, to: string) => onChange(f.paramName, (from || to) ? [from, to] : null)
   const selectAll = () => { onChange(f.paramName, f.options.map(o => o.value)) }
 
   const isDateRange  = f.type === 'daterange'
@@ -1894,23 +2054,53 @@ const FilterDropdown = memo(({ filter: f, value, onChange }: FilterDropdownProps
           <div className="cv-dd">
             {f.type === 'daterange' && (
               <div style={{ padding: '10px 12px' }}>
+                {/* Date presets */}
+                {(() => {
+                  const fmt = (d: Date) => `${d.getFullYear()}-${String(d.getMonth()+1).padStart(2,'0')}-${String(d.getDate()).padStart(2,'0')}`
+                  const presets: { label: string; range: () => [string, string] }[] = [
+                    { label: 'This Month',     range: () => { const n = new Date(); return [fmt(new Date(n.getFullYear(), n.getMonth(), 1)), fmt(new Date(n.getFullYear(), n.getMonth() + 1, 0))] } },
+                    { label: 'Last Month',     range: () => { const n = new Date(); return [fmt(new Date(n.getFullYear(), n.getMonth() - 1, 1)), fmt(new Date(n.getFullYear(), n.getMonth(), 0))] } },
+                    { label: 'This Quarter',   range: () => { const n = new Date(); const q = Math.floor(n.getMonth() / 3); return [fmt(new Date(n.getFullYear(), q * 3, 1)), fmt(new Date(n.getFullYear(), q * 3 + 3, 0))] } },
+                    { label: 'This Year',      range: () => { const y = new Date().getFullYear(); return [fmt(new Date(y, 0, 1)), fmt(new Date(y, 11, 31))] } },
+                    { label: 'Last Year',      range: () => { const y = new Date().getFullYear() - 1; return [fmt(new Date(y, 0, 1)), fmt(new Date(y, 11, 31))] } },
+                    { label: 'Last 12 Months', range: () => { const n = new Date(); const from = new Date(n); from.setFullYear(from.getFullYear() - 1); from.setDate(from.getDate() + 1); return [fmt(from), fmt(n)] } },
+                    { label: 'Current FY',     range: () => { const n = new Date(); const fy = n.getMonth() >= 3 ? n.getFullYear() : n.getFullYear() - 1; return [fmt(new Date(fy, 3, 1)), fmt(new Date(fy + 1, 2, 31))] } },
+                    { label: 'Last FY',        range: () => { const n = new Date(); const fy = (n.getMonth() >= 3 ? n.getFullYear() : n.getFullYear() - 1) - 1; return [fmt(new Date(fy, 3, 1)), fmt(new Date(fy + 1, 2, 31))] } },
+                  ]
+                  const curFrom = Array.isArray(value) ? (value[0] || '') : ''
+                  const curTo   = Array.isArray(value) ? (value[1] || '') : ''
+                  return (
+                    <div style={{ display: 'flex', flexWrap: 'wrap', gap: 4, marginBottom: 10 }}>
+                      {presets.map(p => {
+                        const [pf, pt] = p.range()
+                        const active = curFrom === pf && curTo === pt
+                        return (
+                          <button key={p.label} onClick={() => { onChange(f.paramName, [pf, pt]); setOpen(false) }}
+                            style={{ fontSize: 11, padding: '3px 9px', borderRadius: 12, border: `1px solid ${active ? '#0747bd' : '#d1d5db'}`,
+                              background: active ? '#0747bd' : '#f9fafb', color: active ? '#fff' : '#374151',
+                              cursor: 'pointer', fontWeight: active ? 700 : 500, whiteSpace: 'nowrap' }}>
+                            {p.label}
+                          </button>
+                        )
+                      })}
+                    </div>
+                  )
+                })()}
                 <div style={{ fontSize: 11, color: '#6b7280', marginBottom: 4 }}>FROM</div>
                 <input type="date" style={{ ...SS.input, marginBottom: 8 }}
                   value={Array.isArray(value) ? (value[0] || '') : ''}
-                  onChange={e => onChange(f.paramName, [e.target.value, Array.isArray(value) ? (value[1] || '') : ''])}
-                  onBlur={e => onChange(f.paramName, [e.target.value, Array.isArray(value) ? (value[1] || '') : ''])} />
+                  onChange={e => setRange(e.target.value, Array.isArray(value) ? (value[1] || '') : '')}
+                  onBlur={e => setRange(e.target.value, Array.isArray(value) ? (value[1] || '') : '')} />
                 <div style={{ fontSize: 11, color: '#6b7280', marginBottom: 4 }}>TO</div>
                 <input type="date" style={SS.input}
                   value={Array.isArray(value) ? (value[1] || '') : ''}
-                  onChange={e => onChange(f.paramName, [Array.isArray(value) ? (value[0] || '') : '', e.target.value])}
-                  onBlur={e => onChange(f.paramName, [Array.isArray(value) ? (value[0] || '') : '', e.target.value])} />
+                  onChange={e => setRange(Array.isArray(value) ? (value[0] || '') : '', e.target.value)}
+                  onBlur={e => setRange(Array.isArray(value) ? (value[0] || '') : '', e.target.value)} />
               </div>
             )}
             {f.type === 'date' && (
-              <div style={{ padding: '10px 12px' }}>
-                <input type="date" style={SS.input} value={selected[0] || ''}
-                  onChange={e => { onChange(f.paramName, e.target.value || null); setOpen(false) }} />
-              </div>
+              <DateFilterInput value={selected[0] || ''} inputStyle={SS.input}
+                onApply={v => onChange(f.paramName, v)} onClose={() => setOpen(false)} />
             )}
             {(f.type === 'text' || f.type === 'number') && (
               <div style={{ padding: '10px 12px' }}>
@@ -1933,7 +2123,7 @@ const FilterDropdown = memo(({ filter: f, value, onChange }: FilterDropdownProps
                 <div style={{ maxHeight: 200, overflowY: 'auto' }}>
                   {f.defaultAll && (
                     <div style={{ display: 'flex', alignItems: 'center', gap: 8, padding: '7px 12px', cursor: 'pointer', borderBottom: '1px solid #f9fafb' }} onClick={clearAll}>
-                      <input type="checkbox" readOnly checked={selected.length === 0} onChange={() => {}} onClick={e => e.stopPropagation()} style={{ width: 15, height: 15, cursor: 'pointer', flexShrink: 0 }} />
+                      <input type="checkbox" readOnly checked={selected.length === 0} onChange={() => {}} style={{ width:15, height:15, cursor:'pointer', flexShrink:0 }} />
                       <span style={{ fontSize: 13, color: '#6b7280' }}>All</span>
                     </div>
                   )}
@@ -1942,7 +2132,7 @@ const FilterDropdown = memo(({ filter: f, value, onChange }: FilterDropdownProps
                       onMouseEnter={e => { if (!selected.some(s => s.trim().toLowerCase() === o.value.trim().toLowerCase())) (e.currentTarget as HTMLDivElement).style.background = '#f9fafb' }}
                       onMouseLeave={e => { (e.currentTarget as HTMLDivElement).style.background = selected.some(s => s.trim().toLowerCase() === o.value.trim().toLowerCase()) ? '#eff6ff' : 'transparent' }}
                       onClick={() => toggle(o.value)}>
-                      <input type="checkbox" readOnly checked={selected.some(s => s.trim().toLowerCase() === o.value.trim().toLowerCase())} onChange={() => {}} onClick={e => e.stopPropagation()} style={{ width: 15, height: 15, cursor: 'pointer', flexShrink: 0 }} />
+                      <input type="checkbox" readOnly checked={selected.some(s => s.trim().toLowerCase() === o.value.trim().toLowerCase())} onChange={() => {}} style={{ width:15, height:15, cursor:'pointer', flexShrink:0 }} />
                       <span style={{ fontSize: 13, color: '#111827' }}>{o.label}</span>
                     </div>
                   ))}
@@ -1991,6 +2181,9 @@ function CViewTab({ view, app, isActive }: CViewTabProps) {
   const [layoutEdit, setLayoutEdit] = useState(false)
   const liveLayoutRef = useRef<LayoutItem[]>([])
   const [containerWidth, setContainerWidth] = useState(1200)
+  // Phone / narrow window: the designer's 12-column positions don't fit, so filters and
+  // panels are stacked full-width in one column (top-to-bottom, left-to-right order).
+  const isNarrow = (containerWidth > 0 && containerWidth < 640) || (typeof window !== 'undefined' && window.innerWidth < 640)
   const gridWrapRef = useRef<HTMLDivElement>(null)
   // Export (PDF / HTML / Image) — same as Dashboard export
   const [exportOpen, setExportOpen] = useState(false)
@@ -2031,6 +2224,32 @@ function CViewTab({ view, app, isActive }: CViewTabProps) {
   const [lastReload, setLastReload]     = useState<string | null>(null)
   const initializingRef = useRef(false)
   const rowsRef         = useRef<any[]>([])
+
+  // Build initial filterValues — apply defaultPreset for daterange filters
+  const buildInitialFv = (filters: CFilter[]) => {
+    const fmt = (d: Date) => `${d.getFullYear()}-${String(d.getMonth()+1).padStart(2,'0')}-${String(d.getDate()).padStart(2,'0')}`
+    const fv: Record<string, any> = {}
+    filters.forEach(f => {
+      if (f.type === 'daterange') {
+        const n = new Date(); const y = n.getFullYear(); const fy = n.getMonth() >= 3 ? y : y - 1
+        const preset = f.defaultPreset || 'thisYear'
+        const ranges: Record<string, [string,string]> = {
+          thisMonth:    [fmt(new Date(y, n.getMonth(), 1)),   fmt(new Date(y, n.getMonth()+1, 0))],
+          lastMonth:    [fmt(new Date(y, n.getMonth()-1, 1)), fmt(new Date(y, n.getMonth(), 0))],
+          thisQuarter:  (() => { const q=Math.floor(n.getMonth()/3); return [fmt(new Date(y,q*3,1)),fmt(new Date(y,q*3+3,0))] })(),
+          thisYear:     [fmt(new Date(y, 0, 1)),    fmt(new Date(y, 11, 31))],
+          lastYear:     [fmt(new Date(y-1, 0, 1)),  fmt(new Date(y-1, 11, 31))],
+          last12Months: (() => { const f2=new Date(n); f2.setFullYear(f2.getFullYear()-1); f2.setDate(f2.getDate()+1); return [fmt(f2),fmt(n)] })(),
+          currentFY:    [fmt(new Date(fy, 3, 1)),   fmt(new Date(fy+1, 2, 31))],
+          lastFY:       [fmt(new Date(fy-1, 3, 1)), fmt(new Date(fy, 2, 31))],
+        }
+        fv[f.paramName] = ranges[preset] || ranges['thisYear']
+      } else {
+        fv[f.paramName] = f.defaultAll ? null : (f.value ?? null)
+      }
+    })
+    return fv
+  }
 
   const CACHE_KEY = `cview_cache_${app}_${view.viewid}`
 
@@ -2199,11 +2418,18 @@ function CViewTab({ view, app, isActive }: CViewTabProps) {
         if (fil.type === 'daterange' && Array.isArray(val)) {
           const [from, to] = val; if (from && rowVal < from) return false; if (to && rowVal > to) return false
         } else if (Array.isArray(val)) {
-          const _tv = val.map((sv: string) => sv.trim()); if (!_tv.some(t => t === rowVal || t.startsWith(rowVal) || rowVal.startsWith(t))) return false
+          // exact, trimmed, case-insensitive. The old prefix match let "10" match "100" /
+          // "1010", "Chennai" match "Chennai North", and an EMPTY row value match every
+          // selection (''.startsWith) — so blank rows were never filtered out.
+          const _rv = rowVal.toLowerCase()
+          if (!val.some((sv: string) => String(sv).trim().toLowerCase() === _rv)) return false
         } else if (fil.type === 'text') {
           if (!rowVal.toLowerCase().includes(String(val).toLowerCase().trim())) return false
+        } else if (fil.type === 'date') {
+          // a date value '2026-07-13' also matches a row value with a time part
+          const _sv = String(val).trim(); if (!rowVal || !(rowVal === _sv || rowVal.startsWith(_sv))) return false
         } else {
-          const _sv = String(val).trim(); if (_sv !== rowVal && !_sv.startsWith(rowVal) && !rowVal.startsWith(_sv)) return false
+          if (String(val).trim().toLowerCase() !== rowVal.toLowerCase()) return false
         }
       }
       return true
@@ -2482,9 +2708,13 @@ function CViewTab({ view, app, isActive }: CViewTabProps) {
       rowsRef.current = rows
       setCachedRows(rows)
       saveCache(rows)
-      const fv: Record<string, any> = {}; v.viewconfig.filters.forEach(f => { fv[f.paramName] = f.defaultAll ? null : (f.value ?? null) })
+      // Reload keeps the user's CURRENT filters (the chips still show them); it used to
+      // re-run with the defaults, so the panels and the chips disagreed. First load (no
+      // filters yet) still starts from the defaults.
+      const cur = filterValuesRef.current
+      const fv = cur && Object.keys(cur).length ? cur : buildInitialFv(v.viewconfig.filters)
       void loadFilterOptions(v, rows, fv)
-      runPanels(v, fv, clickFilters, rows)
+      runPanels(v, fv, clickFiltersRef.current ?? {}, rows)
     } catch {}
     finally { setReloading(false); setDataLoading(false) }
   }, [app, loadFilterOptions, runPanels])
@@ -2492,7 +2722,7 @@ function CViewTab({ view, app, isActive }: CViewTabProps) {
   // On mount: try cache, else fetch
   useEffect(() => {
     initializingRef.current = true
-    const fv: Record<string, any> = {}; view.viewconfig.filters.forEach(f => { fv[f.paramName] = f.defaultAll ? null : (f.value ?? null) })
+    const fv = buildInitialFv(view.viewconfig.filters)
     setClickFilters({}); setPanelData({})
     const cached = loadCache()
     if (cached) {
@@ -2559,22 +2789,25 @@ function CViewTab({ view, app, isActive }: CViewTabProps) {
         for (const [k, v] of Object.entries(newFv)) {
           if (!v || (Array.isArray(v) && !v.length)) continue
           const fd = view.viewconfig.filters.find(f => f.paramName === k)
-          if (fd?.type === 'daterange' || fd?.linkedColFilter) continue
+          // text = "contains" and date = day match in the panels; an exact compare here
+          // emptied validRows and wiped every other filter's selection
+          if (fd?.type === 'daterange' || fd?.type === 'text' || fd?.linkedColFilter) continue
           if (view.viewconfig.filters.some(x => x.linkedColFilter === k)) continue
-          const rv = String(row[k] ?? row[k?.toUpperCase()] ?? '').trim()
-          if (Array.isArray(v)) { if (!v.map((x: string) => x.trim()).includes(rv)) return false }
-          else if (rv !== String(v).trim()) return false
+          const rv = getRowVal(row, k).trim().toLowerCase()
+          if (fd?.type === 'date') { if (!rv.startsWith(String(v).trim().toLowerCase())) return false; continue }
+          if (Array.isArray(v)) { if (!v.some((x: string) => String(x).trim().toLowerCase() === rv)) return false }
+          else if (rv !== String(v).trim().toLowerCase()) return false
         }
         return true
       })
       for (const otherF of view.viewconfig.filters) {
         if (otherF.paramName === paramName) continue
-        if (otherF.type === 'daterange' || otherF.linkedColFilter) continue
+        if (otherF.type === 'daterange' || otherF.type === 'text' || otherF.type === 'date' || otherF.linkedColFilter) continue
         if (view.viewconfig.filters.some(x => x.linkedColFilter === otherF.paramName)) continue
         const ov = newFv[otherF.paramName]; if (!ov) continue
-        const vv = new Set(validRows.map(r => String(r[otherF.paramName] ?? r[otherF.paramName?.toUpperCase()] ?? '').trim()))
-        if (Array.isArray(ov)) { const fn = ov.filter((sv: string) => vv.has(sv.trim())); newFv = { ...newFv, [otherF.paramName]: fn.length ? fn : null } }
-        else if (!vv.has(String(ov).trim())) newFv = { ...newFv, [otherF.paramName]: null }
+        const vv = new Set(validRows.map(r => getRowVal(r, otherF.paramName).trim().toLowerCase()))
+        if (Array.isArray(ov)) { const fn = ov.filter((sv: string) => vv.has(String(sv).trim().toLowerCase())); newFv = { ...newFv, [otherF.paramName]: fn.length ? fn : null } }
+        else if (!vv.has(String(ov).trim().toLowerCase())) newFv = { ...newFv, [otherF.paramName]: null }
       }
     }
     // Only clear clickFilters for the panel's own clickFilter param, not all params
@@ -2854,7 +3087,8 @@ function CViewTab({ view, app, isActive }: CViewTabProps) {
   return (
     <div style={{ display: isActive ? 'flex' : 'none', flexDirection: 'column', flex: 1, overflow: 'hidden' }}>
       {/* Topbar */}
-      <div style={{ display: 'flex', alignItems: 'center', gap: 8, padding: '0 12px', height: 44, background: '#fff', borderBottom: '1px solid #e5e7eb', flexShrink: 0 }}>
+      {/* wraps onto a second line on a phone instead of pushing Export / Reload off-screen */}
+      <div style={{ display: 'flex', alignItems: 'center', flexWrap: 'wrap', gap: 8, rowGap: 6, padding: isNarrow ? '6px 10px' : '0 12px', minHeight: 44, background: '#fff', borderBottom: '1px solid #e5e7eb', flexShrink: 0 }}>
         <span style={{ fontSize: 13, fontWeight: 700, color: '#0747bd' }}>◈</span>
         <span style={{ fontSize: 13, fontWeight: 600, color: '#374151' }}>
           {sheets.length > 1 ? `${view.viewcaption} › ${activeSheet.caption}` : view.viewcaption}
@@ -2987,13 +3221,40 @@ function CViewTab({ view, app, isActive }: CViewTabProps) {
         )}
         {/* ── Unified GridLayout: filters + panels ── */}
           <div className="cview-grid-wrap" ref={gridWrapRef} style={{ position:'relative' }}>
+            {/* phone rows: each panel takes one column of the 1- or 2-column row (a designer
+                span such as 6 or 12 would otherwise overflow it) */}
+            {isNarrow && <style>{`.cv-row-narrow > * { grid-column: auto / span 1 !important; min-width: 0; }`}</style>}
 
             <GridLayout
               key={activeSheet.id}
               className="layout"
               layout={(() => {
                 const base = liveLayoutRef.current.length ? mergedLayout.map(ml => { const ll = liveLayoutRef.current.find(ll => ll.i === ml.i); if (!ll) return ml; const isCapped = ml.h !== undefined && ll.h > ml.h && !ml.i.startsWith('ct_'); return { ...ll, h: isCapped ? ml.h : ll.h } }) : mergedLayout
-                return Object.keys(collapsedHMap).length ? base.map(l => collapsedHMap[l.i.replace('ct_','')] ? { ...l, h: 1, minH: 1 } : l) : base
+                const sized = Object.keys(collapsedHMap).length ? base.map(l => collapsedHMap[l.i.replace('ct_','')] ? { ...l, h: 1, minH: 1 } : l) : base
+                if (!isNarrow || layoutEdit) return sized
+                // phone: one full-width column, in reading order (by row, then by column)
+                const cols = resolvedView.viewconfig.cols || 12
+                let y = 0
+                const isF = (l: any) => sheetFilters.some((f: any) => f.id === l.i)
+                // all filters first (compact), then KPIs / charts / tables — on desktop the
+                // filters sit BESIDE the charts, so plain reading order interleaved them
+                return [...sized].sort((a, b) => (Number(isF(b)) - Number(isF(a))) || (a.y - b.y) || (a.x - b.x)).map(l => {
+                  const isFilter = isF(l)
+                  let h = isFilter ? Math.min(l.h, 2) : l.h     // a listbox stays two rows tall (it scrolls)
+                  // a container's rows stack (KPIs two-up, others one per line) → grow it to match
+                  const ct = l.i.startsWith('ct_') ? (sheetContainers as any[]).find((c: any) => 'ct_' + c.id === l.i) : null
+                  const rows: any[] = ct ? (ct.tabs?.length ? (ct.tabs[0].rows || []) : (ct.rows || [])) : []
+                  if (rows.length && !collapsedHMap[l.i.replace('ct_', '')]) {
+                    const lines = rows.reduce((s, r) => {
+                      const ps = r.panels || []; const kpi = ps.every((p: any) => ['kpi', 'kpi-multi', 'text', 'plain'].includes(p.type))
+                      return s + Math.max(1, kpi ? Math.ceil(ps.length / 2) : ps.length)
+                    }, 0)
+                    h = Math.ceil(h * lines / rows.length)
+                  }
+                  const item = { ...l, x: 0, w: cols, y, h, minW: undefined, maxW: undefined }
+                  y += h
+                  return item
+                })
               })()}
               width={containerWidth > 0 ? containerWidth : 1200}
               gridConfig={{ cols: resolvedView.viewconfig.cols || 12, rowHeight: 50, margin: [resolvedView.viewconfig.gap ?? 4, resolvedView.viewconfig.gap ?? 4] as [number,number], containerPadding: null, maxRows: Infinity }}
@@ -3096,7 +3357,12 @@ function CViewTab({ view, app, isActive }: CViewTabProps) {
                         ? (ct.tabs.find((t: CContainerTab) => t.id === (activeTabMap[ct.id] || ct.tabs![0].id))?.rows || [])
                         : ct.rows
                       ).map((row: any) => (
-                        <div key={row.id} style={{ display:'grid', gridTemplateColumns:`repeat(${row.cols||1},1fr)`, gap:row.gap||8, alignItems:'stretch', flex: ct.tabs && ct.tabs.length > 0 ? 1 : undefined, minHeight: ct.tabs && ct.tabs.length > 0 ? 0 : undefined, ...(row.rowHeight ? { height:`${row.rowHeight}px`, gridAutoRows:`${row.rowHeight}px` } : row.panels.every((p:any)=>p.type==='kpi-multi'||p.type==='kpi'||p.type==='text'||p.type==='plain') ? { gridAutoRows:'auto' } : { flex:1, minHeight:0, gridAutoRows:'1fr' }) }}>
+                        <div key={row.id} className={isNarrow ? 'cv-row-narrow' : undefined} style={{ display:'grid',
+                          // phone: KPI rows two-up, every other row one panel per line
+                          gridTemplateColumns: isNarrow
+                            ? (row.panels.every((p:any)=>p.type==='kpi-multi'||p.type==='kpi'||p.type==='text'||p.type==='plain') ? 'repeat(2,minmax(0,1fr))' : 'minmax(0,1fr)')
+                            : `repeat(${row.cols||1},1fr)`,
+                          gap:row.gap||8, alignItems:'stretch', flex: ct.tabs && ct.tabs.length > 0 ? 1 : undefined, minHeight: ct.tabs && ct.tabs.length > 0 ? 0 : undefined, ...(row.rowHeight ? { height:`${row.rowHeight}px`, gridAutoRows:`${row.rowHeight}px` } : row.panels.every((p:any)=>p.type==='kpi-multi'||p.type==='kpi'||p.type==='text'||p.type==='plain') ? { gridAutoRows:'auto' } : { flex:1, minHeight:0, gridAutoRows:'1fr' }) }}>
                           {row.panels.map((panel: any) => {
                             const cardActive = panel.clickAction ? (() => { const m = panel.clickAction.match(/setFilter\s*\(\s*['"]([\w]+)['"]\s*,\s*['"]([^'"]*)['"]\s*\)/); return m ? filterValues[m[1]] === m[2] : false })() : false
                             const isFixedHeight = panel.type === 'kpi-multi' || panel.type === 'kpi' || panel.type === 'text' || panel.type === 'plain'

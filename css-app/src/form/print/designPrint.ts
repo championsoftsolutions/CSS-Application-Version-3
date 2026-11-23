@@ -6,6 +6,7 @@ import type { IPrintDesign } from './printTypes'
 import { normalizeDesign, sqlParamNames } from './printTypes'
 import { queryData, apiInstance } from '../../api'
 import { renderPrintHtml, nowStamp, type PrintData } from './printRender'
+import { mergeBundleHtml } from './bundlePrint'
 
 export const DESIGN_PREFIX = 'design:'
 
@@ -149,16 +150,39 @@ function imageBase(): string {
   return (typeof window !== 'undefined' ? window.location.origin : '') + b
 }
 
-/** Finished HTML page of a design for the current record (runs its SQL). */
+/** A bundle entry prints other designs of the same form one after another (css-dev → Print → New bundle). */
+export const isBundle = (d: any): boolean => Array.isArray(d?.bundle)
+
+/** Member designs of a bundle in their order (missing ids and nested bundles are skipped). */
+function bundleMembers(svc: any, design: IPrintDesign): IPrintDesign[] {
+  const all = getPrintDesigns(svc)
+  return (design.bundle ?? []).map(id => all.find(d => d.id === id)).filter((d): d is IPrintDesign => !!d && !isBundle(d))
+}
+
+/** Finished HTML page of a design — or of a whole bundle — for the current record (runs the SQL). */
+async function renderDesignHtml(svc: any, design: IPrintDesign, o: { autoPrint: boolean; showToolbar: boolean; showClose?: boolean }): Promise<string> {
+  if (isBundle(design)) {
+    const members = bundleMembers(svc, design)
+    if (!members.length) throw new Error('This print bundle has no designs — add designs to it in css-dev → Print')
+    const pages: string[] = []
+    for (const m of members) {
+      const data = await buildPrintDataAsync(svc, m)
+      pages.push(renderPrintHtml(m, data, { autoPrint: false, showToolbar: false, imageBase: imageBase() }))
+    }
+    const rid = svc?.recid ?? svc?.values?.recid
+    return mergeBundleHtml(pages, { title: `${design.caption || design.name}${rid ? ` - ${rid}` : ''}`, ...o })
+  }
+  const data = await buildPrintDataAsync(svc, design)
+  return renderPrintHtml(design, data, { ...o, imageBase: imageBase() })
+}
+
 /** The design's print HTML without toolbar / auto-print — for PDF generation (form.printPdf). */
 export async function buildDesignPrintHtml(svc: any, design: IPrintDesign): Promise<string> {
-  const data = await buildPrintDataAsync(svc, design)
-  return renderPrintHtml(design, data, { autoPrint: false, showToolbar: false, imageBase: imageBase() })
+  return renderDesignHtml(svc, design, { autoPrint: false, showToolbar: false })
 }
 
 export async function buildDesignHtml(svc: any, design: IPrintDesign, opts: { showClose?: boolean } = {}): Promise<string> {
-  const data = await buildPrintDataAsync(svc, design)
-  return renderPrintHtml(design, data, { autoPrint: false, showToolbar: true, showClose: opts.showClose, imageBase: imageBase() })
+  return renderDesignHtml(svc, design, { autoPrint: false, showToolbar: true, showClose: opts.showClose })
 }
 
 /**
@@ -176,17 +200,15 @@ export async function printDesign(svc: any, design: IPrintDesign, silent = false
     win.document.title = 'Preparing print…'
     win.document.body.innerHTML = '<div style="font:14px Arial,sans-serif;color:#374151;display:flex;height:90vh;align-items:center;justify-content:center">🖨️ Preparing print…</div>'
   }
-  let data: PrintData
-  try { data = await buildPrintDataAsync(svc, design) }
+  let html: string
+  try { html = await renderDesignHtml(svc, design, { autoPrint: !!win, showToolbar: !!win }) }
   catch (e) { if (win) win.close(); throw e }
 
   if (win) {
-    const html = renderPrintHtml(design, data, { autoPrint: true, showToolbar: true , imageBase: imageBase() })
     win.document.open(); win.document.write(html); win.document.close()
     return true
   }
 
-  const html = renderPrintHtml(design, data, { autoPrint: false, showToolbar: false , imageBase: imageBase() })
   const iframe = document.createElement('iframe')
   Object.assign(iframe.style, { position: 'fixed', right: '-9999px', bottom: '-9999px', width: '0', height: '0', border: '0' })
   document.body.appendChild(iframe)

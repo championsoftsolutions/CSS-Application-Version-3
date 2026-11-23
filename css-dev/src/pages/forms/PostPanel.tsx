@@ -250,6 +250,24 @@ function PostEditor({ post, docs, onChange }: {
             onBlur={e => e.currentTarget.style.borderColor =
               (post.postControl || '').trim() === 'false' ? '#f87171' : '#d1d5db'} />
         </div>
+        <div>
+          <Lbl>Trace</Lbl>
+          <Sel value={(post as any).trace ? 'true' : 'false'}
+            onChange={v => onChange({ trace: v === 'true', ...(v === 'true' ? { traceEffect: (post as any).traceEffect || 'None' } : { traceEffect: '' }) } as any)}>
+            <option value="false">False</option>
+            <option value="true">True</option>
+          </Sel>
+        </div>
+        {!!(post as any).trace && (
+          <div>
+            <Lbl>Trace Effect</Lbl>
+            <Sel value={(post as any).traceEffect || 'None'} onChange={v => onChange({ traceEffect: v } as any)}>
+              <option value="Plus">Plus</option>
+              <option value="Minus">Minus</option>
+              <option value="None">None</option>
+            </Sel>
+          </div>
+        )}
       </div>
 
       {loadingDocs && (

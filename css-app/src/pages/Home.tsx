@@ -9,6 +9,7 @@ import { logoutApp, checkSession, apiInstance, csrfHeader } from '../api'
 import { on } from '../services/eventBus'
 import CSSLogo from '../components/CSSLogo'
 import FormPreview from '../form/FormPreview'
+import { applyGridHeadVars } from '../form/layout/themeTokens'
 import AppParameterModal from '../components/AppParameterModal'
 import ChatPanel from '../components/ChatPanel'
 import ChatbotPanel from '../components/ChatbotPanel'
@@ -31,6 +32,7 @@ export interface MenuItem {
   visible: string
   type: 'h' | 'p'
   orientation?: string
+  icon?: string | null
   pagetype: string
   pagecat: string
   parent: string | null
@@ -83,15 +85,127 @@ function PageIcon({ pagetype }: { pagetype: string }) {
   )
 }
 
-function FolderIcon({ open = false }: { open?: boolean }) {
-  return open ? (
-    <svg width="13" height="13" viewBox="0 0 24 24" fill="currentColor" stroke="none">
-      <path d="M20 6h-8l-2-2H4C2.9 4 2 4.9 2 6v12c0 1.1.9 2 2 2h16c1.1 0 2-.9 2-2V8c0-1.1-.9-2-2-2zm0 12H4V8h16v10z" opacity=".9"/>
-      <path d="M4 8h16v10H4z" opacity=".2"/>
-    </svg>
-  ) : (
-    <svg width="13" height="13" viewBox="0 0 24 24" fill="currentColor" stroke="none">
-      <path d="M20 6h-8l-2-2H4C2.9 4 2 4.9 2 6v12c0 1.1.9 2 2 2h16c1.1 0 2-.9 2-2V8c0-1.1-.9-2-2-2z"/>
+// ── Named menu icon paths (kept in sync with css-dev MENU_ICONS) ──────────────
+const MENU_ICON_PATHS: Record<string, string> = {
+  // Business Core
+  'chart-bar':    'M3 3v18h18M9 17V9m4 8V5m4 12v-4',
+  'trending-up':  'M22 7 13.5 15.5l-5-5L2 17m20-10h-6m6 0v6',
+  'pie-chart':    'M21.21 15.89A10 10 0 1 1 8 2.83M22 12A10 10 0 0 0 12 2v10z',
+  'activity':     'M22 12h-4l-3 9L9 3l-3 9H2',
+  // Sales & Purchase
+  'shopping-cart':'M9 22a1 1 0 1 0 0-2 1 1 0 0 0 0 2zm11 0a1 1 0 1 0 0-2 1 1 0 0 0 0 2zM1 1h4l2.68 13.39a2 2 0 0 0 2 1.61h9.72a2 2 0 0 0 2-1.61L23 6H6',
+  'shopping-bag': 'M6 2 3 6v14a2 2 0 0 0 2 2h14a2 2 0 0 0 2-2V6l-3-4zM3 6h18M16 10a4 4 0 0 1-8 0',
+  'package':      'M21 16V8a2 2 0 0 0-1-1.73l-7-4a2 2 0 0 0-2 0l-7 4A2 2 0 0 0 3 8v8a2 2 0 0 0 1 1.73l7 4a2 2 0 0 0 2 0l7-4A2 2 0 0 0 21 16zM3.27 6.96 12 12.01l8.73-5.05M12 22.08V12',
+  'tag':          'M20.59 13.41l-7.17 7.17a2 2 0 0 1-2.83 0L2 12V2h10l8.59 8.59a2 2 0 0 1 0 2.82zM7 7h.01',
+  'percent':      'M19 5 5 19M9 6.5a2.5 2.5 0 1 0 0-5 2.5 2.5 0 0 0 0 5zm7 11a2.5 2.5 0 1 0 0-5 2.5 2.5 0 0 0 0 5z',
+  // Finance & Payments
+  'rupee':        'M6 3h12M6 8h12m-7 13L6 8m5 13 7-13',
+  'credit-card':  'M1 4h22v16H1zM1 10h22',
+  'dollar-sign':  'M12 1v22M17 5H9.5a3.5 3.5 0 0 0 0 7h5a3.5 3.5 0 0 1 0 7H6',
+  'landmark':     'M3 22h18M6 18V11M10 18V11M14 18V11M18 18V11M12 2 2 7h20z',
+  'receipt':      'M4 2h16a2 2 0 0 1 2 2v18l-3-2-2 2-2-2-2 2-2-2-3 2V4a2 2 0 0 1 2-2zM8 10h8M8 14h4',
+  // Inventory & Warehouse
+  'box':          'M21 16V8a2 2 0 0 0-1-1.73l-7-4a2 2 0 0 0-2 0l-7 4A2 2 0 0 0 3 8v8a2 2 0 0 0 1 1.73l7 4a2 2 0 0 0 2 0l7-4A2 2 0 0 0 21 16zm-10-9.31L12 5.5l1 1.19M12 22.08V12m9-5.08L12 12 3 6.92',
+  'warehouse':    'M3 9.5V21h18V9.5M1 9l11-7 11 7M9 21V12h6v9',
+  'barcode':      'M3 5v14M7 5v14M11 5v14M15 5v14M19 5v14M21 5v14M1 5v14',
+  // Production & Supply Chain
+  'factory':      'M2 20h20M4 20V10l4-4 4 4V8l4-4 4 4v12M10 20v-4h4v4',
+  'truck':        'M1 3h15v13H1zm15 5h4l3 3v5h-7V8zM5.5 21a2.5 2.5 0 1 0 0-5 2.5 2.5 0 0 0 0 5zm13 0a2.5 2.5 0 1 0 0-5 2.5 2.5 0 0 0 0 5z',
+  'ship':         'M2 21c.6.5 1.2 1 2.5 1C7 22 7 20 9.5 20c2.6 0 2.4 2 5 2 2.5 0 2.5-2 5-2 1.3 0 1.9.5 2.5 1M19.38 20A11.6 11.6 0 0 0 21 14l-1-1h-4l-2-4H6L4 14H2a11.6 11.6 0 0 0 1.62 6',
+  'scissors':     'M6 9a3 3 0 1 0 0-6 3 3 0 0 0 0 6zm0 0L20 4M6 9l14 10M6 15a3 3 0 1 0 0 6 3 3 0 0 0 0-6zm0 0l14-6',
+  // HR & Admin
+  'users':        'M17 21v-2a4 4 0 0 0-4-4H5a4 4 0 0 0-4 4v2M9 11a4 4 0 1 0 0-8 4 4 0 0 0 0 8zm14 10v-2a4 4 0 0 0-3-3.87M16 3.13a4 4 0 0 1 0 7.75',
+  'user-check':   'M16 21v-2a4 4 0 0 0-4-4H6a4 4 0 0 0-4 4v2M9 11a4 4 0 1 0 0-8 4 4 0 0 0 0 8zm5 3 2 2 4-4',
+  'briefcase':    'M20 7H4a2 2 0 0 0-2 2v11a2 2 0 0 0 2 2h16a2 2 0 0 0 2-2V9a2 2 0 0 0-2-2zM16 7V5a2 2 0 0 0-2-2h-4a2 2 0 0 0-2 2v2M12 12v4M10 14h4',
+  'award':        'M12 15a7 7 0 1 0 0-14 7 7 0 0 0 0 14zm0 0v2m-4 4h8M8.21 13.89 7 23l5-3 5 3-1.21-9.12',
+  // Documents & Communication
+  'file-text':    'M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8zm0 0v6h6M16 13H8m8 4H8m2-8H8',
+  'clipboard':    'M16 4h2a2 2 0 0 1 2 2v14a2 2 0 0 1-2 2H6a2 2 0 0 1-2-2V6a2 2 0 0 1 2-2h2M9 2h6a1 1 0 0 1 1 1v2a1 1 0 0 1-1 1H9a1 1 0 0 1-1-1V3a1 1 0 0 1 1-1zm-1 9h8m-8 4h5',
+  'mail':         'M4 4h16c1.1 0 2 .9 2 2v12c0 1.1-.9 2-2 2H4c-1.1 0-2-.9-2-2V6c0-1.1.9-2 2-2zm0 0l8 8 8-8',
+  'printer':      'M6 9V2h12v7M6 18H4a2 2 0 0 1-2-2v-5a2 2 0 0 1 2-2h16a2 2 0 0 1 2 2v5a2 2 0 0 1-2 2h-2M6 14h12v8H6z',
+  // System & Settings
+  'settings':     'M12 15a3 3 0 1 0 0-6 3 3 0 0 0 0 6zm0 0v3m0-12V3m9 9h-3M6 12H3m15.36 6.36-2.12-2.12M7.76 7.76 5.64 5.64m12.72 0-2.12 2.12M7.76 16.24l-2.12 2.12',
+  'shield':       'M12 22s8-4 8-10V5l-8-3-8 3v7c0 6 8 10 8 10z',
+  'key':          'M21 2l-2 2m-7.61 7.61a5.5 5.5 0 1 1-7.778 7.778 5.5 5.5 0 0 1 7.777-7.777zm0 0L15.5 7.5m0 0 3 3L22 7l-3-3m-3.5 3.5L19 4',
+  'lock':         'M19 11H5a2 2 0 0 0-2 2v7a2 2 0 0 0 2 2h14a2 2 0 0 0 2-2v-7a2 2 0 0 0-2-2zM7 11V7a5 5 0 0 1 10 0v4',
+  'tool':         'M14.7 6.3a1 1 0 0 0 0 1.4l1.6 1.6a1 1 0 0 0 1.4 0l3.77-3.77a6 6 0 0 1-7.94 7.94l-6.91 6.91a2.12 2.12 0 0 1-3-3l6.91-6.91a6 6 0 0 1 7.94-7.94l-3.76 3.76z',
+  'layers':       'M12 2 2 7l10 5 10-5-10-5zM2 17l10 5 10-5M2 12l10 5 10-5',
+  'database':     'M12 2a9 3 0 1 0 0 6 9 3 0 0 0 0-6zM3 5v4c0 1.66 4.03 3 9 3s9-1.34 9-3V5M3 13v4c0 1.66 4.03 3 9 3s9-1.34 9-3v-4',
+  'server':       'M2 3h20v6H2zM2 15h20v6H2zM6 7h.01M6 19h.01',
+  // General / Navigation
+  'home':         'M3 9l9-7 9 7v11a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2z M9 22V12h6v10',
+  'globe':        'M12 22A10 10 0 1 0 12 2a10 10 0 0 0 0 20zm0 0c2.76 0 5-4.48 5-10S14.76 2 12 2 7 6.48 7 12s2.24 10 5 10zm-10-10h20',
+  'calendar':     'M8 7V3m8 4V3m-9 8h10M5 21h14a2 2 0 0 0 2-2V7a2 2 0 0 0-2-2H5a2 2 0 0 0-2 2v12a2 2 0 0 0 2 2z',
+  'bell':         'M18 8A6 6 0 0 0 6 8c0 7-3 9-3 9h18s-3-2-3-9M13.73 21a2 2 0 0 1-3.46 0',
+  'search':       'M21 21l-4.35-4.35M17 11A6 6 0 1 1 5 11a6 6 0 0 1 12 0z',
+  'map-pin':      'M21 10c0 7-9 13-9 13s-9-6-9-13a9 9 0 0 1 18 0zM12 7a3 3 0 1 0 0 6 3 3 0 0 0 0-6z',
+  'phone':        'M22 16.92v3a2 2 0 0 1-2.18 2 19.79 19.79 0 0 1-8.63-3.07 19.5 19.5 0 0 1-6-6A19.79 19.79 0 0 1 2.12 4.18 2 2 0 0 1 4.11 2h3a2 2 0 0 1 2 1.72c.127.96.361 1.903.7 2.81a2 2 0 0 1-.45 2.11L8.09 9.91a16 16 0 0 0 6 6l1.27-1.27a2 2 0 0 1 2.11-.45c.907.339 1.85.573 2.81.7A2 2 0 0 1 22 16.92z',
+  // Garment Industry
+  'ruler':        'M18 8h2M14 8h2M10 8h2M6 8h2M5 3H3a2 2 0 0 0-2 2v14a2 2 0 0 0 2 2h2m14-18h2a2 2 0 0 1 2 2v14a2 2 0 0 1-2 2h-2M5 3v18M19 3v18',
+  'layout':       'M19 3H5a2 2 0 0 0-2 2v14a2 2 0 0 0 2 2h14a2 2 0 0 0 2-2V5a2 2 0 0 0-2-2zM3 9h18M9 21V9',
+  'git-branch':   'M6 3v12M18 9a3 3 0 1 0 0-6 3 3 0 0 0 0 6zm0 0v12M6 15a3 3 0 1 0 0 6 3 3 0 0 0 0-6zm0 0c0-4 6-8 12-6',
+  'yarn':         'M12 2a10 10 0 1 0 0 20A10 10 0 0 0 12 2zm0 0c2 4 2 8 0 12m0-12c-2 4-2 8 0 12M2 12c4-2 8-2 12 0M2 12c4 2 8 2 12 0',
+  'fabric':       'M3 3h4v4H3zm7 0h4v4h-4zm7 0h4v4h-4zM3 10h4v4H3zm7 0h4v4h-4zm7 0h4v4h-4zM3 17h4v4H3zm7 0h4v4h-4zm7 0h4v4h-4z',
+  'knitting':     'M4 2c0 6 4 10 4 10S4 16 4 22M20 2c0 6-4 10-4 10s4 4 4 10M8 12h8M6 6h12M6 18h12',
+  'approval':     'M22 11.08V12a10 10 0 1 1-5.93-9.14M22 4 12 14.01l-3-3',
+  // Asset Management
+  'vehicle':      'M1 3h15v13H1zm15 5h4l3 3v5h-7V8zM5.5 21a2.5 2.5 0 1 0 0-5 2.5 2.5 0 0 0 0 5zm13 0a2.5 2.5 0 1 0 0-5 2.5 2.5 0 0 0 0 5z',
+  'building':     'M3 21h18M3 7v14M21 7v14M6 3h12a2 2 0 0 1 2 2v2H4V5a2 2 0 0 1 2-2zM9 21v-6h6v6M9 10h.01M15 10h.01M9 14h.01M15 14h.01',
+  'computer':     'M20 3H4a2 2 0 0 0-2 2v11a2 2 0 0 0 2 2h16a2 2 0 0 0 2-2V5a2 2 0 0 0-2-2zM2 18h20M8 21h8',
+  'monitor':      'M20 3H4a1 1 0 0 0-1 1v12a1 1 0 0 0 1 1h16a1 1 0 0 0 1-1V4a1 1 0 0 0-1-1zM8 21h8m-4-5v5',
+  'tool-box':     'M20 7H4a2 2 0 0 0-2 2v10a2 2 0 0 0 2 2h16a2 2 0 0 0 2-2V9a2 2 0 0 0-2-2zM16 7V5a2 2 0 0 0-2-2h-4a2 2 0 0 0-2 2v2M12 12v4M10 14h4',
+  // Payroll & HRM
+  'user-dollar':  'M16 21v-2a4 4 0 0 0-4-4H6a4 4 0 0 0-4 4v2M9 11a4 4 0 1 0 0-8 4 4 0 0 0 0 8zm7 1v6m-2-2h4m-2-4v.01',
+  'clock':        'M12 22a10 10 0 1 0 0-20 10 10 0 0 0 0 20zm0-14v4l3 3',
+  'calendar-check':'M8 7V3m8 4V3m-9 8h10M5 21h14a2 2 0 0 0 2-2V7a2 2 0 0 0-2-2H5a2 2 0 0 0-2 2v12a2 2 0 0 0 2 2zm5-5 2 2 4-4',
+  'user-group':   'M17 20h5v-2a3 3 0 0 0-5.356-1.857M17 20H7m10 0v-2c0-.656-.126-1.283-.356-1.857M7 20H2v-2a3 3 0 0 1 5.356-1.857M7 20v-2c0-.656.126-1.283.356-1.857m0 0a5.002 5.002 0 0 1 9.288 0M15 7a3 3 0 1 1-6 0 3 3 0 0 1 6 0z',
+  // Accounts
+  'book-open':    'M2 3h6a4 4 0 0 1 4 4v14a3 3 0 0 0-3-3H2zm20 0h-6a4 4 0 0 0-4 4v14a3 3 0 0 1 3-3h7z',
+  'journal':      'M4 2h14l2 2v18l-2 2H4l-2-2V4zm0 0v20M8 6h8M8 10h8M8 14h5',
+  'calculator':   'M4 2h16a2 2 0 0 1 2 2v16a2 2 0 0 1-2 2H4a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2zM8 6h8M8 10h2m4 0h2M8 14h2m4 0h2M8 18h2m4 0h2',
+  'balance':      'M12 3v18M3 6l9 3 9-3M5 12H3m18 0h-2M5 18H3m18 0h-2',
+  // Garment Specific
+  'sewing':       'M12 2a10 10 0 1 0 0 20A10 10 0 0 0 12 2zM8 12h8M12 8v8',
+  'thread':       'M5 12c0-3.87 3.13-7 7-7s7 3.13 7 7-3.13 7-7 7M5 12H2m20 0h-3M12 5V2m0 20v-3',
+  'cut':          'M20 4l-8 8M20 4H15m5 0v5M6.343 6.343a8 8 0 1 0 11.314 11.314M6.343 6.343 4 4m2.343 2.343L4 9',
+  'hanger':       'M12 4a2 2 0 0 1 2 2c0 .75-.5 1.5-1 2L3 18h18L11 8c-.5-.5-1-1.25-1-2a2 2 0 0 1 2-2z',
+}
+
+function FolderIcon({ open = false, icon, size = 13, color }: { open?: boolean; icon?: string | null; size?: number; color?: string }) {
+  const iconPath = icon ? MENU_ICON_PATHS[icon] : null
+  if (iconPath) {
+    // Named SVG icon
+    return (
+      <svg width={size} height={size} viewBox="0 0 24 24" fill="none"
+        stroke={color || 'currentColor'} strokeWidth="2.5" strokeLinecap="round" strokeLinejoin="round">
+        <path d={iconPath} />
+      </svg>
+    )
+  }
+  if (icon && icon.trim().length > 0) {
+    // Custom text / emoji / symbol (e.g. ₹ 🏠 $ ★)
+    return (
+      <span style={{ fontSize: size + 2, lineHeight: 1, color: color || 'currentColor', display: 'inline-flex', alignItems: 'center' }}>
+        {icon}
+      </span>
+    )
+  }
+  // Default folder SVG — open folder vs closed folder
+  if (open) {
+    // Open folder: top flap raised, interior visible
+    return (
+      <svg width={size} height={size} viewBox="0 0 24 24" fill="none"
+        stroke={color || 'currentColor'} strokeWidth="2.2" strokeLinecap="round" strokeLinejoin="round">
+        <path d="M5 19a2 2 0 0 1-2-2V7a2 2 0 0 1 2-2h4l2 3h8a2 2 0 0 1 2 2v1" />
+        <path d="M5 19h14a2 2 0 0 0 1.84-2.75L18 9H5v10z" />
+      </svg>
+    )
+  }
+  // Closed folder
+  return (
+    <svg width={size} height={size} viewBox="0 0 24 24" fill="none"
+      stroke={color || 'currentColor'} strokeWidth="2.2" strokeLinecap="round" strokeLinejoin="round">
+      <path d="M22 19a2 2 0 0 1-2 2H4a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h5l2 3h9a2 2 0 0 1 2 2z" />
     </svg>
   )
 }
@@ -114,36 +228,47 @@ function StarIcon({ filled, color }: { filled: boolean; color: string }) {
 // Renders a list of sibling menu items where only ONE flyout is open at a time.
 // Lifting "which sibling is open" to this level means clicking a sibling closes
 // the previously-open one (fixes e.g. Common staying open when Product is clicked).
-function FlyoutSiblings({ items, activePageName, onSelect, primary, depth = 0, closeAll }: {
+function FlyoutSiblings({ items, activePageName, onSelect, primary, depth = 0, closeAll, openLeft, horizontal, path = [], customTheme = false }: {
   items: MenuItem[]; activePageName: string | null
   onSelect: (item: MenuItem) => void; primary: string; depth?: number
   closeAll?: () => void
+  /** the flyout these items live in opened leftwards — keep the cascade going that way */
+  openLeft?: boolean
+  /** top menu: this level is a row across the page, not a column down the side */
+  horizontal?: boolean
+  /** names of the items above this level, root first */
+  path?: string[]
+  customTheme?: boolean
 }) {
   const [openName, setOpenName] = useState<string | null>(null)
   const closeLevel = useCallback(() => setOpenName(null), [])
   const closeAllLevels = useCallback(() => { setOpenName(null); closeAll?.() }, [closeAll])
 
-  // Close this level's flyout when another flyout at any level opens
+  // Close this level's flyout whenever a menu opens somewhere else.
+  //
+  // The event carries the full path of the item being opened, root first. A
+  // level keeps what it has open only when that item is on the path — i.e. it
+  // is an ancestor of the new one — so the chain from the root down to the
+  // click survives and every other branch shuts. Comparing a single name could
+  // not do this: a level has no way to recognise its own grandchild.
   useEffect(() => {
     const handler = (e: Event) => {
-      const detail = (e as CustomEvent).detail
-      // Only close if the opening item is not one of our own children
-      if (!items.find(item => item.name === detail?.name)) {
-        setOpenName(null)
-      }
+      const p: string[] = (e as CustomEvent).detail?.path ?? []
+      setOpenName(cur => (cur && p.includes(cur) ? cur : null))
     }
     window.addEventListener('css:closeFlyouts', handler)
     return () => window.removeEventListener('css:closeFlyouts', handler)
-  }, [items])
+  }, [])
   return (
     <>
-      {items.map(child => (
+      {items.map((child, ci) => (
         <FlyoutMenuItem key={child.name} item={child}
+          isLast={ci === items.length - 1}
           isOpen={openName === child.name}
           onToggle={name => setOpenName(prev => (prev === name ? null : name))}
           closeLevel={closeLevel}
           activePageName={activePageName} onSelect={onSelect}
-          primary={primary} depth={depth} closeAll={closeAllLevels} />
+          primary={primary} depth={depth} closeAll={closeAllLevels} openLeft={openLeft} horizontal={horizontal} path={path} customTheme={customTheme} />
       ))}
     </>
   )
@@ -151,30 +276,92 @@ function FlyoutSiblings({ items, activePageName, onSelect, primary, depth = 0, c
 
 // Renders sidebar items with click-flyout cascade (like the old Oracle-style menu).
 // Open state is CONTROLLED by the parent FlyoutSiblings so siblings are exclusive.
-function FlyoutMenuItem({ item, activePageName, onSelect, primary, depth = 0, closeAll, isOpen, onToggle, closeLevel }: {
+function FlyoutMenuItem({ item, activePageName, onSelect, primary, depth = 0, closeAll, isOpen, onToggle, closeLevel, openLeft, horizontal, path = [], customTheme = false, isLast = false }: {
   item: MenuItem; activePageName: string | null
   onSelect: (item: MenuItem) => void; primary: string; depth?: number
   closeAll?: () => void
   isOpen?: boolean
   onToggle?: (name: string) => void
   closeLevel?: () => void
+  /** the menu this item sits in opened leftwards — its own submenu follows */
+  openLeft?: boolean
+  /** top menu: this item sits in the horizontal bar, so its flyout drops below it */
+  horizontal?: boolean
+  /** names of the items above this one, root first */
+  path?: string[]
+  customTheme?: boolean
+  /** last of its siblings — no separator line under it */
+  isLast?: boolean
 }) {
   const hasChildren = (item.children?.length ?? 0) > 0
   const open = !!isOpen
+  // A hairline under each first-level sidebar entry, so the top-level groups read as a
+  // list. Only in the side menu (the top bar has its own underline) and not under the
+  // last entry, which would look like an unfinished row.
+  const rootLine = (!horizontal && depth === 0 && !isLast)
+    ? { borderBottom: `1px solid ${customTheme ? primary + '1f' : '#eef0f3'}` }
+    : null
   const [accordionOpen, setAccordionOpen] = useState(false)
   const [popupPos, setPopupPos] = useState({ top: 0, left: 0 })
   const itemRef = useRef<HTMLDivElement>(null)
+  const popupRef = useRef<HTMLDivElement>(null)
+  const flippedRef = useRef(false)      // which way this flyout opened, for its children
+
+  /**
+   * Where the flyout goes. It opens to the right of its item by default, and
+   * flips to the left when there is not enough room — which is what happens to
+   * every submenu once the menu is moved to the right-hand edge. The top is
+   * pulled up when a long submenu would run off the bottom.
+   */
+  const placePopup = useCallback(() => {
+    const el = itemRef.current
+    if (!el) return
+    const r = el.getBoundingClientRect()
+    const pw = popupRef.current?.offsetWidth  || 240
+    const ph = popupRef.current?.offsetHeight || 0
+    const GAP = 2, EDGE = 4
+    let left: number, top: number, goLeft: boolean
+    if (horizontal) {
+      // Top menu: the first level drops straight down from its item, and is
+      // pulled back inside when a long caption sits near the right edge.
+      left = r.left
+      goLeft = left + pw > window.innerWidth - EDGE
+      if (goLeft) left = r.right - pw                 // right-align under the item
+      if (left + pw > window.innerWidth - EDGE) left = window.innerWidth - pw - EDGE
+      if (left < EDGE) left = EDGE
+      top = r.bottom + GAP
+      goLeft = false        // right-aligning under a bar item says nothing about the cascade
+    } else {
+      // Once a cascade has turned left it keeps going left, so a deeper submenu
+      // does not double back over the menu it came from.
+      goLeft = !!openLeft || r.right + GAP + pw > window.innerWidth - EDGE
+      if (goLeft && r.left - pw - GAP < EDGE) goLeft = false   // no room that way after all
+      left = goLeft ? r.left - pw - GAP : r.right + GAP
+      if (left + pw > window.innerWidth - EDGE) left = window.innerWidth - pw - EDGE
+      if (left < EDGE) left = EDGE                              // narrower than the window — pin it
+      top = r.top
+    }
+    if (ph && top + ph > window.innerHeight - EDGE) top = Math.max(EDGE, window.innerHeight - ph - EDGE)
+    flippedRef.current = goLeft
+    setPopupPos(prev => (prev.top === top && prev.left === left ? prev : { top, left }))
+  }, [openLeft, horizontal])
   const isActive = item.pagecat === activePageName || item.name === activePageName
   const fav = useContext(FavContext)
   const isFav = !!fav?.favs.includes(favKey(item))
 
-  // Position the flyout when it opens — layout effect runs before paint (no flash)
+  // Position the flyout when it opens — layout effect runs before paint (no flash).
+  // The popup is in the DOM by now, so its real width decides which side it takes.
   useLayoutEffect(() => {
-    if (open && itemRef.current) {
-      const rect = itemRef.current.getBoundingClientRect()
-      setPopupPos({ top: rect.top, left: rect.right })
+    if (!open) return
+    placePopup()
+    const onMove = () => placePopup()
+    window.addEventListener('resize', onMove)
+    window.addEventListener('scroll', onMove, true)
+    return () => {
+      window.removeEventListener('resize', onMove)
+      window.removeEventListener('scroll', onMove, true)
     }
-  }, [open])
+  }, [open, placePopup])
 
   // Close this level on any click outside the menu (inside clicks stopPropagation)
   useEffect(() => {
@@ -187,40 +374,118 @@ function FlyoutMenuItem({ item, activePageName, onSelect, primary, depth = 0, cl
   const handleClick = (e: React.MouseEvent) => {
     e.stopPropagation()
     if (hasChildren) {
-      // Compute position synchronously before opening so the flyout never paints at (0,0)
-      if (itemRef.current) {
-        const rect = itemRef.current.getBoundingClientRect()
-        setPopupPos({ top: rect.top, left: rect.right })
-      }
+      // Tell every other level to shut. FlyoutSiblings keeps one open item per
+      // level, so siblings were already exclusive — but a branch somewhere else
+      // in the menu (an item inside an expanded accordion, say) stayed open and
+      // two flyouts hung over the page at once. A level whose own items include
+      // the name being opened ignores this and stays put, so the chain from the
+      // root down to the clicked item survives.
+      if (!open) window.dispatchEvent(new CustomEvent('css:closeFlyouts', { detail: { path: [...path, item.name] } }))
+      // A first guess before it opens so the flyout never paints at (0,0); the
+      // layout effect corrects it once the popup can be measured.
+      placePopup()
       onToggle?.(item.name)         // open this + close any open sibling
     } else {
-      window.dispatchEvent(new CustomEvent('css:closeFlyouts', { detail: { name: '__leaf__' } }))
+      window.dispatchEvent(new CustomEvent('css:closeFlyouts', { detail: { path: [] } }))
       closeAll?.()
       onSelect(item)
     }
   }
 
   // Vertical = accordion inline expand in sidebar
-  if (item.orientation === 'vertical' && hasChildren) {
+  // An "orientation: vertical" item expands inline in the sidebar. In the top
+  // bar that would stack a column inside the row and make the bar as tall as
+  // the longest menu, so there it falls back to the normal drop-down flyout.
+  // Listen for highlight event (from search → icon click)
+  useEffect(() => {
+    if (!hasChildren) return
+    const handler = (e: Event) => {
+      const detail = (e as CustomEvent).detail
+      const name: string = detail?.name
+      const pathNames: string[] = detail?.path ?? []
+      if (name === item.name || pathNames.includes(item.name)) {
+        // this group is in the target path — expand it
+        setAccordionOpen(true)
+        if (name === item.name) {
+          // this is the exact target — flash highlight
+          setTimeout(() => {
+            const el = document.querySelector<HTMLElement>(`[data-menuname="${item.name}"]`)
+            if (el) {
+              el.scrollIntoView({ block: 'nearest', behavior: 'smooth' })
+              el.animate([
+                { background: `${primary}44` },
+                { background: `${primary}22` },
+                { background: 'transparent' }
+              ], { duration: 1400, easing: 'ease-out' })
+              if (item.orientation !== 'vertical') el.click()
+            }
+          }, 80)
+        }
+      } else {
+        // not in path — close this accordion to reset previous highlight
+        setAccordionOpen(false)
+      }
+    }
+    window.addEventListener('css:highlightMenu', handler)
+    return () => window.removeEventListener('css:highlightMenu', handler)
+  }, [item.name, hasChildren, primary])
+
+  if (item.orientation === 'vertical' && hasChildren && !horizontal) {
     return (
-      <div>
-        <div onClick={() => setAccordionOpen(o => !o)} style={{
-          display: 'flex', alignItems: 'center', gap: 10,
-          padding: '9px 16px', cursor: 'pointer',
-          background: accordionOpen ? '#f3f4f6' : 'transparent',
-          color: '#374151', fontSize: 13, fontWeight: 400,
-          borderLeft: '3px solid transparent',
-          transition: 'background .1s',
-        }}>
-          <span style={{ color: accordionOpen ? primary : primary + 'aa', flexShrink: 0 }}><FolderIcon open={accordionOpen} /></span>
-          <span style={{ flex: 1, overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }} onMouseEnter={(e:any)=>{ const el=e.currentTarget; el.title = el.scrollWidth > el.clientWidth ? (item.caption||item.name) : '' }}>
+      <div style={{ ...(customTheme ? { margin: '1px 6px' } : null), ...rootLine }}>
+        <div data-menuname={item.name} onClick={() => setAccordionOpen(o => !o)}
+          onMouseEnter={e => {
+            if (!accordionOpen) (e.currentTarget as HTMLElement).style.background =
+              customTheme ? primary + '18' : primary + '18'
+          }}
+          onMouseLeave={e => {
+            if (!accordionOpen) (e.currentTarget as HTMLElement).style.background =
+              customTheme ? 'transparent' : 'transparent'
+          }}
+          style={{
+            display: 'flex', alignItems: 'center', gap: customTheme ? 9 : 10,
+            padding: customTheme ? '9px 10px' : '9px 16px',
+            cursor: 'pointer',
+            background: accordionOpen
+              ? (customTheme ? `linear-gradient(90deg,${primary}18 0%,${primary}08 100%)` : '#f3f4f6')
+              : 'transparent',
+            color: customTheme ? (accordionOpen ? primary : '#334155') : '#374151',
+            fontSize: customTheme ? 12 : 13,
+            fontWeight: 600,
+            letterSpacing: customTheme ? '0.01em' : undefined,
+            borderLeft: customTheme
+              ? `3px solid ${accordionOpen ? primary : 'transparent'}`
+              : '3px solid transparent',
+            borderBottom: customTheme ? 'none' : '1px solid #e5e7eb',
+            borderRadius: customTheme ? '0 6px 6px 0' : 0,
+            transition: 'background .15s, color .15s, border-color .15s',
+          }}>
+          <span style={{
+            color: accordionOpen ? primary : (customTheme ? primary + '88' : primary + 'aa'),
+            flexShrink: 0,
+            transition: 'color .15s',
+          }}>
+            <FolderIcon open={accordionOpen} icon={item.icon} color={accordionOpen ? primary : (customTheme ? primary + '88' : primary + 'aa')} />
+          </span>
+          <span style={{ flex: 1, overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}
+            onMouseEnter={(e:any)=>{ const el=e.currentTarget; el.title = el.scrollWidth > el.clientWidth ? (item.caption||item.name) : '' }}>
             {item.caption || item.name}
+          </span>
+          <span style={{
+            color: accordionOpen ? primary : (customTheme ? '#94a3b8' : primary + 'aa'),
+            flexShrink: 0,
+            transition: 'transform .2s, color .15s',
+            transform: accordionOpen ? 'rotate(90deg)' : 'rotate(0)',
+            display: 'inline-flex', alignItems: 'center'
+          }}>
+            <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2.5" strokeLinecap="round" strokeLinejoin="round"><polyline points="9 18 15 12 9 6"/></svg>
           </span>
         </div>
         {accordionOpen && (
-          <div style={{ paddingLeft: 12 }}>
+          <div style={{ paddingLeft: customTheme ? 6 : 12, borderLeft: customTheme ? `1px solid ${primary}20` : 'none', marginLeft: customTheme ? 14 : 0 }}>
             <FlyoutSiblings items={item.children!} activePageName={activePageName}
-              onSelect={onSelect} primary={primary} depth={depth + 1} closeAll={closeAll} />
+              onSelect={onSelect} primary={primary} depth={depth + 1} closeAll={closeAll}
+              path={[...path, item.name]} customTheme={customTheme} />
           </div>
         )}
       </div>
@@ -230,29 +495,64 @@ function FlyoutMenuItem({ item, activePageName, onSelect, primary, depth = 0, cl
   return (
     <div
       ref={itemRef}
-      style={{ position: 'relative' }}
+      style={{ position: 'relative', ...(horizontal ? { flexShrink: 0 } : null),
+        ...(!horizontal && customTheme ? { padding: '0 6px' } : null),
+        ...rootLine }}
     >
       <div
+        data-menuname={item.name}
         onClick={handleClick}
         onMouseDown={e => e.stopPropagation()}
+        onMouseEnter={e => {
+          if (!open && !isActive) (e.currentTarget as HTMLElement).style.background =
+            customTheme ? primary + '12' : primary + '18'
+        }}
+        onMouseLeave={e => { if (!open && !isActive) (e.currentTarget as HTMLElement).style.background = 'transparent' }}
         style={{
-        display: 'flex', alignItems: 'center', gap: 10,
-        padding: '9px 16px', cursor: 'pointer',
-        background: open ? '#f3f4f6' : isActive ? `${primary}15` : 'transparent',
-        color: isActive ? primary : '#374151',
-        fontWeight: isActive ? 600 : 400,
-        fontSize: 13,
-        borderLeft: isActive ? `3px solid ${primary}` : '3px solid transparent',
-        transition: 'background .1s',
+        display: 'flex', alignItems: 'center', gap: customTheme && !horizontal ? 9 : 10,
+        cursor: 'pointer',
+        background: open
+          ? (customTheme && !horizontal ? `linear-gradient(90deg,${primary}18 0%,${primary}08 100%)` : '#f3f4f6')
+          : isActive
+            ? (customTheme && !horizontal ? `linear-gradient(90deg,${primary}20 0%,${primary}0a 100%)` : `${primary}15`)
+            : 'transparent',
+        color: isActive ? primary : (customTheme && !horizontal ? '#334155' : '#374151'),
+        fontWeight: isActive ? 600 : (customTheme && !horizontal ? 500 : 600),
+        fontSize: customTheme ? 12 : 13,
+        letterSpacing: customTheme && !horizontal ? '0.01em' : undefined,
+        transition: 'background .15s, color .15s, border-color .15s',
+        borderRadius: customTheme && !horizontal ? '0 6px 6px 0' : 0,
+        // in the top bar the active marker is an underline, not a left edge
+        ...(horizontal
+          ? { padding: '9px 14px', whiteSpace: 'nowrap' as const,
+              borderBottom: isActive ? `3px solid ${primary}` : '3px solid transparent' }
+          : customTheme
+            ? { padding: '7px 10px',
+                borderLeft: isActive ? `3px solid ${primary}` : `3px solid transparent` }
+            : { padding: '9px 16px',
+                borderLeft: isActive ? `3px solid ${primary}` : '3px solid transparent' }),
       }}>
-        <span style={{ color: isActive ? primary : primary + 'aa', flexShrink: 0 }}>
-          {hasChildren ? <FolderIcon open={open} /> : <PageIcon pagetype={item.pagetype} />}
+        <span style={{
+          color: isActive ? primary : (customTheme && !horizontal ? primary + '88' : primary + 'aa'),
+          flexShrink: 0,
+          transition: 'color .15s',
+        }}>
+          {hasChildren
+            ? <FolderIcon open={open} icon={item.icon} color={isActive ? primary : (customTheme && !horizontal ? primary + '88' : primary + 'aa')} />
+            : item.icon
+              ? <FolderIcon open={false} icon={item.icon} color={isActive ? primary : (customTheme && !horizontal ? primary + '88' : primary + 'aa')} />
+              : <PageIcon pagetype={item.pagetype} />}
         </span>
-        <span style={{ flex: 1, overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }} onMouseEnter={(e:any)=>{ const el=e.currentTarget; el.title = el.scrollWidth > el.clientWidth ? (item.caption||item.name) : '' }}>
+        <span style={{ ...(horizontal ? null : { flex: 1 }), overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }} onMouseEnter={(e:any)=>{ const el=e.currentTarget; el.title = el.scrollWidth > el.clientWidth ? (item.caption||item.name) : '' }}>
           {item.caption || item.name}
         </span>
         {hasChildren ? (
-          <span style={{ color: primary + 'aa', fontSize: 11, flexShrink: 0 }}>›</span>
+          <span style={{ color: primary + 'aa', flexShrink: 0, display: 'flex', alignItems: 'center' }}>
+            {horizontal
+              ? <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2.8" strokeLinecap="round" strokeLinejoin="round"><polyline points="6 9 12 15 18 9"/></svg>
+              : <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2.8" strokeLinecap="round" strokeLinejoin="round"><polyline points="9 18 15 12 9 6"/></svg>
+            }
+          </span>
         ) : fav ? (
           <span
             role="button"
@@ -268,25 +568,29 @@ function FlyoutMenuItem({ item, activePageName, onSelect, primary, depth = 0, cl
       {/* Flyout popup — rendered into body via portal; children are mutually exclusive */}
       {hasChildren && open && createPortal(
         <div
+          ref={popupRef}
           style={{
             position: 'fixed',
             top: popupPos.top,
             left: popupPos.left,
             zIndex: 9999,
             background: '#fff',
-            borderRadius: 8,
-            boxShadow: '0 8px 32px rgba(0,0,0,.16)',
-            border: '1px solid #e5e7eb',
+            borderRadius: customTheme ? 10 : 8,
+            boxShadow: customTheme ? '0 8px 32px rgba(0,0,0,.18), 0 2px 8px rgba(0,0,0,.10)' : '0 8px 32px rgba(0,0,0,.16)',
+            border: customTheme ? '1px solid #e2e8f0' : '1px solid #e5e7eb',
             minWidth: 220,
             maxHeight: '80vh',
             overflowY: 'auto',
-            padding: '4px 0',
+            padding: customTheme ? '6px 0' : '4px 0',
           }}
           onMouseDown={e => e.stopPropagation()}
         >
           <FlyoutSiblings items={item.children!} activePageName={activePageName}
             onSelect={onSelect} primary={primary} depth={depth + 1}
-            closeAll={() => { closeLevel?.(); closeAll?.() }} />
+            openLeft={flippedRef.current}
+            path={[...path, item.name]}
+            closeAll={() => { closeLevel?.(); closeAll?.() }}
+            customTheme={customTheme} />
         </div>,
         document.body
       )}
@@ -317,10 +621,12 @@ function MobileTreeItem({ item, activePageName, onSelect, primary, depth = 0, cl
           background: open ? '#f3f4f6' : 'transparent',
         }}>
           <span style={{
-            color: primary, fontSize: 10, transition: 'transform .15s',
-            transform: open ? 'rotate(90deg)' : 'rotate(0)', display: 'inline-block'
-          }}>▶</span>
-          <FolderIcon open={open} />
+            color: primary, transition: 'transform .15s',
+            transform: open ? 'rotate(90deg)' : 'rotate(0)', display: 'inline-flex', alignItems: 'center'
+          }}>
+            <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2.8" strokeLinecap="round" strokeLinejoin="round"><polyline points="9 18 15 12 9 6"/></svg>
+          </span>
+          <FolderIcon open={open} icon={item.icon} color={primary} />
           <span style={{ flex: 1 }}>{item.caption || item.name}</span>
         </div>
         {open && item.children!.map(child => (
@@ -333,16 +639,19 @@ function MobileTreeItem({ item, activePageName, onSelect, primary, depth = 0, cl
   }
 
   return (
-    <div onClick={() => { closeAll?.(); onSelect(item) }} style={{
+    <div onClick={() => { closeAll?.(); onSelect(item) }}
+      onMouseEnter={e => { if (!isActive) (e.currentTarget as HTMLElement).style.background = primary + '18' }}
+      onMouseLeave={e => { if (!isActive) (e.currentTarget as HTMLElement).style.background = isActive ? `${primary}15` : 'transparent' }}
+      style={{
       padding: `8px ${indent + 8}px`, cursor: 'pointer', fontSize: 13,
       background: isActive ? `${primary}15` : 'transparent',
       color: isActive ? primary : '#374151',
-      fontWeight: isActive ? 600 : 400,
+      fontWeight: isActive ? 600 : 500,
       borderLeft: isActive ? `3px solid ${primary}` : '3px solid transparent',
       display: 'flex', alignItems: 'center', gap: 8,
     }}>
       <span style={{ color: isActive ? primary : primary + 'aa', flexShrink: 0 }}>
-        <PageIcon pagetype={item.pagetype} />
+        {item.icon ? <FolderIcon open={false} icon={item.icon} color={isActive ? primary : primary + 'aa'} /> : <PageIcon pagetype={item.pagetype} />}
       </span>
       <span style={{ flex: 1, overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }} onMouseEnter={(e:any)=>{ const el=e.currentTarget; el.title = el.scrollWidth > el.clientWidth ? (item.caption||item.name) : '' }}>
         {item.caption || item.name}
@@ -361,9 +670,12 @@ function MobileTreeItem({ item, activePageName, onSelect, primary, depth = 0, cl
 }
 
 // ── MenuRoot — top-level menu: mobile accordion or desktop one-open flyout ─────
-function MenuRoot({ menu, activePageName, onSelect, primary }: {
+function MenuRoot({ menu, activePageName, onSelect, primary, horizontal, customTheme = false }: {
   menu: MenuItem[]; activePageName: string | null
   onSelect: (item: MenuItem) => void; primary: string
+  /** top menu: the roots lie in a row across the page */
+  horizontal?: boolean
+  customTheme?: boolean
 }) {
   const [isMobile, setIsMobile] = useState(window.innerWidth <= 900)
   useEffect(() => {
@@ -379,7 +691,7 @@ function MenuRoot({ menu, activePageName, onSelect, primary }: {
   }
   // Desktop: top-level siblings (Master/Transaction/Stock…) are mutually exclusive too.
   return <FlyoutSiblings items={menu} activePageName={activePageName}
-    onSelect={onSelect} primary={primary} depth={0} />
+    onSelect={onSelect} primary={primary} depth={0} horizontal={horizontal} customTheme={customTheme} />
 }
 
 // ── TabBar ────────────────────────────────────────────────────────────────────
@@ -475,10 +787,14 @@ function TabBar({ tabs, activeId, onSelect, onClose, primary }: {
           msOverflowStyle: 'none',
         }}
       >
-        {tabs.map(tab => {
+        {tabs.map((tab, ti) => {
           const isActive = tab.id === activeId
           return (
             <div key={tab.id} data-tabid={tab.id}
+              // the shortcut is only worth mentioning while it exists
+              title={tabs.length > 1
+                ? `${tab.caption}${ti < 9 ? `  ·  Alt+${ti + 1}` : ''}  ·  Alt+← / Alt+→ to move  ·  Alt+X to close`
+                : `${tab.caption}  ·  Alt+X to close`}
               onClick={() => onSelect(tab.id)}
               style={{
                 display: 'flex', alignItems: 'center', gap: 6,
@@ -487,7 +803,11 @@ function TabBar({ tabs, activeId, onSelect, onClose, primary }: {
                 color: isActive ? primary : '#6b7280',
                 background: isActive ? '#fff' : 'transparent',
                 borderRight: '1px solid #e5e7eb',
-                borderBottom: isActive ? `2px solid ${primary}` : '2px solid transparent',
+                // The active bar is drawn below, not as a border — a border cannot be rounded
+                // on its own, and the underline should not run edge to edge.
+                borderBottom: '2px solid transparent',
+                borderTopLeftRadius: isActive ? 8 : 0,
+                borderTopRightRadius: isActive ? 8 : 0,
                 transition: 'color .12s, background .12s',
                 userSelect: 'none', position: 'relative',
               }}
@@ -517,6 +837,13 @@ function TabBar({ tabs, activeId, onSelect, onClose, primary }: {
                   ;(e.currentTarget as HTMLElement).style.color = '#9ca3af'
                 }}
               >✕</span>
+              {/* Active tab underline — rounded, inset from the tab's edges */}
+              {isActive && (
+                <span aria-hidden style={{
+                  position: 'absolute', left: 8, right: 8, bottom: 0,
+                  height: 3, borderRadius: 3, background: primary,
+                }} />
+              )}
             </div>
           )
         })}
@@ -973,6 +1300,92 @@ function SessionClosedScreen() {
   )
 }
 
+// ── Unsaved Changes guard ─────────────────────────────────────────────────────
+// Shown when a tab with a modified form is closed. Fully keyboard-driven: the
+// first button takes focus as it opens, ↓ / ↑ walk the buttons, Enter presses
+// the focused one (the browser's own behaviour) and Esc cancels. The arrow and
+// Esc keys are caught on window so they work even if a click has moved focus
+// off the buttons; Enter is left alone so it is not handled twice.
+function UnsavedGuardDialog({ guard, primary }: {
+  guard: { message: string; showDraft?: boolean; onClear: () => void; onDraft: () => void; onCancel: () => void }
+  primary: string
+}) {
+  const btns = useRef<(HTMLButtonElement | null)[]>([])
+  const count = guard.showDraft !== false ? 3 : 2
+  const onCancelRef = useRef(guard.onCancel)
+  onCancelRef.current = guard.onCancel
+
+  useEffect(() => { btns.current[0]?.focus() }, [])
+  useEffect(() => {
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') { e.preventDefault(); e.stopPropagation(); onCancelRef.current(); return }
+      if (e.key !== 'ArrowDown' && e.key !== 'ArrowUp') return
+      e.preventDefault(); e.stopPropagation()
+      const list = btns.current.filter(Boolean) as HTMLButtonElement[]
+      if (!list.length) return
+      const at = list.indexOf(document.activeElement as HTMLButtonElement)
+      // focus elsewhere → ↓ starts at the first button, ↑ at the last
+      const next = at < 0
+        ? (e.key === 'ArrowDown' ? 0 : list.length - 1)
+        : (at + (e.key === 'ArrowDown' ? 1 : -1) + list.length) % list.length
+      list[next]?.focus()
+    }
+    window.addEventListener('keydown', onKey, true)
+    return () => window.removeEventListener('keydown', onKey, true)
+  }, [count])
+
+  const base: React.CSSProperties = {
+    padding: '9px 0', borderRadius: 8, fontSize: 13, cursor: 'pointer', width: '100%',
+  }
+  return (
+    <div style={{
+      position: 'fixed', inset: 0, zIndex: 9999,
+      background: 'rgba(0,0,0,0.45)',
+      display: 'flex', alignItems: 'center', justifyContent: 'center',
+    }}>
+      {/* the buttons carry custom colours, so they need a focus ring of their own */}
+      <style>{`.css-ug-btn:focus { outline: 2px solid ${primary}; outline-offset: 2px }`}</style>
+      <div style={{
+        background: '#fff', borderRadius: 12, padding: '24px 28px',
+        maxWidth: 380, width: '90%',
+        boxShadow: '0 24px 64px rgba(0,0,0,0.28)',
+        fontFamily: 'Outfit, sans-serif',
+      }}>
+        <div style={{ fontSize: 22, marginBottom: 8 }}>⚠️</div>
+        <div style={{ fontSize: 15, fontWeight: 700, color: '#111', marginBottom: 6 }}>
+          Unsaved Changes
+        </div>
+        <div style={{ fontSize: 13, color: '#6b7280', marginBottom: 20, lineHeight: 1.5 }}>
+          {guard.message}<br />
+          Do you want to save a draft or discard changes?
+        </div>
+        <div style={{ display: 'flex', flexDirection: 'column', gap: 8 }}>
+          {/* built as a list so the refs stay in order whether or not Save
+              Draft is offered — the first one is the one that takes focus */}
+          {([
+            ...(guard.showDraft !== false
+              ? [{ label: '💾 Save Draft', onClick: guard.onDraft,
+                   style: { border: 'none', background: primary, color: '#fff', fontWeight: 600 } }]
+              : []),
+            { label: '🗑 Discard Changes', onClick: guard.onClear,
+              style: { border: '1px solid #e5e7eb', background: '#fff', color: '#374151', fontWeight: 600 } },
+            { label: 'Cancel', onClick: guard.onCancel,
+              style: { border: '1px solid #e5e7eb', background: '#f9fafb', color: '#6b7280', fontWeight: 500 } },
+          ] as { label: string; onClick: () => void; style: React.CSSProperties }[]).map((b, i) => (
+            <button key={b.label} ref={el => { btns.current[i] = el }} className="css-ug-btn"
+              onClick={b.onClick} style={{ ...base, ...b.style }}>
+              {b.label}
+            </button>
+          ))}
+        </div>
+        <div style={{ marginTop: 12, fontSize: 11, color: '#9ca3af', textAlign: 'center' }}>
+          ↑ ↓ to choose · Enter to confirm · Esc to cancel
+        </div>
+      </div>
+    </div>
+  )
+}
+
 // ── Home ──────────────────────────────────────────────────────────────────────
 export default function Home() {
   const { user, app, logout, token } = useAuthStore()
@@ -1001,14 +1414,19 @@ export default function Home() {
   const [isMobile, setIsMobile]       = useState(window.innerWidth <= 900 || /Mobi|Android/i.test(navigator.userAgent))
 
   // ── Session validity polling — detects kick/deactivation every 10s ──────────
+  // Only while this browser tab is visible (a background tab polled the server forever);
+  // coming back to the tab checks straight away.
   useEffect(() => {
     if (!app) return
     const poll = async () => {
+      if (document.hidden) return
       try { await checkSession(app) } catch { /* interceptor handles USER_INACTIVE → logout */ }
     }
     poll()
     const id = setInterval(poll, 10_000)
-    return () => clearInterval(id)
+    const onVisible = () => { if (!document.hidden) void poll() }
+    document.addEventListener('visibilitychange', onVisible)
+    return () => { clearInterval(id); document.removeEventListener('visibilitychange', onVisible) }
   }, [app])
 
   const [notifPopup, setNotifPopup] = useState<any | null>(null)
@@ -1336,6 +1754,54 @@ export default function Home() {
     window.addEventListener('keydown', onKey, true)
     return () => window.removeEventListener('keydown', onKey, true)
   }, [])
+
+  // ── Topbar search focus shortcut: Ctrl+K or / ─────────────────────────────
+  useEffect(() => {
+    const onKey = (e: KeyboardEvent) => {
+      const tag = (document.activeElement as HTMLElement)?.tagName?.toLowerCase()
+      const isEditing = tag === 'input' || tag === 'textarea' || (document.activeElement as HTMLElement)?.isContentEditable
+      // Ctrl+K (or Cmd+K on Mac) — always focus topbar search + open dropdown
+      if (e.key === 'k' && (e.ctrlKey || e.metaKey) && !e.altKey) {
+        e.preventDefault()
+        const el = document.getElementById('css-topbar-search') as HTMLInputElement | null
+        if (el) { el.focus(); el.select() }
+        // Load all visible menu items into dropdown when search is empty
+        setSearchText(t => {
+          const q = t.trim()
+          if (!q) {
+            const all = (svc.rawMenu || [])
+              .filter((r: any) => r.visible === 'T' && r.pagetype !== 'head')
+              .sort((a: any, b: any) => String(a.caption ?? '').localeCompare(String(b.caption ?? '')))
+            setSearchResults(all); setSearchHi(0); setSearchOpen(true)
+          } else {
+            setSearchOpen(true)
+          }
+          return t
+        })
+      }
+      // / key — focus topbar search only when not in an editable field
+      if (e.key === '/' && !e.ctrlKey && !e.altKey && !e.metaKey && !isEditing) {
+        e.preventDefault()
+        const el = document.getElementById('css-topbar-search') as HTMLInputElement | null
+        if (el) { el.focus(); el.select() }
+        setSearchText(t => {
+          const q = t.trim()
+          if (!q) {
+            const all = (svc.rawMenu || [])
+              .filter((r: any) => r.visible === 'T' && r.pagetype !== 'head')
+              .sort((a: any, b: any) => String(a.caption ?? '').localeCompare(String(b.caption ?? '')))
+            setSearchResults(all); setSearchHi(0); setSearchOpen(true)
+          } else {
+            setSearchOpen(true)
+          }
+          return t
+        })
+      }
+    }
+    document.addEventListener('keydown', onKey, true)
+    return () => document.removeEventListener('keydown', onKey, true)
+  }, [svc])
+
   // Developer Mode (css-app → css-dev handoff): css-dev's 2FA step, when it applies
   const [devMfa, setDevMfa] = useState<MfaChallenge | null>(null)
   // Switch Application: pick another application → sign out here → its login page (username filled in)
@@ -1419,9 +1885,21 @@ export default function Home() {
   if (storedTheme) { (window as any).__cssAppPrimary = storedTheme }
   const primary = storedTheme || svc.profile?.theme?.light?.primary || '#0d5eaa'
   document.documentElement.style.setProperty('--css-primary', primary)
+  applyGridHeadVars(primary)   // grid header text dark/white + dividers for this theme
   primaryRef.current  = primary
   usernameRef.current = user?.username || ''
   const secondary = svc.profile?.theme?.light?.secondary || '#006F8E'
+  // Published like the primary so form scripts and CSS can use the theme's second colour
+  document.documentElement.style.setProperty('--css-secondary', secondary)
+  ;(window as any).__cssAppSecondary = secondary
+  // customTheme: check variables first (app parameter), fallback to profile setting
+  const _ctProfile = (svc.profile as any)?.customTheme
+  const _ctVars    = (svc as any).variables?.customTheme
+  const _ctRaw     = (_ctProfile === true || _ctProfile === 'true') ? _ctProfile : _ctVars
+  const customTheme = _ctRaw === true || _ctRaw === 'true' || _ctRaw === 1 || _ctRaw === '1'
+  // Apply class directly during render (not in useEffect) so it is always in sync
+  if (customTheme) document.documentElement.classList.add('css-custom-theme')
+  else document.documentElement.classList.remove('css-custom-theme')
 
   // Active page name = active tab's pageName (for menu highlight)
   const activePageName = tabs.find(t => t.id === activeTabId)?.pageName ?? null
@@ -1841,6 +2319,54 @@ export default function Home() {
     doCloseTab(id)
   }, [svc, activeTabId, doCloseTab])
 
+  // ── Tab shortcuts ─────────────────────────────────────────────────────────
+  // Alt+→ / Alt+←           next / previous open tab, wrapping round the ends
+  // Alt+PageDown / PageUp   the same, for keyboards without easy arrows
+  // Alt+1 … Alt+9           jump straight to that tab · Alt+0 the last one
+  // Alt+X                   close the active tab
+  //
+  // Alt keeps these clear of anything typed into a field, and the capture-phase
+  // listener with preventDefault stops the browser taking Alt+← as Back. Close
+  // goes through handleCloseTab, so a form with unsaved changes still asks
+  // before it goes. Ctrl+W is left alone — the browser closes its own tab on
+  // that one and a page cannot stop it.
+  useEffect(() => {
+    if (!tabs.length) return
+    const onKey = (e: KeyboardEvent) => {
+      if (!e.altKey || e.ctrlKey || e.metaKey) return
+      const k = e.key
+      const stop = () => { e.preventDefault(); e.stopPropagation() }
+
+      if (k === 'x' || k === 'X' || e.code === 'KeyX') {
+        if (!activeTabId) return
+        stop()
+        handleCloseTab(activeTabId)
+        return
+      }
+
+      // nothing to move between with a single tab
+      if (tabs.length < 2) return
+      const at = tabs.findIndex(t => t.id === activeTabId)
+      const go = (idx: number) => {
+        stop()
+        const t = tabs[(idx + tabs.length) % tabs.length]
+        if (t) setActiveTabId(t.id)
+      }
+      // with nothing active (a guard — it normally is), → starts at the first
+      // tab and ← at the last, rather than landing somewhere arbitrary
+      if (k === 'ArrowRight' || k === 'PageDown') return go(at < 0 ? 0 : at + 1)
+      if (k === 'ArrowLeft'  || k === 'PageUp')   return go(at < 0 ? tabs.length - 1 : at - 1)
+      // Alt+1..9 pick that tab, Alt+0 the last — a count past the end does nothing
+      if (/^[0-9]$/.test(k)) {
+        const n = Number(k)
+        const idx = n === 0 ? tabs.length - 1 : n - 1
+        if (idx < tabs.length) return go(idx)
+      }
+    }
+    window.addEventListener('keydown', onKey, true)
+    return () => window.removeEventListener('keydown', onKey, true)
+  }, [tabs, activeTabId, handleCloseTab])
+
   const handleSelectTab = useCallback((id: string) => {
     setActiveTabId(id)
     // Update active page on server when switching tabs
@@ -2037,6 +2563,27 @@ export default function Home() {
     const saved = localStorage.getItem('css_sidebar_width')
     return saved ? Number(saved) : 260
   })
+  // Menu Side (user menu → Appearance): which edge the sidebar sits on.
+  // Per browser, like the sidebar width — a personal layout choice, not an app setting.
+  const [menuSide, setMenuSide] = useState<'left' | 'right' | 'top'>(() => {
+    const v = localStorage.getItem('css_menu_side')
+    return v === 'right' || v === 'top' ? v : 'left'
+  })
+  const changeMenuSide = (side: 'left' | 'right' | 'top') => {
+    setMenuSide(side)
+    try { localStorage.setItem('css_menu_side', side) } catch {}
+  }
+  // A row of menus across the page only works with room to spare; a phone keeps
+  // the drawer it always had.
+  const [narrow, setNarrow] = useState(() => window.innerWidth <= 900)
+  useEffect(() => {
+    const h = () => setNarrow(window.innerWidth <= 900)
+    window.addEventListener('resize', h)
+    return () => window.removeEventListener('resize', h)
+  }, [])
+  const menuTop = menuSide === 'top' && !narrow
+  // the chat sits opposite the menu; with a top bar there is no side to avoid
+  const chatSide: 'left' | 'right' = menuSide === 'right' ? 'left' : 'right'
   const isResizing = useRef(false)
 
   const startResize = (e: React.MouseEvent) => {
@@ -2046,7 +2593,10 @@ export default function Home() {
     const startW = sidebarWidth
     const onMove = (ev: MouseEvent) => {
       if (!isResizing.current) return
-      const newW = Math.min(400, Math.max(160, startW + ev.clientX - startX))
+      // on the right-hand side the grip is on the sidebar's LEFT edge, so
+      // dragging left has to widen it
+      const delta = menuSide === 'right' ? startX - ev.clientX : ev.clientX - startX
+      const newW = Math.min(400, Math.max(160, startW + delta))
       setSidebarWidth(newW)
     }
     const onUp = () => {
@@ -2065,24 +2615,68 @@ export default function Home() {
       height: '100dvh', display: 'flex', flexDirection: 'column',
       fontFamily: 'Outfit, sans-serif', overflow: 'hidden', background: '#f3f4f6'
     }}>
+      {/* Dynamic styles for customTheme */}
+      {customTheme && (
+        <style>{`
+          #css-topbar-search { color: #fff !important; caret-color: #fff !important; }
+          #css-topbar-search::placeholder { color: rgba(255,255,255,.80) !important; }
+        `}</style>
+      )}
 
       {/* ══ Topbar ══════════════════════════════════════════════════════════ */}
-      <div style={{
-        height: 50, flexShrink: 0, display: 'flex', alignItems: 'center',
-        background: primary, position: 'sticky', top: 0, zIndex: 100,
-        boxShadow: '0 2px 8px rgba(0,0,0,.18)'
+      <div className="css-topbar" style={{
+        height: customTheme ? 56 : 50, flexShrink: 0, display: 'flex', alignItems: 'center',
+        position: 'sticky', top: 0, zIndex: 100,
+        background: customTheme
+          ? `linear-gradient(135deg, ${primary}f0 0%, ${primary}d0 40%, ${primary}b8 70%, ${primary}e8 100%)`
+          : primary,
+        backdropFilter: customTheme ? 'blur(12px) saturate(1.6)' : undefined,
+        WebkitBackdropFilter: customTheme ? 'blur(12px) saturate(1.6)' : undefined,
+        boxShadow: customTheme
+          ? `0 4px 24px rgba(0,0,0,.22), 0 1px 0 rgba(255,255,255,.22) inset, 0 -1px 0 rgba(0,0,0,.10) inset`
+          : '0 2px 8px rgba(0,0,0,.18)',
+        borderBottom: customTheme ? '1px solid rgba(255,255,255,.15)' : undefined,
       }}>
+
+        {/* Glass overlays — clipped to topbar bounds */}
+        {customTheme && (
+          <div style={{ position: 'absolute', inset: 0, overflow: 'hidden', pointerEvents: 'none' }}>
+            {/* Glass shine overlay — top highlight */}
+            <div style={{
+              position: 'absolute', top: 0, left: 0, right: 0, height: '55%',
+              background: 'linear-gradient(to bottom, rgba(255,255,255,.18) 0%, rgba(255,255,255,.04) 100%)',
+              borderRadius: '0 0 60% 60% / 0 0 30px 30px',
+            }} />
+            {/* Glass shimmer — diagonal light streak */}
+            <div style={{
+              position: 'absolute', top: '-20px', left: '30%', width: '180px', height: '140px',
+              background: 'linear-gradient(115deg, rgba(255,255,255,.15) 0%, rgba(255,255,255,0) 60%)',
+              transform: 'skewX(-20deg)',
+            }} />
+          </div>
+        )}
+        {/* Bottom frosted border glow */}
+        {customTheme && (
+          <div style={{
+            position: 'absolute', bottom: 0, left: 0, right: 0, height: 1,
+            background: 'linear-gradient(90deg, rgba(255,255,255,0) 0%, rgba(255,255,255,.40) 30%, rgba(255,255,255,.40) 70%, rgba(255,255,255,0) 100%)',
+            pointerEvents: 'none',
+          }} />
+        )}
 
         {/* Logo + App name */}
         <div className="css-app-logo" style={{ display: 'flex', alignItems: 'center', height: '100%', flexShrink: 0 }}>
           <div style={{
-            width: 54, height: '100%', display: 'flex', alignItems: 'center',
+            width: customTheme ? 60 : 54, height: '100%', display: 'flex', alignItems: 'center',
             justifyContent: 'center', padding: '0 10px',
-            borderRight: '1px solid rgba(255,255,255,.2)'
+            borderRight: customTheme ? '1px solid rgba(255,255,255,.18)' : '1px solid rgba(255,255,255,.2)',
+            background: customTheme ? 'rgba(255,255,255,.12)' : undefined,
           }}>
             <div style={{
-              background: '#fff', borderRadius: 8, width: 36, height: 36,
-              display: 'flex', alignItems: 'center', justifyContent: 'center', flexShrink: 0
+              background: customTheme ? 'rgba(255,255,255,.95)' : '#fff',
+              borderRadius: customTheme ? 10 : 8, width: 36, height: 36,
+              display: 'flex', alignItems: 'center', justifyContent: 'center', flexShrink: 0,
+              boxShadow: customTheme ? '0 2px 8px rgba(0,0,0,.18)' : undefined,
             }}>
               <CSSLogo size={28} />
             </div>
@@ -2096,7 +2690,8 @@ export default function Home() {
           </span>
         </div>
 
-        {/* Divider + Hamburger */}
+        {/* Divider + Hamburger — nothing to open when the menu is a top bar */}
+        {!menuTop && <>
         <div className="css-topbar-divider" style={{ width: 1, height: 28, background: 'rgba(255,255,255,.3)', flexShrink: 0 }} />
         <button onClick={() => setSidebarOpen(o => !o)}
           style={{
@@ -2106,6 +2701,7 @@ export default function Home() {
           }}>
           ☰
         </button>
+        </>}
 
         {/* Centre title */}
         <span className="css-centre-title" style={{
@@ -2121,6 +2717,7 @@ export default function Home() {
         <div style={{ position: 'relative', flexShrink: 0, marginRight: 10 }}
           className="css-search-wrap">
           <input
+            id="css-topbar-search"
             value={searchText}
             placeholder="search..."
             onChange={e => {
@@ -2159,10 +2756,12 @@ export default function Home() {
               }
             }}
             style={{
-              width: 200, padding: '5px 32px 5px 10px',
-              border: '1px solid rgba(255,255,255,.3)', borderRadius: 4,
-              background: 'rgba(255,255,255,.15)', color: '#fff',
-              fontSize: 12, outline: 'none', fontFamily: 'Outfit, sans-serif'
+              width: customTheme ? 220 : 200, padding: '6px 32px 6px 14px',
+              border: customTheme ? '1px solid rgba(0,0,0,.20)' : '1px solid rgba(255,255,255,.3)',
+              borderRadius: customTheme ? 20 : 4,
+              background: customTheme ? 'rgba(0,0,0,.20)' : 'rgba(255,255,255,.15)',
+              color: '#fff', fontSize: 12, outline: 'none', fontFamily: 'Outfit, sans-serif',
+              boxShadow: customTheme ? 'inset 0 2px 4px rgba(0,0,0,.15)' : undefined,
             }}
           />
           <span style={{
@@ -2184,7 +2783,7 @@ export default function Home() {
                     handleSelectMenu(item as MenuItem)
                   }}
                   style={{
-                    padding: '9px 14px', cursor: 'pointer', fontSize: 13,
+                    padding: '9px 10px 9px 14px', cursor: 'pointer', fontSize: 13,
                     color: '#374151', borderBottom: '1px solid #f3f4f6',
                     display: 'flex', alignItems: 'center', gap: 8,
                     background: si === searchHi ? (primary + '14') : '#fff',
@@ -2196,8 +2795,59 @@ export default function Home() {
                     <PageIcon pagetype={item.pagetype ?? 'Screen'} />
                   </span>
                   <span style={{ flex: 1 }}>{item.caption}</span>
-                  <span style={{ fontSize: 10, color: '#d1d5db', textTransform: 'uppercase' }}>
+                  <span style={{ fontSize: 10, color: '#d1d5db', textTransform: 'uppercase', marginRight: 4 }}>
                     {item.pagetype}
+                  </span>
+                  <span
+                    title="Show in menu"
+                    onMouseDown={e => {
+                      e.stopPropagation()
+                      setSearchText(''); setSearchOpen(false)
+                      const raw: MenuItem[] = svc.rawMenu || []
+                      // Build full ancestor path from item up to root
+                      const buildAncestorPath = (startName: string): string[] => {
+                        const path: string[] = []
+                        let cur: string | null = startName
+                        const visited = new Set<string>()
+                        while (cur && !visited.has(cur)) {
+                          visited.add(cur)
+                          const node = raw.find((m: MenuItem) => m.name === cur)
+                          if (!node) break
+                          if (node.type === 'h') path.unshift(cur)  // only groups (h = header)
+                          cur = (node.parent && node.parent !== '') ? node.parent : null
+                        }
+                        return path
+                      }
+                      const ancestorPath = buildAncestorPath(item.name)
+                      // target = deepest group in path
+                      const targetGroup = ancestorPath[ancestorPath.length - 1] ?? item.name
+                      setSidebarOpen(true)
+                      // Single dispatch — all FlyoutMenuItems receive it:
+                      //   items in `path` → expand; others → close
+                      //   item matching `name` → flash highlight
+                      setTimeout(() => {
+                        window.dispatchEvent(new CustomEvent('css:highlightMenu', {
+                          detail: { name: targetGroup, path: ancestorPath }
+                        }))
+                        // scroll to deepest visible element after expand
+                        setTimeout(() => {
+                          const el = document.querySelector<HTMLElement>(`[data-menuname="${targetGroup}"]`)
+                          el?.scrollIntoView({ block: 'nearest', behavior: 'smooth' })
+                        }, 300)
+                      }, 150)
+                    }}
+                    style={{
+                      flexShrink: 0, width: 24, height: 24, borderRadius: 4,
+                      display: 'flex', alignItems: 'center', justifyContent: 'center',
+                      background: si === searchHi ? primary : 'transparent',
+                      color: si === searchHi ? '#fff' : '#9ca3af',
+                      transition: 'background .15s, color .15s',
+                      cursor: 'pointer',
+                    }}
+                  >
+                    <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2.2" strokeLinecap="round" strokeLinejoin="round">
+                      <path d="M5 12h14M13 6l6 6-6 6"/>
+                    </svg>
                   </span>
                 </div>
               ))}
@@ -2463,10 +3113,13 @@ export default function Home() {
           onMouseLeave={e => { if (!userMenuOpen) e.currentTarget.style.background = 'transparent' }}
         >
           <div style={{
-            width: 28, height: 28, borderRadius: '50%',
-            background: 'rgba(255,255,255,.3)', border: '2px solid rgba(255,255,255,.5)',
+            width: customTheme ? 32 : 28, height: customTheme ? 32 : 28, borderRadius: '50%',
+            background: customTheme ? 'rgba(255,255,255,.25)' : 'rgba(255,255,255,.3)',
+            border: customTheme ? '2px solid rgba(255,255,255,.6)' : '2px solid rgba(255,255,255,.5)',
             display: 'flex', alignItems: 'center', justifyContent: 'center',
-            fontSize: 12, fontWeight: 700, color: '#fff', flexShrink: 0
+            fontSize: customTheme ? 13 : 12, fontWeight: 700, color: '#fff', flexShrink: 0,
+            boxShadow: customTheme ? '0 2px 8px rgba(0,0,0,.2), inset 0 1px 0 rgba(255,255,255,.3)' : undefined,
+            backdropFilter: customTheme ? 'blur(4px)' : undefined,
           }}>
             {(user?.username?.[0] || '?').toUpperCase()}
           </div>
@@ -2478,8 +3131,42 @@ export default function Home() {
         </div>
       </div>
 
+      {/* ══ Top menu bar — Menu Side = Top, on a wide enough window ═════════ */}
+      {menuTop && (
+        <div style={{
+          display: 'flex', alignItems: 'stretch', flexShrink: 0,
+          background: customTheme ? '#f8fafc' : '#fff',
+          borderBottom: customTheme ? '1px solid #e2e8f0' : '1px solid #e5e7eb',
+          boxShadow: customTheme ? '0 2px 12px rgba(0,0,0,.07)' : '0 2px 8px rgba(0,0,0,.05)',
+          overflowX: 'auto', overflowY: 'hidden',
+        }}>
+          <FavContext.Provider value={{ favs, toggleFav }}>
+            {menuLoading
+              ? <div style={{ padding: '9px 16px', fontSize: 13, color: '#9ca3af' }}>Loading menu…</div>
+              : <MenuRoot menu={menu} activePageName={activePageName}
+                  onSelect={handleSelectMenu} primary={primary} horizontal customTheme={customTheme} />}
+            {/* Favourites live in the sidebar's own block, so in this layout they
+                ride along at the end of the bar rather than disappearing. */}
+            {favItems.length > 0 && <div style={{ width: 1, background: '#e5e7eb', margin: '6px 4px', flexShrink: 0 }} />}
+            {favItems.map(it => (
+              <div key={`favtop-${favKey(it)}`} onClick={() => handleSelectMenu(it)}
+                title={it.caption || it.name}
+                style={{ display: 'flex', alignItems: 'center', gap: 6, padding: '9px 12px', cursor: 'pointer',
+                  fontSize: 13, color: '#374151', whiteSpace: 'nowrap', flexShrink: 0,
+                  borderBottom: '3px solid transparent' }}
+                onMouseEnter={e => (e.currentTarget as HTMLElement).style.background = '#f3f4f6'}
+                onMouseLeave={e => (e.currentTarget as HTMLElement).style.background = 'transparent'}>
+                <StarIcon filled color={primary} />
+                {it.caption || it.name}
+              </div>
+            ))}
+          </FavContext.Provider>
+        </div>
+      )}
+
       {/* ══ Body ════════════════════════════════════════════════════════════ */}
-      <div style={{ flex: 1, display: 'flex', overflow: 'hidden', position: 'relative' }}>
+      <div style={{ flex: 1, display: 'flex', flexDirection: menuSide === 'right' ? 'row-reverse' : 'row',
+        overflow: 'hidden', position: 'relative' }}>
 
         {/* Mobile backdrop — closes sidebar when tapping outside */}
         {sidebarOpen && (
@@ -2495,11 +3182,19 @@ export default function Home() {
         )}
 
         {/* ── Sidebar ── */}
-        <div className={`css-sidebar${sidebarOpen ? '' : ' css-sidebar-closed'}`} style={{
+        {!menuTop && (
+        <div className={`css-sidebar${sidebarOpen ? '' : ' css-sidebar-closed'}${menuSide === 'right' ? ' css-sidebar-right' : ''}`} style={{
           width: sidebarOpen ? sidebarWidth : 0, flexShrink: 0,
-          overflow: 'hidden', background: '#fff', borderRight: 'none',
+          overflow: 'hidden',
+          background: customTheme ? '#f8fafc' : '#fff',
+          borderRight: customTheme ? '1px solid #e2e8f0' : 'none',
           display: 'flex', flexDirection: 'column', transition: isResizing.current ? 'none' : 'width .2s ease',
-          boxShadow: sidebarOpen ? '2px 0 8px rgba(0,0,0,.06)' : 'none',
+          // the shadow falls away from the menu, so it flips with it
+          boxShadow: sidebarOpen
+            ? customTheme
+              ? `${menuSide === 'right' ? '-3px' : '3px'} 0 16px rgba(0,0,0,.08)`
+              : `${menuSide === 'right' ? '-2px' : '2px'} 0 8px rgba(0,0,0,.06)`
+            : 'none',
           position: 'relative'
         }}>
           <div style={{
@@ -2508,7 +3203,7 @@ export default function Home() {
           }}>
 
             {/* Menu */}
-            <div style={{ flex: 1, overflowY: 'auto', padding: '6px 0' }}>
+            <div style={{ flex: 1, overflowY: 'auto', padding: customTheme ? '8px 0' : '6px 0' }}>
               <FavContext.Provider value={{ favs, toggleFav }}>
               {menuLoading ? (
                 <div style={{
@@ -2533,7 +3228,9 @@ export default function Home() {
                       <div onClick={toggleFavsOpen}
                         style={{ padding: '6px 16px 4px', fontSize: 10, fontWeight: 700, letterSpacing: '.06em', color: '#9ca3af', textTransform: 'uppercase', display: 'flex', alignItems: 'center', gap: 6, cursor: 'pointer', userSelect: 'none' }}
                         title={favsOpen ? 'Collapse' : 'Expand'}>
-                        <span style={{ fontSize: 9, transition: 'transform .15s', transform: favsOpen ? 'rotate(90deg)' : 'rotate(0)', display: 'inline-block' }}>▶</span>
+                        <span style={{ transition: 'transform .15s', transform: favsOpen ? 'rotate(90deg)' : 'rotate(0)', display: 'inline-flex', alignItems: 'center' }}>
+          <svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2.8" strokeLinecap="round" strokeLinejoin="round"><polyline points="9 18 15 12 9 6"/></svg>
+        </span>
                         <StarIcon filled color={primary} /> Favourites
                         <span style={{ marginLeft: 'auto', fontWeight: 600 }}>{favItems.length}</span>
                       </div>
@@ -2559,7 +3256,7 @@ export default function Home() {
                       handleSelectMenu(it)
                       if (window.innerWidth <= 900) setSidebarOpen(false)
                     }}
-                    primary={primary} />
+                    primary={primary} customTheme={customTheme} />
                 </>
               )}
               </FavContext.Provider>
@@ -2623,7 +3320,8 @@ export default function Home() {
           {/* Resize handle */}
           {sidebarOpen && (
             <div onMouseDown={startResize} style={{
-              position:'absolute', top:0, right:0, width:4, height:'100%',
+              position:'absolute', top:0, ...(menuSide === 'right' ? { left: 0 } : { right: 0 }),
+              width:4, height:'100%',
               cursor:'col-resize', zIndex:10,
               background:'transparent',
             }}
@@ -2632,6 +3330,7 @@ export default function Home() {
             />
           )}
         </div>
+        )}
 
         {/* ── Content: tab bar + active tab ── */}
         <div style={{ flex: 1, display: 'flex', flexDirection: 'column', overflow: 'auto', WebkitOverflowScrolling: 'touch' } as React.CSSProperties}>
@@ -2801,14 +3500,20 @@ export default function Home() {
         onSwitchApp={openSwitchApp}
         onLogout={() => setLogoutConfirm(true)}
         onClose={() => setUserMenuOpen(false)}
-          onThemeChange={(color: string) => {
+        menuSide={menuSide}
+        onMenuSideChange={changeMenuSide}
+          onThemeChange={(color: string, commit?: boolean) => {
             const tKey = app ? `css_theme_${app}` : 'css_theme_primary'
             localStorage.setItem(tKey, color)
             ;(window as any).__cssAppPrimary = color
             primaryRef.current = color
             document.documentElement.style.setProperty('--css-primary', color)
+            applyGridHeadVars(color)
             window.dispatchEvent(new StorageEvent('storage', { key: tKey, newValue: color }))
-            setUserMenuOpen(false)
+            // Only a settled choice closes the menu. The colour picker reports every
+            // move of the cursor, and the hex box every keystroke — closing on those
+            // took the picker away while the user was still choosing.
+            if (commit) setUserMenuOpen(false)
             setThemeKey(k => k + 1)
           }}
           app={app ?? ''}
@@ -2905,6 +3610,8 @@ export default function Home() {
             transform: translateX(-100%) !important;
             box-shadow: none !important;
           }
+          .css-sidebar-right { left: auto !important; right: 0 !important; }
+          .css-sidebar-right.css-sidebar-closed { transform: translateX(100%) !important; }
           .css-mobile-backdrop { display: block !important; top: 50px !important; }
         }
         @media (max-width: 480px) {
@@ -2956,61 +3663,16 @@ export default function Home() {
       )}
 
       {/* ── Unsaved Changes Guard Dialog ────────────────────────────────────── */}
-      {unsavedGuard && (
-        <div style={{
-          position: 'fixed', inset: 0, zIndex: 9999,
-          background: 'rgba(0,0,0,0.45)',
-          display: 'flex', alignItems: 'center', justifyContent: 'center',
-        }}>
-          <div style={{
-            background: '#fff', borderRadius: 12, padding: '24px 28px',
-            maxWidth: 380, width: '90%',
-            boxShadow: '0 24px 64px rgba(0,0,0,0.28)',
-            fontFamily: 'Outfit, sans-serif',
-          }}>
-            <div style={{ fontSize: 22, marginBottom: 8 }}>⚠️</div>
-            <div style={{ fontSize: 15, fontWeight: 700, color: '#111', marginBottom: 6 }}>
-              Unsaved Changes
-            </div>
-            <div style={{ fontSize: 13, color: '#6b7280', marginBottom: 20, lineHeight: 1.5 }}>
-              {unsavedGuard.message}<br />
-              Do you want to save a draft or discard changes?
-            </div>
-            <div style={{ display: 'flex', flexDirection: 'column', gap: 8 }}>
-              {unsavedGuard.showDraft !== false && <button onClick={unsavedGuard.onDraft} style={{
-                padding: '9px 0', borderRadius: 8, border: 'none',
-                background: primary, color: '#fff', fontSize: 13,
-                fontWeight: 600, cursor: 'pointer', width: '100%',
-              }}>
-                💾 Save Draft
-              </button>}
-              <button onClick={unsavedGuard.onClear} style={{
-                padding: '9px 0', borderRadius: 8,
-                border: '1px solid #e5e7eb',
-                background: '#fff', color: '#374151', fontSize: 13,
-                fontWeight: 600, cursor: 'pointer', width: '100%',
-              }}>
-                🗑 Discard Changes
-              </button>
-              <button onClick={unsavedGuard.onCancel} style={{
-                padding: '9px 0', borderRadius: 8,
-                border: '1px solid #e5e7eb',
-                background: '#f9fafb', color: '#6b7280', fontSize: 13,
-                fontWeight: 500, cursor: 'pointer', width: '100%',
-              }}>
-                Cancel
-              </button>
-            </div>
-          </div>
-        </div>
-      )}
+      {unsavedGuard && <UnsavedGuardDialog guard={unsavedGuard} primary={primary} />}
 
       {/* ── Chat Panel — only when plugin installed AND chat enabled ─────────── */}
       {!isQRLogin && chatbotEnabled && <ChatbotPanel open={chatbotOpen} onClose={() => setChatbotOpen(false)} onOpen={() => setChatbotOpen(true)}
         app={app ?? ''} apiInstance={apiInstance} currentUser={user?.username ?? ''} primary={primary}
-        appVars={svc.variables as Record<string,any>} />}
+        appVars={svc.variables as Record<string,any>}
+        side={chatSide} />}
       {chatEnabled && <ChatPanel open={chatOpen} onClose={() => setChatOpen(false)} primary={primary}
-        onRead={() => setChatUnread(0)} onlineUsers={chatOnline} />}
+        onRead={() => setChatUnread(0)} onlineUsers={chatOnline}
+        side={chatSide} />}
 
 
       {/* ── Mobile notification slide-up popup ──────────────────────────────── */}

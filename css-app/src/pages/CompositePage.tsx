@@ -1,4 +1,5 @@
 import React, { useState, useEffect, useCallback, useMemo, useRef } from 'react'
+import { KpiCardsBody, KpiLoading, LoadingSpinner } from './kpiCards'
 import { useAppService } from '../services/AppServiceContext'
 import FormPreview from '../form/FormPreview'
 import ReportViewer, { type LinkClickInfo } from './ReportViewer'
@@ -10,12 +11,14 @@ import { apiInstance } from '../api'
 //   component types: button | screen | report | text | image | input
 // Legacy model: { arrange:'tabs'|'rows'|'cols', panes:[{kind,name,title}] }
 
-type CompType = 'button' | 'screen' | 'report' | 'text' | 'image' | 'input' | 'row' | 'select'
+type CompType = 'button' | 'screen' | 'report' | 'text' | 'image' | 'input' | 'row' | 'select' | 'kpi'
 interface PageComp {
   type: CompType; name: string; css?: string
   label?: string; value?: string; src?: string
   inputType?: string; placeholder?: string; screen?: string; report?: string
   action?: string         // for type 'button' — script run on click
+  sql?: string            // for type 'select' / 'kpi' — SQL that feeds it
+  kpi?: Record<string, any>   // for type 'kpi' — KPI Cards settings (see kpiCards.tsx)
   children?: PageComp[]
 }
 interface Container {
@@ -72,7 +75,7 @@ function pageStyle(p: any): React.CSSProperties {
 }
 
 // ── A screen/report pane (loads its own schema, no global side effects) ───────
-function Pane({ kind, name, onCellClick, onLinkClick, feed, onValues, external }: { kind: 'screen' | 'report'; name: string; onCellClick?: (cname: string, row: any, isLink?: boolean) => boolean | void; onLinkClick?: (info: LinkClickInfo) => void; feed?: ScreenFeed; onValues?: (values: Record<string, any>) => void; external?: boolean }) {
+export function Pane({ kind, name, onCellClick, onLinkClick, feed, onValues, external }: { kind: 'screen' | 'report'; name: string; onCellClick?: (cname: string, row: any, isLink?: boolean) => boolean | void; onLinkClick?: (info: LinkClickInfo) => void; feed?: ScreenFeed; onValues?: (values: Record<string, any>) => void; external?: boolean }) {
   const svc = useAppService()
   const [page, setPage]       = useState<any>(null)
   const [loading, setLoading] = useState(true)
@@ -85,7 +88,7 @@ function Pane({ kind, name, onCellClick, onLinkClick, feed, onValues, external }
       .catch(() => { if (alive) { setErr(true); setLoading(false) } })
     return () => { alive = false }
   }, [name, kind])
-  if (loading) return <div style={{ padding: 24, color: '#9ca3af', fontSize: 13 }}>Loading {name}…</div>
+  if (loading) return <LoadingSpinner text={`Loading ${name}…`} pad={24} />
   if (err || !page) return <div style={{ padding: 24, color: '#ca0c45', fontSize: 13 }}>Failed to load {kind} “{name}”</div>
   if (kind === 'report') return <ReportViewer report={page} onCellClick={onCellClick} onLinkClick={onLinkClick} feedParams={feed?.params} feedSignal={feed?.key} external={external}
     autoRun={!!(feed?.params && Object.keys(feed.params).length > 0)} />
@@ -119,8 +122,9 @@ function ComponentView({ m, onAction }: { m: PageComp; onAction?: (script: strin
       // This allows branch SQL like: WHERE companyname = :comp
       // where :comp is set by another select component via __setVar__
       const sql = (m as any).sql?.trim() ?? ''
+      // "::numeric" and other PostgreSQL casts are not parameters
       const sqlParamNames: string[] = Array.from(new Set<string>(
-        (sql.match(/:([a-zA-Z_][a-zA-Z0-9_]*)/g) ?? []).map((p: string) => p.slice(1))
+        (sql.match(/(?<!:):([a-zA-Z_][a-zA-Z0-9_]*)/g) ?? []).map((p: string) => p.slice(1))
       ))
       // Build fresh params from variables on every render (varTick ensures re-render on change)
       const sqlParams = Object.fromEntries(
@@ -198,22 +202,93 @@ function ComponentView({ m, onAction }: { m: PageComp; onAction?: (script: strin
         </div>
       )
     }
+    case 'kpi': {
+      // KPI Cards — one SQL, one or many cards. :params come from page variables
+      // (an input / select component on the page), exactly like the select component,
+      // and the cards refresh when one of those variables changes.
+      // a trailing ";" breaks the server when it wraps the query, so it is dropped here
+      const sqlK = ((m as any).sql ?? '').trim().replace(/;\s*$/, '')
+      const cfgK = ((m as any).kpi ?? {}) as Record<string, any>
+      // :param names — "::numeric" and other PostgreSQL casts are NOT parameters
+      const pNames: string[] = Array.from(new Set<string>(
+        (sqlK.match(/(?<!:):([a-zA-Z_][a-zA-Z0-9_]*)/g) ?? []).map((x: string) => x.slice(1))
+      ))
+      const pVals = Object.fromEntries(pNames.map(k => [k, (_appSvc as any)?.variables?.[k] ?? '']))
+      const pKey = JSON.stringify(pVals)
+      // eslint-disable-next-line react-hooks/rules-of-hooks
+      const [kRows, setKRows] = React.useState<any[]>([])
+      // eslint-disable-next-line react-hooks/rules-of-hooks
+      const [kLoading, setKLoading] = React.useState(true)
+      // eslint-disable-next-line react-hooks/rules-of-hooks
+      const [kTick, setKTick] = React.useState(1)
+      // eslint-disable-next-line react-hooks/rules-of-hooks
+      React.useEffect(() => {
+        if (!pNames.length) return
+        const h = (e: Event) => { if (pNames.includes((e as CustomEvent).detail?.key)) setKTick(t => t + 1) }
+        window.addEventListener('css-page-var-change', h)
+        return () => window.removeEventListener('css-page-var-change', h)
+      // eslint-disable-next-line react-hooks/exhaustive-deps
+      }, [pNames.join(',')])
+      // eslint-disable-next-line react-hooks/rules-of-hooks
+      React.useEffect(() => {
+        if (!sqlK) { setKRows([]); setKLoading(false); return }
+        setKLoading(true)
+        if (pNames.some(k => !pVals[k] && pVals[k] !== 0)) return   // a parameter is still empty
+        const appName = (_appSvc as any)?.appName ?? ''
+        let alive = true
+        apiInstance.post(`/api/app-users/${appName}/query`, { sql: sqlK, params: pVals })
+          .then(res => { if (alive) { setKRows(res.data?.rows ?? []); setKLoading(false) } })
+          .catch(() => { if (alive) { setKRows([]); setKLoading(false) } })
+        return () => { alive = false }
+      // eslint-disable-next-line react-hooks/exhaustive-deps
+      }, [sqlK, pKey, (_appSvc as any)?.appName, kTick])
+      return (
+        <div style={{ flex: '1 1 auto', minWidth: 0, ...css }}>
+          {kLoading && !kRows.length ? <KpiLoading config={cfgK} /> : <KpiCardsBody config={cfgK} data={kRows}
+            onRowClick={String(cfgK?.kpisAction ?? '').trim() ? (r: any) => {
+              // the clicked card's record → `card` inside the action script (card.title, card.value, card.<column>)
+              const card = { ...r, title: r.label ?? r.item, value: r.value }
+              onAction?.(`const card = ${JSON.stringify(card)};\n` + cfgK.kpisAction)
+            } : undefined} />}
+        </div>
+      )
+    }
     case 'button':
       return <button onClick={() => { if (m.action?.trim()) onAction?.(m.action) }}
         style={{ padding: '0 16px', height: 34, borderRadius: 6, border: '1px solid #0747bd', background: '#0747bd', color: '#fff', fontSize: 13, fontWeight: 600, cursor: 'pointer', whiteSpace: 'nowrap', ...css }}>{m.label || m.name}</button>
-    case 'text':
-      return <div style={{ fontSize: 14, color: '#374151', lineHeight: '34px', ...css }}>{m.value}</div>
+    case 'text': {
+      // {variable} tokens → application / page variables (login_company, login_branch, an input's name …).
+      // (variable) in round brackets is also replaced, but only when that variable exists.
+      const rawT = String(m.value ?? '')
+      const namesT = Array.from(rawT.matchAll(/\{\{?\s*([A-Za-z_]\w*)\s*\}?\}|\(([A-Za-z_]\w*)\)/g)).map(x => x[1] || x[2])
+      // eslint-disable-next-line react-hooks/rules-of-hooks
+      const [, setTTick] = React.useState(0)
+      // eslint-disable-next-line react-hooks/rules-of-hooks
+      React.useEffect(() => {
+        if (!namesT.length) return
+        const h = (e: Event) => { if (namesT.includes((e as CustomEvent).detail?.key)) setTTick(t => t + 1) }
+        window.addEventListener('css-page-var-change', h)
+        return () => window.removeEventListener('css-page-var-change', h)
+      // eslint-disable-next-line react-hooks/exhaustive-deps
+      }, [namesT.join(',')])
+      const varsT: Record<string, any> = (_appSvc as any)?.variables ?? {}
+      const hasV = (k: string) => Object.prototype.hasOwnProperty.call(varsT, k)
+      const textT = rawT
+        .replace(/\{\{?\s*([A-Za-z_]\w*)\s*\}?\}/g, (all: string, k: string) => hasV(k) ? String(varsT[k] ?? '') : all)
+        .replace(/\(([A-Za-z_]\w*)\)/g, (all: string, k: string) => hasV(k) ? String(varsT[k] ?? '') : all)
+      return <div style={{ fontSize: 14, color: '#374151', lineHeight: '34px', ...css }}>{textT}</div>
+    }
     case 'image':
       return m.src ? <img src={m.src} alt={m.name} style={{ maxWidth: '100%', ...css }} /> : null
     case 'input': {
       // eslint-disable-next-line react-hooks/rules-of-hooks
       // Date inputs default to today if no defaultValue set
       // defaultValue 'today()' is a special token that resolves to current date
-      const todayISO = new Date().toISOString().slice(0, 10)
+      const todayISO = ((d: Date) => `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, "0")}-${String(d.getDate()).padStart(2, "0")}`)(new Date())
       const rawDefault = (m as any).defaultValue ?? ''
       const resolvedDefault = rawDefault === 'today()' ? todayISO
-        : rawDefault === 'yesterday()' ? new Date(Date.now() - 86400000).toISOString().slice(0, 10)
-        : rawDefault === 'tomorrow()' ? new Date(Date.now() + 86400000).toISOString().slice(0, 10)
+        : rawDefault === 'yesterday()' ? ((d: Date) => `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, "0")}-${String(d.getDate()).padStart(2, "0")}`)(new Date(Date.now() - 86400000))
+        : rawDefault === 'tomorrow()' ? ((d: Date) => `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, "0")}-${String(d.getDate()).padStart(2, "0")}`)(new Date(Date.now() + 86400000))
         : rawDefault
       const initVal = resolvedDefault || (m.inputType === 'date' ? todayISO : '')
       const [val, setVal] = React.useState(initVal)
@@ -637,9 +712,17 @@ function V2Page({ config, onExternalLink }: { config: CompositeConfig; onExterna
       console,
     }
     try {
+      // Application variables (login_company, login_branch, username …) are usable by name in the
+      // script — e.g. openIn('reports','bslib',{ comp: login_company }). A snapshot at click time.
+      const RESERVED = new Set(['card', 'arguments', 'eval', 'break', 'case', 'catch', 'class', 'const', 'continue', 'debugger', 'default', 'delete', 'do', 'else', 'enum', 'export', 'extends', 'false', 'finally', 'for', 'function', 'if', 'import', 'in', 'instanceof', 'let', 'new', 'null', 'return', 'super', 'switch', 'this', 'throw', 'true', 'try', 'typeof', 'var', 'void', 'while', 'with', 'yield', 'await', 'static', 'implements', 'interface', 'package', 'private', 'protected', 'public'])
+      const appVars: Record<string, any> = {}
+      Object.entries((svc as any)?.variables ?? {}).forEach(([k, v]) => {
+        if (/^[A-Za-z_$][A-Za-z0-9_$]*$/.test(k) && !RESERVED.has(k) && !(k in ctx)) appVars[k] = v ?? ''
+      })
+      const allCtx: Record<string, any> = { ...ctx, ...appVars }
       // eslint-disable-next-line no-new-func
-      const fn = new Function(...Object.keys(ctx), script)
-      fn(...Object.values(ctx))
+      const fn = new Function(...Object.keys(allCtx), script)
+      fn(...Object.values(allCtx))
     } catch (e: any) {
       console.error('[page action]', e)
       toast.error('Action error: ' + (e?.message || e))

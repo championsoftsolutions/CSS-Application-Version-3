@@ -219,6 +219,12 @@ router.put('/dashboards/:app', async (req, res) => {
 
     await ensureDashTable(app, dt)
 
+    // Validate BEFORE the delete: the delete + re-insert is not transactional, so a row
+    // rejected half-way (dashid is varchar(20)) would drop every dashboard after it.
+    if (!Array.isArray(dashboards)) return res.json({ status: false, message: 'dashboards must be an array' })
+    const badId = dashboards.find(d => !d || d.id == null || String(d.id) === '' || String(d.id).length > 20)
+    if (badId) return res.json({ status: false, message: `Invalid dashboard id "${badId?.id ?? ''}" (1-20 characters required)` })
+
     // Delete all existing rows for this app, then re-insert
     if (dt === 'oracle') {
       await appQuery(app, `DELETE FROM cssdashboards WHERE appname = :b1`, [app])
@@ -594,6 +600,158 @@ router.delete('/cviews/:app/:viewid', async (req, res) => {
               : dt === 'mysql'  ? `DELETE FROM csscviews WHERE viewid=?`
               :                   `DELETE FROM csscviews WHERE viewid=$1`
     await appQuery(app, sql, [viewid])
+    res.json({ status: true })
+  } catch (e) {
+    res.json({ status: false, message: e.message })
+  }
+})
+
+// ══════════════════════════════════════════════════════════════════════════════
+// Planning Board — Gantt-style line allocation boards
+// Stored in cssplanboards table (boardid, app, boardname, boardconfig JSON)
+// ══════════════════════════════════════════════════════════════════════════════
+
+async function ensurePlanBoardTable(app) {
+  const dt = resolveDbType(app)
+  const check = {
+    oracle:   `SELECT 1 FROM cssplanboards WHERE ROWNUM = 1`,
+    mssql:    `SELECT TOP 1 1 FROM cssplanboards`,
+    mysql:    `SELECT 1 FROM cssplanboards LIMIT 1`,
+    postgres: `SELECT 1 FROM cssplanboards LIMIT 1`,
+  }[dt] || `SELECT 1 FROM cssplanboards LIMIT 1`
+
+  try { await appQuery(app, check) }
+  catch {
+    const create = {
+      oracle: `CREATE TABLE cssplanboards (
+        boardid VARCHAR2(50) NOT NULL PRIMARY KEY,
+        appname VARCHAR2(100),
+        boardname VARCHAR2(200),
+        boardconfig CLOB,
+        createdby VARCHAR2(60),
+        createdon DATE DEFAULT SYSDATE,
+        updateby VARCHAR2(60),
+        updateon DATE DEFAULT SYSDATE
+      )`,
+      mssql: `CREATE TABLE cssplanboards (
+        boardid NVARCHAR(50) NOT NULL PRIMARY KEY,
+        appname NVARCHAR(100),
+        boardname NVARCHAR(200),
+        boardconfig NVARCHAR(MAX),
+        createdby NVARCHAR(60),
+        createdon DATETIME DEFAULT GETDATE(),
+        updateby NVARCHAR(60),
+        updateon DATETIME DEFAULT GETDATE()
+      )`,
+      mysql: `CREATE TABLE cssplanboards (
+        boardid VARCHAR(50) NOT NULL PRIMARY KEY,
+        appname VARCHAR(100),
+        boardname VARCHAR(200),
+        boardconfig LONGTEXT,
+        createdby VARCHAR(60),
+        createdon DATETIME DEFAULT NOW(),
+        updateby VARCHAR(60),
+        updateon DATETIME DEFAULT NOW()
+      )`,
+      postgres: `CREATE TABLE IF NOT EXISTS cssplanboards (
+        boardid VARCHAR(50) NOT NULL PRIMARY KEY,
+        appname VARCHAR(100),
+        boardname VARCHAR(200),
+        boardconfig TEXT,
+        createdby VARCHAR(60),
+        createdon TIMESTAMP DEFAULT NOW(),
+        updateby VARCHAR(60),
+        updateon TIMESTAMP DEFAULT NOW()
+      )`,
+    }[dt] || `CREATE TABLE IF NOT EXISTS cssplanboards (
+      boardid VARCHAR(50) NOT NULL PRIMARY KEY,
+      appname VARCHAR(100), boardname VARCHAR(200),
+      boardconfig TEXT, createdby VARCHAR(60),
+      createdon TIMESTAMP DEFAULT NOW(),
+      updateby VARCHAR(60), updateon TIMESTAMP DEFAULT NOW()
+    )`
+    await appQuery(app, create)
+  }
+}
+
+// GET /api/dashboard/planboards/:app — list all planning boards
+router.get('/planboards/:app', async (req, res) => {
+  try {
+    const { app } = req.params
+    await ensurePlanBoardTable(app)
+    const dt  = resolveDbType(app)
+    const sql = dt === 'oracle' ? `SELECT boardid, boardname, boardconfig FROM cssplanboards WHERE appname=:b1 ORDER BY boardname`
+              : dt === 'mssql'  ? `SELECT boardid, boardname, boardconfig FROM cssplanboards WHERE appname=@p1 ORDER BY boardname`
+              : dt === 'mysql'  ? `SELECT boardid, boardname, boardconfig FROM cssplanboards WHERE appname=? ORDER BY boardname`
+              :                   `SELECT boardid, boardname, boardconfig FROM cssplanboards WHERE appname=$1 ORDER BY boardname`
+    const rows = await appQuery(app, sql, [app])
+    const boards = (Array.isArray(rows) ? rows : rows?.rows ?? []).map(r => {
+      let config = {}
+      try { config = JSON.parse(r.boardconfig || r.BOARDCONFIG || '{}') } catch {}
+      return { id: r.boardid || r.BOARDID, name: r.boardname || r.BOARDNAME, ...config }
+    })
+    res.json({ status: true, boards })
+  } catch (e) {
+    res.json({ status: false, message: e.message })
+  }
+})
+
+// PUT /api/dashboard/planboards/:app — save (upsert) a planning board
+router.put('/planboards/:app', async (req, res) => {
+  try {
+    const { app } = req.params
+    const { id, name, ...config } = req.body
+    const boardid   = id || Date.now().toString()
+    const boardname = name || 'Unnamed Board'
+    const configStr = JSON.stringify(config)
+    const username  = req.user?.username || ''
+    await ensurePlanBoardTable(app)
+    const dt = resolveDbType(app)
+
+    if (dt === 'oracle') {
+      await appQuery(app,
+        `MERGE INTO cssplanboards t USING DUAL ON (t.boardid=:b1)
+         WHEN MATCHED THEN UPDATE SET boardname=:b2,boardconfig=:b3,updateby=:b4,updateon=SYSDATE,appname=:b5
+         WHEN NOT MATCHED THEN INSERT (boardid,appname,boardname,boardconfig,createdby,updateby)
+           VALUES(:b1,:b5,:b2,:b3,:b4,:b4)`,
+        [boardid, boardname, configStr, username, app])
+    } else if (dt === 'mssql') {
+      await appQuery(app,
+        `IF EXISTS (SELECT 1 FROM cssplanboards WHERE boardid=@p1)
+           UPDATE cssplanboards SET boardname=@p2,boardconfig=@p3,updateby=@p4,updateon=GETDATE(),appname=@p5 WHERE boardid=@p1
+         ELSE INSERT INTO cssplanboards(boardid,appname,boardname,boardconfig,createdby,updateby)
+           VALUES(@p1,@p5,@p2,@p3,@p4,@p4)`,
+        [boardid, boardname, configStr, username, app])
+    } else if (dt === 'mysql') {
+      await appQuery(app,
+        `INSERT INTO cssplanboards(boardid,appname,boardname,boardconfig,createdby,updateby,updateon)
+           VALUES(?,?,?,?,?,?,NOW())
+         ON DUPLICATE KEY UPDATE boardname=VALUES(boardname),boardconfig=VALUES(boardconfig),
+           updateby=VALUES(updateby),updateon=NOW(),appname=VALUES(appname)`,
+        [boardid, app, boardname, configStr, username, username])
+    } else {
+      await appQuery(app,
+        `INSERT INTO cssplanboards(boardid,appname,boardname,boardconfig,createdby,updateby,updateon)
+           VALUES($1,$2,$3,$4,$5,$5,NOW())
+         ON CONFLICT(boardid) DO UPDATE SET boardname=$3,boardconfig=$4,updateby=$5,updateon=NOW(),appname=$2`,
+        [boardid, app, boardname, configStr, username])
+    }
+    res.json({ status: true, id: boardid })
+  } catch (e) {
+    res.json({ status: false, message: e.message })
+  }
+})
+
+// DELETE /api/dashboard/planboards/:app/:boardid
+router.delete('/planboards/:app/:boardid', async (req, res) => {
+  try {
+    const { app, boardid } = req.params
+    const dt  = resolveDbType(app)
+    const sql = dt === 'oracle' ? `DELETE FROM cssplanboards WHERE boardid=:b1`
+              : dt === 'mssql'  ? `DELETE FROM cssplanboards WHERE boardid=@p1`
+              : dt === 'mysql'  ? `DELETE FROM cssplanboards WHERE boardid=?`
+              :                   `DELETE FROM cssplanboards WHERE boardid=$1`
+    await appQuery(app, sql, [boardid])
     res.json({ status: true })
   } catch (e) {
     res.json({ status: false, message: e.message })

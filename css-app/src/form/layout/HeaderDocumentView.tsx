@@ -6,6 +6,7 @@
 //   - Auto-focus first editable field on mount
 
 import { useRef, useEffect, useState } from 'react'
+import { resolveThemeTokens } from './themeTokens'
 import { useFormState } from '../service/FormContext'
 import { IDocument } from '../service/FormService'
 import { FieldWrapper, SmartField, suppressSelectOpenOnce } from '../fields/FieldComponents'
@@ -128,14 +129,8 @@ function parseGroupStyles(s: any, groupClass?: string): GroupStyles {
 
     // Resolve {theme.primary} / {theme.secondary} tokens in the generated CSS string
     // and in flat style values so group label color etc. can use the app theme.
-    const primary   = appService.profile?.theme?.light?.primary   ?? '#0d5eaa'
-    const secondary = appService.profile?.theme?.light?.secondary ?? '#ca0c45'
-    const resolveTok = (v: any) => typeof v === 'string'
-      ? v.replace(/\{theme\.primary\}/g, primary).replace(/\{theme\.secondary\}/g, secondary)
-      : v
-    if (bodyCss) bodyCss = bodyCss
-      .replace(/\{theme\.primary\}/g, primary)
-      .replace(/\{theme\.secondary\}/g, secondary)
+    const resolveTok = (v: any) => resolveThemeTokens(v)
+    if (bodyCss) bodyCss = resolveThemeTokens(bodyCss)
     for (const k of Object.keys(container)) container[k] = resolveTok(container[k])
     for (const k of Object.keys(bodyFlat)) (bodyFlat as any)[k] = resolveTok((bodyFlat as any)[k])
 
@@ -175,6 +170,18 @@ function getPrimary() {
   const cssVar = getComputedStyle(document.documentElement).getPropertyValue('--css-primary').trim()
   if (cssVar) return cssVar
   return (getComputedStyle(document.documentElement).getPropertyValue('--css-primary').trim()) || (window as any).__cssAppPrimary || appService.profile?.theme?.light?.primary || '#0d5eaa'
+}
+
+// ── resolveStyleTokens — replace {theme.primary} etc. in doc.styles values ──
+function resolveStyleTokens(styles: Record<string, any> | undefined, primary: string): Record<string, any> {
+  if (!styles) return {}
+  const result: Record<string, any> = {}
+  for (const [k, v] of Object.entries(styles)) {
+    result[k] = typeof v === 'string' && v.includes('{theme.')
+      ? v.replace(/\{theme\.primary\}/g, primary)
+      : v
+  }
+  return result
 }
 
 // ── Collapsible group section ────────────────────────────────────────────────
@@ -269,9 +276,13 @@ function GroupSection({ group, doc, primary }: {
               display: 'grid',
               gridTemplateColumns: `repeat(${groupCols}, minmax(0, 1fr))`,
               alignItems: 'start',
-              gap: '3px 8px',
+              // Breathing room between fields (was 3px 8px). The grid has up to 24 tracks, so
+              // the column gap is paid 23 times: 12px on desktop, 2px on narrow screens —
+              // 16px alone (368px) was wider than a phone and pushed fields off-screen.
+              rowGap: 12,
+              columnGap: winWidth <= 900 ? 2 : 12,
             }),
-            padding:'0 0 10px',
+            padding:'0 0 4px',
             ...gs.body,
           }}>
           {/* Column headers row — hidden when all backing fields are hidden
@@ -376,16 +387,38 @@ export default function HeaderDocumentView({ doc, style, autoFocus: enableAutoFo
     doc.groups.some((g: any) => (g.items || []).length > 0)
     
 
+  // customTheme: apply light primary tint to form background
+  const _ctRaw = (appService as any).variables?.customTheme ?? (appService.profile as any)?.customTheme
+  const customTheme = _ctRaw === true || _ctRaw === 'true' || _ctRaw === 1 || _ctRaw === '1'
+  // customTheme = true → the panel takes a LIGHT shade of the theme colour (5% primary on
+  // white, solid so it works without color-mix()); the fields inside stay white, so values
+  // keep full contrast. customTheme off → plain white card.
+  const mixWhite = (pct: number, fallback: string) => {
+    try {
+      const hex = primary.replace('#', '')
+      if (!/^[0-9a-f]{6}$/i.test(hex)) return fallback
+      const ch = (i: number) => Math.round(parseInt(hex.slice(i, i + 2), 16) * pct + 255 * (1 - pct))
+      return `rgb(${ch(0)},${ch(2)},${ch(4)})`
+    } catch { return fallback }
+  }
+  const formBg     = customTheme ? mixWhite(0.05, '#f5f8ff') : '#fff'
+  const formBorder = customTheme ? mixWhite(0.22, '#dbe4f3') : 'var(--pf-card-border, #e2e8f0)'
+
   return (
     <div
       ref={bodyRef}
       id={doc.name}
       style={{
-        background: '#fff',
-        borderBottom: `1px solid ${primary}40`,
-        padding: '12px 16px',
+        // Professional card: hairline border, soft shadow; background white, or the light
+        // theme shade when customTheme is on. A designer's doc.styles (e.g. a coloured left
+        // accent) still applies on top.
+        background: formBg,
+        border: `1px solid ${formBorder}`,
+        borderRadius: 8,
+        boxShadow: '0 1px 2px rgba(15, 23, 42, .04)',
+        padding: window.innerWidth <= 600 ? '12px' : '16px 20px',
         ...style,
-        ...doc.styles,
+        ...resolveStyleTokens(doc.styles, primary),
       }}
     >
       {/* Document title (when no groups) */}
@@ -395,6 +428,9 @@ export default function HeaderDocumentView({ doc, style, autoFocus: enableAutoFo
           textTransform: 'uppercase', letterSpacing: '0.06em',
           marginBottom: 10, opacity: 0.9,
         }}>
+          {(doc as any).captionIcon && (
+            <span style={{ marginRight: 6, textTransform: 'none' }}>{(doc as any).captionIcon}</span>
+          )}
           {(() => {
             const raw = doc.caption || doc.name
             if (!raw.includes('{')) return raw

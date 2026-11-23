@@ -125,6 +125,7 @@ export interface IField {
   tscId: string | number | undefined
   name: string
   caption: string
+  captionIcon?: string
   fieldType: FieldType
   fieldWidth: number
   fieldDecimal: number
@@ -160,6 +161,11 @@ export interface IField {
   layoutOrientation?: 'vertical' | 'horizantol'
   falseCaption?: string
   imgUpload: boolean
+  /**
+   * Grid image fields only: show this photo in the screen's List View as one
+   * column holding every row's image.
+   */
+  showInListView?: boolean
   imageMode?: 'register' | 'verify' | null
   liveDate: boolean
   liveSearch: boolean
@@ -253,7 +259,7 @@ export interface IDocumentData {
   tsdocId: number | undefined
   allowChanges: boolean; allowDelRow: boolean; allowEmpty: boolean
   allowNewRow: boolean; asGrid: boolean; asPopGrid: boolean; asAutoOpen: boolean
-  popSRCDC: string; caption: string; dcNo: number | string; tScreen: string
+  popSRCDC: string; caption: string; captionIcon?: string; dcNo: number | string; tScreen: string
   tableName: string; name: string; fields: IField[]
   noofCol: number; readonly: boolean; hidden: boolean
   events?: Record<string, string | undefined>
@@ -284,6 +290,8 @@ export interface IFillData {
   loadOption: 'click' | 'dblclick'; fillAction: 'append' | 'refill'
   dataMap: IFillMap[]; footer: string
   footerExpr?: string  // expression shown in footer row of fill popup (e.g. sum * 1.18)
+  popupWidth?: string  // fill popup width  — px ("760"), % of window ("80%") or vw; empty = 680
+  popupHeight?: string // fill popup height — px ("520"), % of window ("70%") or vh; empty = 560
   uniqueKey?: string   // srcField that uniquely identifies a record — used to exclude already-filled rows when fillAction='append'
 }
 
@@ -335,6 +343,10 @@ export interface IFormAction {
   key: string | null; name: string | null; caption: string | null
   type: 'report' | 'form' | 'field' | 'none'
   event: ActionEventEnum; targetField: string | null; commands: any[]
+  /** css-app shows a "please wait" overlay while this action runs */
+  showLoading?: boolean
+  /** overlay message (default: "<caption>…") */
+  loadingText?: string
 }
 
 // ── IFormBase ──────────────────────────────────────────────────────────────────
@@ -350,6 +362,7 @@ export interface IFormBase {
   version: string
   name: string
   caption: string
+  captionIcon?: string
   id: number | undefined
   documents: IDocumentData[]
   createdby?: string
@@ -362,6 +375,11 @@ export interface IFormBase {
   mparent: string
   isSaveAs: boolean
   readonlyCtrl: string | undefined
+  /** Expression → the text stamped diagonally across the form; empty result = no watermark.
+   *  May also return { text, color, opacity, angle, size, border } to set its look per record. */
+  watermarkCtrl?: string
+  /** Default watermark look as JSON: { color, opacity, angle, size, border } */
+  watermarkStyle?: string
   filterData: string
   viewMode: 'page' | 'list'
   action: IFormAction[]

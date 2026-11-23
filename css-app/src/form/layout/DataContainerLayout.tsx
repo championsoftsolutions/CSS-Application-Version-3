@@ -6,11 +6,22 @@
 //   - dcProps.tabs → named tab groups occupying a grid area (e.g. tab1)
 
 import { useState, useEffect, useMemo, useRef } from 'react'
+import { resolveThemeStyles } from './themeTokens'
 import { IDocument } from '../service/FormService'
 import { useFormState } from '../service/FormContext'
 import { appService } from '../../services/AppService'
 import HeaderDocumentView from './HeaderDocumentView'
 import GridDocumentView from './GridDocumentView'
+
+/** A DC's designer styles, minus the VISUAL ones. The header/grid view applies the visual
+ *  part (border, background, radius, shadow, padding) to its own card, so the wrapper
+ *  repeating them drew everything twice — e.g. two 3px left accents side by side. */
+const VISUAL_KEY = /^(border|background|boxShadow|padding|outline)/
+function layoutStyles(styles: any): React.CSSProperties {
+  const s: any = resolveThemeStyles(styles) ?? {}
+  return Object.fromEntries(Object.entries(s).filter(([k]) => !VISUAL_KEY.test(k))) as React.CSSProperties
+}
+
 
 export default function DataContainerLayout() {
   const svc  = useFormState()
@@ -113,7 +124,7 @@ function DefaultView({ docs }: { docs: IDocument[] }) {
       <>
         {/* Header (non-grid) doc */}
         {headerDoc && (
-          <div style={{ gridArea: headerDoc.name, overflow: 'auto', ...headerDoc.styles }}>
+          <div style={{ gridArea: headerDoc.name, overflow: 'auto', ...layoutStyles(headerDoc.styles) }}>
             <HeaderDocumentView doc={headerDoc} autoFocus />
           </div>
         )}
@@ -128,6 +139,10 @@ function DefaultView({ docs }: { docs: IDocument[] }) {
             .filter((dc): dc is IDocument => !!dc)
 
           if (!tabDocs.length) return null
+          // The designer height is the area's MINIMUM, not a lock: in a "1fr" row the
+          // tab area has to take the height the row gives it, otherwise a taller window
+          // (or full screen) leaves a gap under the grid while the header DC next to it
+          // stretches. To cap the height instead, set maxHeight in the DC's own Styles.
           const minH = Math.max(...tabDocs.map(dc => dc.height && dc.height > 10 ? dc.height : 0))
 
           return (
@@ -139,7 +154,6 @@ function DefaultView({ docs }: { docs: IDocument[] }) {
                 flexDirection: 'column',
                 overflow: 'hidden',
                 minHeight: minH > 0 ? minH : undefined,
-                maxHeight: minH > 0 ? minH : undefined,
               }}
             >
               <TabGroupView docs={tabDocs} />
@@ -148,7 +162,7 @@ function DefaultView({ docs }: { docs: IDocument[] }) {
         })}
 
         {/* Standalone grids (not in any tab group) */}
-        {standaloneGrids.map(dc => (
+        {standaloneGrids.map((dc, idx) => (
           <div
             key={dc.name}
             style={{
@@ -156,18 +170,18 @@ function DefaultView({ docs }: { docs: IDocument[] }) {
               overflow: 'hidden',
               display: 'flex',
               flexDirection: 'column',
+              // height = minimum (see the tab group above); cap with maxHeight in DC Styles
               minHeight: dc.height && dc.height > 10 ? dc.height : undefined,
-              maxHeight: dc.height && dc.height > 10 ? dc.height : undefined,
-              ...dc.styles,
+              ...layoutStyles(dc.styles),
             }}
           >
-            <GridDocumentView doc={dc} />
+            <GridDocumentView doc={dc} autoFocus={!headerDoc && idx === 0} />
           </div>
         ))}
 
         {/* Footer (non-grid) docs */}
         {footerDocs.map(doc => (
-          <div key={doc.name} style={{ gridArea: doc.name, overflow: 'auto', ...doc.styles }}>
+          <div key={doc.name} style={{ gridArea: doc.name, overflow: 'auto', ...layoutStyles(doc.styles) }}>
             <HeaderDocumentView doc={doc} />
           </div>
         ))}
@@ -176,10 +190,13 @@ function DefaultView({ docs }: { docs: IDocument[] }) {
   }
 
   return (
-    <div ref={outerRef} style={{ display: 'flex', flexDirection: 'column', overflow: 'auto', height: '100%', WebkitOverflowScrolling: 'touch' } as React.CSSProperties}>
+    // Light grey page with white cards spaced by a 12px gap — the panels read as sections
+    // of one document instead of tinted bands glued together.
+    <div ref={outerRef} style={{ display: 'flex', flexDirection: 'column', overflow: 'auto', height: '100%', WebkitOverflowScrolling: 'touch',
+      background: 'var(--pf-page-bg, #f3f5f8)', padding: winWidth <= 600 ? 8 : 12, gap: winWidth <= 600 ? 8 : 12, boxSizing: 'border-box' } as React.CSSProperties}>
       {/* Header document */}
       {headerDoc && (
-        <div style={{ flexShrink: 0, ...headerDoc.styles }}>
+        <div style={{ flexShrink: 0, ...layoutStyles(headerDoc.styles) }}>
           <HeaderDocumentView doc={headerDoc} autoFocus />
         </div>
       )}
@@ -191,7 +208,7 @@ function DefaultView({ docs }: { docs: IDocument[] }) {
           When no height set:
             - flex: 1 1 300px  → grows to fill remaining space, min 300px
           GridDocumentView inner wrapper has flex:1+minHeight:0 so it fills this wrapper. */}
-      {grids.map(dc => (
+      {grids.map((dc, idx) => (
         <div key={dc.name} style={{
           flex: dc.height && dc.height > 50 ? `0 0 ${dc.height}px` : '1 1 300px',
           minHeight: dc.height && dc.height > 50 ? dc.height : 300,
@@ -199,18 +216,24 @@ function DefaultView({ docs }: { docs: IDocument[] }) {
           overflow: 'hidden',
           display: 'flex',
           flexDirection: 'column',
-          ...dc.styles,
+          ...layoutStyles(dc.styles),
         }}>
-          <GridDocumentView doc={dc} />
+          <GridDocumentView doc={dc} autoFocus={!headerDoc && idx === 0} />
         </div>
       ))}
 
       {/* Footer documents */}
-      {footerDocs.map(doc => (
-        <div key={doc.name} style={{ flexShrink: 0, overflow: 'auto', ...doc.styles }}>
-          <HeaderDocumentView doc={doc} />
-        </div>
-      ))}
+      {footerDocs.map(doc => {
+        // footer panels are white cards like the header (HeaderDocumentView draws the card)
+        return (
+          <div key={doc.name} style={{
+            flexShrink: 0, overflow: 'auto',
+            ...layoutStyles(doc.styles),
+          }}>
+            <HeaderDocumentView doc={doc} />
+          </div>
+        )
+      })}
     </div>
   )
 }
@@ -269,7 +292,11 @@ function TabbedView({ docs }: { docs: IDocument[] }) {
                 borderBottom: tab === d.name ? `2px solid ${primary}` : '2px solid transparent',
                 marginBottom: -2,
                 whiteSpace: 'nowrap', transition: 'color .15s',
+                display: 'flex', alignItems: 'center', gap: 5,
               }}>
+              {d.captionIcon && (
+                <span style={{ color: primary, fontSize: 13, lineHeight: 1, flexShrink: 0 }}>{d.captionIcon}</span>
+              )}
               {d.caption || d.name}
             </button>
           ))}
@@ -352,7 +379,11 @@ function HeaderTabbedFooterView({ docs }: { docs: IDocument[] }) {
                 borderBottom: tab === d.name ? `2px solid ${primary}` : '2px solid transparent',
                 marginBottom: -2,
                 whiteSpace: 'nowrap', transition: 'color .15s',
+                display: 'flex', alignItems: 'center', gap: 5,
               }}>
+              {d.captionIcon && (
+                <span style={{ color: primary, fontSize: 13, lineHeight: 1, flexShrink: 0 }}>{d.captionIcon}</span>
+              )}
               {d.caption || d.name}
             </button>
           ))}
@@ -426,8 +457,12 @@ function TabGroupView({ docs }: { docs: IDocument[] }) {
                 marginBottom: -2,
                 whiteSpace: 'nowrap',
                 transition: 'color .15s',
+                display: 'flex', alignItems: 'center', gap: 5,
               }}
             >
+              {dc.captionIcon && (
+                <span style={{ color: primary, fontSize: 13, lineHeight: 1, flexShrink: 0 }}>{dc.captionIcon}</span>
+              )}
               {dc.caption || dc.name}
             </button>
           ))}

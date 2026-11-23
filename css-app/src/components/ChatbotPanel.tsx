@@ -19,9 +19,12 @@ interface Props {
   open: boolean; onClose: () => void; onOpen: () => void
   app: string; apiInstance: AxiosInstance; currentUser?: string; primary?: string
   appVars?: Record<string, any>
+  /** which edge to sit on — follows the menu, so the two never overlap */
+  side?: 'left' | 'right'
 }
 
-export default function ChatbotPanel({ open, onClose, onOpen, app, apiInstance, currentUser, primary = '#0747bd', appVars = {} }: Props) {
+export default function ChatbotPanel({ open, onClose, onOpen, app, apiInstance, currentUser, primary = '#0747bd', appVars = {}, side = 'right' }: Props) {
+  const onLeft = side === 'left'
   const [config,   setConfig]   = useState<ChatbotConfig | null>(null)
   const [messages, setMessages] = useState<Message[]>([])
   const [input,    setInput]    = useState('')
@@ -122,6 +125,7 @@ export default function ChatbotPanel({ open, onClose, onOpen, app, apiInstance, 
     <>
       <style>{`
         @keyframes cbIn { from { opacity:0; transform:translateX(12px) } to { opacity:1; transform:none } }
+        @keyframes cbInL { from { opacity:0; transform:translateX(-12px) } to { opacity:1; transform:none } }
         .cb-tab:hover { background: ${primary}22 !important; }
         .cb-chip:hover { background:${primary}18 !important; border-color:${primary} !important; color:${primary} !important; }
         .cb-send-btn:hover:not(:disabled) { opacity:.85; }
@@ -182,7 +186,7 @@ export default function ChatbotPanel({ open, onClose, onOpen, app, apiInstance, 
       {!open && (
         <div onClick={onOpen} title="Open Chatbot"
           style={{
-            position: 'fixed', bottom: 24, right: 24,
+            position: 'fixed', bottom: 24, ...(onLeft ? { left: 24 } : { right: 24 }),
             zIndex: 500, cursor: 'pointer',
             width: 52, height: 52, borderRadius: '50%',
             background: primary,
@@ -200,13 +204,15 @@ export default function ChatbotPanel({ open, onClose, onOpen, app, apiInstance, 
       {/* ── Expanded panel sliding from right ── */}
       {open && (
         <div style={{
-          position: 'fixed', right: 0, top: 0, bottom: 0,
+          position: 'fixed', ...(onLeft ? { left: 0 } : { right: 0 }), top: 0, bottom: 0,
           width: panelW, zIndex: 1100,
           display: 'flex', flexDirection: 'column',
           background: '#fff',
-          borderLeft: '1px solid #e5e7eb',
-          boxShadow: '-4px 0 24px rgba(0,0,0,.12)',
-          animation: 'cbIn .18s ease',
+          // the border and the shadow face the page, so both flip with the panel
+          ...(onLeft
+            ? { borderRight: '1px solid #e5e7eb', boxShadow: '4px 0 24px rgba(0,0,0,.12)' }
+            : { borderLeft:  '1px solid #e5e7eb', boxShadow: '-4px 0 24px rgba(0,0,0,.12)' }),
+          animation: onLeft ? 'cbInL .18s ease' : 'cbIn .18s ease',
         }}>
           {/* Header */}
           <div style={{ display:'flex', alignItems:'center', gap:10, padding:'10px 14px', background:primary, flexShrink:0 }}>

@@ -1,8 +1,9 @@
-import { useState, useCallback, useRef, useEffect, Fragment } from 'react'
+import { useState, useCallback, useRef, useEffect, useMemo, Fragment } from 'react'
 import MonacoEditor from '@monaco-editor/react'
 import toast from 'react-hot-toast'
 import { executeSQLWithParams, executeSQL, getForms, getReports, getFormData, getReportData, getPlugins } from '../../api'
 import { useAuthStore } from '../../store/auth'
+import { buildScreenSql, listDocs, subButtons, subLink, type ScreenColMeta, type ScreenDoc } from './screenSql'
 import { useEditLock, EditLockBanner } from '../../hooks/useEditLock'
 
 // ── decodePgTypeModifier ───────────────────────────────────────────────────────
@@ -15,6 +16,10 @@ import { useEditLock, EditLockBanner } from '../../hooks/useEditLock'
 //   Integer / Float / Date → atttypmod = -1  (no modifier)
 //
 // Returns { colWith, colDecimal } suitable for ColumnData.
+// colWith is ALWAYS stored in px so the report viewer uses it directly.
+//   character : char-count × 8 px  (min 60, max 400)
+//   numeric   : precision  × 8 px  (min 60, max 200)
+//   date      : 100 px fixed
 function decodePgTypeModifier(
   dbTypeName: string,
   byteSize: number | undefined,
@@ -22,16 +27,17 @@ function decodePgTypeModifier(
   const tname = (dbTypeName || '').toUpperCase()
 
   if (byteSize == null || byteSize <= 0) {
-    // No modifier — use sensible defaults per type
-    if (tname === 'NUMBER' || tname === 'FLOAT') return { colWith: 18, colDecimal: 0 }
+    // No modifier — use sensible px defaults per type
+    if (tname === 'NUMBER' || tname === 'FLOAT') return { colWith: 144, colDecimal: 0 }  // 18 digits × 8
     if (tname === 'DATE' || tname === 'TIMESTAMP') return { colWith: 100, colDecimal: 0 }
-    return { colWith: 100, colDecimal: 0 }
+    return { colWith: 120, colDecimal: 0 }  // generic character default
   }
 
   if (tname === 'VARCHAR2' || tname === 'CHAR') {
-    // N + 4  →  N
-    const n = byteSize - 4
-    return { colWith: n > 0 && n < 2000 ? n : 100, colDecimal: 0 }
+    const n = byteSize - 4  // N+4 encoding → N chars
+    const chars = n > 0 && n < 2000 ? n : 100
+    // Convert char-count → px: 8px per char, clamped 60–400
+    return { colWith: Math.min(400, Math.max(60, chars * 8)), colDecimal: 0 }
   }
 
   if (tname === 'NUMBER' || tname === 'FLOAT') {
@@ -40,15 +46,16 @@ function decodePgTypeModifier(
     if (raw > 0) {
       const precision = (raw >> 16) & 0xffff
       const scale     = raw & 0xffff
+      // Convert precision → px: 8px per digit, clamped 60–200
       return {
-        colWith:    precision > 0 ? precision : 18,
-        colDecimal: scale     > 0 ? scale     : 0,
+        colWith:    Math.min(200, Math.max(60, (precision > 0 ? precision : 18) * 8)),
+        colDecimal: scale > 0 ? scale : 0,
       }
     }
-    return { colWith: 18, colDecimal: 0 }
+    return { colWith: 144, colDecimal: 0 }  // 18 × 8
   }
 
-  return { colWith: 100, colDecimal: 0 }
+  return { colWith: 120, colDecimal: 0 }
 }
 
 // ── Interfaces ────────────────────────────────────────────────────────────────
@@ -79,7 +86,7 @@ export interface ParamData {
 export interface ColumnData {
   cname: string
   caption: string
-  dataType: 'character' | 'numeric' | 'date' | 'image'
+  dataType: 'character' | 'numeric' | 'date' | 'image' | 'attachment'
   colWith: number
   colDecimal: number
   alignment: 'center' | 'right' | 'left'
@@ -110,6 +117,7 @@ export interface ColumnData {
   noRepeat?: boolean       // rowSpan this column — don't repeat same value per consecutive row
   zeroOff?: boolean        // blank the cell when the (numeric) value is 0
   applyComma?: boolean     // thousands separator for numbers (default true): 12,500.00 vs 12500.00
+  freeze?: boolean         // freeze this column (and all columns to its left) on load
   editableCell?: boolean   // (manual columns only) make cell editable in viewer
   cellEnterAction?: string // (manual columns only) action to run when Enter pressed in editable cell
   cellEditMode?: 'input' | 'select'   // editable cell: free entry or a dropdown
@@ -122,6 +130,17 @@ export interface ColumnData {
   stackCaption?: boolean // CARD view + Next line: stacked values show their column caption ("Voucher Date: 04-10-2026")
   stackInline?: boolean  // stacked values on the SAME line as the value (default: each on the next line)
   stackSep?: string      // split this column's value at this separator: first part main, the rest stacked below
+  colPrefix?: string     // static prefix e.g. '₹'
+  colPrefixExpr?: string // conditional JS expression e.g. "amount < 0 ? '(' : ''"
+  colSuffix?: string     // static suffix e.g. 'kg'
+  colSuffixExpr?: string // conditional JS expression e.g. "runb < 0 ? 'Cr' : 'Dr'"
+  /** Clicking this column opens the sub report of this name (grid Allow Sub Button). */
+  subReport?: string
+  signDisplay?: 'default' | 'always' | 'never' | 'accounting'
+  // 'default'    — normal  (+ve no sign, -ve minus)
+  // 'always'     — +ve: + prefix, -ve: minus
+  // 'never'      — absolute value, no sign
+  // 'accounting' — +ve: normal, -ve: (brackets)
   format?: any
 }
 
@@ -163,10 +182,79 @@ export interface GroupCondFmt {
 }
 export interface PivotData { id: string; name: string; type: 'Pivot Column' | 'Value Column'; column: string; role?: 'row' | 'column' | 'measure' | 'kind'; kind?: 'dim' | 'measure'; agg?: 'sum' | 'count' | 'avg' | 'min' | 'max' | 'value'; orderBy?: string; orderDir?: 'asc' | 'desc'; split?: string }   // split: a value like "A|B|C" → one row per part (parts of split fields pair up by position)   // orderBy (ROWS / COLUMNS): sort this field's values by a column ('' = data order)   // role 'kind': the column is used as a Dimension / Measure regardless of its data type
 export interface PvViewData { id: string; name: string; caption: string; fields: PivotData[]; defaultType?: 'bar' | 'stacked' | 'line' | 'area' | 'pie'; title?: string }
-export interface TaskData  { key: string; caption: string; type: 'Group' | 'Task'; group?: string; action?: string; bg?: string; color?: string }
+export interface TaskData  {
+  key: string; caption: string; type: 'Group' | 'Task'; group?: string; action?: string; bg?: string; color?: string
+  /**
+   * Show Condition — a JS expression deciding whether this button appears.
+   * Empty = always shown. In scope: the report's parameter values, application
+   * variables, rowCount (rows the report returned), selCount (rows ticked) and
+   * rows (the data). On a Group, hiding it hides its whole dropdown.
+   *   selCount > 0
+   *   branch == 'BSS' && rowCount > 0
+   */
+  showCond?: string
+}
 export interface ReportLinkMapField { id: string; lpname: string; lcol: string; lvalue: string }
 
-export type ReportCmdType = 'if' | 'elseif' | 'else' | 'end' | 'eachrow' | 'variable' | 'message' | 'expression' | 'sql' | 'api' | 'link' | 'post' | 'refresh' | 'plugin' | 'view'
+/** The Param Name picker's <option>s: header fields first, then one group per grid DC. */
+function ScreenFieldOptions({ fields }: { fields: { label: string; value: string; group?: string }[] }) {
+  const groups: string[] = []
+  for (const f of fields) { const g = f.group ?? 'Header'; if (!groups.includes(g)) groups.push(g) }
+  // one flat list when everything is header fields — no need for a single group
+  if (groups.length <= 1) return <>{fields.map(o => <option key={o.value} value={o.value}>{o.label}</option>)}</>
+  return <>{groups.map(g => (
+    <optgroup key={g} label={g}>
+      {fields.filter(f => (f.group ?? 'Header') === g).map(o => <option key={o.value} value={o.value}>{o.label}</option>)}
+    </optgroup>
+  ))}</>
+}
+
+/**
+ * The target fields a link can map into, for the Param Name picker.
+ *
+ * Header fields keep their bare name, as they always have. A grid field is
+ * offered as "<grid table>.<field>" — css-app writes a qualified name into the
+ * grid's first row (creating the row when the grid opens empty), while a bare
+ * name stays a header field. They are returned grouped so the picker can show
+ * one optgroup per data container.
+ */
+export function collectScreenFields(form: any, includeRecid = false): { label: string; value: string; group?: string }[] {
+  const out: { label: string; value: string; group?: string }[] = []
+  const tables: any[] = form?.tables ?? []
+  // a doc per table, for the DC caption and to tell a grid from a header
+  const docOf = (tbl: string) => (form?.documents ?? []).find(
+    (d: any) => String(d?.tableName ?? '').toLowerCase() === String(tbl).toLowerCase())
+
+  for (const t of tables) {
+    const tbl = String(t?.tableName ?? '')
+    const doc = docOf(tbl)
+    // isGrid on the table, with the document as the fallback for an older schema
+    const isGrid = t?.isGrid === false || t?.isGrid === 'false'
+      ? false
+      : t?.isGrid === true || t?.isGrid === 'true'
+        ? true
+        : !!(doc?.asGrid || doc?.asPopGrid)
+
+    for (const f of (t?.fields ?? [])) {
+      const name = f?.cname || f?.name || f?.fieldName || ''
+      if (!name) continue
+      // recid / auto-id fields: skip normally, but include for "Load" category
+      // so the designer can map the record's primary key directly.
+      if (f?.saveControl === false && !includeRecid) continue
+      const cap = f?.caption || f?.label || name
+      out.push(isGrid
+        ? { value: `${tbl}.${name}`, label: `${cap} (${name})`, group: `${doc?.caption || doc?.name || tbl} — grid` }
+        : { value: name, label: `${cap} (${name})`, group: 'Header' })
+    }
+  }
+  // header fields first, grids after, each keeping its schema order
+  return [
+    ...out.filter(o => o.group === 'Header'),
+    ...out.filter(o => o.group !== 'Header'),
+  ]
+}
+
+export type ReportCmdType = 'if' | 'elseif' | 'else' | 'end' | 'eachrow' | 'variable' | 'message' | 'expression' | 'sql' | 'api' | 'link' | 'post' | 'refresh' | 'close' | 'subreport' | 'plugin' | 'view'
 
 export interface ReportActionCommand {
   id: string
@@ -198,6 +286,12 @@ export interface ReportActionCommand {
   pluginApp?: string
   // refresh
   refreshTarget?: 'page' | 'data'
+  // close — shut the popup this report is shown in; optionally refresh what is behind it first
+  closeRefresh?: 'none' | 'data' | 'page'
+  // subreport — expand / collapse a sub report under the clicked row, or under every row
+  subName?: string                                  // '' or '*' = all sub reports
+  subMode?: 'expand' | 'collapse' | 'toggle'
+  subScope?: 'row' | 'all'
   // view — Set View (Table / Card / Pivot / Chart [+ a named Pivot / Chart config]) or Get View (current view → a variable)
   viewMode?: 'set' | 'get'
   viewName?: 'table' | 'card' | 'pivot' | 'chart'
@@ -226,19 +320,109 @@ export interface ReportAction {
   id: string
   name: string
   caption: string
-  event: 'OnParameterDone' | 'OnClick'
+  event: 'OnParameterDone' | 'OnClick' | 'OnPivotOpen' | 'OnPivotClose' | 'OnChartOpen' | 'OnChartClose' | 'OnRefresh' | 'OnExcel' | 'OnPrint' | 'OnCollapse' | 'OnExpand'
   field: 'SelectedRow' | 'CurrentRow' | 'None'
   refreshOnSave?: boolean
+  /**
+   * Selected Row Validation — checked before any command runs, once per
+   * selected row. Same shape as a pop-grid's Ok Validation: `true` lets the
+   * row through, a string is the message shown to the user, and anything
+   * false-y stops the action with a default message.
+   *
+   * In scope: that row's columns by name, rowNo, rowCount, rows (every
+   * selected row) and same('col') — true when all selected rows share that
+   * column's value. So it covers both a per-row rule and a whole-selection
+   * one, e.g.
+   *   if(status == 'Pending', true, 'Row ' + rowNo + ' is already approved')
+   *   if(same('iono'), true, 'Select rows of one IO Number only')
+   */
+  selValidation?: string
   commands: ReportActionCommand[]
+}
+
+/**
+ * Sub Report — a second query shown as an indented table under every master
+ * row (an order and its lines). css-app runs it once for the page and buckets
+ * the rows by the link column, so it costs one query, not one per row.
+ */
+/** How one Sub Report link pair compares its two columns. Absent = '='. */
+export type SubLinkOp = '=' | '<>' | 'like' | '>=' | '>' | '<=' | '<'
+/** The operator list, in the order the picker shows them. */
+const SUB_LINK_OPS: { v: SubLinkOp; l: string }[] = [
+  { v: '=',    l: '=' },
+  { v: '<>',   l: '<>' },
+  { v: 'like', l: 'like' },
+  { v: '>=',   l: '>=' },
+  { v: '>',    l: '>' },
+  { v: '<=',   l: '<=' },
+  { v: '<',    l: '<' },
+]
+
+export interface SubReportData {
+  /** Identifies this sub report; a column opens it by this name. */
+  name: string
+  enabled: boolean
+  sqlData: string
+  column: ColumnData[]
+  /**
+   * Column pairs that tie a detail row to its master row. Several are normal:
+   * a sub-grid needs the voucher key AND the row link, because subkey/subno
+   * values restart in every voucher.
+   */
+  links: { master: string; sub: string; op?: SubLinkOp }[]
+  caption?: string
+  showTotals?: boolean
+  /** false hides the detail table's column header row. Absent = shown. */
+  showHeader?: boolean
+  /** true = opens when its column is clicked · false = always under the row */
+  collapsed?: boolean
+  hideEmpty?: boolean
+  /**
+   * Run the query when a row is opened instead of once for the whole page.
+   * Needs `collapsed`. The master row's link values go out as parameters named
+   * after both the master and the sub column.
+   */
+  loadOnClick?: boolean
+  /**
+   * Borrow an existing report as the detail — its SQL, columns and parameters.
+   * Always runs per row, so Load on click is implied.
+   */
+  sourceReport?: string
+  /**
+   * One open at a time: opening this sub report under a row closes it under
+   * whichever row had it open before.
+   */
+  accordion?: boolean
+  /** Main-report column the detail table lines up under. Empty = left edge. */
+  startAtColumn?: string
+  /**
+   * Tallest the detail table may be, in px. Past it the table scrolls inside
+   * itself instead of pushing the master rows further apart. Empty / 0 = as
+   * tall as its rows need, which is how it has always behaved.
+   */
+  maxHeight?: number
 }
 
 export interface IViewData {
   iviewId?: number
   rname: string; rcaption: string; sqlData: string
+  subReports?: SubReportData[]
   paramData: ParamData[]; column: ColumnData[]
-  groups: GroupData[]; grandTotal: boolean; hiddenCBox: boolean
+  groups: GroupData[]
+  /**
+   * Tree View — the numeric column each row's depth is in (1 = top level).
+   * The SQL must already return the rows in tree order; nothing is re-sorted.
+   * Empty = the report is a plain list, as before.
+   */
+  treeLevelCol?: string
+  /** Tree View: open down to this depth when the report runs. 0 / empty = all. */
+  treeDefaultLevel?: number
+  grandTotal: boolean
+  /** Where the Grand Total (Σ) row sits. Absent = 'footer', as it has always been. */
+  grandTotalPos?: 'header' | 'footer'
+  hiddenCBox: boolean
   rowHeight: number; loadFormData: string
-  exportExcel: boolean; showColumn: boolean; autoFitColumn: boolean
+  exportExcel: boolean; showColumn: boolean; autoFitColumn: boolean; filterButton: boolean
   altRowColor?: boolean   // alternate rows tinted with the app theme colour in css-app
   exportMenu?: boolean    // css-app Export ▾ menu: Excel, CSV, PDF, JSON, XML, Image
   viewToggleHidden?: boolean       // css-app: hide the Table / Card toggle button (default true)
@@ -248,6 +432,18 @@ export interface IViewData {
   cardRowNo?: boolean              // css-app Card view: show the row number in each card (default false)
   cardCollapse?: 'none' | 'expanded' | 'collapsed'  // css-app Card view: ▾/▸ to collapse a card to its first line
   cardCollapseRow?: boolean        // css-app Card view: cards of one row open / close together
+  cardsPerRowExpr?: string         // css-app Card view: expression → cards per row (overrides Cards Per Row); rowNo, columns, rowCount, e.g. rowNo == 3 ? 1 : 2
+  cardFullRowExpr?: string         // css-app Card view: per-record condition → true = that card takes the full row, e.g. status == 'Pending'
+  cardMergeDir?: 'row' | 'column'  // css-app Card Merge Rows layout: row = one below the other (default), column = side by side
+  cardMergeExpr?: string           // css-app Card view: consecutive records with the same result share one card, e.g. rowNo in (2,3) || rowNo in (6,7,8)
+  // Card / Table view: left-border indicator strip
+  cardIndicatorValue?: string      // css-app: expression for filled amount (e.g. grnqty)
+  cardIndicatorMax?: string        // css-app: expression for total amount   (e.g. qty)
+  cardIndicatorColor?: string      // css-app: filled colour   (default #22c55e green)
+  cardIndicatorBgColor?: string    // css-app: balance colour  (default #fca5a5 red)
+  cardIndicatorWidth?: number      // css-app Table view: width in px of the indicator column (2–20, default 6)
+  // Row Color Rules: conditional row background for table & card view
+  rowColorRules?: { condition: string; color: string }[]   // first matching rule wins; e.g. [{condition:"status=='Pending'",color:"#fef9c3"}]
   /** Show column-level search inputs below the header row */
   columnSearch?: boolean
   showPivotChart?: boolean            // legacy: Pivot and Chart together (kept = showPivot || showChart for older viewers)
@@ -320,7 +516,7 @@ const defaultView = (): IViewData => ({
   iviewId: undefined, rname: '', rcaption: '', sqlData: '',
   paramData: [], column: [], groups: [],
   grandTotal: false, hiddenCBox: false, rowHeight: 24,
-  loadFormData: '', exportExcel: false, showColumn: false, autoFitColumn: true,
+  loadFormData: '', exportExcel: false, showColumn: false, autoFitColumn: true, filterButton: true,
   columnSearch: true,
   showPivotChart: true,
   defaultView: 'table',
@@ -363,8 +559,8 @@ function _extractSqlParam(sql: string): ParamData[] {
   return result
 }
 
-type Tab = 'Basic' | 'Parameter' | 'Column' | 'Group' | 'Pivot' | 'Action' | 'Task' | 'Report Property' | 'Chart' | 'Summary'
-const TABS: Tab[] = ['Basic', 'Parameter', 'Column', 'Group', 'Pivot', 'Action', 'Task', 'Report Property', 'Chart', 'Summary']
+type Tab = 'Basic' | 'Parameter' | 'Column' | 'Group' | 'Sub Report' | 'Pivot' | 'Action' | 'Task' | 'Report Property' | 'Chart' | 'Summary'
+const TABS: Tab[] = ['Basic', 'Parameter', 'Column', 'Group', 'Sub Report', 'Pivot', 'Action', 'Task', 'Report Property', 'Chart', 'Summary']
 
 interface Props {
   initialData?: Partial<IViewData> | null
@@ -415,8 +611,18 @@ export default function ReportDesigner({ initialData, onClose, onSave, onRemove 
   //   colWith   — decoded from pg typeModifier via decodePgTypeModifier()
   //   colDecimal— decoded from pg typeModifier (numeric precision/scale only)
   //   alignment — 'right' for numeric, 'left' otherwise
-  const testQuery = useCallback(async (sl: number, paramValues: ParamData[]) => {
+  // Captions / decimals captured by "Generate from Screen", applied to the
+  // columns the next execute detects. A ref (not state) so the value is there
+  // even when generate → execute happens in the same tick.
+  const screenMetaRef = useRef<Record<string, ScreenColMeta> | null>(null)
+  // master column → sub report it opens, applied on the same execute
+  const screenColLinksRef = useRef<{ cname: string; sub: string }[]>([])
+
+  // sqlOverride: the freshly generated SQL. setReport() has not committed yet
+  // when Generate runs execute straight away, so the text is passed in directly.
+  const testQuery = useCallback(async (sl: number, paramValues: ParamData[], sqlOverride?: string) => {
     if (!app) { toast.error('No application selected'); return }
+    const sqlText = sqlOverride ?? report.sqlData
     setExecuting(true)
 
     let paramObj: Record<string, any> = {}
@@ -445,8 +651,8 @@ export default function ReportDesigner({ initialData, onClose, onSave, onRemove 
       // ── 1. Fetch rich type metadata (LIMIT 0) and real rows in parallel ──
       // Both endpoints return HTTP 200 even on SQL error — check data.status.
       const [metaRes, rowRes] = await Promise.all([
-        executeSQL(app, report.sqlData).catch(() => null),
-        executeSQLWithParams(app, report.sqlData, paramObj).catch((e: any) => e.response ?? null),
+        executeSQL(app, sqlText).catch(() => null),
+        executeSQLWithParams(app, sqlText, paramObj).catch((e: any) => e.response ?? null),
       ])
 
       // execute-sql error: { status:false, error:{ errCode, errMessage } }
@@ -500,7 +706,14 @@ export default function ReportDesigner({ initialData, onClose, onSave, onRemove 
         }
 
         // width + decimal from pg typeModifier ───────────────────────────────
-        const { colWith, colDecimal } = decodePgTypeModifier(rich.dbTypeName ?? '', rich.byteSize)
+        const { colWith, colDecimal: pgDecimal } = decodePgTypeModifier(rich.dbTypeName ?? '', rich.byteSize)
+
+        // "Generate from Screen": the screen's own caption / Decimal wins over
+        // whatever the column type implies.
+        const sMeta  = screenMetaRef.current?.[(col.name ?? '').toLowerCase()]
+        const sLink  = screenColLinksRef.current.find(l => l.cname.toLowerCase() === (col.name ?? '').toLowerCase())?.sub
+        const caption = sMeta?.caption || col.name
+        const colDecimal = (dtype === 'numeric' && sMeta?.decimal !== undefined) ? sMeta.decimal : pgDecimal
 
         // numeric format preset ───────────────────────────────────────────────
         let format: any = null
@@ -515,7 +728,7 @@ export default function ReportDesigner({ initialData, onClose, onSave, onRemove 
 
         return {
           cname:    col.name,
-          caption:  col.name,
+          caption,
           dataType: dtype,
           colWith,
           colDecimal,
@@ -532,7 +745,10 @@ export default function ReportDesigner({ initialData, onClose, onSave, onRemove 
           isManual:      false,            // SQL-detected column
           runningTotal: false,
           displayToatl:  dtype === 'numeric',
-          hidden:        false,
+          // a field hidden on the screen starts hidden here too (still selected,
+          // so it stays usable in expressions / filters / Group By)
+          hidden:        sMeta?.hidden ?? false,
+          subReport:     sLink,
           allowSort:     true,
           allowFilter:   true,
           allowResize:   true,
@@ -580,13 +796,43 @@ export default function ReportDesigner({ initialData, onClose, onSave, onRemove 
         return { ...prev, column: merged, paramData: mergedParams }
       })
 
-      toast.success(`Query executed — ${colArray.length} column(s) detected`)
+      const sm = screenMetaRef.current
+      const named  = sm ? colArray.filter(c => sm[c.cname.toLowerCase()]).length : 0
+      const hidCnt = sm ? colArray.filter(c => sm[c.cname.toLowerCase()]?.hidden).length : 0
+      toast.success(named
+        ? `Query executed — ${colArray.length} column(s), ${named} from the screen${hidCnt ? ` (${hidCnt} hidden)` : ''}`
+        : `Query executed — ${colArray.length} column(s) detected`)
     } catch (err: any) {
       toast.error(err.response?.data?.message || err.message || 'Execute failed')
     } finally {
+      // screen meta seeds the columns once; later executes must not re-apply it
+      // and undo captions the user has since edited
+      screenMetaRef.current = null
+      screenColLinksRef.current = []
       setExecuting(false)
     }
   }, [app, report.sqlData])
+
+  // ── Generate from Screen (Basic tab) ────────────────────────────────────
+  // Put the SQL in, drop the old SQL-detected columns so the new ones are
+  // treated as fresh, and execute right away with the screen's captions.
+  const handleGenerated = useCallback((
+    sql: string,
+    meta: Record<string, ScreenColMeta>,
+    subs: SubReportData[] = [],
+    colLinks: { cname: string; sub: string }[] = [],
+  ) => {
+    screenMetaRef.current = meta
+    // the columns the next execute detects must carry their sub-report link
+    screenColLinksRef.current = colLinks
+    setReport(prev => ({
+      ...prev, sqlData: sql, column: prev.column.filter(c => c.isManual),
+      ...(subs.length ? { subReports: subs } : {}),
+    }))
+    const _params = _extractSqlParam(sql)
+    if (_params.length > 0) { setPendingParams(_params); setParamModalOpen(true); return }
+    testQuery(2, [], sql)
+  }, [testQuery])
 
   // ── Execute1 button — mirrors original onClick exactly ────────────────────
   const handleExecute = useCallback(() => {
@@ -608,11 +854,27 @@ export default function ReportDesigner({ initialData, onClose, onSave, onRemove 
     if (idx < TABS.length - 1) setTab(TABS[idx + 1])
   }
 
-  const handleRemove = async () => {
+  // Remove report — styled confirmation (native confirm() is blocked by some browsers)
+  const [confirmRemove, setConfirmRemove] = useState(false)
+  const [removing,      setRemoving]      = useState(false)
+  const handleRemove = () => {
     if (!isEdit || !report.iviewId) return
-    if (!confirm(`Remove report "${report.rcaption}"? This cannot be undone.`)) return
-    if (onRemove) await onRemove(report.iviewId)
+    setConfirmRemove(true)
   }
+  const doRemove = async () => {
+    if (!report.iviewId || !onRemove) { setConfirmRemove(false); return }
+    setRemoving(true)
+    try { await onRemove(report.iviewId); setConfirmRemove(false) }
+    catch (e: any) { toast.error(e?.message || 'Remove failed') }
+    finally { setRemoving(false) }
+  }
+  // Esc closes the confirmation (not while the delete is in flight)
+  useEffect(() => {
+    if (!confirmRemove) return
+    const onKey = (e: KeyboardEvent) => { if (e.key === 'Escape' && !removing) setConfirmRemove(false) }
+    document.addEventListener('keydown', onKey, true)
+    return () => document.removeEventListener('keydown', onKey, true)
+  }, [confirmRemove, removing])
 
   return (
     <div style={{ position: 'fixed', inset: 0, zIndex: 2000, background: '#f0f2f7', display: 'flex', flexDirection: 'column', fontFamily: "'Outfit', sans-serif" }}>
@@ -676,6 +938,7 @@ export default function ReportDesigner({ initialData, onClose, onSave, onRemove 
               onNameChange={v => { upd({ rname: v }); setNameError('') }}
               onCaptionChange={v => { upd({ rcaption: v }); setCaptionError('') }}
               onExecute={handleExecute}
+              onGenerated={handleGenerated}
             />
           )}
           {tab === 'Parameter' && (
@@ -696,12 +959,21 @@ export default function ReportDesigner({ initialData, onClose, onSave, onRemove 
           {tab === 'Report Property' && (
             <ReportPropertyTab report={report} onChange={upd} />
           )}
+          {tab === 'Sub Report' && (
+            <SubReportTab app={app ?? ''} reportName={report.rname} masterCols={report.column} params={report.paramData} value={report.subReports}
+              onChange={list => upd({ subReports: list })}
+              onColChange={(cname, subName) => upd({
+                column: report.column.map(c => c.cname === cname ? { ...c, subReport: subName } : c),
+              })} />
+          )}
           {tab === 'Summary' && (
             <SummaryTab columns={report.column} summary={report.summary} onChange={rows => upd({ summary: rows })} />
           )}
           {tab === 'Action' && (
             <ActionTab actions={report.actions} columns={report.column} params={report.paramData} app={app ?? ''} onChange={actions => upd({ actions })}
-              viewCfgs={{ pivot: ((report as any).pivotViews ?? []).map((v: any) => v.name || v.id).filter(Boolean), chart: ((report as any).chartViews ?? []).map((v: any) => v.name || v.id).filter(Boolean) }} />
+              viewCfgs={{ pivot: ((report as any).pivotViews ?? []).map((v: any) => v.name || v.id).filter(Boolean), chart: ((report as any).chartViews ?? []).map((v: any) => v.name || v.id).filter(Boolean) }}
+              subNames={((report as any).subReports ?? []).map((s: any) => s?.name).filter(Boolean)}
+              subLazyNames={((report as any).subReports ?? []).filter((s: any) => s?.loadOnClick).map((s: any) => s?.name).filter(Boolean)} />
           )}
           {tab === 'Chart' && (
             <ChartViewsTab report={report} upd={upd} />
@@ -741,6 +1013,44 @@ export default function ReportDesigner({ initialData, onClose, onSave, onRemove 
           }}
           onCancel={() => setParamModalOpen(false)}
         />
+      )}
+
+      {/* Remove Report — confirmation */}
+      {confirmRemove && (
+        <div
+          onClick={() => !removing && setConfirmRemove(false)}
+          style={{ position: 'fixed', inset: 0, zIndex: 3000, background: 'rgba(17,24,39,.45)', display: 'flex', alignItems: 'center', justifyContent: 'center', padding: 20 }}>
+          <div
+            onClick={e => e.stopPropagation()}
+            style={{ width: 420, maxWidth: '100%', background: '#fff', borderRadius: 12, boxShadow: '0 20px 50px rgba(0,0,0,.25)', overflow: 'hidden', animation: 'popIn .14s ease-out', fontFamily: "'Outfit', sans-serif" }}>
+            <div style={{ padding: '20px 24px 4px', display: 'flex', gap: 14, alignItems: 'flex-start' }}>
+              <div style={{ width: 38, height: 38, borderRadius: '50%', background: '#fee2e2', color: '#ca0c45', display: 'flex', alignItems: 'center', justifyContent: 'center', fontSize: 19, flexShrink: 0 }}>🗑</div>
+              <div style={{ minWidth: 0 }}>
+                <div style={{ fontSize: 16, fontWeight: 700, color: '#111827', marginBottom: 5 }}>Remove this report?</div>
+                <div style={{ fontSize: 13.5, color: '#4b5563', lineHeight: 1.55 }}>
+                  <b style={{ color: '#111827', wordBreak: 'break-word' }}>{report.rcaption || report.rname}</b> will be deleted permanently. This cannot be undone.
+                </div>
+              </div>
+            </div>
+            <div style={{ display: 'flex', justifyContent: 'flex-end', gap: 10, padding: '18px 24px 20px' }}>
+              <button
+                onClick={() => setConfirmRemove(false)}
+                disabled={removing}
+                style={{ padding: '8px 20px', borderRadius: 8, border: '1px solid #e5e7eb', background: '#fff', color: '#374151', fontSize: 13.5, fontWeight: 600, cursor: removing ? 'not-allowed' : 'pointer', fontFamily: "'Outfit', sans-serif" }}
+                onMouseEnter={e => { if (!removing) e.currentTarget.style.background = '#f9fafb' }}
+                onMouseLeave={e => e.currentTarget.style.background = '#fff'}
+              >Cancel</button>
+              <button
+                autoFocus
+                onClick={doRemove}
+                disabled={removing}
+                style={{ padding: '8px 22px', borderRadius: 8, border: 'none', background: removing ? '#f3a2ba' : '#ca0c45', color: '#fff', fontSize: 13.5, fontWeight: 700, cursor: removing ? 'wait' : 'pointer', fontFamily: "'Outfit', sans-serif", boxShadow: '0 2px 8px rgba(202,12,69,.25)', minWidth: 110 }}
+                onMouseEnter={e => { if (!removing) e.currentTarget.style.background = '#a80a39' }}
+                onMouseLeave={e => { if (!removing) e.currentTarget.style.background = '#ca0c45' }}
+              >{removing ? 'Removing…' : 'Yes, remove'}</button>
+            </div>
+          </div>
+        </div>
       )}
 
       <style>{`@keyframes spin { to { transform: rotate(360deg) } } @keyframes popIn { from { opacity:0; transform:scale(.95) translateY(-8px) } to { opacity:1; transform:scale(1) translateY(0) } }`}</style>
@@ -810,13 +1120,175 @@ function SQLParamModal({ params, onSubmit, onCancel }: {
 }
 
 // ── Basic Tab ─────────────────────────────────────────────────────────────────
-function BasicTab({ report, nameError, captionError, executing, onUpdate, onNameChange, onCaptionChange, onExecute }: {
+function BasicTab({ report, nameError, captionError, executing, onUpdate, onNameChange, onCaptionChange, onExecute, onGenerated }: {
   report: IViewData; nameError: string; captionError: string; executing: boolean
   onUpdate: (p: Partial<IViewData>) => void
   onNameChange: (v: string) => void
   onCaptionChange: (v: string) => void
   onExecute: () => void
+  /** Generate from Screen: hand the SQL + the screen's captions / decimals up. */
+  onGenerated: (
+    sql: string,
+    meta: Record<string, ScreenColMeta>,
+    subs: SubReportData[],
+    /** master column → the sub report it opens (from Allow Sub Button fields) */
+    colLinks: { cname: string; sub: string }[],
+  ) => void
 }) {
+  const { app } = useAuthStore()
+
+  // ── Generate SQL from a screen ──────────────────────────────────────────
+  // Reads the screen's data containers and writes the same shape of query the
+  // app's List View builds: reference fields resolved through a LEFT JOIN so
+  // the report shows the label instead of the stored FK.
+  const [screens,   setScreens]   = useState<{ name: string; caption: string }[]>([])
+  const [screen,    setScreen]    = useState('')
+  const [loadingScr, setLoadingScr] = useState(false)
+  const [busyGen,   setBusyGen]   = useState(false)
+  const [mandatoryOnly, setMandatoryOnly] = useState(true)
+  const [includeAudit,  setIncludeAudit]  = useState(false)
+  const [genNotes,  setGenNotes]  = useState<string[]>([])
+  // The chosen screen, fetched once on pick so its DCs can be listed and
+  // Generate does not have to read it again.
+  const [form,     setForm]     = useState<any>(null)
+  const [docs,     setDocs]     = useState<ScreenDoc[]>([])
+  // Per grid DC: 'join' = its columns go into the main SQL · 'sub' = it becomes
+  // a Sub Report under the row. Absent = not used at all.
+  const [docMode, setDocMode] = useState<Record<string, 'join' | 'sub'>>({})
+
+  // Name / caption suggested from the chosen screen: "purord" → purordrg,
+  // "Purchase Order" → "Purchase Order Register". Remembering what we last
+  // filled in lets a different screen replace it, while anything the user
+  // typed themselves is left alone.
+  const autoFilled = useRef<{ name: string; caption: string }>({ name: '', caption: '' })
+  const isNewReport = !(report.iviewId && report.iviewId > 0)
+
+  const pickScreen = (name: string) => {
+    setScreen(name)
+    setGenNotes([]); setForm(null); setDocs([]); setDocMode({})
+    const s = screens.find(x => x.name === name)
+    if (!s) return
+    // read the screen now so its data containers can be listed
+    if (app) {
+      setBusyGen(true)
+      getFormData(app, name)
+        .then(res => {
+          const fm = res.data?.data ?? res.data ?? {}
+          const list = listDocs(fm)
+          setForm(fm); setDocs(list)
+          // Default to how the screen itself works: the plain grid's columns go
+          // into the report, and each sub-grid becomes a sub report.
+          const mode: Record<string, 'join' | 'sub'> = {}
+          const plain = list.filter(d => d.isGrid && !d.isPop)
+          if (plain[0]) mode[plain[0].name] = 'join'
+          for (const d of list) if (d.isGrid && d.isPop) mode[d.name] = 'sub'
+          setDocMode(mode)
+        })
+        .catch(e => toast.error(e?.response?.data?.message || e?.message || 'Could not read that screen'))
+        .finally(() => setBusyGen(false))
+    }
+    const sugName = `${s.name}rg`.replace(/\s/g, '_').toLowerCase()
+    const sugCap  = `${s.caption || s.name} Register`
+    // only overwrite an empty field, or one this picker filled in earlier
+    if (isNewReport && (!report.rname.trim() || report.rname === autoFilled.current.name)) {
+      onNameChange(sugName)
+      autoFilled.current.name = sugName
+    }
+    if (!report.rcaption.trim() || report.rcaption === autoFilled.current.caption) {
+      onCaptionChange(sugCap)
+      autoFilled.current.caption = sugCap
+    }
+  }
+
+  useEffect(() => {
+    if (!app) return
+    setLoadingScr(true)
+    getForms(app)
+      .then(res => {
+        const list = (res.data?.forms ?? res.data?.data ?? []) as any[]
+        setScreens(list
+          .map(f => ({ name: String(f.name ?? '').trim(), caption: String(f.caption ?? '').trim() }))
+          .filter(s => s.name)
+          .sort((a, b) => (a.caption || a.name).localeCompare(b.caption || b.name)))
+      })
+      .catch(() => setScreens([]))
+      .finally(() => setLoadingScr(false))
+  }, [app])
+
+  const generate = () => {
+    if (!app || !screen || !form) return
+    if (report.sqlData?.trim() && !confirm('Replace the SQL already in this report?')) return
+    setGenNotes([])
+    const joinDocs = Object.keys(docMode).filter(k => docMode[k] === 'join')
+    const subDocs  = Object.keys(docMode).filter(k => docMode[k] === 'sub')
+
+    const { sql, meta, notes } = buildScreenSql(form, {
+      mandatoryOnly, includeAudit, includeDocs: joinDocs,
+    })
+    if (!sql) { setGenNotes(notes.length ? notes : ['Nothing to generate from this screen.']); toast.error('No SQL generated'); return }
+
+    // Each "sub" DC becomes its own sub report. When the screen opens that DC
+    // from an Allow Sub Button field, the report opens it from the matching
+    // column; otherwise the table simply sits under every row.
+    const buttons = subButtons(form)
+    const subs: SubReportData[] = []
+    const colLinks: { cname: string; sub: string }[] = []
+    for (const dcName of subDocs) {
+      const built = buildScreenSql(form, { mandatoryOnly, includeDocs: [dcName], headerFields: false })
+      if (!built.sql) continue
+      const links = subLink(form, dcName, joinDocs)
+      const missing = links.find(l => !built.meta[l.sub])
+      if (missing) {
+        notes.push(`"${dcName}" has no "${missing.sub}" column, so it was left out of the sub reports.`)
+        continue
+      }
+      const d = docs.find(x => x.name === dcName)
+      const btn = buttons.find(x => x.opensDc === dcName && joinDocs.includes(x.inDc))
+      const name = dcName.toLowerCase()
+      subs.push({
+        name,
+        enabled: true,
+        sqlData: built.sql,
+        links,
+        caption: btn?.caption || d?.caption || dcName,
+        showTotals: true,
+        showHeader: true,
+        collapsed: !!btn,            // a sub button means click-to-open
+        hideEmpty: !!btn,
+        accordion: !!btn,            // and the form shows one sub grid at a time
+        startAtColumn: btn?.field,   // and it reads best under its own column
+        column: Object.entries(built.meta)
+          .filter(([k]) => !links.some(l => l.sub === k))
+          .map(([cname, m], i) => ({
+            ...defaultColumn(i),
+            cname,
+            caption: m.caption,
+            dataType: (m.isNumeric ? 'numeric' : 'character') as any,
+            colDecimal: m.decimal ?? 0,
+            alignment: (m.isNumeric ? 'right' : 'left') as any,
+            displayToatl: !!m.isNumeric,
+            hidden: m.hidden,
+          }) as ColumnData),
+      })
+      if (btn) colLinks.push({ cname: btn.field, sub: name })
+      notes.push(...built.notes.filter(n => !notes.includes(n)))
+      notes.push(btn
+        ? `"${btn.caption}" opens the "${d?.caption || dcName}" sub report, linked on ${links.map(l => `${l.master} = ${l.sub}`).join(' and ')}.`
+        : `"${d?.caption || dcName}" shows under every row, linked on ${links.map(l => `${l.master} = ${l.sub}`).join(' and ')}.`)
+    }
+
+    setGenNotes(notes)
+    // writes the SQL, runs Execute and seeds the Column tab in one step
+    onGenerated(sql, meta, subs, colLinks)
+  }
+
+  const chk = (on: boolean, set: (v: boolean) => void, label: string, hint: string) => (
+    <label title={hint} style={{ display: 'inline-flex', alignItems: 'center', gap: 6, fontSize: 12.5, color: '#374151', cursor: 'pointer', whiteSpace: 'nowrap' }}>
+      <input type="checkbox" checked={on} onChange={e => set(e.target.checked)} style={{ cursor: 'pointer', margin: 0 }} />
+      {label}
+    </label>
+  )
+
   return (
     <div>
       <div style={{ display: 'flex', gap: 16, marginBottom: 24 }}>
@@ -841,6 +1313,116 @@ function BasicTab({ report, nameError, captionError, executing, onUpdate, onName
             onBlur={e => { if (!captionError) e.currentTarget.style.borderColor = '#e5e7eb' }} />
           {captionError && <FieldError>{captionError}</FieldError>}
         </div>
+      </div>
+
+      {/* ── Generate SQL from a screen ─────────────────────────────────── */}
+      <div style={{ border: '1px solid #e5e7eb', borderRadius: 8, padding: '12px 14px', marginBottom: 16, background: '#fafbfd' }}>
+        <div style={{ display: 'flex', alignItems: 'flex-end', gap: 12, flexWrap: 'wrap' }}>
+          <div style={{ flex: '1 1 280px', minWidth: 0 }}>
+            <FieldLabel>Generate from Screen</FieldLabel>
+            <select
+              value={screen}
+              onChange={e => pickScreen(e.target.value)}
+              disabled={loadingScr}
+              style={{ width: '100%', padding: '7px 8px', border: '1px solid #e5e7eb', borderRadius: 6, fontSize: 13, background: '#fff', color: '#111', cursor: 'pointer', outline: 'none', fontFamily: "'Outfit',sans-serif" }}
+              onFocus={e => e.currentTarget.style.borderColor = '#0747bd'}
+              onBlur={e => e.currentTarget.style.borderColor = '#e5e7eb'}>
+              <option value="">{loadingScr ? 'Loading screens…' : '— Select a screen —'}</option>
+              {screens.map(s => (
+                <option key={s.name} value={s.name}>{s.caption ? `${s.caption}  (${s.name})` : s.name}</option>
+              ))}
+            </select>
+          </div>
+          <div style={{ display: 'flex', flexDirection: 'column', gap: 6, paddingBottom: 2 }}>
+            {chk(mandatoryOnly, setMandatoryOnly, 'Mandatory fields only', 'Only fields whose Allow Empty is off. Turn this off to take every stored field.')}
+            {chk(includeAudit, setIncludeAudit, 'Audit columns', 'Append createdby / createdon / updateby / updateon.')}
+          </div>
+          <div style={{ paddingBottom: 2 }}>
+            <button
+              onClick={generate}
+              disabled={!screen || !form || busyGen || executing}
+              style={{ padding: '6px 14px', borderRadius: 7, border: 'none', background: (!screen || !form || busyGen || executing) ? '#9cb6e4' : '#0747bd', color: '#fff', fontSize: 12.5, fontWeight: 700, cursor: (!screen || !form || busyGen || executing) ? 'not-allowed' : 'pointer', fontFamily: "'Outfit',sans-serif", whiteSpace: 'nowrap' }}>
+              {busyGen ? 'Reading…' : executing ? 'Executing…' : '⚡ Generate & Execute'}
+            </button>
+          </div>
+        </div>
+
+        {/* Data containers — the master always goes in; pick which grids join */}
+        {docs.length > 0 && (
+          <div style={{ marginTop: 12, paddingTop: 10, borderTop: '1px solid #eef0f5' }}>
+            <div style={{ fontSize: 11, fontWeight: 700, color: '#9ca3af', textTransform: 'uppercase', letterSpacing: '.06em', marginBottom: 7 }}>
+              Data Containers
+            </div>
+            <div style={{ display: 'flex', gap: 8, flexWrap: 'wrap' }}>
+              {docs.map(d => {
+                const mode = d.isGrid ? docMode[d.name] : 'join'
+                const on = !!mode
+                const parentDoc = d.parent ? docs.find(x => x.name === d.parent) : null
+                const btn = form ? subButtons(form).find(x => x.opensDc === d.name) : undefined
+                const set = (m?: 'join' | 'sub') => setDocMode(p => {
+                  const n = { ...p }
+                  if (!m) {
+                    delete n[d.name]
+                    // dropping a grid drops the sub-grids hanging off it
+                    for (const k of docs.filter(x => x.parent === d.name)) delete n[k.name]
+                  } else {
+                    n[d.name] = m
+                    // a sub-grid needs its parent in the main query to link to
+                    if (m === 'sub' && d.parent && !n[d.parent]) n[d.parent] = 'join'
+                  }
+                  return n
+                })
+                return (
+                  <div key={d.name}
+                    title={d.isGrid
+                      ? `${d.table} — ${d.fieldCount} field(s)${d.isPop ? `, sub-grid of ${parentDoc?.caption || d.parent}` : ''}${btn ? `\nThe screen opens it from "${btn.caption}".` : ''}`
+                      : `${d.table} — the master container, always included`}
+                    style={{ display: 'inline-flex', alignItems: 'center', gap: 7, padding: '4px 9px', borderRadius: 7,
+                      border: `1px solid ${on ? '#0747bd' : '#e5e7eb'}`, background: on ? '#eff6ff' : '#fff',
+                      fontSize: 12.5, color: on ? '#0747bd' : '#6b7280' }}>
+                    <input type="checkbox" checked={on} disabled={!d.isGrid}
+                      onChange={e => set(e.target.checked ? (d.isPop ? 'sub' : 'join') : undefined)}
+                      style={{ margin: 0, cursor: d.isGrid ? 'pointer' : 'default' }} />
+                    <span style={{ fontWeight: on ? 600 : 400 }}>{d.caption || d.name}</span>
+                    {!d.isGrid && <span style={{ fontSize: 10.5, color: '#9ca3af' }}>master</span>}
+                    {/* per-DC: columns in the report, or its own sub report */}
+                    {d.isGrid && on && (
+                      <span style={{ display: 'inline-flex', border: '1px solid #c7d2e8', borderRadius: 5, overflow: 'hidden' }}>
+                        {([['join', 'Columns'], ['sub', 'Sub Report']] as const).map(([v, l]) => (
+                          <button key={v} onClick={() => set(v)}
+                            title={v === 'join'
+                              ? 'Its columns go into the main query — one report row per line.'
+                              : 'It becomes a detail table under the row.'}
+                            style={{ padding: '2px 8px', border: 'none', cursor: 'pointer', fontSize: 11, fontWeight: 600,
+                              background: mode === v ? '#0747bd' : '#fff', color: mode === v ? '#fff' : '#6b7280',
+                              fontFamily: "'Outfit',sans-serif" }}>{l}</button>
+                        ))}
+                      </span>
+                    )}
+                    {d.isPop && <span style={{ fontSize: 10.5, color: '#7c3aed' }}>sub of {parentDoc?.caption || d.parent}</span>}
+                    {btn && mode === 'sub' && <span style={{ fontSize: 10.5, color: '#059669' }}>opens from "{btn.caption}"</span>}
+                  </div>
+                )
+              })}
+            </div>
+            {/* only grids sitting side by side multiply; a sub-grid hangs off
+                its parent row, so it does not count */}
+            {Object.keys(docMode).filter(n => {
+              if (docMode[n] !== 'join') return false
+              const d = docs.find(x => x.name === n)
+              return !d?.parent || docMode[d.parent] !== 'join'
+            }).length > 1 && (
+              <div style={{ marginTop: 7, fontSize: 11.5, color: '#92400e' }}>
+                Two grids joined side by side multiply each other's rows — pick one unless you want every combination.
+              </div>
+            )}
+          </div>
+        )}
+        {genNotes.length > 0 && (
+          <ul style={{ margin: '10px 0 0', padding: '0 0 0 18px', fontSize: 11.5, color: '#92400e', lineHeight: 1.6 }}>
+            {genNotes.map((n, i) => <li key={i}>{n}</li>)}
+          </ul>
+        )}
       </div>
 
       <FieldLabel required>Sql</FieldLabel>
@@ -1226,6 +1808,15 @@ function ParameterTab({ params, onChange }: { params: ParamData[]; onChange: (p:
                 {/* SQL editor — shown for Input (always) and Select/Multi when listType=sql */}
                 {(isInput || (isSelect && sel.listType === 'sql')) && (
                   <div>
+                    {isInput && (
+                      <div style={{ fontSize: 11.5, color: '#4b5563', background: '#f0f6ff', border: '1px solid #cfe0ff', borderRadius: 7, padding: '9px 11px', marginBottom: 8, lineHeight: 1.6 }}>
+                        An Input parameter has no list, so its SQL supplies the <b>value</b> of the box —
+                        the <b>first column of the first row</b>. Use it for a default the database has to
+                        work out, which a Parameter Expression cannot reach (that one only sees the app
+                        variables). It runs again whenever a <code style={{ fontFamily: "'JetBrains Mono',monospace" }}>:param</code> it
+                        refers to changes, and a query that returns no row leaves the box as it is.
+                      </div>
+                    )}
                     <div style={{ border: '1px solid #e5e7eb', borderRadius: 7, overflow: 'hidden', position: 'relative' }}>
                       <MonacoEditor
                         height="160px" language="sql" value={sel.paramSql}
@@ -1349,34 +1940,25 @@ function LinkSubTab({ app, sel, updLink, columns, params }: {
   const staticOpts  = ltype === 'screen' ? screenList : ltype === 'report' ? reportList : []
   const dynamicOpts = columns.map(c => ({ value: c.cname, label: `${c.caption || c.cname} (${c.cname})` }))
 
-  // Load selected screen's header fields (tables where isGrid=false) for Map Fields Param Name
-  const [screenFields,   setScreenFields]   = useState<{label:string;value:string}[]>([])
+  // Selected screen's target fields for Map Fields Param Name — header fields,
+  // then each grid DC's fields as "<table>.<field>" (see collectScreenFields)
+  const [screenFormRaw,  setScreenFormRaw]  = useState<any>(null)
   const [screenLoading,  setScreenLoading]  = useState(false)
   useEffect(() => {
-    if (!app || !selectedScreen || ltype !== 'screen' || isDyn) { setScreenFields([]); return }
+    if (!app || !selectedScreen || ltype !== 'screen' || isDyn) { setScreenFormRaw(null); return }
     setScreenLoading(true)
     getFormData(app, selectedScreen).then(res => {
-      // Server: { status, data: IFormBase }
-      // IFormBase.tables: ITable[] — each ITable has { isGrid: boolean, fields: IField[] }
-      const form = res.data?.data ?? res.data ?? {}
-      const tables: any[] = form.tables ?? []
-
-      // Collect fields from NON-grid tables only (header fields)
-      const headerFields: any[] = []
-      tables.forEach(t => {
-        if (t.isGrid === false || t.isGrid === 'false') {
-          ;(t.fields ?? []).forEach((f: any) => {
-            const name = f.cname || f.name || f.fieldName || ''
-            const cap  = f.caption || f.label || name
-            if (name) headerFields.push({ value: name, label: `${cap} (${name})` })
-          })
-        }
-      })
-
-      setScreenFields(headerFields)
-    }).catch(() => setScreenFields([]))
+      setScreenFormRaw(res.data?.data ?? res.data ?? null)
+    }).catch(() => setScreenFormRaw(null))
     .finally(() => setScreenLoading(false))
   }, [app, selectedScreen, ltype, isDyn])
+  // Re-derive fields whenever the raw form data or the lcate changes.
+  // lcate === 'load' → include recid so the designer can map the primary key.
+  const isLoadMode = (sel.colLink?.lcate ?? 'open') === 'load'
+  const screenFields = useMemo(
+    () => screenFormRaw ? collectScreenFields(screenFormRaw, isLoadMode) : [],
+    [screenFormRaw, isLoadMode]
+  )
 
   // Load selected report's params for Map Fields Param Name (Link Type = Report)
   const [reportParams,  setReportParams]  = useState<{label:string;value:string}[]>([])
@@ -1568,7 +2150,7 @@ function LinkSubTab({ app, sel, updLink, columns, params }: {
                           ? 'loading…' : '-- param --'
                       }</option>
                       {ltype === 'screen'
-                        ? screenFields.map(o => <option key={o.value} value={o.value}>{o.label}</option>)
+                        ? <ScreenFieldOptions fields={screenFields} />
                         : ltype === 'report'
                           ? reportParams.map(o => <option key={o.value} value={o.value}>{o.label}</option>)
                           : params.map(p => <option key={p.paramName} value={p.paramName}>{p.paramCaption || p.paramName}</option>)
@@ -1617,6 +2199,10 @@ function ColumnTab({ columns, onChange, app, params, actions }: { columns: Colum
   const [selectedIdx, setSelectedIdx] = useState<number>(columns.length > 0 ? 0 : -1)
   const [detailTab, setDetailTab] = useState<'Column' | 'Link' | 'Conditional Format'>('Column')
   const [dragIdx, setDragIdx] = useState<number | null>(null)
+  // Copy Conditional Format rules from this column to others
+  const [cfCopyOpen, setCfCopyOpen] = useState(false)
+  const [cfCopyTo,   setCfCopyTo]   = useState<Set<string>>(new Set())
+  const [cfCopyMode, setCfCopyMode] = useState<'replace' | 'append'>('replace')
 
   const add = () => {
     const newCol = defaultColumn(columns.length)
@@ -1634,6 +2220,27 @@ function ColumnTab({ columns, onChange, app, params, actions }: { columns: Colum
       if (isDup) { toast.error(`Column name "${trimmed}" already exists`); return }
     }
     onChange(columns.map((c, i) => i === selectedIdx ? { ...c, ...patch } : c))
+  }
+
+  // picking another column (or leaving the sub-tab) closes the copy panel, so
+  // it never stays open showing one column's rules with another's targets
+  useEffect(() => { setCfCopyOpen(false); setCfCopyTo(new Set()) }, [selectedIdx, detailTab])
+
+  /**
+   * Copy this column's Conditional Format rules onto the chosen columns.
+   * Every rule gets a fresh id, so later edits on one column do not follow the
+   * others. Replace overwrites the target's rules; Append adds after them.
+   */
+  const copyCondFormat = () => {
+    const src = columns[selectedIdx]
+    const rules: GroupCondFmt[] = src?.condFormat ?? []
+    const targets = new Set([...cfCopyTo].filter(n => n !== src?.cname))
+    if (!targets.size) { toast.error('Pick at least one column to copy to'); return }
+    onChange(columns.map(c => targets.has(c.cname)
+      ? { ...c, condFormat: [...(cfCopyMode === 'append' ? (c.condFormat ?? []) : []), ...rules.map(r => ({ ...r, id: uid() }))] }
+      : c))
+    toast.success(`${rules.length} rule(s) ${cfCopyMode === 'append' ? 'added to' : 'copied to'} ${targets.size} column(s)`)
+    setCfCopyOpen(false); setCfCopyTo(new Set())
   }
 
   const updLink = (patch: Partial<ColumnData['colLink']>) => {
@@ -1859,10 +2466,11 @@ function ColumnTab({ columns, onChange, app, params, actions }: { columns: Colum
                     <div style={{ flex: '0 0 180px' }}>
                       <FieldLabel required>Data Type</FieldLabel>
                       <CssSelect value={sel.dataType} onChange={v => upd({ dataType: v as any, ...(v === 'numeric' && (sel.alignment ?? 'left') === 'left' ? { alignment: 'right' as const } : {}) })} options={[
-                        { value: 'character', label: 'Character' },
-                        { value: 'numeric',   label: 'Numeric'   },
-                        { value: 'date',      label: 'Date'      },
-                        { value: 'image',     label: 'Image'     },
+                        { value: 'character',  label: 'Character'  },
+                        { value: 'numeric',    label: 'Numeric'    },
+                        { value: 'date',       label: 'Date'       },
+                        { value: 'image',      label: 'Image'      },
+                        { value: 'attachment', label: 'Attachment' },
                       ]} />
                     </div>
                     <div style={{ flex: '0 0 110px' }}>
@@ -2001,6 +2609,32 @@ function ColumnTab({ columns, onChange, app, params, actions }: { columns: Colum
                         </div>
                       )}
                     </div>
+                    {/* Prefix / Suffix */}
+                    <div style={{ flex: '0 0 220px' }}>
+                      <FieldLabel>Prefix / Suffix <span style={{ fontWeight:400, color:'#9ca3af', fontSize:10 }}>(static or JS expr)</span></FieldLabel>
+                      <div style={{ display:'flex', flexDirection:'column', gap:6 }}>
+                        <div style={{ display:'flex', alignItems:'center', gap:6 }}>
+                          <span style={{ fontSize:11.5, color:'#374151', width:46 }}>Prefix</span>
+                          <input value={sel.colPrefix ?? ''} placeholder="e.g. ₹" maxLength={10}
+                            onChange={e => upd({ colPrefix: e.target.value || undefined })}
+                            style={{ width:60, padding:'5px 7px', border:'1px solid #e5e7eb', borderRadius:6, fontSize:12.5, fontFamily:'monospace', background:'#fff', color:'#111' }} />
+                          <input value={sel.colPrefixExpr ?? ''} placeholder="e.g. val<0?'(':'' "
+                            onChange={e => upd({ colPrefixExpr: e.target.value || undefined })}
+                            title="JS expression — row columns + rowNo in scope; return string"
+                            style={{ flex:1, padding:'5px 7px', border:'1px solid #e5e7eb', borderRadius:6, fontSize:11.5, fontFamily:'monospace', background:'#fff', color:'#111' }} />
+                        </div>
+                        <div style={{ display:'flex', alignItems:'center', gap:6 }}>
+                          <span style={{ fontSize:11.5, color:'#374151', width:46 }}>Suffix</span>
+                          <input value={sel.colSuffix ?? ''} placeholder="e.g. kg" maxLength={10}
+                            onChange={e => upd({ colSuffix: e.target.value || undefined })}
+                            style={{ width:60, padding:'5px 7px', border:'1px solid #e5e7eb', borderRadius:6, fontSize:12.5, fontFamily:'monospace', background:'#fff', color:'#111' }} />
+                          <input value={sel.colSuffixExpr ?? ''} placeholder="e.g. runb<0?'Cr':'Dr'"
+                            onChange={e => upd({ colSuffixExpr: e.target.value || undefined })}
+                            title="JS expression — row columns + rowNo in scope; return string"
+                            style={{ flex:1, padding:'5px 7px', border:'1px solid #e5e7eb', borderRadius:6, fontSize:11.5, fontFamily:'monospace', background:'#fff', color:'#111' }} />
+                        </div>
+                      </div>
+                    </div>
                     <div style={{ flex: '0 0 180px' }}>
                       <FieldLabel>onClick Action <span style={{ fontWeight:400, color:'#9ca3af', fontSize:10 }}>(CurrentRow)</span></FieldLabel>
                       <select
@@ -2040,7 +2674,8 @@ function ColumnTab({ columns, onChange, app, params, actions }: { columns: Colum
                       <FieldLabel>Tool Tip Value</FieldLabel>
                       <input value={sel.expression || ''} onChange={e => upd({ expression: e.target.value })}
                         style={{ ...inputStyle(false), ...(!(sel.expression !== null && sel.expression !== undefined) ? { background: '#f9fafb', cursor: 'not-allowed' } : {}) }}
-                        placeholder="Tooltip text" readOnly={!(sel.expression !== null && sel.expression !== undefined)}
+                        title={'Text with {placeholders}: any row column, plus {rowNo} (0-based row number), {colValue} (this column\'s computed value), {colText} (as shown on screen), {colName}. With Tool Tip SQL returning 1 row, the SQL columns can also be used.\n\nLine break: chr(13), chr(10), \\n or <br>\ne.g.  Row {rowNo} chr(13) Dr {debit} chr(13) Cr {credit}'}
+                        placeholder="e.g. {colText} chr(13) Dr {debit}" readOnly={!(sel.expression !== null && sel.expression !== undefined)}
                         onFocus={e => { if (sel.expression !== null && sel.expression !== undefined) e.currentTarget.style.borderColor = '#0747bd' }}
                         onBlur={e => e.currentTarget.style.borderColor = '#e5e7eb'} />
                     </div>
@@ -2048,7 +2683,8 @@ function ColumnTab({ columns, onChange, app, params, actions }: { columns: Colum
                       <FieldLabel>Tool Tip SQL</FieldLabel>
                       <input value={sel.colConditional || ''} onChange={e => upd({ colConditional: e.target.value })}
                         style={{ ...inputStyle(false), ...(!(sel.expression !== null && sel.expression !== undefined) ? { background: '#f9fafb', cursor: 'not-allowed' } : {}) }}
-                        placeholder="SELECT ..." readOnly={!(sel.expression !== null && sel.expression !== undefined)}
+                        title={':params — any row column, report params, plus :rowNo (0-based row number), :colValue (this column\'s computed value) and :colName. 1 row + Tool Tip Value → text; otherwise a table.'}
+                        placeholder="SELECT ... WHERE id = :accountshdrid" readOnly={!(sel.expression !== null && sel.expression !== undefined)}
                         onFocus={e => { if (sel.expression !== null && sel.expression !== undefined) e.currentTarget.style.borderColor = '#0747bd' }}
                         onBlur={e => e.currentTarget.style.borderColor = '#e5e7eb'} />
                     </div>
@@ -2066,6 +2702,11 @@ function ColumnTab({ columns, onChange, app, params, actions }: { columns: Colum
                     </div>
                     {/* separator */}
                     <div style={{ width: 1, height: 36, background: '#e5e7eb', alignSelf: 'center' }} />
+                    <div style={{ display: 'flex', flexDirection: 'column', gap: 5 }} title="Freeze this column and all columns to its left when the report opens">
+                      <FieldLabel>Freeze</FieldLabel>
+                      <CssToggle checked={sel.freeze ?? false} onChange={v => upd({ freeze: v || undefined })} />
+                    </div>
+                    <div style={{ width:1, height:36, background:'#e5e7eb', alignSelf:'center' }} />
                     <div style={{ display: 'flex', flexDirection: 'column', gap: 5 }}>
                       <FieldLabel>Sort</FieldLabel>
                       <CssToggle checked={sel.allowSort ?? true} onChange={v => upd({ allowSort: v })} />
@@ -2092,6 +2733,21 @@ function ColumnTab({ columns, onChange, app, params, actions }: { columns: Colum
                     <div style={{ display: 'flex', flexDirection: 'column', gap: 5 }} title="Thousands separator for numbers: on = 12,500.00 · off = 12500.00 (e.g. Emp ID, year, code)">
                       <FieldLabel>Apply Comma</FieldLabel>
                       <CssToggle checked={sel.applyComma ?? true} onChange={v => upd({ applyComma: v })} />
+                    </div>
+                    <div style={{ width:1, height:36, background:'#e5e7eb', alignSelf:'center' }} />
+                    <div style={{ display: 'flex', flexDirection: 'column', gap: 5 }} title="Sign Display — how the sign of numeric values is shown">
+                      <FieldLabel>Sign Display</FieldLabel>
+                      <select
+                        value={sel.signDisplay ?? 'default'}
+                        onChange={e => upd({ signDisplay: (e.target.value as any) === 'default' ? undefined : e.target.value as any })}
+                        style={{ padding:'4px 7px', border:'1px solid #e5e7eb', borderRadius:6, fontSize:12, background:'#fff', color:'#111', cursor:'pointer', outline:'none', fontFamily:"'Outfit',sans-serif" }}
+                        onFocus={e => e.currentTarget.style.borderColor='#0747bd'}
+                        onBlur={e => e.currentTarget.style.borderColor='#e5e7eb'}>
+                        <option value="default">Default (−)</option>
+                        <option value="always">Always (+/−)</option>
+                        <option value="never">Never (abs)</option>
+                        <option value="accounting">Accounting ( )</option>
+                      </select>
                     </div>
                   </div>
 
@@ -2197,8 +2853,94 @@ function ColumnTab({ columns, onChange, app, params, actions }: { columns: Colum
                     {/* Blue header */}
                     <div style={{ background: '#0747bd', borderRadius: '8px 8px 0 0', padding: '9px 16px', display: 'flex', alignItems: 'center', justifyContent: 'space-between', marginBottom: 0 }}>
                       <span style={{ color: '#fff', fontWeight: 700, fontSize: 14 }}>Conditional Format</span>
-                      <button onClick={() => {}} style={{ padding: '5px 18px', borderRadius: 5, border: 'none', background: '#f59e0b', color: '#fff', cursor: 'pointer', fontSize: 13, fontWeight: 700 }}>Apply</button>
+                      <div style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
+                        <button onClick={() => { setCfCopyTo(new Set()); setCfCopyOpen(o => !o) }}
+                          disabled={!cfs.length}
+                          title={cfs.length ? 'Copy these rules onto other columns' : 'Add a rule first'}
+                          style={{ padding: '5px 14px', borderRadius: 5, border: '1px solid rgba(255,255,255,.55)',
+                            background: cfCopyOpen ? '#fff' : 'transparent', color: cfCopyOpen ? '#0747bd' : '#fff',
+                            cursor: cfs.length ? 'pointer' : 'not-allowed', opacity: cfs.length ? 1 : .45,
+                            fontSize: 13, fontWeight: 700, fontFamily: "'Outfit',sans-serif" }}>
+                          ⧉ Copy To…
+                        </button>
+                        <button onClick={() => {}} style={{ padding: '5px 18px', borderRadius: 5, border: 'none', background: '#f59e0b', color: '#fff', cursor: 'pointer', fontSize: 13, fontWeight: 700 }}>Apply</button>
+                      </div>
                     </div>
+
+                    {/* Copy To — pick the columns that should get the same rules */}
+                    {cfCopyOpen && (() => {
+                      const others = columns.filter(c => c.cname !== sel.cname)
+                      const allOn = others.length > 0 && others.every(c => cfCopyTo.has(c.cname))
+                      const toggle = (n: string) => setCfCopyTo(p => { const s = new Set(p); s.has(n) ? s.delete(n) : s.add(n); return s })
+                      return (
+                        <div style={{ border: '1px solid #cfe0ff', borderTop: 'none', background: '#f5f9ff', padding: '12px 14px' }}>
+                          <div style={{ display: 'flex', alignItems: 'center', gap: 14, flexWrap: 'wrap', marginBottom: 10 }}>
+                            <span style={{ fontSize: 12.5, color: '#374151' }}>
+                              Copy <b>{cfs.length}</b> rule{cfs.length === 1 ? '' : 's'} from
+                              <b> {sel.caption || sel.cname}</b> to:
+                            </span>
+                            <label style={{ display: 'inline-flex', alignItems: 'center', gap: 6, fontSize: 12.5, color: '#0747bd', cursor: 'pointer', fontWeight: 600 }}>
+                              <input type="checkbox" checked={allOn} style={{ margin: 0, cursor: 'pointer' }}
+                                onChange={() => setCfCopyTo(allOn ? new Set() : new Set(others.map(c => c.cname)))} />
+                              Select all
+                            </label>
+                            <div style={{ display: 'flex', gap: 6, marginLeft: 'auto' }}>
+                              {([['replace', 'Replace', 'The target\'s own rules are dropped'],
+                                 ['append', 'Append', 'Added after the rules already there']] as const).map(([v, l, t]) => (
+                                <button key={v} onClick={() => setCfCopyMode(v)} title={t}
+                                  style={{ padding: '4px 12px', borderRadius: 6, fontSize: 12, fontWeight: 600, cursor: 'pointer',
+                                    border: `1px solid ${cfCopyMode === v ? '#0747bd' : '#d1d5db'}`,
+                                    background: cfCopyMode === v ? '#eff6ff' : '#fff',
+                                    color: cfCopyMode === v ? '#0747bd' : '#374151', fontFamily: "'Outfit',sans-serif" }}>{l}</button>
+                              ))}
+                            </div>
+                          </div>
+
+                          {others.length === 0 ? (
+                            <div style={{ fontSize: 12.5, color: '#6b7280' }}>This report has no other column.</div>
+                          ) : (
+                            <div style={{ display: 'flex', flexWrap: 'wrap', gap: 6, maxHeight: 150, overflowY: 'auto', padding: 2 }}>
+                              {others.map(c => {
+                                const on = cfCopyTo.has(c.cname)
+                                const had = (c.condFormat ?? []).length
+                                return (
+                                  <span key={c.cname} onClick={() => toggle(c.cname)}
+                                    title={had ? `${had} rule(s) already — ${cfCopyMode === 'replace' ? 'will be replaced' : 'will be kept'}` : 'No rules yet'}
+                                    style={{ display: 'inline-flex', alignItems: 'center', gap: 5, padding: '4px 10px', borderRadius: 7, cursor: 'pointer',
+                                      border: `1px solid ${on ? '#0747bd' : '#dbe3f0'}`, background: on ? '#e5efff' : '#fff',
+                                      color: on ? '#0747bd' : '#374151', fontSize: 12.5, fontWeight: on ? 700 : 400 }}>
+                                    <input type="checkbox" checked={on} readOnly style={{ margin: 0, pointerEvents: 'none' }} />
+                                    {c.caption || c.cname}
+                                    {had > 0 && (
+                                      <span style={{ fontSize: 10, fontWeight: 700, color: cfCopyMode === 'replace' ? '#b45309' : '#6b7280' }}>
+                                        {cfCopyMode === 'replace' ? `−${had}` : `+${had}`}
+                                      </span>
+                                    )}
+                                  </span>
+                                )
+                              })}
+                            </div>
+                          )}
+
+                          <div style={{ display: 'flex', alignItems: 'center', gap: 10, marginTop: 12 }}>
+                            <button onClick={copyCondFormat} disabled={!cfCopyTo.size}
+                              style={{ padding: '7px 20px', borderRadius: 7, border: 'none',
+                                background: cfCopyTo.size ? '#0747bd' : '#c3cadb', color: '#fff',
+                                fontSize: 13, fontWeight: 700, cursor: cfCopyTo.size ? 'pointer' : 'not-allowed', fontFamily: "'Outfit',sans-serif" }}>
+                              Copy to {cfCopyTo.size || ''} column{cfCopyTo.size === 1 ? '' : 's'}
+                            </button>
+                            <button onClick={() => { setCfCopyOpen(false); setCfCopyTo(new Set()) }}
+                              style={{ padding: '7px 16px', borderRadius: 7, border: '1px solid #d1d5db', background: '#fff', color: '#374151', fontSize: 13, fontWeight: 600, cursor: 'pointer', fontFamily: "'Outfit',sans-serif" }}>
+                              Cancel
+                            </button>
+                            <span style={{ fontSize: 11.5, color: '#6b7280' }}>
+                              Conditions are copied as written — check that the column names in them
+                              make sense for the target columns. Save the report to keep it.
+                            </span>
+                          </div>
+                        </div>
+                      )
+                    })()}
 
                     {/* Orange sub-header */}
                     <div style={{ background: '#f59e0b', padding: '7px 10px', display: 'grid', gridTemplateColumns: '1fr 60px 60px 54px 46px 46px 72px 54px 36px 64px', alignItems: 'center', gap: 0 }}>
@@ -2857,6 +3599,13 @@ function HelperSidebar({ columns, params, onInsert }: {
         <HelperSnippet label="Previous Param Values" code={`// prevParams — values from the PREVIOUS Apply\nconst old = getPrevParam('FromDate')   // single param\nconst allOld = prevParams              // object with all previous values\nif (prevParams.Branch !== Branch) { /* branch changed */ }`} onInsert={onInsert} />
       </HelperSection>
 
+      <HelperSection title="Popup Window" color="#dc2626">
+        <HelperSnippet label="Close This Popup" code={`closePopup()   // closes the popup this report is shown in`} onInsert={onInsert} />
+        <HelperSnippet label="Close After Saving" code={`// refresh what is behind, then close\nrefreshParent('data')\nclosePopup()`} onInsert={onInsert} />
+        <HelperSnippet label="Close Only When OK" code={`if (saveOk) {\n  refreshParent('data')\n  closePopup()\n} else {\n  message('Could not save')\n}`} onInsert={onInsert} />
+        <HelperSnippet label="Refresh Parent (no close)" code={`refreshParent('data')   // 'data' = re-fetch · 'page' = full reload`} onInsert={onInsert} />
+      </HelperSection>
+
       <HelperSection title="Print PDF" color="#b45309">
         <HelperSnippet label="Print PDF (record id)" code={`printPdf('purord', CURRENT_ROW.docid, '', 'popup')`} onInsert={onInsert} />
         <HelperSnippet label="Print PDF (SQL params)" code={`printPdf('purord', { iono: CURRENT_ROW.iono, styleno: CURRENT_ROW.styleno }, '', 'popup')`} onInsert={onInsert} />
@@ -2918,7 +3667,151 @@ function HelperSidebar({ columns, params, onInsert }: {
           ))
         }
       </HelperSection>
+
+      <GroupingHelper columns={columns} onInsert={onInsert} />
     </div>
+  )
+}
+
+// ── GroupingHelper — interactive setGroup / removeGroup builder ──────────────
+function GroupingHelper({ columns, onInsert }: { columns: any[]; onInsert: (s: string) => void }) {
+  const [selCol,      setSelCol]      = useState('')
+  const [totalIn,     setTotalIn]     = useState<'header'|'footer'|'both'>('footer')
+  const [showCount,   setShowCount]   = useState<'header'|'footer'|'both'|'none'>('both')
+  const [footerName,  setFooterName]  = useState('Sub Total')
+  const [footerCol,   setFooterCol]   = useState('')
+  const [showIn,      setShowIn]      = useState('')   // Show In Group → displayCol
+  const [noRepeat,    setNoRepeat]    = useState(false)
+
+  const sBg  = '#7c3aed'
+  const rBg  = '#dc2626'
+  const base: React.CSSProperties = {
+    padding: '3px 8px', borderRadius: 4, border: 'none',
+    cursor: 'pointer', fontSize: 10, fontWeight: 600,
+    fontFamily: "'JetBrains Mono', monospace", color: '#fff',
+  }
+  const radioStyle = (active: boolean, color: string): React.CSSProperties => ({
+    padding: '2px 7px', borderRadius: 4, border: `1px solid ${active ? color : '#d1d5db'}`,
+    background: active ? color : '#fff', color: active ? '#fff' : '#374151',
+    cursor: 'pointer', fontSize: 10, fontWeight: 600,
+  })
+  const labelS: React.CSSProperties = { fontSize: 10, fontWeight: 600, color: '#6b7280', marginBottom: 2, display: 'block' }
+  const inputS: React.CSSProperties = {
+    width: '100%', padding: '3px 6px', fontSize: 11, border: '1px solid #d1d5db',
+    borderRadius: 4, outline: 'none', boxSizing: 'border-box' as const,
+  }
+
+  const buildOpts = () => {
+    const opts: string[] = []
+    if (totalIn   !== 'footer') opts.push(`totalIn: '${totalIn}'`)
+    if (showCount !== 'both')   opts.push(showCount === 'none' ? `showCount: 'none'` : `showCount: '${showCount}'`)
+    if (footerName.trim() && footerName.trim() !== 'Sub Total') opts.push(`footerName: '${footerName.trim()}'`)
+    else if (footerName.trim()) opts.push(`footerName: '${footerName.trim()}'`)
+    if (showIn && showIn !== selCol) opts.push(`displayCol: '${showIn}'`)
+    if (footerCol) opts.push(`footerCol: '${footerCol}'`)
+    if (noRepeat)  opts.push(`noRepeat: true`)
+    return opts.length ? `, { ${opts.join(', ')} }` : ''
+  }
+
+  const insertSet = () => {
+    if (!selCol) return
+    onInsert(`setGroup('${selCol}'${buildOpts()})`)
+  }
+  const insertRemove = () => {
+    if (!selCol) return
+    onInsert(`removeGroup('${selCol}')`)
+  }
+
+  return (
+    <HelperSection title="Grouping" color="#7c3aed">
+      <div style={{ padding: '6px 8px', display: 'flex', flexDirection: 'column', gap: 8 }}>
+
+        {/* Column picker */}
+        <div>
+          <span style={labelS}>Column</span>
+          <select value={selCol} onChange={e => setSelCol(e.target.value)}
+            style={{ ...inputS, background: '#fff' }}>
+            <option value="">— select column —</option>
+            {columns.map(c => <option key={c.cname} value={c.cname}>{c.caption || c.cname}</option>)}
+          </select>
+        </div>
+
+        {/* Show In Group — the column under which the group header text is shown */}
+        <div>
+          <span style={labelS}>Show In Group <span style={{ fontWeight:400 }}>(optional)</span></span>
+          <select value={showIn} onChange={e => setShowIn(e.target.value)}
+            style={{ ...inputS, background: '#fff' }}>
+            <option value="">— the group column itself —</option>
+            {columns.map(c => <option key={c.cname} value={c.cname}>{c.caption || c.cname}</option>)}
+          </select>
+        </div>
+
+        {/* Total position */}
+        <div>
+          <span style={labelS}>Sub Total position</span>
+          <div style={{ display: 'flex', gap: 4 }}>
+            {(['header','footer','both'] as const).map(v => (
+              <button key={v} style={radioStyle(totalIn===v,'#7c3aed')} onClick={()=>setTotalIn(v)}>{v}</button>
+            ))}
+          </div>
+        </div>
+
+        {/* Count position */}
+        <div>
+          <span style={labelS}>Row Count show</span>
+          <div style={{ display: 'flex', gap: 4, flexWrap: 'wrap' }}>
+            {(['header','footer','both','none'] as const).map(v => (
+              <button key={v} style={radioStyle(showCount===v,'#0891b2')} onClick={()=>setShowCount(v)}>{v}</button>
+            ))}
+          </div>
+        </div>
+
+        {/* Footer caption */}
+        <div>
+          <span style={labelS}>Footer caption</span>
+          <input value={footerName} onChange={e=>setFooterName(e.target.value)}
+            placeholder="Sub Total" style={inputS} />
+        </div>
+
+        {/* Footer label column */}
+        <div>
+          <span style={labelS}>Footer label column <span style={{ fontWeight:400 }}>(optional)</span></span>
+          <select value={footerCol} onChange={e=>setFooterCol(e.target.value)}
+            style={{ ...inputS, background: '#fff' }}>
+            <option value="">— first column —</option>
+            {columns.map(c => <option key={c.cname} value={c.cname}>{c.caption || c.cname}</option>)}
+          </select>
+        </div>
+
+        {/* noRepeat toggle */}
+        <div style={{ display: 'flex', alignItems: 'center', gap: 6, cursor: 'pointer' }}
+          onClick={() => setNoRepeat(v => !v)}>
+          <div style={{ width: 14, height: 14, borderRadius: 3, border: `2px solid ${noRepeat ? '#7c3aed' : '#9ca3af'}`,
+            background: noRepeat ? '#7c3aed' : '#fff', display: 'flex', alignItems: 'center', justifyContent: 'center', flexShrink: 0 }}>
+            {noRepeat && <svg width="8" height="6" viewBox="0 0 8 6"><path d="M1 3l2 2 4-4" stroke="#fff" strokeWidth="1.5" fill="none" strokeLinecap="round" strokeLinejoin="round"/></svg>}
+          </div>
+          <span style={{ fontSize: 11, color: '#374151' }}>No Repeat header</span>
+        </div>
+
+        {/* Preview */}
+        {selCol && (
+          <div style={{ background: '#f5f3ff', borderRadius: 4, padding: '5px 7px', fontFamily: "'JetBrains Mono', monospace", fontSize: 10, color: '#5b21b6', wordBreak: 'break-all' }}>
+            {`setGroup('${selCol}'${buildOpts()})`}
+          </div>
+        )}
+
+        {/* Action buttons */}
+        <div style={{ display: 'flex', gap: 6 }}>
+          <button onClick={insertSet}    style={{ ...base, background: sBg, flex: 1 }} disabled={!selCol}>▸ setGroup</button>
+          <button onClick={insertRemove} style={{ ...base, background: rBg, flex: 1 }} disabled={!selCol}>✕ removeGroup</button>
+        </div>
+
+        <div style={{ borderTop: '1px solid #ede9fe', paddingTop: 4 }}>
+          <button onClick={() => onInsert('clearGroups()')}
+            style={{ ...base, background: '#6b7280', width: '100%' }}>✕ clearGroups()</button>
+        </div>
+      </div>
+    </HelperSection>
   )
 }
 
@@ -3211,27 +4104,21 @@ function ActionLinkEditor({ cmd, columns, params, app, onChange }: {
   const dynamicOpts    = columns.map(c => ({ value: c.cname, label: `${c.caption || c.cname} (${c.cname})` }))
 
   // Screen header fields (for map-field param name dropdown when ltype=screen)
-  const [screenFields,  setScreenFields]  = useState<{label:string;value:string}[]>([])
-  const [screenLoading, setScreenLoading] = useState(false)
+  const [screenFormRaw,  setScreenFormRaw]  = useState<any>(null)
+  const [screenLoading,  setScreenLoading]  = useState(false)
   useEffect(() => {
-    if (!app || !selectedScreen || ltype !== 'screen' || isDyn) { setScreenFields([]); return }
+    if (!app || !selectedScreen || ltype !== 'screen' || isDyn) { setScreenFormRaw(null); return }
     setScreenLoading(true)
     getFormData(app, selectedScreen).then(res => {
-      const form = res.data?.data ?? res.data ?? {}
-      const tables: any[] = form.tables ?? []
-      const headerFields: any[] = []
-      tables.forEach(t => {
-        if (t.isGrid === false || t.isGrid === 'false') {
-          ;(t.fields ?? []).forEach((f: any) => {
-            const name = f.cname || f.name || f.fieldName || ''
-            const cap  = f.caption || f.label || name
-            if (name) headerFields.push({ value: name, label: `${cap} (${name})` })
-          })
-        }
-      })
-      setScreenFields(headerFields)
-    }).catch(() => setScreenFields([])).finally(() => setScreenLoading(false))
+      setScreenFormRaw(res.data?.data ?? res.data ?? null)
+    }).catch(() => setScreenFormRaw(null)).finally(() => setScreenLoading(false))
   }, [app, selectedScreen, ltype, isDyn])
+  // lcate === 'load' → include recid field so the designer can map the primary key
+  const isLoadMode = (cmd.linkLcate ?? 'open') === 'load'
+  const screenFields = useMemo(
+    () => screenFormRaw ? collectScreenFields(screenFormRaw, isLoadMode) : [],
+    [screenFormRaw, isLoadMode]
+  )
 
   // Report params (for map-field param name dropdown when ltype=report)
   const [reportParams,  setReportParams]  = useState<{label:string;value:string}[]>([])
@@ -3397,7 +4284,7 @@ function ActionLinkEditor({ cmd, columns, params, app, onChange }: {
                       style={{ ...fldSel, cursor: (ltype === 'screen' && screenLoading) || (ltype === 'report' && rptPrmLoading) ? 'wait' : 'pointer' }}>
                       <option value="">{(ltype === 'screen' && screenLoading) || (ltype === 'report' && rptPrmLoading) ? 'loading…' : '-- param --'}</option>
                       {ltype === 'screen'
-                        ? screenFields.map(o => <option key={o.value} value={o.value}>{o.label}</option>)
+                        ? <ScreenFieldOptions fields={screenFields} />
                         : ltype === 'report'
                           ? reportParams.map(o => <option key={o.value} value={o.value}>{o.label}</option>)
                           : params.map(p => <option key={p.paramName} value={p.paramName}>{p.paramCaption || p.paramName}</option>)
@@ -3440,15 +4327,28 @@ function ActionLinkEditor({ cmd, columns, params, app, onChange }: {
 const ACTION_EVENTS: { label: string; value: ReportAction['event'] }[] = [
   { label: 'OnParameterDone', value: 'OnParameterDone' },
   { label: 'OnClick',         value: 'OnClick' },
+  { label: 'OnRefresh',       value: 'OnRefresh' },
+  { label: 'OnCollapse',      value: 'OnCollapse' },
+  { label: 'OnExpand',        value: 'OnExpand' },
+  { label: 'OnPivotOpen',     value: 'OnPivotOpen' },
+  { label: 'OnPivotClose',    value: 'OnPivotClose' },
+  { label: 'OnChartOpen',     value: 'OnChartOpen' },
+  { label: 'OnChartClose',    value: 'OnChartClose' },
+  { label: 'OnExcel',         value: 'OnExcel' },
+  { label: 'OnPrint',         value: 'OnPrint' },
 ]
 const FIELD_OPTIONS: ReportAction['field'][] = ['SelectedRow', 'CurrentRow', 'None']
 
-function ActionTab({ actions, columns, params, app, onChange, viewCfgs }: {
+function ActionTab({ actions, columns, params, app, onChange, viewCfgs, subNames, subLazyNames }: {
   viewCfgs?: { pivot: string[]; chart: string[] }
   actions: ReportAction[]
   columns: ColumnData[]
   params: ParamData[]
   app: string
+  /** Sub report names, for the Sub Report command's picker. */
+  subNames?: string[]
+  /** Of those, the ones set to Load On Click — All Rows costs one query per row. */
+  subLazyNames?: string[]
   onChange: (a: ReportAction[]) => void
 }) {
   const [selAction, setSelAction] = useState<number>(actions.length > 0 ? 0 : -1)
@@ -3506,6 +4406,8 @@ function ActionTab({ actions, columns, params, app, onChange, viewCfgs }: {
       link:       { linkLtype: '' as const, linkIsDynamic: false, linkScreen: '', linkLcate: 'open', linkOpenType: 'Tab' as const, linkRefOnClose: false, linkMapFields: [] },
       post:       { postScreen: '', postSourceVar: '', postMapFields: [], postResultVar: '', postErrorVar: '' },
       refresh:    { refreshTarget: 'page' as const },
+      close:      { closeRefresh: 'none' as const },
+      subreport:  { subName: '', subMode: 'toggle' as const, subScope: 'row' as const },
       plugin:     { pluginId: '', pluginAction: '', pluginParam: '', pluginResultVar: '', pluginApp: '' },
       view:       { viewMode: 'set' as const, viewName: 'table' as const, viewConfig: '', viewResultVar: '' },
     }[type] ?? {}
@@ -3632,6 +4534,27 @@ function ActionTab({ actions, columns, params, app, onChange, viewCfgs }: {
                 {FIELD_OPTIONS.map(f => <option key={f} value={f}>{f}</option>)}
               </select>
             </div>
+            {/* Selected Row Validation — only meaningful when rows are selected */}
+            <div style={{ flex: '1 1 320px', minWidth: 220,
+              opacity: isOnClick && act.field === 'SelectedRow' ? 1 : 0.4,
+              pointerEvents: isOnClick && act.field === 'SelectedRow' ? 'auto' : 'none' }}>
+              <div style={{ fontSize: 10, fontWeight: 700, color: '#6b7280', textTransform: 'uppercase', letterSpacing: '0.05em', marginBottom: 4 }}>
+                Selected Row Validation
+                {!(isOnClick && act.field === 'SelectedRow') &&
+                  <span style={{ fontWeight: 400, textTransform: 'none', color: '#9ca3af' }}> (SelectedRow only)</span>}
+              </div>
+              <input
+                value={act.selValidation ?? ''}
+                onChange={e => updAction({ selValidation: e.target.value })}
+                disabled={!(isOnClick && act.field === 'SelectedRow')}
+                placeholder="if(same('iono'), true, 'Select rows of one IO Number only')"
+                title={"Checked once per selected row before the commands run.\n" +
+                  "true = allow, a string = the message shown and the action stops.\n" +
+                  "In scope: the row's columns, rowNo, rowCount, rows, same('col')."}
+                style={{ ...inp, fontFamily: 'JetBrains Mono, monospace', fontSize: 11,
+                  color: isOnClick && act.field === 'SelectedRow' ? '#111' : '#9ca3af',
+                  background: isOnClick && act.field === 'SelectedRow' ? '#fff' : '#f9fafb' }} />
+            </div>
             {/* Refresh On Save */}
             <div style={{ display: 'flex', flexDirection: 'column', justifyContent: 'flex-end', marginLeft: 16, paddingBottom: 2, flexShrink: 0 }}>
               <div style={{ fontSize: 10, fontWeight: 700, color: '#6b7280', textTransform: 'uppercase', letterSpacing: '0.05em', marginBottom: 6 }}>Refresh</div>
@@ -3668,6 +4591,8 @@ function ActionTab({ actions, columns, params, app, onChange, viewCfgs }: {
                         { type: 'link',       label: 'Link',      color: '#0747bd' },
                         { type: 'post',       label: 'Post',      color: '#0e7490' },
                         { type: 'refresh',    label: 'Refresh',   color: '#059669' },
+                        { type: 'close',      label: 'Close Popup', color: '#dc2626' },
+                        { type: 'subreport',  label: 'Sub Report', color: '#7c2d12' },
                         { type: 'plugin',     label: 'Plugin',    color: '#0891b2' },
                         { type: 'view',       label: 'View',      color: '#be185d' },
                       ]) as { type: ReportCmdType; label: string; color: string }[]).map(opt => (
@@ -3691,12 +4616,12 @@ function ActionTab({ actions, columns, params, app, onChange, viewCfgs }: {
                     const typeColors: Record<ReportCmdType, string> = {
                       if: '#7c3aed', elseif: '#7c3aed', else: '#7c3aed', end: '#7c3aed',
                       eachrow: '#059669', variable: '#0891b2', message: '#d97706',
-                      expression: '#b45309', sql: '#374151', api: '#4f46e5', link: '#0747bd', post: '#0e7490', refresh: '#059669', plugin: '#0891b2', view: '#be185d',
+                      expression: '#b45309', sql: '#374151', api: '#4f46e5', link: '#0747bd', post: '#0e7490', refresh: '#059669', close: '#dc2626', subreport: '#7c2d12', plugin: '#0891b2', view: '#be185d',
                     }
                     const typeLabels: Record<ReportCmdType, string> = {
                       if: 'IF', elseif: 'ELSE IF', else: 'ELSE', end: 'END',
                       eachrow: 'EACH ROW', variable: 'VARIABLE', message: 'MESSAGE',
-                      expression: 'SCRIPT', sql: 'SQL', api: 'API', link: 'LINK', post: 'POST', refresh: 'REFRESH', plugin: 'PLUGIN', view: 'VIEW',
+                      expression: 'SCRIPT', sql: 'SQL', api: 'API', link: 'LINK', post: 'POST', refresh: 'REFRESH', close: 'CLOSE POPUP', subreport: 'SUB REPORT', plugin: 'PLUGIN', view: 'VIEW',
                     }
                     const dotColor  = typeColors[c.type] ?? '#374151'
                     const bgActive  = dotColor + '15'
@@ -3745,11 +4670,11 @@ function ActionTab({ actions, columns, params, app, onChange, viewCfgs }: {
                 const typeColors: Record<ReportCmdType, string> = {
                   if:'#7c3aed',elseif:'#7c3aed',else:'#7c3aed',end:'#7c3aed',
                   eachrow:'#059669',variable:'#0891b2',message:'#d97706',
-                  expression:'#b45309',sql:'#374151',api:'#4f46e5',link:'#0747bd',post:'#0e7490',refresh:'#059669',plugin:'#0891b2',view:'#be185d',
+                  expression:'#b45309',sql:'#374151',api:'#4f46e5',link:'#0747bd',post:'#0e7490',refresh:'#059669',close:'#dc2626',subreport:'#7c2d12',plugin:'#0891b2',view:'#be185d',
                 }
                 const typeLabels: Record<ReportCmdType, string> = {
                   if:'IF',elseif:'ELSE IF',else:'ELSE',end:'END',eachrow:'EACH ROW',refresh:'REFRESH',
-                  variable:'VARIABLE',message:'MESSAGE',expression:'SCRIPT',
+                  variable:'VARIABLE',message:'MESSAGE',expression:'SCRIPT',close:'CLOSE POPUP',subreport:'SUB REPORT',
                   sql:'SQL',api:'API',link:'LINK',post:'POST',plugin:'PLUGIN',view:'VIEW',
                 }
                 const tc = typeColors[cmd.type] ?? '#374151'
@@ -4082,6 +5007,124 @@ function ActionTab({ actions, columns, params, app, onChange, viewCfgs }: {
                   </>
                 )
 
+                if (cmd.type === 'close') return (
+                  <>
+                    <CmdHeader />
+                    <div style={{ padding: '16px' }}>
+                      <div style={{ fontSize: 12, color: '#4b5563', lineHeight: 1.6, background: '#f9fafb', border: '1px solid #e5e7eb', borderRadius: 7, padding: '10px 12px', marginBottom: 16 }}>
+                        Closes the popup this report is shown in. If the link that opened it has
+                        <b> Refresh On Close</b>, the report behind it reloads on its own.
+                        Nothing happens when the report is not in a popup.
+                      </div>
+                      <div style={{ fontSize: 11, fontWeight: 700, color: '#6b7280', textTransform: 'uppercase', letterSpacing: '0.04em', marginBottom: 10 }}>Refresh Behind Before Closing</div>
+                      <div style={{ display: 'flex', gap: 10 }}>
+                        {([['none', '—  None', 'Just close'], ['data', '⟳  Data', 'Re-fetch data only'], ['page', '↺  Page', 'Reload full page']] as const).map(([opt, lbl, hint]) => {
+                          const isActive = (cmd.closeRefresh ?? 'none') === opt
+                          return (
+                            <div key={opt} onClick={() => updCmd(selCmd, { closeRefresh: opt })}
+                              style={{ flex: 1, padding: '12px 14px', borderRadius: 7, border: `2px solid ${isActive ? tc : '#e5e7eb'}`, background: isActive ? tc + '12' : '#f9fafb', cursor: 'pointer' }}>
+                              <div style={{ display: 'flex', alignItems: 'center', gap: 8, marginBottom: 4 }}>
+                                <div style={{ width: 14, height: 14, borderRadius: '50%', border: `2px solid ${isActive ? tc : '#d1d5db'}`, background: isActive ? tc : 'transparent', flexShrink: 0, display: 'flex', alignItems: 'center', justifyContent: 'center' }}>
+                                  {isActive && <div style={{ width: 5, height: 5, borderRadius: '50%', background: '#fff' }} />}
+                                </div>
+                                <span style={{ fontSize: 12, fontWeight: 700, color: isActive ? tc : '#374151' }}>{lbl}</span>
+                              </div>
+                              <div style={{ fontSize: 11, color: '#6b7280', paddingLeft: 22 }}>{hint}</div>
+                            </div>
+                          )
+                        })}
+                      </div>
+                    </div>
+                  </>
+                )
+
+                // subreport — expand / collapse a sub report under a master row
+                if (cmd.type === 'subreport') return (
+                  <>
+                    <CmdHeader />
+                    <div style={{ padding: '16px', overflowY: 'auto' }}>
+                      <div style={{ fontSize: 12, color: '#4b5563', lineHeight: 1.6, background: '#f9fafb', border: '1px solid #e5e7eb', borderRadius: 7, padding: '10px 12px', marginBottom: 16 }}>
+                        Opens or closes a sub report without the user clicking its column.
+                        <b> Clicked Row</b> works on the row that fired the action, so put it on a
+                        column action or a row click; <b>All Rows</b> expands or collapses the whole
+                        page. Sub reports set to <b>Always under the row</b> are already open and
+                        ignore this command.
+                      </div>
+
+                      <div style={{ fontSize: 11, fontWeight: 700, color: '#6b7280', textTransform: 'uppercase', letterSpacing: '0.04em', marginBottom: 8 }}>Sub Report</div>
+                      <select value={cmd.subName ?? ''} onChange={e => updCmd(selCmd, { subName: e.target.value })}
+                        style={{ width: '100%', padding: '8px 10px', border: '1px solid #d1d5db', borderRadius: 6, fontSize: 13,
+                          background: '#fff', color: '#111827', marginBottom: 18, fontFamily: "'Outfit',sans-serif" }}>
+                        {/* the native dropdown list does not inherit the select's colours — set them per option */}
+                        <option value="" style={optStyle}>— All sub reports —</option>
+                        {(subNames ?? []).map(n => <option key={n} value={n} style={optStyle}>{n}</option>)}
+                        {/* keep a name that was set before the sub report was renamed / removed */}
+                        {cmd.subName && !(subNames ?? []).includes(cmd.subName) && <option value={cmd.subName} style={optStyle}>{cmd.subName} (missing)</option>}
+                      </select>
+
+                      <div style={{ fontSize: 11, fontWeight: 700, color: '#6b7280', textTransform: 'uppercase', letterSpacing: '0.04em', marginBottom: 10 }}>Action</div>
+                      <div style={{ display: 'flex', gap: 10, marginBottom: 18 }}>
+                        {([['expand', '▾  Expand', 'Open it'], ['collapse', '▸  Collapse', 'Close it'], ['toggle', '⇅  Toggle', 'Flip open / closed']] as const).map(([opt, lbl, hint]) => {
+                          const isActive = (cmd.subMode ?? 'toggle') === opt
+                          return (
+                            <div key={opt} onClick={() => updCmd(selCmd, { subMode: opt })}
+                              style={{ flex: 1, padding: '12px 14px', borderRadius: 7, border: `2px solid ${isActive ? tc : '#e5e7eb'}`, background: isActive ? tc + '12' : '#f9fafb', cursor: 'pointer' }}>
+                              <div style={{ display: 'flex', alignItems: 'center', gap: 8, marginBottom: 4 }}>
+                                <div style={{ width: 14, height: 14, borderRadius: '50%', border: `2px solid ${isActive ? tc : '#d1d5db'}`, background: isActive ? tc : 'transparent', flexShrink: 0, display: 'flex', alignItems: 'center', justifyContent: 'center' }}>
+                                  {isActive && <div style={{ width: 5, height: 5, borderRadius: '50%', background: '#fff' }} />}
+                                </div>
+                                <span style={{ fontSize: 12, fontWeight: 700, color: isActive ? tc : '#374151' }}>{lbl}</span>
+                              </div>
+                              <div style={{ fontSize: 11, color: '#6b7280', paddingLeft: 22 }}>{hint}</div>
+                            </div>
+                          )
+                        })}
+                      </div>
+
+                      <div style={{ fontSize: 11, fontWeight: 700, color: '#6b7280', textTransform: 'uppercase', letterSpacing: '0.04em', marginBottom: 10 }}>Apply To</div>
+                      <div style={{ display: 'flex', gap: 10 }}>
+                        {([['row', '→  Clicked Row', 'The row that fired this action'], ['all', '≡  All Rows', 'Every row on the page']] as const).map(([opt, lbl, hint]) => {
+                          const isActive = (cmd.subScope ?? 'row') === opt
+                          return (
+                            <div key={opt} onClick={() => updCmd(selCmd, { subScope: opt })}
+                              style={{ flex: 1, padding: '12px 14px', borderRadius: 7, border: `2px solid ${isActive ? tc : '#e5e7eb'}`, background: isActive ? tc + '12' : '#f9fafb', cursor: 'pointer' }}>
+                              <div style={{ display: 'flex', alignItems: 'center', gap: 8, marginBottom: 4 }}>
+                                <div style={{ width: 14, height: 14, borderRadius: '50%', border: `2px solid ${isActive ? tc : '#d1d5db'}`, background: isActive ? tc : 'transparent', flexShrink: 0, display: 'flex', alignItems: 'center', justifyContent: 'center' }}>
+                                  {isActive && <div style={{ width: 5, height: 5, borderRadius: '50%', background: '#fff' }} />}
+                                </div>
+                                <span style={{ fontSize: 12, fontWeight: 700, color: isActive ? tc : '#374151' }}>{lbl}</span>
+                              </div>
+                              <div style={{ fontSize: 11, color: '#6b7280', paddingLeft: 22 }}>{hint}</div>
+                            </div>
+                          )
+                        })}
+                      </div>
+                      {(cmd.subScope ?? 'row') === 'all' && (cmd.subMode ?? 'toggle') !== 'collapse' && (() => {
+                        const picked = String(cmd.subName ?? '').trim()
+                        const lazy = (subLazyNames ?? []).filter(n => !picked || picked === '*' || n === picked)
+                        return (
+                          <>
+                            <div style={{ fontSize: 11.5, color: '#92400e', background: '#fffbeb', border: '1px solid #fde68a', borderRadius: 6, padding: '8px 10px', marginTop: 12 }}>
+                              All Rows beats <b>Accordion</b> — every row opens, even when the sub report
+                              is set to keep only one open at a time. It stays on across a re-run, so an
+                              <b> OnParameterDone</b> action keeps the next run's rows expanded too.
+                            </div>
+                            {lazy.length > 0 && (
+                              <div style={{ fontSize: 11.5, color: '#9a3412', background: '#fff7ed', border: '1px solid #fed7aa', borderRadius: 6, padding: '8px 10px', marginTop: 8, lineHeight: 1.6 }}>
+                                <b>{lazy.join(', ')}</b> {lazy.length === 1 ? 'is' : 'are'} set to
+                                <b> Load on click</b> — expanding every row means one query per row
+                                (sent 20 at a time, and rows whose link values match share one).
+                                For a long report, either turn Load on click off for it or use
+                                <b> Clicked Row</b>.
+                              </div>
+                            )}
+                          </>
+                        )
+                      })()}
+                    </div>
+                  </>
+                )
+
                 // post — POST data to a screen form
                 if (cmd.type === 'post') return (
                   <>
@@ -4230,6 +5273,24 @@ function TaskTab({ tasks, actions, onChange }: {
                   onBlur={e => e.currentTarget.style.borderColor = '#d1d5db'} />
               </div>
 
+              {/* Show Condition — applies to a Group (hides its whole dropdown)
+                  and to a Task (hides that one button) */}
+              <div style={{ marginBottom: 20 }}>
+                <label style={label_}>Show Condition <span style={{ fontWeight: 400, color: '#9ca3af', fontSize: 11 }}>(always shown when empty)</span></label>
+                <input value={sel.showCond ?? ''} onChange={e => upd({ showCond: e.target.value })}
+                  style={{ ...inp, fontFamily: 'JetBrains Mono, monospace', fontSize: 12 }}
+                  placeholder="selCount > 0"
+                  title={'The button appears only while this is true.\n' +
+                    'In scope: report parameters, application variables, rowCount, selCount, rows.'}
+                  onFocus={e => e.currentTarget.style.borderColor = '#0747bd'}
+                  onBlur={e => e.currentTarget.style.borderColor = '#d1d5db'} />
+                <div style={{ marginTop: 6, fontSize: 11.5, color: '#6b7280', lineHeight: 1.55 }}>
+                  Re-checked as the report runs and as rows are ticked — e.g. <code>selCount &gt; 0</code> shows
+                  the button only once something is selected, <code>branch == 'BSS'</code> only for that branch.
+                  {sel.type === 'Group' && ' Hiding a Group hides every task inside it.'}
+                </div>
+              </div>
+
               {/* Group + Action — only for Task type */}
               {sel.type === 'Task' && (
                 <>
@@ -4300,6 +5361,17 @@ function TaskTab({ tasks, actions, onChange }: {
 
 // ── Report Property Tab ───────────────────────────────────────────────────────
 function ReportPropertyTab({ report, onChange }: { report: IViewData; onChange: (p: Partial<IViewData>) => void }) {
+  // ── Shared layout for the Export & View section ──
+  // grid + alignItems:'end' → every control sits on the same baseline even when
+  // a label above it wraps to two lines.
+  const grp       : React.CSSProperties = { marginBottom: 16 }
+  const grpTitle  : React.CSSProperties = { fontSize: 10.5, fontWeight: 700, color: '#9ca3af', textTransform: 'uppercase', letterSpacing: '.07em', marginBottom: 10, paddingBottom: 5, borderBottom: '1px solid #f1f3f7' }
+  const row = (min: number): React.CSSProperties => ({ display: 'grid', gridTemplateColumns: `repeat(auto-fill,minmax(${min}px,1fr))`, gap: '14px 22px', alignItems: 'end' })
+  const cell      : React.CSSProperties = { display: 'flex', flexDirection: 'column', gap: 5, minWidth: 0 }
+  const seg = (on: boolean): React.CSSProperties => ({ padding: '5px 12px', borderRadius: 5, fontSize: 12, fontWeight: 600, cursor: 'pointer', border: '1px solid', fontFamily: "'Outfit',sans-serif", whiteSpace: 'nowrap', borderColor: on ? '#0747bd' : '#d1d5db', background: on ? '#eff6ff' : '#fff', color: on ? '#0747bd' : '#374151' })
+  const exprInput : React.CSSProperties = { ...inputStyle(false), fontFamily: 'monospace', fontSize: 12 }
+  const txtInput  : React.CSSProperties = { width: '100%', padding: '6px 8px', border: '1px solid #d1d5db', borderRadius: 5, fontSize: 12, fontFamily: "'Outfit',sans-serif", outline: 'none', background: '#fff', color: '#111' }
+  const swatch    : React.CSSProperties = { width: 32, height: 28, padding: 2, border: '1px solid #d1d5db', borderRadius: 4, cursor: 'pointer', flexShrink: 0 }
   return (
     <div>
       <SectionHeader title="Report Properties" />
@@ -4325,149 +5397,332 @@ function ReportPropertyTab({ report, onChange }: { report: IViewData; onChange: 
         <div style={sectionBoxTitle}>Display</div>
         <div style={{ display: 'flex', gap: 28, flexWrap: 'wrap' }}>
           <CssToggle checked={report.grandTotal} onChange={v => onChange({ grandTotal: v })} label="Grand Total (Σ)" />
+          {/* Where the Σ row sits. Footer is how every existing report behaves,
+              so it stays the default and nothing changes unless Header is picked. */}
+          <div style={{ display: 'flex', alignItems: 'center', gap: 8, opacity: report.grandTotal ? 1 : 0.45, pointerEvents: report.grandTotal ? 'auto' : 'none' }}>
+            <span style={{ fontSize: 12, color: '#374151', fontWeight: 600 }}>Σ Position</span>
+            <select
+              value={report.grandTotalPos ?? 'footer'}
+              onChange={e => onChange({ grandTotalPos: e.target.value as 'header' | 'footer' })}
+              disabled={!report.grandTotal}
+              style={{ padding: '5px 8px', border: '1px solid #d1d5db', borderRadius: 5, fontSize: 12, background: '#fff', color: '#111', appearance: 'auto', cursor: 'pointer' }}>
+              <option value="footer">Footer</option>
+              <option value="header">Header</option>
+            </select>
+          </div>
           <CssToggle checked={report.hiddenCBox} onChange={v => onChange({ hiddenCBox: v })} label="Hide Checkbox" />
           <CssToggle checked={report.defaultCollapse ?? false} onChange={v => onChange({ defaultCollapse: v })} label="Default Collapse" />
+        </div>
+      </div>
+
+      {/* Tree View — for a report whose SQL already returns the rows in tree
+          order with a depth column (a Tally-style group / ledger listing). */}
+      <div style={{ ...sectionBox, marginBottom: 20 }}>
+        <div style={sectionBoxTitle}>Tree View</div>
+        <div style={{ display: 'flex', gap: 28, flexWrap: 'wrap', alignItems: 'flex-end' }}>
+          <div style={{ minWidth: 260 }}>
+            <FieldLabel>Level Column <span style={{ fontWeight: 400, color: '#9ca3af', fontSize: 10 }}>(off when empty)</span></FieldLabel>
+            <select
+              value={report.treeLevelCol ?? ''}
+              onChange={e => onChange({ treeLevelCol: e.target.value || undefined })}
+              style={{ width: '100%', padding: '7px 9px', border: '1px solid #d1d5db', borderRadius: 6, fontSize: 12, background: '#fff', color: '#111', appearance: 'auto', cursor: 'pointer' }}>
+              <option value="">— not a tree —</option>
+              {(report.column ?? []).filter(c => c.dataType === 'numeric')
+                .map(c => <option key={c.cname} value={c.cname}>{c.caption || c.cname} ({c.cname})</option>)}
+            </select>
+          </div>
+          <div style={{ width: 150, opacity: report.treeLevelCol ? 1 : 0.45, pointerEvents: report.treeLevelCol ? 'auto' : 'none' }}>
+            <FieldLabel>Open To Level <span style={{ fontWeight: 400, color: '#9ca3af', fontSize: 10 }}>(0 = all)</span></FieldLabel>
+            <input type="number" min={0} step={1}
+              value={report.treeDefaultLevel ?? ''}
+              onChange={e => {
+                const n = Number(e.target.value)
+                onChange({ treeDefaultLevel: e.target.value === '' || !isFinite(n) || n <= 0 ? undefined : Math.round(n) })
+              }}
+              placeholder="0"
+              style={{ width: '100%', padding: '7px 9px', border: '1px solid #d1d5db', borderRadius: 6, fontSize: 12, background: '#fff', color: '#111', boxSizing: 'border-box' }} />
+          </div>
+        </div>
+        <div style={{ marginTop: 8, fontSize: 11.5, color: '#6b7280', lineHeight: 1.55 }}>
+          Pick the numeric column holding each row's depth — 1 for the top rows, 2 for their
+          children, and so on. The first column then shows ▼ / ▶ on any row that has something
+          under it, and the toolbar gets Level buttons to open the whole report to one depth.
+          The rows must already come back from the SQL in tree order; nothing is re-sorted here.
         </div>
       </div>
 
       {/* Export & View */}
       <div style={{ ...sectionBox, marginBottom: 20 }}>
         <div style={sectionBoxTitle}>Export & View</div>
-        <div style={{ display: 'flex', gap: 28, flexWrap: 'wrap', alignItems: 'center' }}>
-          <div style={{ display: 'flex', flexDirection: 'column', gap: 5 }} title="Export ▾ button in the app: Excel, CSV, PDF, JSON, XML, Image">
-            <FieldLabel>Export</FieldLabel>
-            <CssToggle checked={report.exportMenu ?? false} onChange={v => onChange({ exportMenu: v })} />
-          </div>
-          <div style={{ display: 'flex', flexDirection: 'column', gap: 5 }}>
-            <FieldLabel>Export Excel</FieldLabel>
-            <CssToggle checked={report.exportExcel ?? false} onChange={v => onChange({ exportExcel: v })} />
-          </div>
-          <div style={{ display: 'flex', flexDirection: 'column', gap: 5 }}>
-            <FieldLabel>Show Column</FieldLabel>
-            <CssToggle checked={report.showColumn ?? false} onChange={v => onChange({ showColumn: v })} />
-          </div>
-          <div style={{ display: 'flex', flexDirection: 'column', gap: 5 }}>
-            <FieldLabel>Auto Fit Column</FieldLabel>
-            <CssToggle checked={report.autoFitColumn ?? true} onChange={v => onChange({ autoFitColumn: v })} />
-          </div>
-          <div style={{ display: 'flex', flexDirection: 'column', gap: 5 }} title="Hide the ☰ Table / ⊞ Cards button in the app toolbar">
-            <FieldLabel>Table/Card Button Hidden</FieldLabel>
-            <CssToggle checked={report.viewToggleHidden ?? true} onChange={v => onChange({ viewToggleHidden: v })} />
-          </div>
-          <div style={{ display: 'flex', flexDirection: 'column', gap: 5 }} title="The view the report opens in">
-            <FieldLabel>Table/Card Default View</FieldLabel>
-            <div style={{ display: 'flex', gap: 6 }}>
-              {(['table', 'card'] as const).map(opt => (
-                <button key={opt} onClick={() => onChange({ tableCardView: opt })}
-                  style={{ padding: '5px 14px', borderRadius: 5, fontSize: 12, fontWeight: 600, cursor: 'pointer', border: '1px solid', fontFamily: "'Outfit',sans-serif",
-                    borderColor: (report.tableCardView ?? 'table') === opt ? '#0747bd' : '#d1d5db',
-                    background:  (report.tableCardView ?? 'table') === opt ? '#eff6ff' : '#fff',
-                    color:       (report.tableCardView ?? 'table') === opt ? '#0747bd' : '#374151' }}>
-                  {opt === 'table' ? '☰ Table' : '⊞ Card'}
-                </button>
-              ))}
+
+        {/* ── Export & toolbar ── */}
+        <div style={grp}>
+          <div style={grpTitle}>Export &amp; Toolbar</div>
+          <div style={row(150)}>
+            <div style={cell} title="Export ▾ button in the app: Excel, CSV, PDF, JSON, XML, Image">
+              <FieldLabel>Export</FieldLabel>
+              <CssToggle checked={report.exportMenu ?? false} onChange={v => onChange({ exportMenu: v })} />
+            </div>
+            <div style={cell}>
+              <FieldLabel>Export Excel</FieldLabel>
+              <CssToggle checked={report.exportExcel ?? false} onChange={v => onChange({ exportExcel: v })} />
+            </div>
+            <div style={cell}>
+              <FieldLabel>Print</FieldLabel>
+              <CssToggle checked={report.print ?? false} onChange={v => onChange({ print: v })} />
+            </div>
+            <div style={cell}>
+              <FieldLabel>Show Column</FieldLabel>
+              <CssToggle checked={report.showColumn ?? false} onChange={v => onChange({ showColumn: v })} />
+            </div>
+            <div style={cell}>
+              <FieldLabel>Auto Fit Column</FieldLabel>
+              <CssToggle checked={report.autoFitColumn ?? true} onChange={v => onChange({ autoFitColumn: v })} />
+            </div>
+            <div style={cell}>
+              <FieldLabel>Column Search</FieldLabel>
+              <CssToggle checked={report.columnSearch ?? true} onChange={v => onChange({ columnSearch: v })} />
+            </div>
+            <div style={cell}>
+              <FieldLabel>Filter Button</FieldLabel>
+              <CssToggle checked={report.filterButton ?? true} onChange={v => onChange({ filterButton: v })} />
             </div>
           </div>
-          <div style={{ display: 'flex', flexDirection: 'column', gap: 5 }} title="Card view on desktop: how many cards in one row (phones always show one)">
-            <FieldLabel>Cards Per Row</FieldLabel>
-            <div style={{ display: 'flex', gap: 4 }}>
-              {[1, 2, 3, 4].map(n => (
-                <button key={n} onClick={() => onChange({ cardsPerRow: n })}
-                  style={{ width: 32, padding: '5px 0', borderRadius: 5, fontSize: 12, fontWeight: 600, cursor: 'pointer', border: '1px solid', fontFamily: "'Outfit',sans-serif",
-                    borderColor: (report.cardsPerRow ?? 1) === n ? '#0747bd' : '#d1d5db',
-                    background:  (report.cardsPerRow ?? 1) === n ? '#eff6ff' : '#fff',
-                    color:       (report.cardsPerRow ?? 1) === n ? '#0747bd' : '#374151' }}>{n}</button>
-              ))}
+        </div>
+
+        {/* ── Table / Card view ── */}
+        <div style={grp}>
+          <div style={grpTitle}>Table &amp; Card View</div>
+          <div style={{ ...row(170), marginBottom: 14 }}>
+            <div style={cell} title="Hide the ☰ Table / ⊞ Cards button in the app toolbar">
+              <FieldLabel>Table/Card Button Hidden</FieldLabel>
+              <CssToggle checked={report.viewToggleHidden ?? true} onChange={v => onChange({ viewToggleHidden: v })} />
+            </div>
+            <div style={cell} title="The view the report opens in">
+              <FieldLabel>Default View</FieldLabel>
+              <div style={{ display: 'flex', gap: 6 }}>
+                {(['table', 'card'] as const).map(opt => (
+                  <button key={opt} onClick={() => onChange({ tableCardView: opt })}
+                    style={seg((report.tableCardView ?? 'table') === opt)}>
+                    {opt === 'table' ? '☰ Table' : '⊞ Card'}
+                  </button>
+                ))}
+              </div>
+            </div>
+            <div style={cell} title="Card view on desktop: how many cards in one row (phones always show one)">
+              <FieldLabel>Cards Per Row</FieldLabel>
+              <div style={{ display: 'flex', gap: 4 }}>
+                {[1, 2, 3, 4].map(n => (
+                  <button key={n} onClick={() => onChange({ cardsPerRow: n })}
+                    style={{ ...seg((report.cardsPerRow ?? 1) === n), width: 32, padding: '5px 0' }}>{n}</button>
+                ))}
+              </div>
+            </div>
+            <div style={cell} title="Card view: ▾ / ▸ button on each card — collapsed shows only the card's first line">
+              <FieldLabel>Card Expand / Collapse</FieldLabel>
+              <div style={{ display: 'flex', gap: 4 }}>
+                {([['none', 'Off'], ['expanded', 'Expanded'], ['collapsed', 'Collapsed']] as const).map(([v, l]) => (
+                  <button key={v} onClick={() => onChange({ cardCollapse: v })}
+                    style={{ ...seg((report.cardCollapse ?? 'none') === v), padding: '5px 10px' }}>{l}</button>
+                ))}
+              </div>
+            </div>
+            <div style={cell} title={'Card Merge Rows: how the merged records sit in the card.\nRow = one record below the other (dashed line between) · Column = side by side, one column per record (phones: always Row)'}>
+              <FieldLabel>Merge Layout</FieldLabel>
+              <div style={{ display: 'flex', gap: 4 }}>
+                {([['row', '☰ Row'], ['column', '▥ Column']] as const).map(([v, l]) => (
+                  <button key={v} onClick={() => onChange({ cardMergeDir: v })}
+                    style={seg((report.cardMergeDir ?? 'row') === v)}>{l}</button>
+                ))}
+              </div>
+            </div>
+            {(report.cardCollapse ?? 'none') !== 'none' && (
+              <div style={cell} title="Cards Per Row > 1: ▾ / ▸ on one card opens / closes every card of that row together">
+                <FieldLabel>Collapse Same Row Together</FieldLabel>
+                <CssToggle checked={report.cardCollapseRow ?? false} onChange={v => onChange({ cardCollapseRow: v })} />
+              </div>
+            )}
+            <div style={cell} title="Card view: show the row number (1, 2, 3 …) in the corner of each card">
+              <FieldLabel>Card Row No</FieldLabel>
+              <CssToggle checked={report.cardRowNo ?? false} onChange={v => onChange({ cardRowNo: v })} />
+            </div>
+            <div style={cell} title="Card view: a field whose value is empty / null is not shown in that card">
+              <FieldLabel>Card Hide Empty Fields</FieldLabel>
+              <CssToggle checked={report.cardHideEmpty ?? true} onChange={v => onChange({ cardHideEmpty: v })} />
             </div>
           </div>
-          <div style={{ display: 'flex', flexDirection: 'column', gap: 5 }} title="Card view: ▾ / ▸ button on each card — collapsed shows only the card's first line">
-            <FieldLabel>Card Expand / Collapse</FieldLabel>
-            <div style={{ display: 'flex', gap: 4 }}>
-              {([['none', 'Off'], ['expanded', 'Expanded'], ['collapsed', 'Collapsed']] as const).map(([v, l]) => (
-                <button key={v} onClick={() => onChange({ cardCollapse: v })}
-                  style={{ padding: '5px 10px', borderRadius: 5, fontSize: 12, fontWeight: 600, cursor: 'pointer', border: '1px solid', fontFamily: "'Outfit',sans-serif",
-                    borderColor: (report.cardCollapse ?? 'none') === v ? '#0747bd' : '#d1d5db',
-                    background:  (report.cardCollapse ?? 'none') === v ? '#eff6ff' : '#fff',
-                    color:       (report.cardCollapse ?? 'none') === v ? '#0747bd' : '#374151' }}>{l}</button>
-              ))}
+
+          {/* Card expressions — wider cells, one grid of their own */}
+          <div style={row(290)}>
+            <div style={cell}
+              title={'Card view: expression that gives the cards per row (1 – 6). Empty = use Cards Per Row.\nChecked for every card. Variables: rowNo (card 1, 2, 3 …), the record\'s column names, rowCount (records shown), width (screen px), report parameters, app variables.\nExamples: rowCount <= 4 ? 1 : 4  ·  rowNo == 3 || rowNo == 4 ? 1 : 2'}>
+              <FieldLabel>Cards Per Row Condition</FieldLabel>
+              <input value={report.cardsPerRowExpr ?? ''} placeholder="rowCount <= 4 ? 1 : 4"
+                onChange={e => onChange({ cardsPerRowExpr: e.target.value })} style={exprInput} />
+            </div>
+            <div style={cell}
+              title={'Card view: condition checked for every record — true = that card uses the full row (1 card), others keep Cards Per Row.\nUse column names directly; also rowNo, rowCount, report parameters, app variables.\nExample: status == \'Pending\'  or  amount > 100000'}>
+              <FieldLabel>Full Row Card Condition</FieldLabel>
+              <input value={report.cardFullRowExpr ?? ''} placeholder="status == 'Pending'"
+                onChange={e => onChange({ cardFullRowExpr: e.target.value })} style={exprInput} />
+            </div>
+            <div style={cell}
+              title={'Card view: merge records into one card. Checked for every record; consecutive records with the same result share one card (a dashed line between them).\ntrue / false: each run of true records = one card →  rowNo in (2,3) || rowNo in (6,7,8)  → records 2+3 one card, 6+7+8 one card.\nText / number: consecutive records with the same value = one card →  type   or   rowNo in (3,4) ? \'A\' : rowNo in (5,6) ? \'B\' : \'\'\nVariables: rowNo, column names, rowCount, report parameters, app variables.  "x in (1,2)" works.'}>
+              <FieldLabel>Card Merge Rows Condition</FieldLabel>
+              <input value={report.cardMergeExpr ?? ''} placeholder="rowNo in (2,3) || rowNo in (6,7,8)"
+                onChange={e => onChange({ cardMergeExpr: e.target.value })} style={exprInput} />
             </div>
           </div>
-          {(report.cardCollapse ?? 'none') !== 'none' && (
-            <div style={{ display: 'flex', flexDirection: 'column', gap: 5 }} title="Cards Per Row > 1: ▾ / ▸ on one card opens / closes every card of that row together">
-              <FieldLabel>Collapse Same Row Together</FieldLabel>
-              <CssToggle checked={report.cardCollapseRow ?? false} onChange={v => onChange({ cardCollapseRow: v })} />
+        </div>
+
+        {/* ── Row indicator ── */}
+        <div style={grp}>
+          <div style={grpTitle}>Row Indicator</div>
+          <div style={row(190)}>
+            <div style={cell} title="Card & Table view: left-border indicator strip — expression for the filled amount (e.g. grnqty). Uses column names, rowNo, report params.">
+              <FieldLabel>Indicator Value</FieldLabel>
+              <input value={(report as any).cardIndicatorValue ?? ''} placeholder="grnqty"
+                onChange={e => onChange({ cardIndicatorValue: e.target.value } as any)} style={txtInput} />
             </div>
-          )}
-          <div style={{ display: 'flex', flexDirection: 'column', gap: 5 }} title="Card view: show the row number (1, 2, 3 …) in the corner of each card">
-            <FieldLabel>Card Row No</FieldLabel>
-            <CssToggle checked={report.cardRowNo ?? false} onChange={v => onChange({ cardRowNo: v })} />
-          </div>
-          <div style={{ display: 'flex', flexDirection: 'column', gap: 5 }} title="Card view: a field whose value is empty / null is not shown in that card">
-            <FieldLabel>Card Hide Empty Fields</FieldLabel>
-            <CssToggle checked={report.cardHideEmpty ?? true} onChange={v => onChange({ cardHideEmpty: v })} />
-          </div>
-          <div style={{ display: 'flex', flexDirection: 'column', gap: 5 }} title="Every second row tinted with a light shade of the app theme colour">
-            <FieldLabel>Alternate Row Color</FieldLabel>
-            <CssToggle checked={report.altRowColor ?? false} onChange={v => onChange({ altRowColor: v })} />
-          </div>
-          <div style={{ display: 'flex', flexDirection: 'column', gap: 5 }}>
-            <FieldLabel>Grouping</FieldLabel>
-            <CssToggle checked={report.grouping ?? false} onChange={v => onChange({ grouping: v })} />
-          </div>
-          <div style={{ display: 'flex', flexDirection: 'column', gap: 5 }}>
-            <FieldLabel>Print</FieldLabel>
-            <CssToggle checked={report.print ?? false} onChange={v => onChange({ print: v })} />
-          </div>
-          <div style={{ display: 'flex', flexDirection: 'column', gap: 5 }}>
-            <FieldLabel>Column Search</FieldLabel>
-            <CssToggle checked={report.columnSearch ?? true} onChange={v => onChange({ columnSearch: v })} />
-          </div>
-          <div style={{ display: 'flex', flexDirection: 'column', gap: 5 }}>
-            <FieldLabel>Pivot</FieldLabel>
-            <CssToggle checked={report.showPivot ?? report.showPivotChart ?? true}
-              onChange={v => onChange({ showPivot: v, showChart: report.showChart ?? report.showPivotChart ?? true, showPivotChart: v || (report.showChart ?? report.showPivotChart ?? true) })} />
-          </div>
-          <div style={{ display: 'flex', flexDirection: 'column', gap: 5 }}>
-            <FieldLabel>Chart</FieldLabel>
-            <CssToggle checked={report.showChart ?? report.showPivotChart ?? true}
-              onChange={v => onChange({ showChart: v, showPivot: report.showPivot ?? report.showPivotChart ?? true, showPivotChart: v || (report.showPivot ?? report.showPivotChart ?? true) })} />
-          </div>
-          <div style={{ display: 'flex', flexDirection: 'column', gap: 5 }} title="Users can change the Pivot's Rows / Columns / Measure (Show Fields, Fields, Clear all)">
-            <FieldLabel>Pivot User Config</FieldLabel>
-            <CssToggle checked={report.pivotUserConfig ?? true} onChange={v => onChange({ pivotUserConfig: v })} />
-          </div>
-          <div style={{ display: 'flex', flexDirection: 'column', gap: 5 }} title="Users can change the Chart's Rows / Columns / Measure (Show Fields, Fields, Clear all)">
-            <FieldLabel>Chart User Config</FieldLabel>
-            <CssToggle checked={report.chartUserConfig ?? true} onChange={v => onChange({ chartUserConfig: v })} />
-          </div>
-          <div style={{ display: 'flex', flexDirection: 'column', gap: 5 }}>
-            <FieldLabel>Default View</FieldLabel>
-            <div style={{ display: 'flex', gap: 6 }}>
-              {(['table', 'pivot', 'chart'] as const).map(opt => (
-                <button key={opt} onClick={() => onChange({ defaultView: opt })}
-                  style={{ padding: '5px 14px', borderRadius: 5, fontSize: 12, fontWeight: 600, cursor: 'pointer', border: '1px solid', fontFamily: "'Outfit',sans-serif",
-                    borderColor: (report.defaultView ?? 'table') === opt ? '#0747bd' : '#d1d5db',
-                    background:  (report.defaultView ?? 'table') === opt ? '#eff6ff' : '#fff',
-                    color:       (report.defaultView ?? 'table') === opt ? '#0747bd' : '#374151',
-                  }}>
-                  {opt === 'table' ? 'Table' : opt === 'pivot' ? 'Pivot' : 'Chart'}
-                </button>
-              ))}
+            <div style={cell} title="Card & Table view: left-border indicator strip — expression for the maximum / total amount (e.g. qty).">
+              <FieldLabel>Indicator Max</FieldLabel>
+              <input value={(report as any).cardIndicatorMax ?? ''} placeholder="qty"
+                onChange={e => onChange({ cardIndicatorMax: e.target.value } as any)} style={txtInput} />
+            </div>
+            <div style={cell} title="Card & Table view: indicator filled colour (default #22c55e green)">
+              <FieldLabel>Indicator Color</FieldLabel>
+              <div style={{ display: 'flex', gap: 5, alignItems: 'center' }}>
+                <input type="color" value={(report as any).cardIndicatorColor ?? '#22c55e'}
+                  onChange={e => onChange({ cardIndicatorColor: e.target.value } as any)} style={swatch} />
+                <input value={(report as any).cardIndicatorColor ?? ''} placeholder="#22c55e"
+                  onChange={e => onChange({ cardIndicatorColor: e.target.value } as any)} style={txtInput} />
+              </div>
+            </div>
+            <div style={cell} title="Card & Table view: indicator balance/background colour (default #fca5a5 red)">
+              <FieldLabel>Indicator Bg Color</FieldLabel>
+              <div style={{ display: 'flex', gap: 5, alignItems: 'center' }}>
+                <input type="color" value={(report as any).cardIndicatorBgColor ?? '#fca5a5'}
+                  onChange={e => onChange({ cardIndicatorBgColor: e.target.value } as any)} style={swatch} />
+                <input value={(report as any).cardIndicatorBgColor ?? ''} placeholder="#fca5a5"
+                  onChange={e => onChange({ cardIndicatorBgColor: e.target.value } as any)} style={txtInput} />
+              </div>
+            </div>
+            <div style={cell} title="Table view: width in px of the indicator column (2 – 20, default 6)">
+              <FieldLabel>Indicator Width (px)</FieldLabel>
+              <input type="number" min={2} max={20}
+                value={(report as any).cardIndicatorWidth ?? ''} placeholder="6"
+                onChange={e => {
+                  const n = e.target.value === '' ? undefined : Math.max(2, Math.min(20, Number(e.target.value)))
+                  onChange({ cardIndicatorWidth: n } as any)
+                }}
+                style={{ ...txtInput, width: 80 }} />
             </div>
           </div>
-          <div style={{ display: 'flex', flexDirection: 'column', gap: 5 }} title="How css-app switches between Table, Pivot and Chart">
-            <FieldLabel>View Switch</FieldLabel>
-            <div style={{ display: 'flex', gap: 6 }}>
-              {(['default', 'onebyone', 'tabs'] as const).map(opt => (
-                <button key={opt} onClick={() => onChange({ viewSwitch: opt })}
-                  style={{ padding: '5px 14px', borderRadius: 5, fontSize: 12, fontWeight: 600, cursor: 'pointer', border: '1px solid', fontFamily: "'Outfit',sans-serif",
-                    borderColor: ((report.viewSwitch as string) === 'onebyone' || (report.viewSwitch as string) === 'tabs' ? report.viewSwitch : 'default') === opt ? '#0747bd' : '#d1d5db',
-                    background:  ((report.viewSwitch as string) === 'onebyone' || (report.viewSwitch as string) === 'tabs' ? report.viewSwitch : 'default') === opt ? '#eff6ff' : '#fff',
-                    color:       ((report.viewSwitch as string) === 'onebyone' || (report.viewSwitch as string) === 'tabs' ? report.viewSwitch : 'default') === opt ? '#0747bd' : '#374151',
-                  }}>
-                  {opt === 'default' ? 'Default' : opt === 'onebyone' ? 'One By One' : 'Tab'}
-                </button>
+        </div>
+
+        {/* ── Row colours ── */}
+        <div style={grp}>
+          <div style={grpTitle}>Row Colours</div>
+          <div style={{ display: 'flex', gap: 26, alignItems: 'flex-start', flexWrap: 'wrap' }}>
+            <div style={{ ...cell, flex: '0 0 160px' }} title="Every second row tinted with a light shade of the app theme colour">
+              <FieldLabel>Alternate Row Color</FieldLabel>
+              <CssToggle checked={report.altRowColor ?? false} onChange={v => onChange({ altRowColor: v })} />
+            </div>
+            <div style={{ ...cell, flex: '1 1 380px', gap: 6 }}
+              title="Table & Card view: set row background by condition. First matching rule wins. Use column names directly (e.g. status == 'Pending'). Variables: rowNo, rowCount, report params.">
+              <FieldLabel>Row Color Rules</FieldLabel>
+              {((report as any).rowColorRules ?? []).map((rule: { condition: string; color: string }, idx: number) => (
+                <div key={idx} style={{ display: 'flex', gap: 5, alignItems: 'center' }}>
+                  <input value={rule.condition} placeholder="status == 'Pending'"
+                    onChange={e => {
+                      const rules = [...((report as any).rowColorRules ?? [])]
+                      rules[idx] = { ...rules[idx], condition: e.target.value }
+                      onChange({ rowColorRules: rules } as any)
+                    }}
+                    style={{ ...txtInput, flex: 1 }} />
+                  <input type="color" value={rule.color || '#fef9c3'}
+                    onChange={e => {
+                      const rules = [...((report as any).rowColorRules ?? [])]
+                      rules[idx] = { ...rules[idx], color: e.target.value }
+                      onChange({ rowColorRules: rules } as any)
+                    }}
+                    style={swatch} />
+                  <input value={rule.color || ''} placeholder="#fef9c3"
+                    onChange={e => {
+                      const rules = [...((report as any).rowColorRules ?? [])]
+                      rules[idx] = { ...rules[idx], color: e.target.value }
+                      onChange({ rowColorRules: rules } as any)
+                    }}
+                    style={{ ...txtInput, width: 82, flex: '0 0 82px' }} />
+                  <button onClick={() => {
+                      const rules = ((report as any).rowColorRules ?? []).filter((_: any, i: number) => i !== idx)
+                      onChange({ rowColorRules: rules } as any)
+                    }}
+                    style={{ padding: '3px 7px', border: '1px solid #fca5a5', borderRadius: 4, background: '#fff5f5', color: '#dc2626', fontSize: 13, cursor: 'pointer', flexShrink: 0 }}>✕</button>
+                </div>
               ))}
+              <button onClick={() => {
+                  const rules = [...((report as any).rowColorRules ?? []), { condition: '', color: '#fef9c3' }]
+                  onChange({ rowColorRules: rules } as any)
+                }}
+                style={{ alignSelf: 'flex-start', padding: '4px 10px', border: '1px solid #d1d5db', borderRadius: 5, fontSize: 12, background: '#fff', color: '#374151', cursor: 'pointer', fontFamily: "'Outfit',sans-serif" }}>
+                + Add Rule
+              </button>
+            </div>
+          </div>
+        </div>
+
+        {/* ── Views ── */}
+        <div style={{ ...grp, marginBottom: 0 }}>
+          <div style={grpTitle}>Grouping, Pivot &amp; Chart</div>
+          <div style={{ ...row(150), marginBottom: 14 }}>
+            <div style={cell}>
+              <FieldLabel>Grouping</FieldLabel>
+              <CssToggle checked={report.grouping ?? false} onChange={v => onChange({ grouping: v })} />
+            </div>
+            <div style={cell}>
+              <FieldLabel>Pivot</FieldLabel>
+              <CssToggle checked={report.showPivot ?? report.showPivotChart ?? true}
+                onChange={v => onChange({ showPivot: v, showChart: report.showChart ?? report.showPivotChart ?? true, showPivotChart: v || (report.showChart ?? report.showPivotChart ?? true) })} />
+            </div>
+            <div style={cell}>
+              <FieldLabel>Chart</FieldLabel>
+              <CssToggle checked={report.showChart ?? report.showPivotChart ?? true}
+                onChange={v => onChange({ showChart: v, showPivot: report.showPivot ?? report.showPivotChart ?? true, showPivotChart: v || (report.showPivot ?? report.showPivotChart ?? true) })} />
+            </div>
+            <div style={cell} title="Users can change the Pivot's Rows / Columns / Measure (Show Fields, Fields, Clear all)">
+              <FieldLabel>Pivot User Config</FieldLabel>
+              <CssToggle checked={report.pivotUserConfig ?? true} onChange={v => onChange({ pivotUserConfig: v })} />
+            </div>
+            <div style={cell} title="Users can change the Chart's Rows / Columns / Measure (Show Fields, Fields, Clear all)">
+              <FieldLabel>Chart User Config</FieldLabel>
+              <CssToggle checked={report.chartUserConfig ?? true} onChange={v => onChange({ chartUserConfig: v })} />
+            </div>
+          </div>
+          <div style={row(230)}>
+            <div style={cell}>
+              <FieldLabel>Report Default View</FieldLabel>
+              <div style={{ display: 'flex', gap: 6 }}>
+                {(['table', 'pivot', 'chart'] as const).map(opt => (
+                  <button key={opt} onClick={() => onChange({ defaultView: opt })}
+                    style={seg((report.defaultView ?? 'table') === opt)}>
+                    {opt === 'table' ? 'Table' : opt === 'pivot' ? 'Pivot' : 'Chart'}
+                  </button>
+                ))}
+              </div>
+            </div>
+            <div style={cell} title="How css-app switches between Table, Pivot and Chart">
+              <FieldLabel>View Switch</FieldLabel>
+              <div style={{ display: 'flex', gap: 6 }}>
+                {(['default', 'onebyone', 'tabs'] as const).map(opt => {
+                  const cur = ((report.viewSwitch as string) === 'onebyone' || (report.viewSwitch as string) === 'tabs') ? report.viewSwitch : 'default'
+                  return (
+                    <button key={opt} onClick={() => onChange({ viewSwitch: opt })} style={seg(cur === opt)}>
+                      {opt === 'default' ? 'Default' : opt === 'onebyone' ? 'One By One' : 'Tab'}
+                    </button>
+                  )
+                })}
+              </div>
             </div>
           </div>
         </div>
@@ -4591,6 +5846,682 @@ const SUMMARY_HELP: [string, string][] = [
   ['fromdate', 'report parameters / app variables by name'],
   ['Position', 'Footer (default) = under the Grand Total · Header = first, above the data rows (f1, f2… keep the row order)'],
 ]
+
+// ── Sub Report Tab ────────────────────────────────────────────────────────────
+// Detail queries shown under a master row. A report can hold several — one per
+// sub-grid of the screen, say — and a column can open one on click, which is
+// how a grid's "Allow Sub Button" field behaves in the form.
+function SubReportTab({ app, reportName, masterCols, params, value, onChange, onColChange }: {
+  app: string
+  /** This report's own name — kept out of the source-report picker. */
+  reportName?: string
+  masterCols: ColumnData[]
+  /** Report parameters — a link pair's master side can be one of these. */
+  params?: ParamData[]
+  value?: SubReportData[]
+  onChange: (list: SubReportData[]) => void
+  /** Point a master column at a sub report (or clear it). */
+  onColChange: (cname: string, subName: string | undefined) => void
+}) {
+  const list = value ?? []
+  const [sel, setSel] = useState(0)
+  const [busy, setBusy] = useState(false)
+  const sr: SubReportData | undefined = list[sel]
+  const upd = (p: Partial<SubReportData>) => onChange(list.map((x, i) => i === sel ? { ...x, ...p } : x))
+
+  // ── Source report ────────────────────────────────────────────────────────
+  // A sub report can borrow another report instead of carrying its own SQL.
+  const [rptList, setRptList] = useState<{ value: string; label: string }[]>([])
+  const [rptMap,  setRptMap]  = useState<Record<string, number>>({})
+  const [srcDef,  setSrcDef]  = useState<{ sql: string; cols: ColumnData[]; params: string[] } | null>(null)
+  const [srcBusy, setSrcBusy] = useState(false)
+  useEffect(() => {
+    if (!app) return
+    getReports(app).then(r => {
+      const rpts = (r.data?.reports ?? r.data?.data ?? []) as any[]
+      setRptList(rpts.map(x => ({ value: (x.rname || '').trim(), label: x.rcaption || x.rname || '' })).filter(o => o.value))
+      const m: Record<string, number> = {}
+      rpts.forEach(x => { if (x.rname && x.iviewid) m[(x.rname || '').trim()] = x.iviewid })
+      setRptMap(m)
+    }).catch(() => { setRptList([]); setRptMap({}) })
+  }, [app])
+  const srcName = sr?.sourceReport?.trim() ?? ''
+  useEffect(() => {
+    if (!app || !srcName) { setSrcDef(null); return }
+    const id = rptMap[srcName]
+    if (!id) { setSrcDef(null); return }
+    let dead = false
+    setSrcBusy(true)
+    getReportData(app, id).then(res => {
+      if (dead) return
+      const raw = res.data?.data ?? res.data ?? {}
+      const parseJ = (v: any) => {
+        if (Array.isArray(v)) return v
+        if (typeof v === 'string' && v.trim()) { try { return JSON.parse(v) } catch { /* not JSON */ } }
+        return []
+      }
+      const sql = String(raw.sqldata ?? raw.sqlData ?? '')
+      const prm = parseJ(raw.paramdata ?? raw.paramData).map((x: any) => x?.paramName).filter(Boolean)
+      setSrcDef({ sql, cols: parseJ(raw.columnname ?? raw.column) as ColumnData[], params: prm })
+    }).catch(() => { if (!dead) setSrcDef(null) })
+      .finally(() => { if (!dead) setSrcBusy(false) })
+    return () => { dead = true }
+  }, [app, srcName, rptMap])
+
+  const add = () => {
+    const n = list.length + 1
+    onChange([...list, {
+      name: `sub${n}`, enabled: true, sqlData: '', column: [], links: [{ master: '', sub: '' }],
+      caption: `Detail ${n}`, showTotals: true, showHeader: true, collapsed: false, hideEmpty: false, accordion: false,
+    }])
+    setSel(list.length)
+  }
+  /** Index pending deletion — the confirmation dialog is open while it is set. */
+  const [confirmDel, setConfirmDel] = useState<number | null>(null)
+  const doRemove = (i: number) => {
+    const gone = list[i]
+    if (!gone) { setConfirmDel(null); return }
+    // any master column that opened it loses the link, so no column is left
+    // pointing at a sub report that no longer exists
+    masterCols.filter(c => c.subReport === gone.name).forEach(c => onColChange(c.cname, undefined))
+    onChange(list.filter((_, k) => k !== i))
+    // keep the same sub report selected: step back only when the removed one
+    // sat before it; when the selected one went, fall to its neighbour
+    setSel(s => Math.max(0, Math.min(s > i ? s - 1 : s, list.length - 2)))
+    setConfirmDel(null)
+  }
+  /** Columns that open the sub report waiting to be removed — named in the dialog. */
+  const delUsedBy = confirmDel === null ? []
+    : masterCols.filter(c => c.subReport === list[confirmDel]?.name)
+  useEffect(() => {
+    if (confirmDel === null) return
+    const esc = (e: KeyboardEvent) => { if (e.key === 'Escape') setConfirmDel(null) }
+    window.addEventListener('keydown', esc)
+    return () => window.removeEventListener('keydown', esc)
+  }, [confirmDel])
+
+  const execute = async () => {
+    if (!app) { toast.error('No application selected'); return }
+    if (!sr?.sqlData.trim()) { toast.error('Write the sub report SQL first'); return }
+    setBusy(true)
+    try {
+      const [metaRes, rowRes] = await Promise.all([
+        executeSQL(app, sr.sqlData).catch(() => null),
+        executeSQLWithParams(app, sr.sqlData, {}).catch((e: any) => e.response ?? null),
+      ])
+      if (metaRes && metaRes.data?.status === false) {
+        toast.error(metaRes.data?.error?.errMessage || metaRes.data?.message || 'SQL error'); return
+      }
+      if (!rowRes || rowRes.data?.status === false) {
+        toast.error(rowRes?.data?.message || 'Query failed'); return
+      }
+      const rows: any[] = rowRes.data.Data[0] || []
+      const metaCols: any[] = rowRes.data.Data[1] || []
+      const rich: Record<string, any> = {}
+      for (const m of (metaRes?.data?.data?.metaData ?? [])) rich[(m.name ?? '').toLowerCase()] = m
+
+      const cols: ColumnData[] = metaCols.map((mc: any, i: number) => {
+        const name = String(mc.name)
+        const r = rich[name.toLowerCase()] ?? {}
+        let dtype: ColumnData['dataType'] = 'character'
+        const tn = String(r.dbTypeName ?? '').toUpperCase()
+        if (/INT|NUM|DEC|FLOAT|DOUBLE|REAL|MONEY/.test(tn)) dtype = 'numeric'
+        else if (/DATE|TIME/.test(tn)) dtype = 'date'
+        else {
+          const v = rows.find(x => x[name] !== null && x[name] !== undefined)?.[name]
+          if (typeof v === 'number') dtype = 'numeric'
+          else if (typeof v === 'string' && /^\d{4}-\d{2}-\d{2}/.test(v)) dtype = 'date'
+        }
+        const { colWith, colDecimal } = decodePgTypeModifier(r.dbTypeName ?? '', r.byteSize)
+        const prev = sr.column.find(c => c.cname === name)   // keep what the designer already set
+        return {
+          ...defaultColumn(i), ...(prev ?? {}),
+          cname: name,
+          caption: prev?.caption ?? name,
+          dataType: prev?.dataType ?? dtype,
+          colWith: prev?.colWith ?? colWith,
+          colDecimal: prev?.colDecimal ?? colDecimal,
+          alignment: prev?.alignment ?? (dtype === 'numeric' ? 'right' : 'left'),
+          displayToatl: prev?.displayToatl ?? (dtype === 'numeric'),
+          hidden: prev?.hidden ?? false,
+        } as ColumnData
+      })
+      // first run: guess the link from a column named like a key
+      const guess = cols.find(c => /id$/i.test(c.cname))?.cname ?? ''
+      const links = sr.links?.length && sr.links.some(l => l.sub)
+        ? sr.links
+        : [{ master: guess, sub: guess }]
+      upd({ column: cols, links })
+      toast.success(`Sub report executed — ${cols.length} column(s)`)
+    } catch (e: any) {
+      toast.error(e?.response?.data?.message || e?.message || 'Execute failed')
+    } finally { setBusy(false) }
+  }
+
+  const setCol = (i: number, p: Partial<ColumnData>) =>
+    upd({ column: sr!.column.map((c, k) => k === i ? { ...c, ...p } : c) })
+  const move = (i: number, d: -1 | 1) => {
+    const j = i + d
+    if (!sr || j < 0 || j >= sr.column.length) return
+    const next = [...sr.column]; const [m] = next.splice(i, 1); next.splice(j, 0, m)
+    upd({ column: next })
+  }
+
+  const pick = (val: string, onPick: (v: string) => void, opts: { v: string; l: string }[], ph: string) => (
+    <select value={val} onChange={e => onPick(e.target.value)}
+      style={{ width: '100%', padding: '7px 8px', border: '1px solid #e5e7eb', borderRadius: 6, fontSize: 13, background: '#fff', color: '#111', cursor: 'pointer', outline: 'none', fontFamily: "'Outfit',sans-serif" }}
+      onFocus={e => e.currentTarget.style.borderColor = '#0747bd'}
+      onBlur={e => e.currentTarget.style.borderColor = '#e5e7eb'}>
+      <option value="">{ph}</option>
+      {opts.map(o => <option key={o.v} value={o.v}>{o.l}</option>)}
+    </select>
+  )
+  const chk = (on: boolean, set: (v: boolean) => void, label: string, hint: string) => (
+    <label title={hint} style={{ display: 'inline-flex', alignItems: 'center', gap: 6, fontSize: 12.5, color: '#374151', cursor: 'pointer', whiteSpace: 'nowrap' }}>
+      <input type="checkbox" checked={on} onChange={e => set(e.target.checked)} style={{ margin: 0, cursor: 'pointer' }} />
+      {label}
+    </label>
+  )
+
+  // which master column opens this sub report
+  const openedBy = sr ? masterCols.find(c => c.subReport === sr.name) : undefined
+
+  return (
+    <div>
+      <SectionHeader title="Sub Report" />
+
+      {/* the sub reports of this report */}
+      <div style={{ ...sectionBox, marginBottom: 20 }}>
+        <div style={{ display: 'flex', alignItems: 'center', gap: 8, flexWrap: 'wrap' }}>
+          {list.map((x, i) => (
+            <div key={x.name} onClick={() => setSel(i)}
+              style={{ display: 'inline-flex', alignItems: 'center', gap: 7, padding: '5px 10px', borderRadius: 7, cursor: 'pointer',
+                border: `1px solid ${i === sel ? '#0747bd' : '#e5e7eb'}`, background: i === sel ? '#eff6ff' : '#fff',
+                color: i === sel ? '#0747bd' : '#374151', fontSize: 12.5, fontWeight: i === sel ? 700 : 400 }}>
+              <span>{x.caption || x.name}</span>
+              {!x.enabled && <span style={{ fontSize: 10, color: '#9ca3af' }}>off</span>}
+              <span onClick={e => { e.stopPropagation(); setConfirmDel(i) }} title={`Delete "${x.caption || x.name}"`}
+                style={{ display: 'inline-flex', alignItems: 'center', justifyContent: 'center', width: 16, height: 16,
+                  borderRadius: '50%', color: '#9ca3af', fontSize: 13, lineHeight: 1, cursor: 'pointer', marginLeft: 1 }}
+                onMouseEnter={e => { e.currentTarget.style.background = '#fee2e2'; e.currentTarget.style.color = '#ca0c45' }}
+                onMouseLeave={e => { e.currentTarget.style.background = 'transparent'; e.currentTarget.style.color = '#9ca3af' }}>×</span>
+            </div>
+          ))}
+          <button onClick={add}
+            style={{ padding: '5px 12px', borderRadius: 7, border: '1px dashed #c3cadb', background: '#fff', color: '#0747bd', fontSize: 12.5, fontWeight: 600, cursor: 'pointer', fontFamily: "'Outfit',sans-serif" }}>
+            + Add Sub Report
+          </button>
+        </div>
+        {!list.length && (
+          <div style={{ marginTop: 10, fontSize: 12.5, color: '#6b7280', lineHeight: 1.6 }}>
+            A sub report is a second query shown as an indented table under a master row — an order and its lines.
+            It runs once for the page, not once per row. Generate from Screen fills these in from the screen's sub-grids.
+          </div>
+        )}
+      </div>
+
+      {sr && (() => {
+        const off = { opacity: sr.enabled ? 1 : .45, pointerEvents: sr.enabled ? 'auto' as const : 'none' as const }
+        const pairs: SubReportData['links'] = sr.links?.length ? sr.links : [{ master: '', sub: '', op: '=' }]
+        // `:name` tokens in the sub SQL — a link pair can bind one of these
+        // instead of comparing to a result column. The main report's own
+        // parameters are already bound, so they are not offered here.
+        const mainParamNames = new Set((params ?? []).map(pm => pm.paramName?.toLowerCase()).filter(Boolean))
+        // a borrowed report contributes its declared parameters; own SQL is scanned
+        const subSqlParams = [...new Set(srcName
+          ? (srcDef?.params ?? [])
+          : (sr.sqlData.match(/(?<!:):([a-zA-Z_][a-zA-Z0-9_]*)/g) ?? []).map(m => m.slice(1))
+        )].filter(n => !mainParamNames.has(n.toLowerCase()))
+        // result columns to offer: this sub report's own, else the borrowed report's
+        const subResultCols: ColumnData[] = sr.column.length ? sr.column : (srcName ? (srcDef?.cols ?? []) : [])
+        const feedPairs = pairs.filter(l => l.sub?.[0] === ':')
+        const linkOk = pairs.length > 0 && pairs.every(l => l.master && l.sub)
+        const setPair = (i: number, p: Partial<SubReportData['links'][number]>) =>
+          upd({ links: pairs.map((l, k) => k === i ? { ...l, ...p } : l) })
+        return (
+          <>
+            <div style={{ ...sectionBox, marginBottom: 20 }}>
+              <div style={{ display: 'flex', alignItems: 'center', gap: 18, flexWrap: 'wrap' }}>
+                <div style={{ display: 'flex', flexDirection: 'column', gap: 5 }}>
+                  <FieldLabel>Enable</FieldLabel>
+                  <CssToggle checked={sr.enabled} onChange={v => upd({ enabled: v })} />
+                </div>
+                <div style={{ flex: '1 1 240px', ...off }}>
+                  <FieldLabel>Caption</FieldLabel>
+                  <input value={sr.caption ?? ''} onChange={e => upd({ caption: e.target.value })}
+                    placeholder="e.g. Combo Pcs" style={inputStyle(false)}
+                    onFocus={e => e.currentTarget.style.borderColor = '#0747bd'}
+                    onBlur={e => e.currentTarget.style.borderColor = '#e5e7eb'} />
+                </div>
+                <div style={{ display: 'flex', flexDirection: 'column', gap: 7, ...off }}>
+                  {chk(sr.showHeader !== false, v => upd({ showHeader: v }), 'Header row', 'The detail table\'s column captions. Off makes it read as a continuation of the master row.')}
+                  {chk(sr.showTotals !== false, v => upd({ showTotals: v }), 'Totals row', 'Footer totalling the sub columns that have Display Total on.')}
+                  {chk(!!sr.hideEmpty, v => upd({ hideEmpty: v }), 'Hide when empty', 'A master row with no detail rows shows nothing.')}
+                </div>
+                <button onClick={() => setConfirmDel(sel)} title="Delete this sub report"
+                  style={{ marginLeft: 'auto', alignSelf: 'flex-end', padding: '7px 14px', borderRadius: 7, border: '1px solid #fca5a5',
+                    background: '#fff5f5', color: '#ca0c45', fontSize: 12.5, fontWeight: 600, cursor: 'pointer', fontFamily: "'Outfit',sans-serif", whiteSpace: 'nowrap' }}
+                  onMouseEnter={e => { e.currentTarget.style.background = '#ca0c45'; e.currentTarget.style.color = '#fff' }}
+                  onMouseLeave={e => { e.currentTarget.style.background = '#fff5f5'; e.currentTarget.style.color = '#ca0c45' }}>
+                  🗑 Delete Sub Report
+                </button>
+              </div>
+
+              {/* how it shows */}
+              <div style={{ marginTop: 14, paddingTop: 12, borderTop: '1px solid #f1f3f7', ...off }}>
+                <FieldLabel>Shown</FieldLabel>
+                <div style={{ display: 'flex', gap: 8, flexWrap: 'wrap', marginBottom: 10 }}>
+                  {([[false, 'Always under the row', 'Every master row carries its detail table.'],
+                     [true, 'On click of a column', 'The report equivalent of a grid Allow Sub Button field.']] as const).map(([v, l, t]) => (
+                    <button key={String(v)} onClick={() => upd({ collapsed: v })} title={t}
+                      style={{ padding: '5px 12px', borderRadius: 6, fontSize: 12, fontWeight: 600, cursor: 'pointer',
+                        border: `1px solid ${!!sr.collapsed === v ? '#0747bd' : '#d1d5db'}`,
+                        background: !!sr.collapsed === v ? '#eff6ff' : '#fff',
+                        color: !!sr.collapsed === v ? '#0747bd' : '#374151', fontFamily: "'Outfit',sans-serif" }}>{l}</button>
+                  ))}
+                </div>
+                {sr.collapsed && (
+                  <div style={{ maxWidth: 420 }}>
+                    <FieldLabel required>Opened by column</FieldLabel>
+                    {pick(openedBy?.cname ?? '',
+                      v => {
+                        if (openedBy) onColChange(openedBy.cname, undefined)
+                        if (v) onColChange(v, sr.name)
+                        // the start column follows the opening column unless the
+                        // designer has already pointed it somewhere else
+                        if (v && (!sr.startAtColumn || sr.startAtColumn === openedBy?.cname))
+                          upd({ startAtColumn: v })
+                      },
+                      masterCols.map(c => ({ v: c.cname, l: `${c.caption || c.cname} (${c.cname})` })),
+                      '— pick the column that opens it —')}
+                    {!openedBy && (
+                      <div style={{ marginTop: 7, fontSize: 12, color: '#b45309' }}>
+                        Without a column this sub report can never be opened.
+                      </div>
+                    )}
+
+                    <div style={{ marginTop: 12, display: 'flex', flexDirection: 'column', gap: 8 }}>
+                      {chk(!!sr.accordion, v => upd({ accordion: v }), 'Accordion — one row open at a time',
+                        'Opening this sub report under a row closes it under the row that had it open before.')}
+                      {srcName
+                        ? <span style={{ fontSize: 12.5, color: '#6b7280' }}>
+                            Load on click is always on — a borrowed report runs once per opened row.
+                          </span>
+                        : chk(!!sr.loadOnClick, v => upd({ loadOnClick: v }), 'Load on click — query per row, not per page',
+                            'Nothing is fetched until a row is opened; each opened row makes its own request and the result is kept.')}
+                    </div>
+                    {(sr.loadOnClick || srcName) && (
+                      <div style={{ marginTop: 10, fontSize: 11.5, color: '#4b5563', background: '#f0f6ff', border: '1px solid #cfe0ff', borderRadius: 7, padding: '9px 11px', lineHeight: 1.6, maxWidth: 620 }}>
+                        The query runs once per opened row, so narrow it yourself — the master row's
+                        link values are sent as parameters:
+                        <div style={{ marginTop: 5, fontFamily: "'JetBrains Mono',monospace", fontSize: 11.5, color: '#0747bd' }}>
+                          {[...new Set(pairs.flatMap(l => [l.master, l.sub]).filter(Boolean)
+                            .map(n => n[0] === ':' ? n : `:${n}`))].join('   ') || ':<link column>'}
+                        </div>
+                        <div style={{ marginTop: 6 }}>
+                          e.g. <code style={{ fontFamily: "'JetBrains Mono',monospace" }}>
+                            … WHERE {pairs[0]?.sub || '<sub column>'} = {(() => {
+                              const m = pairs[0]?.master || '<master column>'
+                              return m[0] === ':' ? m : `:${m}`
+                            })()}
+                          </code>
+                          {' '}— without a WHERE every opened row re-fetches the whole set, and the
+                          server caps a query at 500 rows.
+                        </div>
+                      </div>
+                    )}
+                  </div>
+                )}
+
+                {/* where the detail table starts across the row */}
+                <div style={{ marginTop: 14, paddingTop: 12, borderTop: '1px solid #f1f3f7', maxWidth: 420 }}>
+                  <FieldLabel>Start At Column <span style={{ fontWeight: 400, color: '#9ca3af', fontSize: 10 }}>(left edge when empty)</span></FieldLabel>
+                  {pick(sr.startAtColumn ?? '', v => upd({ startAtColumn: v || undefined }),
+                    masterCols.map(c => ({ v: c.cname, l: `${c.caption || c.cname} (${c.cname})` })),
+                    '— left edge of the row —')}
+                  <div style={{ marginTop: 6, fontSize: 11.5, color: '#6b7280', lineHeight: 1.55 }}>
+                    The detail table lines up under this column instead of the left edge.
+                    Picking the opening column fills this in automatically.
+                  </div>
+
+                  {/* how tall the detail table may grow before it scrolls */}
+                  <div style={{ marginTop: 14 }}>
+                    <FieldLabel>Height (px) <span style={{ fontWeight: 400, color: '#9ca3af', fontSize: 10 }}>(as tall as needed when empty)</span></FieldLabel>
+                    <input
+                      type="number" min={60} step={20}
+                      value={sr.maxHeight ?? ''}
+                      onChange={e => {
+                        const n = Number(e.target.value)
+                        upd({ maxHeight: e.target.value === '' || !isFinite(n) || n <= 0 ? undefined : Math.max(60, Math.round(n)) })
+                      }}
+                      placeholder="e.g. 240"
+                      style={{ width: '100%', padding: '7px 9px', border: '1px solid #d1d5db', borderRadius: 6, fontSize: 12, outline: 'none', background: '#fff', color: '#111', boxSizing: 'border-box' }} />
+                    <div style={{ marginTop: 6, fontSize: 11.5, color: '#6b7280', lineHeight: 1.55 }}>
+                      Past this height the detail table scrolls inside itself, so a row with
+                      hundreds of lines no longer pushes the rest of the report down the page.
+                      The column captions stay put while it scrolls.
+                    </div>
+                  </div>
+                </div>
+              </div>
+            </div>
+
+            <div style={{ ...sectionBox, marginBottom: 20, ...off }}>
+              <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', marginBottom: 10, gap: 12, flexWrap: 'wrap' }}>
+                <div style={sectionBoxTitle}>Detail Query</div>
+                <div style={{ display: 'flex', gap: 6, marginRight: 'auto' }}>
+                  {([['own', 'Own SQL'], ['report', 'Another report']] as const).map(([v, l]) => {
+                    const on = (srcName ? 'report' : 'own') === v
+                    return (
+                      <button key={v} onClick={() => upd(v === 'own' ? { sourceReport: undefined } : { sourceReport: srcName || '' })}
+                        style={{ padding: '4px 12px', borderRadius: 6, fontSize: 12, fontWeight: 600, cursor: 'pointer',
+                          border: `1px solid ${on ? '#0747bd' : '#d1d5db'}`, background: on ? '#eff6ff' : '#fff',
+                          color: on ? '#0747bd' : '#374151', fontFamily: "'Outfit',sans-serif" }}>{l}</button>
+                    )
+                  })}
+                </div>
+                {!srcName && (
+                  <button onClick={execute} disabled={busy}
+                    style={{ padding: '6px 16px', borderRadius: 7, border: 'none', background: busy ? '#9cb6e4' : '#0747bd', color: '#fff', fontSize: 12.5, fontWeight: 700, cursor: busy ? 'wait' : 'pointer', fontFamily: "'Outfit',sans-serif" }}>
+                    {busy ? 'Executing…' : '▶ Execute'}
+                  </button>
+                )}
+              </div>
+
+              {srcName !== '' || sr.sourceReport !== undefined ? (
+                <div>
+                  <FieldLabel required>Report</FieldLabel>
+                  <div style={{ maxWidth: 420 }}>
+                    {pick(srcName, v => upd({ sourceReport: v }),
+                      rptList.filter(r => r.value !== reportName).map(r => ({ v: r.value, l: `${r.label} (${r.value})` })),
+                      '— pick a report —')}
+                  </div>
+                  {srcBusy && <div style={{ marginTop: 8, fontSize: 12, color: '#9ca3af' }}>Loading {srcName}…</div>}
+                  {!srcBusy && srcName && !srcDef && (
+                    <div style={{ marginTop: 8, fontSize: 12, color: '#b45309' }}>
+                      "{srcName}" could not be read — pick another report.
+                    </div>
+                  )}
+                  {!srcBusy && srcDef && (
+                    <div style={{ marginTop: 10, fontSize: 11.5, color: '#4b5563', background: '#f0f6ff', border: '1px solid #cfe0ff', borderRadius: 7, padding: '9px 11px', lineHeight: 1.6 }}>
+                      Its SQL, columns and parameters are used as they are — change them in that
+                      report and this one follows. It runs <b>once per opened row</b>, so
+                      <b> Load on click</b> is always on for it.
+                      {srcDef.params.length > 0 && (
+                        <div style={{ marginTop: 5 }}>
+                          Its parameters: <code style={{ fontFamily: "'JetBrains Mono',monospace", color: '#0747bd' }}>
+                            {srcDef.params.map(n => `:${n}`).join('   ')}
+                          </code> — pick one on the <b>Sub Column</b> side of a Link pair to send
+                          this row's value into it; the rest are filled from this report's own parameters.
+                        </div>
+                      )}
+                      <div style={{ marginTop: 5 }}>
+                        {srcDef.cols.length} column(s). Leave the columns grid below empty to use
+                        that report's own captions and formats.
+                      </div>
+                    </div>
+                  )}
+                </div>
+              ) : (
+                <>
+                  <div style={{ border: '1px solid #e5e7eb', borderRadius: 8, overflow: 'hidden' }}>
+                    <MonacoEditor height="200px" language="sql" theme="vs" value={sr.sqlData}
+                      onChange={(v?: string) => upd({ sqlData: v ?? '' })}
+                      options={{ minimap: { enabled: false }, fontSize: 13, lineNumbers: 'on', wordWrap: 'on',
+                        scrollBeyondLastLine: false, renderLineHighlight: 'line', automaticLayout: true,
+                        fontFamily: "'JetBrains Mono', monospace", tabSize: 2,
+                        placeholder: 'SELECT subnodc3, cstyleno, pcs FROM ordcombo ...' }} />
+                  </div>
+                  <div style={{ fontSize: 11.5, color: '#6b7280', marginTop: 8, lineHeight: 1.6 }}>
+                    {sr.loadOnClick
+                      ? 'Runs once for each opened row, with this report\'s parameters plus the link values.'
+                      : 'Runs once for the page with the report\'s own parameters — not once per row.'}
+                  </div>
+                </>
+              )}
+            </div>
+
+            <div style={{ ...sectionBox, marginBottom: 20, ...off }}>
+              <div style={sectionBoxTitle}>Link</div>
+              <div style={{ fontSize: 11.5, color: '#6b7280', marginBottom: 10, lineHeight: 1.6 }}>
+                Every pair must match for a detail row to belong to a master row, read left to
+                right as <code style={{ fontFamily: "'JetBrains Mono',monospace" }}>master · condition · sub</code>.
+                The master side can be a column of the row <b>or a report parameter</b> (shown
+                as <code style={{ fontFamily: "'JetBrains Mono',monospace" }}>:name</code>) — use a parameter to
+                hold every row's detail to the date range or the company the user picked.
+                Mind the direction: the parameter is on the LEFT, so a date range reads
+                <code style={{ fontFamily: "'JetBrains Mono',monospace" }}> :sdate ≤ vdate</code> and
+                <code style={{ fontFamily: "'JetBrains Mono',monospace" }}> :edate ≥ vdate</code>, not the other way round.
+                A sub-grid needs two: the header key <b>and</b> the row link — subkey / subno
+                values restart in each voucher, so the header key keeps other vouchers out.
+                <br />
+                <b>=</b> is the fast one — it buckets the detail rows once for the page. The
+                others are checked row by row, so keep at least one <b>=</b> pair when the report
+                is long. <b>&gt; &gt;= &lt; &lt;=</b> compare as numbers when both sides are
+                numbers, otherwise as text (ISO dates sort correctly either way).
+                <b> like</b> takes the sub column as the pattern, <code style={{ fontFamily: "'JetBrains Mono',monospace" }}>%</code> and
+                <code style={{ fontFamily: "'JetBrains Mono',monospace" }}> _</code> as in SQL and
+                case-insensitive; with no wildcard it means <i>contains</i>.
+              </div>
+              {pairs.map((l, i) => (
+                <div key={i} style={{ display: 'flex', gap: 12, alignItems: 'flex-end', flexWrap: 'wrap', marginBottom: 8 }}>
+                  <div style={{ flex: '1 1 230px' }}>
+                    {i === 0 && <FieldLabel required>Master Column</FieldLabel>}
+                    {/* A column of the row, or a report parameter — stored as
+                        `:name` so it reads the same way it would in SQL. */}
+                    <select value={l.master} onChange={e => setPair(i, { master: e.target.value })}
+                      style={{ width: '100%', padding: '7px 8px', border: '1px solid #e5e7eb', borderRadius: 6, fontSize: 13, background: '#fff', color: '#111', cursor: 'pointer', outline: 'none', fontFamily: "'Outfit',sans-serif" }}
+                      onFocus={e => e.currentTarget.style.borderColor = '#0747bd'}
+                      onBlur={e => e.currentTarget.style.borderColor = '#e5e7eb'}>
+                      <option value="" style={optStyle}>— column of the main report —</option>
+                      <optgroup label="Report columns" style={optStyle}>
+                        {masterCols.map(c => (
+                          <option key={c.cname} value={c.cname} style={optStyle}>{c.caption || c.cname} ({c.cname})</option>
+                        ))}
+                      </optgroup>
+                      {(params ?? []).filter(pm => pm.paramName).length > 0 && (
+                        <optgroup label="Report parameters" style={optStyle}>
+                          {(params ?? []).filter(pm => pm.paramName).map(pm => (
+                            <option key={`:${pm.paramName}`} value={`:${pm.paramName}`} style={optStyle}>
+                              {pm.paramCaption || pm.paramName} (:{pm.paramName})
+                            </option>
+                          ))}
+                        </optgroup>
+                      )}
+                      {/* keep a value whose column / parameter has since been renamed */}
+                      {l.master && !masterCols.some(c => c.cname === l.master)
+                        && !(params ?? []).some(pm => `:${pm.paramName}` === l.master) && (
+                        <option value={l.master} style={optStyle}>{l.master} (missing)</option>
+                      )}
+                    </select>
+                  </div>
+                  <div style={{ flex: '0 0 92px' }}>
+                    {i === 0 && <FieldLabel>Condition</FieldLabel>}
+                    <select value={l.op ?? '='} onChange={e => setPair(i, { op: e.target.value as SubLinkOp })}
+                      title="How the two columns are compared"
+                      style={{ width: '100%', padding: '9px 8px', borderRadius: 7, boxSizing: 'border-box',
+                        border: '1.5px solid #e5e7eb', fontSize: 13, outline: 'none', background: '#fff', color: '#111827',
+                        textAlign: 'center', cursor: 'pointer', fontFamily: "'JetBrains Mono', monospace" }}>
+                      {SUB_LINK_OPS.map(o => <option key={o.v} value={o.v} style={optStyle}>{o.l}</option>)}
+                    </select>
+                  </div>
+                  <div style={{ flex: '1 1 230px' }}>
+                    {i === 0 && <FieldLabel required>Sub Column</FieldLabel>}
+                    {/* A column of the detail result, or a parameter of the sub
+                        query — the master value is then sent INTO the query. */}
+                    <select value={l.sub} onChange={e => setPair(i, { sub: e.target.value })}
+                      style={{ width: '100%', padding: '7px 8px', border: '1px solid #e5e7eb', borderRadius: 6, fontSize: 13, background: '#fff', color: '#111', cursor: 'pointer', outline: 'none', fontFamily: "'Outfit',sans-serif" }}
+                      onFocus={e => e.currentTarget.style.borderColor = '#0747bd'}
+                      onBlur={e => e.currentTarget.style.borderColor = '#e5e7eb'}>
+                      <option value="" style={optStyle}>{srcName ? '— pick a column or parameter —' : '— Execute the SQL first —'}</option>
+                      {subResultCols.length > 0 && (
+                        <optgroup label="Result columns" style={optStyle}>
+                          {subResultCols.map(c => (
+                            <option key={c.cname} value={c.cname} style={optStyle}>{c.caption || c.cname} ({c.cname})</option>
+                          ))}
+                        </optgroup>
+                      )}
+                      {subSqlParams.length > 0 && (
+                        <optgroup label="Sub report SQL parameters — value is sent in" style={optStyle}>
+                          {subSqlParams.map(n => (
+                            <option key={`:${n}`} value={`:${n}`} style={optStyle}>:{n}</option>
+                          ))}
+                        </optgroup>
+                      )}
+                      {l.sub && !subResultCols.some(c => c.cname === l.sub) && !subSqlParams.some(n => `:${n}` === l.sub) && (
+                        <option value={l.sub} style={optStyle}>{l.sub} (missing)</option>
+                      )}
+                    </select>
+                  </div>
+                  <button onClick={() => upd({ links: pairs.filter((_, k) => k !== i) })}
+                    disabled={pairs.length === 1} title="Remove this pair"
+                    style={{ marginBottom: 1, padding: '6px 10px', border: '1px solid #fca5a5', borderRadius: 6,
+                      background: pairs.length === 1 ? '#f9fafb' : '#fff5f5', color: pairs.length === 1 ? '#d1d5db' : '#dc2626',
+                      fontSize: 13, cursor: pairs.length === 1 ? 'not-allowed' : 'pointer' }}>✕</button>
+                </div>
+              ))}
+              <button onClick={() => upd({ links: [...pairs, { master: '', sub: '', op: '=' }] })}
+                style={{ marginTop: 2, padding: '5px 12px', border: '1px dashed #c3cadb', borderRadius: 6, background: '#fff',
+                  color: '#0747bd', fontSize: 12.5, fontWeight: 600, cursor: 'pointer', fontFamily: "'Outfit',sans-serif" }}>
+                + Add Link Column
+              </button>
+              {feedPairs.length > 0 && (
+                <div style={{ marginTop: 10, fontSize: 11.5, lineHeight: 1.6, borderRadius: 7, padding: '9px 11px',
+                  ...(sr.loadOnClick
+                    ? { color: '#4b5563', background: '#f0f6ff', border: '1px solid #cfe0ff' }
+                    : { color: '#9a3412', background: '#fff7ed', border: '1px solid #fed7aa' }) }}>
+                  {(sr.loadOnClick || srcName) ? (
+                    <>
+                      <b>{feedPairs.map(l => l.sub).join(', ')}</b> {feedPairs.length === 1 ? 'is a parameter' : 'are parameters'} of
+                      the sub query, so the master value is sent <b>into</b> the SQL instead of being
+                      compared to a result column. The query does the filtering itself.
+                    </>
+                  ) : (
+                    <>
+                      <b>{feedPairs.map(l => l.sub).join(', ')}</b> {feedPairs.length === 1 ? 'is a parameter' : 'are parameters'} of
+                      the sub query, which needs <b>Load on click</b> — one page-level query cannot
+                      carry a different value for each master row, so the parameter goes out empty
+                      and the sub report comes back with nothing. Turn Load on click on above, or
+                      pick a result column here instead.
+                    </>
+                  )}
+                </div>
+              )}
+              {!linkOk && sr.enabled && (
+                <div style={{ marginTop: 10, fontSize: 12, color: '#b45309' }}>
+                  Both link columns are needed — without them css-app cannot tell which detail rows belong to which master row, and the sub report stays hidden.
+                </div>
+              )}
+            </div>
+
+            {sr.column.length > 0 && (
+              <div style={{ ...sectionBox, ...off }}>
+                <div style={sectionBoxTitle}>Sub Report Columns</div>
+                <table style={{ width: '100%', borderCollapse: 'collapse', fontSize: 12.5 }}>
+                  <thead>
+                    <tr style={{ background: '#f3f5fa' }}>
+                      {['', 'Column', 'Caption', 'Type', 'Width', 'Dec', 'Align', 'Total', 'Hidden'].map((h, i) => (
+                        <th key={i} style={{ padding: '7px 9px', textAlign: 'left', fontWeight: 700, color: '#374151', borderBottom: '1px solid #e5e7eb', whiteSpace: 'nowrap' }}>{h}</th>
+                      ))}
+                    </tr>
+                  </thead>
+                  <tbody>
+                    {sr.column.map((c, i) => (
+                      <tr key={c.cname} style={{ background: i % 2 ? '#fafbfd' : '#fff' }}>
+                        <td style={{ padding: '4px 6px', borderBottom: '1px solid #f1f3f7', whiteSpace: 'nowrap' }}>
+                          <button onClick={() => move(i, -1)} disabled={i === 0} title="Move up"
+                            style={{ border: '1px solid #e5e7eb', background: '#fff', borderRadius: 4, cursor: i === 0 ? 'not-allowed' : 'pointer', fontSize: 10, padding: '1px 5px', color: '#6b7280' }}>▲</button>
+                          <button onClick={() => move(i, 1)} disabled={i === sr.column.length - 1} title="Move down"
+                            style={{ border: '1px solid #e5e7eb', background: '#fff', borderRadius: 4, cursor: i === sr.column.length - 1 ? 'not-allowed' : 'pointer', fontSize: 10, padding: '1px 5px', color: '#6b7280', marginLeft: 3 }}>▼</button>
+                        </td>
+                        <td style={{ padding: '4px 9px', borderBottom: '1px solid #f1f3f7', fontFamily: "'JetBrains Mono',monospace", color: '#6b7280' }}>{c.cname}</td>
+                        <td style={{ padding: '4px 6px', borderBottom: '1px solid #f1f3f7' }}>
+                          <input value={c.caption} onChange={e => setCol(i, { caption: e.target.value })}
+                            style={{ width: '100%', minWidth: 110, padding: '4px 7px', border: '1px solid #e5e7eb', borderRadius: 5, fontSize: 12.5, background: '#fff', color: '#111', outline: 'none' }} />
+                        </td>
+                        <td style={{ padding: '4px 6px', borderBottom: '1px solid #f1f3f7' }}>
+                          <select value={c.dataType} onChange={e => setCol(i, { dataType: e.target.value as any })}
+                            style={{ padding: '4px 6px', border: '1px solid #e5e7eb', borderRadius: 5, fontSize: 12, background: '#fff', color: '#111', cursor: 'pointer' }}>
+                            {['character', 'numeric', 'date', 'image'].map(t => <option key={t} value={t}>{t}</option>)}
+                          </select>
+                        </td>
+                        <td style={{ padding: '4px 6px', borderBottom: '1px solid #f1f3f7' }}>
+                          <input type="number" min={0} max={600} step={10} value={c.colWith ?? ''}
+                            placeholder="auto" title="Column width in px — empty lets it size to the content"
+                            onChange={e => setCol(i, { colWith: e.target.value === '' ? undefined as any : Math.max(0, Math.min(600, +e.target.value)) })}
+                            style={{ width: 62, padding: '4px 6px', border: '1px solid #e5e7eb', borderRadius: 5, fontSize: 12.5, background: '#fff', color: '#111', outline: 'none' }} />
+                        </td>
+                        <td style={{ padding: '4px 6px', borderBottom: '1px solid #f1f3f7' }}>
+                          <input type="number" min={0} max={6} value={c.colDecimal ?? 0} disabled={c.dataType !== 'numeric'}
+                            onChange={e => setCol(i, { colDecimal: Math.max(0, Math.min(6, +e.target.value)) })}
+                            style={{ width: 52, padding: '4px 6px', border: '1px solid #e5e7eb', borderRadius: 5, fontSize: 12.5, background: c.dataType === 'numeric' ? '#fff' : '#f9fafb', color: '#111', outline: 'none' }} />
+                        </td>
+                        <td style={{ padding: '4px 6px', borderBottom: '1px solid #f1f3f7' }}>
+                          <select value={c.alignment ?? 'left'} onChange={e => setCol(i, { alignment: e.target.value as any })}
+                            style={{ padding: '4px 6px', border: '1px solid #e5e7eb', borderRadius: 5, fontSize: 12, background: '#fff', color: '#111', cursor: 'pointer' }}>
+                            {['left', 'center', 'right'].map(t => <option key={t} value={t}>{t}</option>)}
+                          </select>
+                        </td>
+                        <td style={{ padding: '4px 9px', borderBottom: '1px solid #f1f3f7', textAlign: 'center' }}>
+                          <input type="checkbox" checked={!!c.displayToatl} disabled={c.dataType !== 'numeric'}
+                            onChange={e => setCol(i, { displayToatl: e.target.checked })} style={{ cursor: c.dataType === 'numeric' ? 'pointer' : 'not-allowed', margin: 0 }} />
+                        </td>
+                        <td style={{ padding: '4px 9px', borderBottom: '1px solid #f1f3f7', textAlign: 'center' }}>
+                          <input type="checkbox" checked={!!c.hidden} onChange={e => setCol(i, { hidden: e.target.checked })}
+                            style={{ cursor: 'pointer', margin: 0 }} />
+                        </td>
+                      </tr>
+                    ))}
+                  </tbody>
+                </table>
+              </div>
+            )}
+          </>
+        )
+      })()}
+
+      {/* Delete confirmation — same dialog as removing a report */}
+      {confirmDel !== null && list[confirmDel] && (
+        <div onClick={() => setConfirmDel(null)}
+          style={{ position: 'fixed', inset: 0, zIndex: 3000, background: 'rgba(17,24,39,.45)', display: 'flex', alignItems: 'center', justifyContent: 'center', padding: 20 }}>
+          <div onClick={e => e.stopPropagation()}
+            style={{ width: 440, maxWidth: '100%', background: '#fff', borderRadius: 12, boxShadow: '0 20px 50px rgba(0,0,0,.25)', overflow: 'hidden', animation: 'popIn .14s ease-out', fontFamily: "'Outfit', sans-serif" }}>
+            <div style={{ padding: '20px 24px 4px', display: 'flex', gap: 14, alignItems: 'flex-start' }}>
+              <div style={{ width: 38, height: 38, borderRadius: '50%', background: '#fee2e2', color: '#ca0c45', display: 'flex', alignItems: 'center', justifyContent: 'center', fontSize: 19, flexShrink: 0 }}>🗑</div>
+              <div style={{ minWidth: 0 }}>
+                <div style={{ fontSize: 16, fontWeight: 700, color: '#111827', marginBottom: 5 }}>Delete this sub report?</div>
+                <div style={{ fontSize: 13.5, color: '#4b5563', lineHeight: 1.55 }}>
+                  <b style={{ color: '#111827', wordBreak: 'break-word' }}>{list[confirmDel].caption || list[confirmDel].name}</b>
+                  {' '}goes with its SQL, columns and link settings. This cannot be undone.
+                </div>
+                {delUsedBy.length > 0 && (
+                  <div style={{ marginTop: 10, fontSize: 12.5, color: '#92400e', background: '#fffbeb', border: '1px solid #fde68a', borderRadius: 7, padding: '8px 10px', lineHeight: 1.55 }}>
+                    {delUsedBy.length === 1 ? 'Column ' : 'Columns '}
+                    <b>{delUsedBy.map(c => c.caption || c.cname).join(', ')}</b>
+                    {delUsedBy.length === 1 ? ' opens it' : ' open it'} — that setting is cleared too.
+                  </div>
+                )}
+                <div style={{ marginTop: 10, fontSize: 12, color: '#6b7280' }}>
+                  Save the report to keep the change.
+                </div>
+              </div>
+            </div>
+            <div style={{ display: 'flex', justifyContent: 'flex-end', gap: 10, padding: '18px 24px 20px' }}>
+              <button onClick={() => setConfirmDel(null)}
+                style={{ padding: '8px 20px', borderRadius: 8, border: '1px solid #e5e7eb', background: '#fff', color: '#374151', fontSize: 13.5, fontWeight: 600, cursor: 'pointer', fontFamily: "'Outfit', sans-serif" }}
+                onMouseEnter={e => e.currentTarget.style.background = '#f9fafb'}
+                onMouseLeave={e => e.currentTarget.style.background = '#fff'}>Cancel</button>
+              <button autoFocus onClick={() => doRemove(confirmDel)}
+                style={{ padding: '8px 22px', borderRadius: 8, border: 'none', background: '#ca0c45', color: '#fff', fontSize: 13.5, fontWeight: 700, cursor: 'pointer', fontFamily: "'Outfit', sans-serif", boxShadow: '0 2px 8px rgba(202,12,69,.25)', minWidth: 110 }}
+                onMouseEnter={e => e.currentTarget.style.background = '#a80a39'}
+                onMouseLeave={e => e.currentTarget.style.background = '#ca0c45'}>Yes, delete</button>
+            </div>
+          </div>
+        </div>
+      )}
+    </div>
+  )
+}
 
 function SummaryTab({ columns, summary, onChange }: { columns: ColumnData[]; summary: any[]; onChange: (rows: SummaryRow[]) => void }) {
   const cols = columns.filter(c => !c.hidden)
@@ -4973,5 +6904,7 @@ const selectSm    = (): React.CSSProperties => ({ width: '100%', padding: '7px 1
 const rowCardStyle: React.CSSProperties = { background: '#fff', borderRadius: 8, border: '1px solid #e5e7eb', padding: '14px 16px', boxShadow: '0 1px 3px rgba(0,0,0,.04)' }
 const delBtnStyle: React.CSSProperties = { background: 'none', border: 'none', cursor: 'pointer', color: '#9ca3af', fontSize: 15, padding: '4px 6px', borderRadius: 4 }
 const arrowBtn:   React.CSSProperties = { background: 'none', border: 'none', cursor: 'pointer', color: '#9ca3af', fontSize: 9, padding: 1, lineHeight: 1 }
+/** A native <option> does not inherit its <select>'s colours — white background, black text. */
+const optStyle: React.CSSProperties = { background: '#fff', color: '#111827' }
 const sectionBox: React.CSSProperties = { background: '#fff', borderRadius: 8, border: '1px solid #e5e7eb', padding: '16px 18px' }
 const sectionBoxTitle: React.CSSProperties = { fontSize: 11, fontWeight: 700, color: '#9ca3af', textTransform: 'uppercase', letterSpacing: '0.08em', fontFamily: "'JetBrains Mono', monospace", marginBottom: 12 }
