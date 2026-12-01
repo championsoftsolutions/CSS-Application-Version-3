@@ -13,7 +13,7 @@ const path     = require('path');
 const archiver = require('archiver');
 const crypto   = require('crypto');
 const { Pool } = require('pg');
-const { authenticate } = require('../middleware/auth');
+const { authenticate, requireSuperAdmin } = require('../middleware/auth');
 
 const DB_JSON    = path.join((process.env.APP_ROOT || process.cwd()), 'data/databases.json');
 const SCRIPT_DIR = path.join((process.env.APP_ROOT || process.cwd()), 'Webservicefiles');
@@ -689,7 +689,7 @@ async function buildFullExport(client, schemaName, mode, emit = () => {}, cfg = 
 
 const exportSessions = new Map(); // token → { res, data }
 
-router.get('/:app/progress', authenticate, async (req, res) => {
+router.get('/:app/progress', authenticate, requireSuperAdmin, async (req, res) => {
   const { app } = req.params;
   const mode = req.query.mode === 'structure' ? 'structure'
              : req.query.mode === 'ddl'       ? 'ddl'
@@ -834,7 +834,7 @@ router.get('/:app/download/:token', (req, res) => {
 });
 
 // ── GET /api/export/:app ──────────────────────────────────────────────────────
-router.get('/:app', authenticate, async (req, res) => {
+router.get('/:app', authenticate, requireSuperAdmin, async (req, res) => {
   const { app } = req.params;
   const mode = req.query.mode === 'structure' ? 'structure'
              : req.query.mode === 'ddl'       ? 'ddl'

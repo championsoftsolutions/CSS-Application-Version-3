@@ -10,7 +10,7 @@ const path    = require('path');
 
 const { createDBDefTable } = require('../builder/defTable');  // multi-DB router (Oracle/MSSQL/MySQL/PG)
 const { addInstance }      = require('../services/instanceManager');
-const { authenticate }     = require('../middleware/auth');
+const { authenticate, requireSuperAdmin, denyCssAdminNonSuperAdmin } = require('../middleware/auth');
 const { isLicenceValid, getLicenceMessage, getLicencefile } = require('./validateLicence');
 
 const fname     = path.join((process.env.APP_ROOT || process.cwd()), 'data/databases.json');
@@ -47,7 +47,7 @@ function buildDisplayEntry(body, userField, extra = {}) {
  * Test DB connection without creating anything.
  * Returns { success, message } — used by admin UI before Create Application.
  */
-router.post('/testconnection', authenticate, async (req, res) => {
+router.post('/testconnection', authenticate, denyCssAdminNonSuperAdmin, async (req, res) => {
   const body = req.body
   const { server, service, port, user, password, dbtype = 'postgres' } = body
   if (!server || !service || !user || !password) {
@@ -103,7 +103,7 @@ router.post('/testconnection', authenticate, async (req, res) => {
  * GET /v3/app/list
  * Returns all apps from databases.json for the app selector
  */
-router.get('/list', authenticate, (req, res) => {
+router.get('/list', authenticate, requireSuperAdmin, (req, res) => {
   try {
     const dbData = JSON.parse(fs.readFileSync(fname, 'utf8'))
     // databases.json format: { display: [{lable, user, dbtype, server, ...}], database: [...] }
@@ -222,7 +222,7 @@ router.post('/previewoldscreen', authenticate, async (req, res) => {
  * Read old Oracle screen definition via tstructs/axpdc/axpflds
  * and register it as a new CSS app entry in databases.json.
  */
-router.post('/linkoldapp', authenticate, async (req, res) => {
+router.post('/linkoldapp', authenticate, denyCssAdminNonSuperAdmin, async (req, res) => {
   const { lable, dbtype = 'oracle', server, port, service, user, password, screenName, convertOnly } = req.body
   if (!screenName) return res.status(400).json({ success: false, message: 'screenName required' })
 
@@ -302,7 +302,7 @@ router.post('/linkoldapp', authenticate, async (req, res) => {
     return res.status(200).json({ success: false, message: err.message })
   }
 })
-router.post('/createdb', async (req, res) => {
+router.post('/createdb', authenticate, requireSuperAdmin, async (req, res) => {
   const body = req.body;
   const required = ['lable', 'server', 'service', 'user', 'password', 'newUser', 'NewPassword'];
   const missing  = required.filter(k => !body[k]);
@@ -357,7 +357,7 @@ router.post('/createdb', async (req, res) => {
 const { testDbConnection } = require('../services/dbConnTest');
 const testLinkDb = (b) => testDbConnection(b, 'exists');
 
-router.post('/linkdb/test', authenticate, async (req, res) => {
+router.post('/linkdb/test', authenticate, requireSuperAdmin, async (req, res) => {
   const b = req.body || {};
   const missing = ['server', 'service', 'user', 'password', 'schema'].filter(k => !b[k]);
   if (missing.length) return res.status(400).json({ success: false, message: `Missing: ${missing.join(', ')}` });
@@ -370,7 +370,7 @@ router.post('/linkdb/test', authenticate, async (req, res) => {
 /**
  * POST /api/v3/app/linkdb
  */
-router.post('/linkdb', async (req, res) => {
+router.post('/linkdb', authenticate, requireSuperAdmin, async (req, res) => {
   const body = req.body;
   const required = ['lable', 'server', 'service', 'user', 'password', 'schema', 'schemaPassword'];
   const missing  = required.filter(k => !body[k]);
@@ -517,7 +517,7 @@ router.get('/appsetting', (req, res) => {
   }
 });
 
-router.put('/appsetting', authenticate, (req, res) => {
+router.put('/appsetting', authenticate, requireSuperAdmin, (req, res) => {
   try {
     const appName = req.query.app || '';
     const { licence, licenceMSG, licData, status, message, ...cleanBody } = req.body;
@@ -673,7 +673,7 @@ router.post('/grant-shared-views/:lable', authenticate, async (req, res) => {
  * POST /api/v3/app/queryoldiviews
  * List all views from old Oracle IVIEWS table
  */
-router.post('/queryoldiviews', authenticate, async (req, res) => {
+router.post('/queryoldiviews', authenticate, requireSuperAdmin, async (req, res) => {
   const { dbtype = 'oracle', server, port, service, user, password } = req.body
   try {
     let rows = []
@@ -702,7 +702,7 @@ router.post('/queryoldiviews', authenticate, async (req, res) => {
  * POST /api/v3/app/previewoldiview
  * Fetch full IVIEWS record for a given rname and convert to CSS cView schema
  */
-router.post('/previewoldiview', authenticate, async (req, res) => {
+router.post('/previewoldiview', authenticate, requireSuperAdmin, async (req, res) => {
   const { dbtype = 'oracle', server, port, service, user, password, rname } = req.body
   if (!rname) return res.status(400).json({ success: false, message: 'rname required' })
   try {
@@ -754,7 +754,7 @@ router.post('/previewoldiview', authenticate, async (req, res) => {
  * POST /api/v3/app/importoldiview
  * Save an old IVIEWS record as a new cssiviews row in the target CSS app
  */
-router.post('/importoldiview', authenticate, async (req, res) => {
+router.post('/importoldiview', authenticate, requireSuperAdmin, async (req, res) => {
   const { dbtype = 'oracle', server, port, service, user, password, rname, targetApp } = req.body
   if (!rname || !targetApp) return res.status(400).json({ success: false, message: 'rname and targetApp required' })
   try {
@@ -1291,7 +1291,7 @@ function axpRowsToScheme(rows, screenName) {
  * as base64 + screen list ordered by CREATEDON.
  * NEW route — does NOT touch previewoldscreen (used by css-dev).
  */
-router.post('/previewtstructs', authenticate, async (req, res) => {
+router.post('/previewtstructs', authenticate, requireSuperAdmin, async (req, res) => {
   const { dbtype = 'oracle', server, port, service, user, password, screenName } = req.body
   try {
     const oracledb = require('oracledb')
@@ -1411,7 +1411,7 @@ router.post('/previewtstructs', authenticate, async (req, res) => {
  * POST /api/v3/app/saveschemefromprops
  * Save a parsed CSS scheme (from previewtstructs propsJson) to a target CSS app
  */
-router.post('/saveschemefromprops', authenticate, async (req, res) => {
+router.post('/saveschemefromprops', authenticate, requireSuperAdmin, async (req, res) => {
   const { lable, scheme } = req.body
   if (!lable)  return res.status(400).json({ success: false, message: 'lable required' })
   if (!scheme) return res.status(400).json({ success: false, message: 'scheme required' })
@@ -1659,7 +1659,7 @@ module.exports = router;
 /**
  * DELETE /api/v3/app/delete/:lable
  */
-router.delete('/delete/:lable', authenticate, async (req, res) => {
+router.delete('/delete/:lable', authenticate, requireSuperAdmin, async (req, res) => {
   const { lable } = req.params;
   const { user: superUser, password: superPassword } = req.body;
   if (!superUser || !superPassword) return res.status(400).json({ success: false, message: 'Superuser user and password are required.' });
@@ -1712,7 +1712,33 @@ router.delete('/delete/:lable', authenticate, async (req, res) => {
         const adminPool   = new PgPool({ host, port, database, user: superUser, password: superPassword, max: 1 });
         const adminClient = await adminPool.connect();
         try {
-          await adminClient.query(`DROP SCHEMA IF EXISTS "${schemaName}" CASCADE`);
+          // Its own connections go first — they hold locks on the app's tables (the CSS server
+          // keeps a pool open), and the drop below would wait on them or fail.
+          await adminClient.query(`SELECT pg_terminate_backend(pid) FROM pg_stat_activity WHERE usename = $1 AND pid <> pg_backend_pid()`, [schemaName]).catch(() => {});
+          // One DROP SCHEMA … CASCADE takes a lock on EVERY table, index and sequence in a single
+          // transaction: a big app (Garment: ~400 tables, ~540 indexes) ran past
+          // max_locks_per_transaction → "out of shared memory", and nothing was dropped.
+          // Each object is dropped in its own statement (its own transaction) instead; the
+          // schema is dropped last, when it is (nearly) empty.
+          const q = (sql, p) => adminClient.query(sql, p);
+          const objs = await q(
+            `SELECT c.relname, c.relkind FROM pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace
+              WHERE n.nspname = $1 AND c.relkind IN ('r','p','v','m','S','f')
+                AND NOT EXISTS (SELECT 1 FROM pg_inherits i WHERE i.inhrelid = c.oid)   -- partitions go with their parent
+              ORDER BY CASE c.relkind WHEN 'v' THEN 1 WHEN 'm' THEN 2 WHEN 'p' THEN 3 WHEN 'r' THEN 4 WHEN 'f' THEN 5 ELSE 6 END`, [schemaName]);
+          const kw = { v: 'VIEW', m: 'MATERIALIZED VIEW', p: 'TABLE', r: 'TABLE', f: 'FOREIGN TABLE', S: 'SEQUENCE' };
+          let dropped = 0, failed = 0;
+          for (const o of objs.rows) {
+            try { await q(`DROP ${kw[o.relkind]} IF EXISTS "${schemaName}"."${o.relname}" CASCADE`); dropped++ }
+            catch (e) { failed++; if (failed <= 5) console.warn('[delete-app] drop', o.relname, e.message) }
+          }
+          const fns = await q(
+            `SELECT p.oid::regprocedure::text AS sig, p.prokind FROM pg_proc p JOIN pg_namespace n ON n.oid = p.pronamespace WHERE n.nspname = $1`, [schemaName]);
+          for (const f of fns.rows) {
+            await q(`DROP ${f.prokind === 'p' ? 'PROCEDURE' : f.prokind === 'a' ? 'AGGREGATE' : 'FUNCTION'} IF EXISTS ${f.sig} CASCADE`).catch(() => {});
+          }
+          steps.push(`Objects dropped: ${dropped}${failed ? ` (${failed} left for the schema drop)` : ''}`);
+          await q(`DROP SCHEMA IF EXISTS "${schemaName}" CASCADE`);
           steps.push('Schema dropped');
           try {
             await adminClient.query(`SELECT pg_terminate_backend(pid) FROM pg_stat_activity WHERE usename = $1 AND pid <> pg_backend_pid()`, [schemaName]);
@@ -1751,7 +1777,7 @@ router.delete('/delete/:lable', authenticate, async (req, res) => {
 /**
  * PUT /api/v3/app/rename
  */
-router.put('/rename', authenticate, (req, res) => {
+router.put('/rename', authenticate, requireSuperAdmin, (req, res) => {
   const { oldLable, newLable } = req.body;
   if (!oldLable || !newLable) return res.status(400).json({ success: false, message: 'oldLable and newLable are required.' });
   if (oldLable === newLable) return res.status(400).json({ success: false, message: 'New name is the same as the current name.' });
@@ -1789,7 +1815,7 @@ const os     = require('os');
 const { validateLicence } = require('./validateLicence');
 const licUpload = multer({ dest: os.tmpdir(), limits: { fileSize: 1 * 1024 * 1024 } });
 
-router.post('/licence/upload', authenticate, licUpload.single('file'), async (req, res) => {
+router.post('/licence/upload', authenticate, requireSuperAdmin, licUpload.single('file'), async (req, res) => {
   if (!req.file) return res.status(400).json({ success: false, message: 'No file uploaded.' });
   const tmpPath = req.file.path;
   const licPath = path.join((process.env.APP_ROOT || process.cwd()), 'data', 'licence.json');

@@ -117,10 +117,10 @@ interface CompConfig {
 }
 interface ActionItem  { id: string; caption: string; linkType: string; linkName: string; linkParam: string; popup?: boolean }
 interface CompRelation { id: string; targetId: string; paramMap: string; drilldown?: boolean }
-interface Component  { id: string; type: string; title: string; span: number; sql: string; config: CompConfig; data?: any; loading?: boolean; error?: string; drillLabel?: string; x?: number; y?: number; w?: number; h?: number }
+interface Component  { id: string; type: string; title: string; span: number; sql: string; config: CompConfig; data?: any; loading?: boolean; error?: string; drillLabel?: string; truncated?: boolean; x?: number; y?: number; w?: number; h?: number }
 interface DashRow    { id: string; components: Component[]; minHeight?: number }
 interface DashContainer { id: string; title?: string; titleColor?: string; titleBg?: string; titleSize?: number; titleBold?: boolean; background?: string; padding?: number; gap?: number; borderRadius?: number; border?: string; boxShadow?: string; components: Component[]; x?: number; y?: number; w?: number; h?: number }
-interface Dashboard  { id: string; name: string; color: string; params: DashParam[]; rows?: DashRow[]; containers?: DashContainer[]; components: Component[]; gridCols?: number; gridRowHeight?: number; gridGap?: number }
+interface Dashboard  { id: string; name: string; color: string; params: DashParam[]; rows?: DashRow[]; containers?: DashContainer[]; components: Component[]; gridCols?: number; gridRowHeight?: number; gridGap?: number; fitScreen?: boolean }
 
 interface Props {
   /** If provided, shows only this dashboard by id. If absent, shows the first dashboard. */
@@ -211,8 +211,13 @@ function parseCompData(type: string, rows: any[]): any {
     }
     const _rawVal = (() => {
       const vk = keys.find((k: string) => ['value','val','total_value','amount','qty'].includes(k.toLowerCase())) ?? keys[1] ?? keys[0]
-      if (rows.length > 1)
+      if (rows.length > 1) {
+        // rows that form a time series (a spark / period column) — the KPI is the latest value;
+        // adding up 12 monthly closing balances gave a meaningless total
+        const series = keys.some((k: string) => ['spark','period','month','date','dt','week','year'].includes(k.toLowerCase()))
+        if (series) return rows[rows.length - 1]?.[vk] ?? null
         return rows.reduce((acc: number, row: any) => acc + (parseFloat(row[vk] ?? 0) || 0), 0)
+      }
       // Check raw null explicitly — ci() skips null values
       const rawDirect = r[vk]
       if (rawDirect === null || rawDirect === undefined) return null
@@ -352,6 +357,19 @@ export default function DashboardViewer({ dashboardId }: Props) {
   const [appVars, setAppVars] = useState<Record<string,any>>(() => svc.variables ?? {})
   const [overlayStack, setOverlayStack] = useState<{ comp: Component; label: string; srcId: string }[]>([])
   const overlay = overlayStack.length > 0 ? overlayStack[overlayStack.length - 1] : null
+  // Drill into a widget itself: re-run its SQL with the clicked row's values as parameters
+  // (the old code opened an overlay of the same widget with the same data — only a Back button)
+  const runSelfDrill = (srcComp: Component, paramValues: Record<string, any>, extra: Record<string, any>) => {
+    if (!app || !srcComp.sql?.trim()) return
+    const label = Object.entries(extra).filter(([, v]) => v !== '' && v != null).slice(0, 3).map(([k, v]) => `${k}: ${v}`).join(', ')
+    pushOverlay({ comp: { ...srcComp, loading: true, error: undefined }, label: `${srcComp.title ?? ''}${label ? ' · ' + label : ''}`, srcId: srcComp.id })
+    runDashboardQuery(app, srcComp.sql, withAppVars(srcComp.sql, { ...paramValues, ...extra }, (svc as any)?.variables)).then(r => {
+      const err = r.data?.status === false ? (r.data.message || 'Query error') : undefined
+      const done: Component = { ...srcComp, loading: false, error: err, drillLabel: label || undefined,
+        truncated: !!r.data?.truncated, data: err ? undefined : parseCompData(srcComp.type, r.data?.rows ?? []) }
+      setOverlayStack((prev: any[]) => prev.map((o: any, i: number) => i === prev.length - 1 && o.srcId === srcComp.id ? { ...o, comp: done } : o))
+    }).catch((e: any) => setOverlayStack((prev: any[]) => prev.map((o: any, i: number) => i === prev.length - 1 && o.srcId === srcComp.id ? { ...o, comp: { ...srcComp, loading: false, error: e?.message || 'Drill failed' } } : o)))
+  }
   const pushOverlay = (item: { comp: Component; label: string; srcId: string }) =>
     setOverlayStack(prev => [...prev, item])
   const popOverlay = () => setOverlayStack(prev => prev.slice(0, -1))
@@ -375,10 +393,25 @@ export default function DashboardViewer({ dashboardId }: Props) {
   const [lastRefreshTime, setLastRefreshTime] = useState<Date | null>(null)
   // Export (PDF / HTML / Image) — hooks must stay above the early returns below
   const canvasRef = useRef<HTMLDivElement>(null)
+  // the canvas' real size: the grid used window.innerWidth, which ignores the menu sidebar —
+  // the right-hand widgets spilled out and the page scrolled sideways
+  const [canvasSize, setCanvasSize] = useState<{ w: number; h: number }>({ w: 0, h: 0 })
+  useEffect(() => {
+    const el = canvasRef.current; if (!el) return
+    const measure = () => setCanvasSize(s => (s.w === el.clientWidth && s.h === el.clientHeight) ? s : { w: el.clientWidth, h: el.clientHeight })
+    measure()
+    const ro = new ResizeObserver(measure); ro.observe(el)
+    return () => ro.disconnect()
+  })
   const [exportOpen, setExportOpen] = useState(false)
   const [exporting, setExporting]   = useState<string | null>(null)
   const activeDashCacheRef = useRef<Record<string, { rows: any[] }> | null>(null)
   const runAllInProgress = useRef(false)
+  const runGenRef = useRef(0)                 // latest runAll — an older (slower) one must not overwrite it
+  const dashboardsRef = useRef<Dashboard[]>([])   // latest state for timers (auto-refresh)
+  dashboardsRef.current = dashboards
+  const paramChangedRef = useRef(false)       // filters changed since load → results are not the default cache
+  const paramTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null)
 
   useEffect(() => {
     console.debug('[DashboardViewer:useEffect:app]', { app })
@@ -402,6 +435,7 @@ export default function DashboardViewer({ dashboardId }: Props) {
 
   const runAll = useCallback(async (dash: Dashboard, forceRefresh = false, paramChanged = false) => {
     if (!app) return
+    const gen = ++runGenRef.current
     runAllInProgress.current = true
     const paramValues: Record<string, any> = {}
     dash.params.forEach(p => { paramValues[p.key] = p.value })
@@ -457,7 +491,11 @@ export default function DashboardViewer({ dashboardId }: Props) {
     prevExprApplied.current = false
     }
     const freshComponents: Record<string, { rows: any[] }> = {}
-    const results = await Promise.all(dash.components.map(async comp => {
+    // widgets inside containers live only in containers[].components — they were marked loading
+    // but never queried, so they spun forever
+    const containerComps = (dash.containers ?? []).flatMap((ct: DashContainer) => ct.components)
+      .filter((c: Component) => !dash.components.some((x: Component) => x.id === c.id))
+    const results = await Promise.all([...dash.components, ...containerComps].map(async comp => {
       try {
         if ((comp.config as any)?.staticHtml || !comp.sql?.trim())
           return { ...comp, loading: false, data: comp.data ?? null }
@@ -474,11 +512,13 @@ export default function DashboardViewer({ dashboardId }: Props) {
           return { ...comp, loading: false, error: r.data.message || 'Query error', data: undefined }
         const rows = r.data?.rows ?? []
         freshComponents[_safeName(compKey)] = { rows }   // collect for bulk save
-        return { ...comp, loading: false, data: parseCompData(comp.type, rows) }
+        return { ...comp, loading: false, truncated: !!r.data?.truncated, data: parseCompData(comp.type, rows) }
       } catch (e: any) {
         return { ...comp, loading: false, error: e.message }
       }
     }))
+    // a newer run (filter typed again, refresh) started meanwhile — its results win
+    if (gen !== runGenRef.current) return
     // 1 POST — save all fresh components at once
     // Skip cache save when parameter changed — param-filtered data must not be cached
     // (cache is for default/initial load only; param changes always re-query)
@@ -504,7 +544,7 @@ export default function DashboardViewer({ dashboardId }: Props) {
       const compMap = new Map(results.map((c: Component) => [c.id, c]))
       const newRows = (d.rows ?? []).map(r => ({ ...r, components: r.components.map((c: Component) => compMap.get(c.id) ?? c) }))
       const newContainers = (d.containers ?? []).map((ct: DashContainer) => ({ ...ct, components: ct.components.map((c: Component) => compMap.get(c.id) ?? c) }))
-      return { ...d, components: results, rows: newRows, containers: newContainers }
+      return { ...d, components: d.components.map((c: Component) => compMap.get(c.id) ?? c), rows: newRows, containers: newContainers }
     }))
   }, [app])
 
@@ -563,7 +603,8 @@ export default function DashboardViewer({ dashboardId }: Props) {
       })
       const merged: Record<string,string> = { ...paramValues, ...overrides }
       const drillLabel = Object.entries(overrides).filter(([,v]) => v !== '').map(([k,v]) => `${k}: ${v}`).join(', ') || undefined
-      const targetCompDef = (dash.components ?? []).find((c: Component) => c.id === rel.targetId)
+      const targetCompDef = [...(dash.components ?? []), ...(dash.containers ?? []).flatMap((ct: DashContainer) => ct.components)]
+        .find((c: Component) => c.id === rel.targetId)
       const wasHidden = targetCompDef?.config?.hidden ?? false
       if (!targetCompDef) return
       runDashboardQuery(app, targetCompDef.sql, withAppVars(targetCompDef.sql, merged, (svc as any)?.variables)).then(r => {
@@ -675,16 +716,23 @@ export default function DashboardViewer({ dashboardId }: Props) {
       const mins = Math.max(0.5, comp.config.refreshInterval ?? 5)
       const id = setInterval(async () => {
         if (!app) return
+        // the filters as they are NOW (the timer was set up with the values of an older render)
+        const cur = dashboardsRef.current.find(d => d.id === activeDash.id) ?? activeDash
         const paramValues: Record<string, any> = {}
-        activeDash.params.forEach((p: DashParam) => { paramValues[p.key] = p.value })
+        cur.params.forEach((p: DashParam) => { paramValues[p.key] = p.value })
+        let next: Partial<Component>
         try {
           const r = await runDashboardQuery(app, comp.sql, withAppVars(comp.sql, paramValues, (svc as any)?.variables))
-          setDashboards(prev => prev.map(d => {
-            if (d.id !== activeDash.id) return d
-            const upd = (c: Component) => c.id === comp.id ? { ...c, data: parseCompData(c.type, r.data?.rows ?? []) } : c
-            return { ...d, components: d.components.map(upd), rows: (d.rows ?? []).map(r2 => ({ ...r2, components: r2.components.map(upd) })) }
-          }))
-        } catch {}
+          next = r.data?.status === false
+            ? { error: r.data.message || 'Query error', data: undefined }
+            : { error: undefined, truncated: !!r.data?.truncated, data: parseCompData(comp.type, r.data?.rows ?? []) }
+        } catch (e: any) { next = { error: e?.message || 'Refresh failed' } }
+        setDashboards(prev => prev.map(d => {
+          if (d.id !== activeDash.id) return d
+          const upd = (c: Component) => c.id === comp.id ? { ...c, ...next } : c
+          return { ...d, components: d.components.map(upd), rows: (d.rows ?? []).map(r2 => ({ ...r2, components: r2.components.map(upd) })),
+            containers: (d.containers ?? []).map((ct: DashContainer) => ({ ...ct, components: ct.components.map(upd) })) }
+        }))
       }, mins * 60 * 1000)
       timers.push(id)
     })
@@ -697,9 +745,14 @@ export default function DashboardViewer({ dashboardId }: Props) {
       const next = prev.map(d => d.id === activeId
         ? { ...d, params: d.params.map(p => p.key === key ? { ...p, value: val } : p) }
         : d)
-      const dash = next.find(d => d.id === activeId)
-      // forceRefresh=true, paramChanged=true — bypass cache + don't save param-filtered results
-      if (dash) setTimeout(() => runAll(dash, true, true), 0)
+      paramChangedRef.current = true
+      // forceRefresh=true, paramChanged=true — bypass cache + don't save param-filtered results.
+      // Debounced: typing in a text filter used to start a full run per keystroke.
+      if (paramTimerRef.current) clearTimeout(paramTimerRef.current)
+      paramTimerRef.current = setTimeout(() => {
+        const dash = dashboardsRef.current.find(d => d.id === activeId)
+        if (dash) runAll(dash, true, true)
+      }, 300)
       return next
     })
   }
@@ -937,16 +990,18 @@ body{margin:0;background:#f0f2f7;font-family:system-ui,-apple-system,'Segoe UI',
             No components in this dashboard
           </div>
         ) : (
-          <GridLayout
-            className="layout"
-            layout={(() => {
-              const cols = activeDash.gridCols ?? 12
+          (() => {
+          const _cols = activeDash.gridCols ?? 12
+          const _gap = activeDash.gridGap ?? 8
+          const _layout = (() => {
+              const cols = _cols
               const allItems = [
                 ...(activeDash.components ?? []).map((c: Component, i: number) => ({
                   i: c.id,
                   x: c.x ?? (i * 8) % cols,
                   y: c.y ?? Math.floor(i * 8 / cols) * 4,
-                  w: c.w ?? 8, h: c.h ?? 4, static: true, minW: 2, minH: 3,
+                  // same minimum as the designer — a KPI card saved 1-2 rows high stays that high
+                  w: c.w ?? 8, h: c.h ?? 4, static: true, minW: 1, minH: ['kpi', 'kpis', 'number', 'text'].includes(c.type) ? 1 : 2,
                 })),
                 ...(activeDash.containers ?? []).map((ct: DashContainer) => ({
                   i: ct.id, x: ct.x ?? 0, y: ct.y ?? 0, w: ct.w ?? 4, h: ct.h ?? 6, static: true,
@@ -964,9 +1019,18 @@ body{margin:0;background:#f0f2f7;font-family:system-ui,-apple-system,'Segoe UI',
                 }
                 return packed
               })
-            })()}
-            width={typeof window !== 'undefined' ? window.innerWidth - 32 : 1200}
-            gridConfig={{ cols: activeDash.gridCols ?? 12, rowHeight: activeDash.gridRowHeight ?? 50, margin: [activeDash.gridGap ?? 8, activeDash.gridGap ?? 8] as [number, number], containerPadding: [0, 0] as [number, number] }}
+            })()
+          // Fit to screen: rows share the canvas height, so the whole dashboard shows without a
+          // vertical scroll (never below 30px a row — then it scrolls as before)
+          const _rows = _layout.reduce((m, it) => Math.max(m, it.y + it.h), 0)
+          const _fitH = activeDash.fitScreen && canvasSize.h > 0 && _rows > 0
+            ? Math.max(30, Math.floor((canvasSize.h - 32 - _gap * (_rows - 1)) / _rows)) : 0
+          return (
+          <GridLayout
+            className="layout"
+            layout={_layout}
+            width={canvasSize.w > 0 ? Math.max(320, canvasSize.w - 32) : (typeof window !== 'undefined' ? window.innerWidth - 32 : 1200)}
+            gridConfig={{ cols: _cols, rowHeight: _fitH || (activeDash.gridRowHeight ?? 50), margin: [_gap, _gap] as [number, number], containerPadding: [0, 0] as [number, number] }}
             dragConfig={{ enabled: false }}
             resizeConfig={{ enabled: false }}
             autoSize
@@ -999,7 +1063,7 @@ body{margin:0;background:#f0f2f7;font-family:system-ui,-apple-system,'Segoe UI',
                           const rawKeys = Object.keys(rowData).filter((k: string) => !['label','val','spark','name','badge','btype','pct'].includes(k))
                           const extra: Record<string, any> = {}
                           rawKeys.forEach((k: string) => { extra[k] = rowData[k] })
-                          pushOverlay({ comp: srcComp, label: srcComp.title ?? '', srcId: srcComp.id })
+                          runSelfDrill(srcComp, paramValues, extra)
                         }} />
                     </div>
                   </div>
@@ -1013,16 +1077,24 @@ body{margin:0;background:#f0f2f7;font-family:system-ui,-apple-system,'Segoe UI',
                       const pv: Record<string,any> = {}; dash.params.forEach(p => { pv[p.key] = p.value })
                       const dashKey = _safeName(dash.name || dash.id)
                       const compKey = _safeName(comp.title || comp.id)
+                      const apply = (patch: Partial<Component>) => {
+                        const upd = (c: Component) => c.id === comp.id ? { ...c, loading: false, ...patch } : c
+                        setDashboards(prev => prev.map(d => d.id === activeId ? { ...d, components: d.components.map(upd), rows: (d.rows ?? []).map(rw => ({ ...rw, components: rw.components.map(upd) })),
+                          containers: (d.containers ?? []).map((ct: DashContainer) => ({ ...ct, components: ct.components.map(upd) })) } : d))
+                      }
                       runDashboardQuery(app, comp.sql, withAppVars(comp.sql, pv, (svc as any)?.variables)).then(r => {
+                        if (r.data?.status === false) { apply({ error: r.data.message || 'Query error', data: undefined }); return }
                         const rows = r.data?.rows ?? []
-                        // Update only this component in the cache file (merge)
-                        getDashCache(app, dashKey).then(existing => {
-                          const merged = { ...(existing?.components ?? {}), [compKey]: { rows } }
-                          setDashCacheBulk(app, dashKey, merged).catch(() => {})
-                        }).catch(() => setDashCache(app, dashKey, compKey, rows).catch(() => {}))
-                        const upd = (c: Component) => c.id === comp.id ? { ...c, loading: false, data: parseCompData(c.type, rows) } : c
-                        setDashboards(prev => prev.map(d => d.id === activeId ? { ...d, components: d.components.map(upd), rows: (d.rows ?? []).map(rw => ({ ...rw, components: rw.components.map(upd) })) } : d))
-                      }).catch(() => {})
+                        // Update only this component in the cache file (merge) — not when the filters have
+                        // been changed: the cache is the dashboard's default view
+                        if (!paramChangedRef.current) {
+                          getDashCache(app, dashKey).then(existing => {
+                            const merged = { ...(existing?.components ?? {}), [compKey]: { rows } }
+                            setDashCacheBulk(app, dashKey, merged).catch(() => {})
+                          }).catch(() => setDashCache(app, dashKey, compKey, rows).catch(() => {}))
+                        }
+                        apply({ error: undefined, truncated: !!r.data?.truncated, data: parseCompData(comp.type, rows) })
+                      }).catch((e: any) => apply({ error: e?.message || 'Refresh failed' }))
                     }
                   }}
                   onExpand={() => setExpandComp(comp)}
@@ -1038,7 +1110,7 @@ body{margin:0;background:#f0f2f7;font-family:system-ui,-apple-system,'Segoe UI',
                     const rawKeys = Object.keys(rowData).filter((k: string) => !['label','val','spark','name','badge','btype','pct'].includes(k))
                     const extra: Record<string,any> = {}
                     rawKeys.forEach((k: string) => { extra[k] = rowData[k] })
-                    pushOverlay({ comp: srcComp, label: srcComp.title ?? '', srcId: srcComp.id })
+                    runSelfDrill(srcComp, paramValues, extra)
                   }} />
                 </div>
               )
@@ -1081,6 +1153,8 @@ body{margin:0;background:#f0f2f7;font-family:system-ui,-apple-system,'Segoe UI',
               </div>
             ))}
           </GridLayout>
+          )
+          })()
         )}
       </div>
     </div>
@@ -1433,7 +1507,9 @@ function CompCard({ comp, onRefresh, onReset, onNavigate, chartRefs, dashParams,
           ? <div style={{ color: '#9ca3af', fontSize: 12 }}>Loading…</div>
           : comp.error
           ? <div style={{ color: '#ca0c45', fontSize: 11 }}>{comp.error}</div>
-          : <CompBody comp={comp} chartRefs={chartRefs} appName={_app || ''} dashName={dashName} dashParams={dashParams} fullHeight={fullHeight} preloadedCache={preloadedCache} onCacheUpdate={onCacheUpdate}
+          : <>{comp.truncated && <div title="The query returned more rows than the dashboard row limit — totals and charts use only these rows"
+              style={{ fontSize: 10.5, color: '#b45309', background: '#fffbeb', border: '1px solid #fde68a', borderRadius: 4, padding: '1px 6px', marginBottom: 4, alignSelf: 'flex-start' }}>⚠ First rows only (row limit reached)</div>}
+            <CompBody comp={comp} chartRefs={chartRefs} appName={_app || ''} dashName={dashName} dashParams={dashParams} fullHeight={fullHeight} preloadedCache={preloadedCache} onCacheUpdate={onCacheUpdate}
             onRowClick={(rowData: any) => {
               // KPI Cards: a script action beats the link settings
               if ((comp.type as string) === 'kpis' && String((comp.config as any)?.kpisAction ?? '').trim()) {
@@ -1486,7 +1562,7 @@ function CompCard({ comp, onRefresh, onReset, onNavigate, chartRefs, dashParams,
               onNavigate(comp.config.linkType!, comp.config.linkName!, params, comp.config.linkPopup)
             }
             }}
-          />}
+          /></>}
       </div>
       {comp.config?.actions && comp.config.actions.length > 0 && (
         <ActionMenu actions={comp.config.actions} comp={comp} darkBg={darkBg} onNavigate={onNavigate} dashParams={dashParams} currentUser={currentUser} appVars={appVars} />
@@ -2110,6 +2186,8 @@ function TabsComp({ comp, appName, dashName, dashParams, preloadedCache, onCache
     (comp.config?.tabItems ?? [{ label: 'Tab 1', compType: 'table', sql: '', staticHtml: '', config: {} }])
 
   const paramsKey = JSON.stringify((dashParams ?? []).map((p: any) => `${p.key}=${p.value}`))
+  const firstParamsKey = useRef(paramsKey)           // the filters the default cache belongs to
+  const filtered = paramsKey !== firstParamsKey.current
   useEffect(() => { setTabComps({}) }, [paramsKey])
 
   useEffect(() => {
@@ -2137,10 +2215,17 @@ function TabsComp({ comp, appName, dashName, dashParams, preloadedCache, onCache
       setLoading(l => ({ ...l, [activeTab]: true }))
       runDashboardQuery(appName, tab.sql, withAppVars(tab.sql, bindParams, (_tabSvc as any)?.variables))
         .then(res => {
+          if (res.data?.status === false) {
+            setTabComps(d => ({ ...d, [activeTab]: {
+              id: `${comp.id}_tab_${activeTab}`, type: 'text', title: '', sql: '', config: {},
+              data: { content: `<p style="color:#ef4444;font-size:12px;padding:8px">${String(res.data.message || 'Query error').replace(/</g, '&lt;')}</p>` }, loading: false
+            }}))
+            return
+          }
           const rows: any[] = res.data?.rows ?? res.data?.data ?? []
           applyRows(rows)
-          // Save into dashboard cache
-          if (dashName && appName) {
+          // Save into dashboard cache — default filters only (filtered results must not be cached)
+          if (dashName && appName && !filtered) {
             setDashCache(appName, dashName, tabKey, rows).catch(() => {})
             onCacheUpdate?.({ [tabKey]: { rows } })
           }
@@ -2155,7 +2240,11 @@ function TabsComp({ comp, appName, dashName, dashParams, preloadedCache, onCache
     // Wait for preloadedCache to load (runAll async) before deciding to fetch
     // If preloadedCache is null, it means runAll hasn't completed yet — skip for now
     // When preloadedCache becomes available, useEffect re-runs (!! dependency)
-    if (preloadedCache === null || preloadedCache === undefined) {
+    // filters changed → the cached rows are the default view: query instead
+    if (filtered) { fetchAndSave(); return }
+    // no cache given (a Tabs widget inside a container) → just query
+    if (preloadedCache === undefined) { fetchAndSave(); return }
+    if (preloadedCache === null) {
       // Cache not yet loaded — will retry when preloadedCache arrives
       return
     }

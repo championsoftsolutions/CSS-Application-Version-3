@@ -1,0 +1,68 @@
+{
+  "general": {
+    "applicationTitle": ""
+  },
+  "parameters": [
+    {
+      "id": "p_1783420339122_z9scm",
+      "name": "IO_Caption",
+      "title": "",
+      "type": "variable",
+      "valueType": "Value",
+      "value": "CO  Number",
+      "hidden": false
+    },
+    {
+      "id": "p_1783510067226_e2hpv",
+      "name": "login_company",
+      "title": "Company",
+      "type": "parameter",
+      "valueType": "Query",
+      "value": "select distinct b.companyname from userlist a \njoin userbranch a1 on a.userlistid = a1.userlistid\njoin company b on a1.company = b.companyid \nwhere a.uname = :username and a.allbranch = 'No'\nunion\nselect a1.companyname from company a1 where  1=(select lcompany from userlist where uname= :username ) and companyid>1\norder by 1",
+      "hidden": false
+    },
+    {
+      "id": "p_1789799818524_4b17z",
+      "name": "comp_led_flag",
+      "title": "Company Wise Ledger",
+      "type": "variable",
+      "valueType": "Query",
+      "value": "select a.compled from adminsetup a",
+      "hidden": true
+    },
+    {
+      "id": "p_1794573656130_m1nc5",
+      "name": "customTheme",
+      "title": "customTheme",
+      "type": "variable",
+      "valueType": "Value",
+      "value": "true",
+      "hidden": false
+    }
+  ],
+  "mail": {
+    "service": "Gmail / Google Workspace",
+    "secureConnection": false,
+    "rejectUnauthorized": false,
+    "username": "pingme000@gmail.com",
+    "password": "fkomkrncjoqdndrx",
+    "host": "smtp.gmail.com",
+    "port": "587"
+  },
+  "others": {
+    "loginControl": false,
+    "loginStartTime": "08:00",
+    "loginEndTime": "22:21",
+    "idleSession": true,
+    "idleTimeout": "60",
+    "idleTimeoutNotify": "5",
+    "passwordResetDays": "90",
+    "notifications": true,
+    "chat": true,
+    "esslEnabled": false
+  },
+  "version": "2.0.0",
+  "company": {
+    "name": ""
+  }
+}

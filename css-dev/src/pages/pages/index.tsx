@@ -458,6 +458,22 @@ export default function PagesPage() {
   const [openAction, setOpenAction] = useState<string | null>(null)  // button id whose Action editor is open
   const [openKpi, setOpenKpi]       = useState<string | null>(null)  // kpi component id whose card settings are open
 
+  // unsaved-changes check: the editor state right after open / new / save is remembered, and
+  // a switch to another page asks first when it differs (edits were lost silently)
+  const snapRef = useRef<string>('')
+  const takeSnapRef = useRef(false)
+  const curSnap = () => JSON.stringify({ name, caption, style, layout,
+    containers: containers.map(({ id: _i, ...c }) => ({ ...c, components: (c.components || []).map(({ id: _m, ...m }: any) => ({ ...m, children: m.children?.map(({ id: _c, ...ch }: any) => ch) })) })),
+    relations: relations.map(({ id: _r, ...r }) => ({ ...r, map: r.map.map(({ id: _x, ...m }) => m) })) })
+  useEffect(() => {
+    if (takeSnapRef.current) { snapRef.current = curSnap(); takeSnapRef.current = false }
+  // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [name, caption, style, layout, containers, relations])
+  const confirmLeave = () => {
+    if (!editing || !snapRef.current || curSnap() === snapRef.current) return true
+    return window.confirm('This page has unsaved changes. Leave without saving?')
+  }
+
   const loadLists = useCallback(async () => {
     if (!app) return
     setLoading(true)
@@ -509,11 +525,17 @@ export default function PagesPage() {
   }, [relations, containers, ensureReportCols])
 
   const newPage = () => {
+    if (saving || !confirmLeave()) return
+    takeSnapRef.current = true
     setLoadedName(null); setName(''); setCaption(''); setStyle(defaultStyleJson()); setLayout('column')
     setContainers([newContainer('screen', 1)]); setRelations([]); setEditing(true)
   }
 
   const openPage = (p: PageRow) => {
+    // no switching while a save runs — the save would then mark the OTHER page as loaded
+    // and its Delete button would delete the page just saved
+    if (saving || !confirmLeave()) return
+    takeSnapRef.current = true
     let d: any = {}
     try { d = p.pagedata ? JSON.parse(p.pagedata) : {} } catch { d = {} }
     setLoadedName(p.name); setName(p.name); setCaption(p.caption || p.name)
@@ -576,8 +598,21 @@ export default function PagesPage() {
 
   // container ops
   const addContainer = (kind: Kind) => setContainers(cs => [...cs, newContainer(kind, cs.length + 1)])
-  const updContainer = (id: string, patch: Partial<Container>) => setContainers(cs => cs.map(c => c.id === id ? { ...c, ...patch } : c))
-  const delContainer = (id: string) => setContainers(cs => cs.filter(c => c.id !== id))
+  const updContainer = (id: string, patch: Partial<Container>) => {
+    // a rename is carried into the relations (they point at containers by NAME — a rename left
+    // master / detail pointing at nothing and master-detail stopped working silently)
+    const old = containers.find(c => c.id === id)
+    if (old && patch.name !== undefined && patch.name !== old.name) {
+      const from = old.name, to = patch.name
+      setRelations(rs => rs.map(r => ({ ...r, master: r.master === from ? to : r.master, detail: r.detail === from ? to : r.detail })))
+    }
+    setContainers(cs => cs.map(c => c.id === id ? { ...c, ...patch } : c))
+  }
+  const delContainer = (id: string) => {
+    const gone = containers.find(c => c.id === id)?.name
+    if (gone) setRelations(rs => rs.map(r => ({ ...r, master: r.master === gone ? '' : r.master, detail: r.detail === gone ? '' : r.detail })))
+    setContainers(cs => cs.filter(c => c.id !== id))
+  }
   const moveContainer = (i: number, dir: -1 | 1) => setContainers(cs => { const a = [...cs]; const j = i + dir; if (j < 0 || j >= a.length) return a;[a[i], a[j]] = [a[j], a[i]]; return a })
 
   // component ops (plain only)
@@ -728,6 +763,16 @@ export default function PagesPage() {
   const validate = (): string | null => {
     if (!name.trim())    return 'Page name is required'
     if (!caption.trim()) return 'Caption is required'
+    if (!loadedName) {
+      const nk = name.trim().toLowerCase()
+      // a page must not share a screen's / report's name (the menu reused that screen's tab)
+      // nor look like their menu rows (page<x> / rpt<x>)
+      if (/^(page|rpt)./.test(nk)) return 'A page name cannot start with "page" or "rpt"'
+      if (forms.some((f: any) => String(f.name || '').trim().toLowerCase() === nk)) return `"${name.trim()}" is already a screen name`
+      if (reports.some((r: any) => String(r.rname || '').trim().toLowerCase() === nk)) return `"${name.trim()}" is already a report name`
+      // a NEW page with an existing page's name silently replaced that page
+      if (pages.some(pg => String(pg.name || '').trim().toLowerCase() === nk)) return `A page named "${name.trim()}" already exists`
+    }
     // page style must be a valid JSON object
     if (style.trim()) {
       try {
@@ -769,10 +814,13 @@ export default function PagesPage() {
       if (rseen.has(rk)) return `Duplicate relation name: ${r.name}`
       rseen.add(rk)
       if (!r.master) return `Relation "${r.name}": choose a master container`
+      const cnames = new Set(containers.map(c => c.name))
+      if (!cnames.has(r.master)) return `Relation "${r.name}": master container "${r.master}" no longer exists`
       const toWindow = r.openTarget === 'popup' || r.openTarget === 'tab'
       if (r.openDynamic && !r.openNameCol) return `Relation "${r.name}": choose the column that holds the report / screen name`
       if (toWindow && !r.openDynamic && !r.openName?.trim()) return `Relation "${r.name}": choose the report / screen to open`
       if (!toWindow && !r.detail) return `Relation "${r.name}": choose a detail container`
+      if (!toWindow && !cnames.has(r.detail)) return `Relation "${r.name}": detail container "${r.detail}" no longer exists`
       if (!toWindow && r.master === r.detail) return `Relation "${r.name}": master and detail must differ`
       if (!toWindow && containers.find(c => c.name === r.detail)?.kind === 'iframe' && !r.openDynamic && !r.openName?.trim())
         return `Relation "${r.name}": choose the screen whose print shows in the iFrame`
@@ -829,7 +877,9 @@ export default function PagesPage() {
           map: r.map.filter(m => m.target.trim() && m.source.trim()).map(m => ({ target: m.target.trim(), source: m.source.trim() })),
         })),
       }
-      await savePage(app, { name: name.trim(), caption: caption.trim(), pagedata })
+      const { data: sr } = await savePage(app, { name: name.trim(), caption: caption.trim(), pagedata, isNew: !loadedName })
+      if (sr?.status === false) throw { response: { data: sr } }
+      snapRef.current = curSnap()
       toast.success('Page saved'); setLoadedName(name.trim()); await loadLists()
     } catch (e: any) {
       toast.error(e.response?.data?.message || 'Save failed')
@@ -873,7 +923,9 @@ export default function PagesPage() {
     if (!window.confirm(`Delete page "${caption || loadedName}"? This removes it from the menu.`)) return
     setSaving(true)
     try {
-      await deletePage(app, loadedName)
+      const { data: dr } = await deletePage(app, loadedName)
+      if (dr?.status === false) throw { response: { data: dr } }
+      snapRef.current = ''
       toast.success('Page deleted')
       setEditing(false); setLoadedName(null)
       await loadLists()
@@ -902,7 +954,7 @@ export default function PagesPage() {
           {loading ? <div style={{ padding: 16, fontSize: 12, color: '#9ca3af' }}>Loading…</div>
             : pages.length === 0 ? <div style={{ padding: 16, fontSize: 12, color: '#9ca3af', fontStyle: 'italic' }}>No pages yet</div>
             : pages.map(p => (
-              <div key={p.id} onClick={() => openPage(p)} style={{ padding: '9px 14px', cursor: 'pointer', fontSize: 13, borderBottom: '1px solid #f0f0f0',
+              <div key={p.id} onClick={() => openPage(p)} style={{ padding: '9px 14px', cursor: saving ? 'wait' : 'pointer', fontSize: 13, borderBottom: '1px solid #f0f0f0',
                 background: loadedName === p.name && editing ? 'rgba(7,71,189,.06)' : 'transparent',
                 borderLeft: loadedName === p.name && editing ? `3px solid ${BLUE}` : '3px solid transparent' }}>
                 <div style={{ display: 'flex', alignItems: 'center', gap: 6 }}>

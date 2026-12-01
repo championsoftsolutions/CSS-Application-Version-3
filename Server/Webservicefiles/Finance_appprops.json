@@ -74,6 +74,33 @@
       "valueType": "Query",
       "value": "select sfinyrcode from financial_year fy  order by fy.startdate desc",
       "hidden": false
+    },
+    {
+      "id": "p_1792911479237_8ug4p",
+      "name": "login_finSdate",
+      "title": "Login Fin Start Date",
+      "type": "variable",
+      "valueType": "Query",
+      "value": "SELECT TO_CHAR(fy.startdate::date, 'DD/MM/YYYY') AS enddate\nFROM   financial_year fy\nWHERE  fy.sfinyrcode = :login_finyear ",
+      "hidden": false
+    },
+    {
+      "id": "p_1792911553421_hlenk",
+      "name": "login_finEdate",
+      "title": "Login Finyer End Date",
+      "type": "variable",
+      "valueType": "Query",
+      "value": "SELECT TO_CHAR(fy.enddate::date, 'DD/MM/YYYY') AS enddate\nFROM   financial_year fy\nWHERE  fy.sfinyrcode = :login_finyear ",
+      "hidden": true
+    },
+    {
+      "id": "p_1793688459937_zgzas",
+      "name": "customTheme",
+      "title": "customTheme",
+      "type": "variable",
+      "valueType": "Value",
+      "value": "true",
+      "hidden": false
     }
   ],
   "mail": {
@@ -96,7 +123,8 @@
     "notifications": true,
     "chat": true,
     "esslEnabled": true,
-    "aiAgent": true
+    "aiAgent": true,
+    "dpdpEnabled": false
   },
   "version": "2.0.0",
   "company": {

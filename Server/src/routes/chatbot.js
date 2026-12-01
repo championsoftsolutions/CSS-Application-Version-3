@@ -3,6 +3,7 @@ const express    = require('express')
 const router     = express.Router()
 const { appQuery } = require('./appUsers')
 const { resolveDbType } = require('../services/db_router')
+const { authenticate, requireSuperAdmin } = require('../middleware/auth')
 
 // ── Ensure csschatbot table exists (DB-type aware) ────────────────────────────
 async function ensureChatbotTable(app) {
@@ -61,7 +62,7 @@ router.get('/:app/config', async (req, res) => {
 })
 
 // ── PUT /api/chatbot/:app/config ──────────────────────────────────────────────
-router.put('/:app/config', async (req, res) => {
+router.put('/:app/config', authenticate, requireSuperAdmin, async (req, res) => {
   const app = req.params.app
   try {
     await ensureChatbotTable(app)

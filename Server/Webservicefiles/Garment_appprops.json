@@ -20,6 +20,15 @@
       "valueType": "Query",
       "value": "select a1.companyname from userlist a,company a1 where a.lcompany=a1.companyid and a.uname= :username and a1.companyname!='ALL'\nunion\nselect a1.companyname from company a1 where  1=(select lcompany from userlist where uname= :username ) and companyid>1\norder by 1",
       "hidden": true
+    },
+    {
+      "id": "p_1793768417892_ujsi0",
+      "name": "customTheme",
+      "title": "customTheme",
+      "type": "variable",
+      "valueType": "Value",
+      "value": "true",
+      "hidden": false
     }
   ],
   "mail": {

@@ -25,6 +25,7 @@ import 'react-resizable/css/styles.css'
 import { useAuthStore } from '../../store/auth'
 import { getCViews, runCViewSQL } from '../../api'
 import toast from 'react-hot-toast'
+import { useAppService } from '../../services/AppServiceContext'
 import { exportElement, type ExportKind } from '../../utils/exportView'
 import {
   BarChart, Bar, LineChart, Line, AreaChart, Area,
@@ -72,6 +73,74 @@ interface CTableColumn {
   header: string; fields: string[]; width?: number
   badge?: boolean; badgeColors?: Record<string, string>
   align?: 'left' | 'center' | 'right'
+  badgeColor?: string   // one badge colour for every value
+  image?: boolean; imageSize?: number; imageRound?: boolean   // image column
+}
+
+// ── Custom Table image column ────────────────────────────────────────────────
+// The field holds an image path (/api/app-users/<app>/screen/.../x.jpg), a full URL or a
+// data: URL; several paths separated by , ; or new line show side by side.
+function cImageSrcs(v: string): string[] {
+  const s = String(v ?? '').trim()
+  if (!s) return []
+  if (s.startsWith('data:')) return [s]
+  return s.split(/[,;\n]+/).map(x => x.trim()).filter(Boolean)
+    .map(x => (/^(https?:|\/|blob:)/i.test(x) ? x
+      : /^[A-Za-z0-9+/=]{100,}$/.test(x) ? `data:image/png;base64,${x}`
+      // a bare server path (upload/x.jpg, api/...) resolved against the current page URL
+      // (/app/cview/...) and showed broken — it is a server path, so anchor it at the root.
+      // A Windows drive path (D:\...) cannot be served at all and keeps the placeholder.
+      : /^[A-Za-z]:[\\/]/.test(x) ? x
+      : '/' + x.replace(/\\/g, '/')))
+}
+
+/** number from a DB value: null / '' are NOT 0 (they must not pull avg / min down), and a
+ *  formatted "1,234.50" is 1234.5 (parseFloat stopped at the comma and gave 1). */
+function cNum(v: any): number {
+  if (v === null || v === undefined) return NaN
+  if (typeof v === 'number') return v
+  const t = String(v).trim()
+  if (!t) return NaN
+  return parseFloat(/^-?[\d,]+(\.\d+)?$/.test(t) ? t.replace(/,/g, '') : t)
+}
+
+/** scope keys come from panel titles / column names — "2024_target" or a column called
+ *  `case` / `new` is not a valid parameter name, and ONE such key made new Function()
+ *  throw, so EVERY formula panel silently showed 0. Such keys are left out. */
+const C_RESERVED = new Set(('break case catch class const continue debugger default delete do else enum export extends false finally for function if import in instanceof new null return super switch this throw true try typeof var void while with yield let static implements interface package private protected public await arguments eval undefined NaN Infinity').split(' '))
+function cSafeScope(scope: Record<string, any>): Record<string, any> {
+  const out: Record<string, any> = {}
+  for (const [k, v] of Object.entries(scope || {})) if (/^[A-Za-z_$][A-Za-z0-9_$]*$/.test(k) && !C_RESERVED.has(k)) out[k] = v
+  return out
+}
+
+/** :login_company / :login_branch … in the cView script / filter SQL are filled from the
+ *  application variables (as dashboards do); before, every such param was sent as NULL. */
+function cWithAppVars(sql: string, params: Record<string, any> | undefined, vars: any): Record<string, any> {
+  const out: Record<string, any> = { ...(params ?? {}) }
+  if (!vars) return out
+  for (const m of String(sql || '').matchAll(/(?<!:):([a-zA-Z_][a-zA-Z0-9_]*)/g)) {
+    const k = m[1]
+    if ((out[k] === undefined || out[k] === null || out[k] === '') && vars[k] !== undefined && vars[k] !== null) out[k] = vars[k]
+  }
+  return out
+}
+function CImageCell({ value, size, round, align }: { value: string; size?: number; round?: boolean; align?: string }) {
+  const srcs = cImageSrcs(value)
+  const px = size && size > 8 ? size : 40
+  if (!srcs.length) return <span style={{ color:'#d1d5db', fontSize:11 }}>—</span>
+  return (
+    <div style={{ display:'flex', gap:4, flexWrap:'wrap',
+      justifyContent: align === 'center' ? 'center' : align === 'right' ? 'flex-end' : 'flex-start' }}>
+      {srcs.map((src, i) => (
+        <img key={i} src={src} alt="" loading="lazy"
+          onClick={e => { e.stopPropagation(); if ((e.currentTarget as HTMLImageElement).getAttribute('src')) window.open(src, '_blank') }}
+          onError={e => { const el = e.currentTarget as HTMLImageElement; el.onerror = null; el.removeAttribute('src'); el.alt = '📷'; el.title = 'Image not found'; el.style.cursor = 'default'; el.style.fontSize = Math.round(px / 2.6) + 'px'; el.style.textAlign = 'center'; el.style.lineHeight = px + 'px'; el.style.borderStyle = 'dashed' }}
+          style={{ width:px, height:px, objectFit:'cover', borderRadius: round ? '50%' : 6,
+            border:'1px solid #e5e7eb', background:'#f9fafb', cursor:'zoom-in', display:'block' }} />
+      ))}
+    </div>
+  )
 }
 
 interface CActionConfig {
@@ -267,8 +336,9 @@ function computeMetric(m: CMetric, rows: any[], allPanelValues: Record<string,nu
   // Cross-panel expression: (planqty/totalplanqty)*100
   if (m.panelExpr?.trim()) {
     try {
-      const keys = Object.keys(allPanelValues)
-      const vals = keys.map(k => allPanelValues[k])
+      const safe = cSafeScope(allPanelValues)
+      const keys = Object.keys(safe)
+      const vals = keys.map(k => safe[k])
       // eslint-disable-next-line no-new-func
       const result = new Function(...keys, `"use strict"; try { return (${m.panelExpr}) } catch(e) { return 0 }`)(...vals)
       return isFinite(Number(result)) ? Number(result) : 0
@@ -736,7 +806,7 @@ const GroupedTable = memo(({ panel, data, filterValues = {}, clickFilters = {} }
       })
     }
     return entries.map(([val, cnt]) => {
-      const color = bcd?.badgeColors?.[val] || bcd?.badgeColors?.[val.toUpperCase()] || STATUS_COLORS[val.toUpperCase()] || '#6b7280'
+      const color = bcd?.badgeColors?.[val] || bcd?.badgeColors?.[val.toUpperCase()] || bcd?.badgeColor || STATUS_COLORS[val.toUpperCase()] || '#6b7280'
       return (
         <span key={val} title={`${val}: ${cnt}`}
           style={{ display: 'inline-flex', alignItems: 'center', gap: 3, padding: countOnly ? '1px 7px' : '1px 8px', borderRadius: 20, background: color, color: '#fff', fontSize: 11, fontWeight: 700, marginLeft: 4, cursor: 'default' }}>
@@ -758,8 +828,9 @@ const GroupedTable = memo(({ panel, data, filterValues = {}, clickFilters = {} }
 
   const renderCell = React.useCallback((row: any, col: CTableColumn) => {
     const vals = col.fields.map(f => String(row[f.toLowerCase()] ?? row[f.toUpperCase()] ?? ''))
+    if (col.image) return <CImageCell value={vals[0]} size={col.imageSize} round={col.imageRound} align={col.align} />
     const primary = vals[0]; const secondary = vals.slice(1)
-    const bgColor = col.badge ? (col.badgeColors?.[primary] || col.badgeColors?.[primary.toUpperCase()] || STATUS_COLORS[primary.toUpperCase()] || '#6b7280') : undefined
+    const bgColor = col.badge ? (col.badgeColors?.[primary] || col.badgeColors?.[primary.toUpperCase()] || col.badgeColor || STATUS_COLORS[primary.toUpperCase()] || '#6b7280') : undefined
     return col.badge ? (
       <span style={{ display: 'inline-block', padding: '3px 12px', borderRadius: 20, background: bgColor, color: '#fff', fontSize: 11, fontWeight: 700, whiteSpace: 'nowrap' }}>{primary}</span>
     ) : (
@@ -1120,8 +1191,9 @@ const PanelCard = memo(({ panel, data, loading, clickFilters = {}, filterValues 
       if (panel.groupBy?.length) return <GroupedTable panel={panel} data={data} filterValues={filterValues} clickFilters={clickFilters} />
       const renderCell = (row: any, col: CTableColumn) => {
         const vals = col.fields.map(f => String(row[f.toLowerCase()] ?? row[f.toUpperCase()] ?? ''))
+        if (col.image) return <CImageCell value={vals[0]} size={col.imageSize} round={col.imageRound} align={col.align} />
         const primary = vals[0]; const secondary = vals.slice(1)
-        const bgColor = col.badge ? (col.badgeColors?.[primary] || col.badgeColors?.[primary.toUpperCase()] || STATUS_COLORS[primary.toUpperCase()] || '#6b7280') : undefined
+        const bgColor = col.badge ? (col.badgeColors?.[primary] || col.badgeColors?.[primary.toUpperCase()] || col.badgeColor || STATUS_COLORS[primary.toUpperCase()] || '#6b7280') : undefined
         return col.badge ? (
           <span style={{ display: 'inline-block', padding: '3px 12px', borderRadius: 20, background: bgColor, color: '#fff', fontSize: 11, fontWeight: 700, whiteSpace: 'nowrap' }}>{primary}</span>
         ) : (
@@ -2222,8 +2294,16 @@ function CViewTab({ view, app, isActive }: CViewTabProps) {
   const [reloading, setReloading]       = useState(false)
   const [dataLoading, setDataLoading]   = useState(false)
   const [lastReload, setLastReload]     = useState<string | null>(null)
+  const [loadError, setLoadError]       = useState<string | null>(null)   // query failed: shown, never cached
+  const [truncated, setTruncated]       = useState(false)                 // row cap hit — totals incomplete
   const initializingRef = useRef(false)
   const rowsRef         = useRef<any[]>([])
+  const fetchSeqRef     = useRef(0)     // only the newest script run may write rows
+  const optSeqRef       = useRef(0)     // only the newest filter-options run may write options
+  const seriesKeysRef   = useRef<Record<string, string[]>>({})   // every series key per panel (unfiltered)
+  const _svc            = useAppService()
+  const appVarsRef      = useRef<any>(null); appVarsRef.current = (_svc as any)?.variables ?? null
+  const { user: _cvUser } = useAuthStore()
 
   // Build initial filterValues — apply defaultPreset for daterange filters
   const buildInitialFv = (filters: CFilter[]) => {
@@ -2251,7 +2331,11 @@ function CViewTab({ view, app, isActive }: CViewTabProps) {
     return fv
   }
 
-  const CACHE_KEY = `cview_cache_${app}_${view.viewid}`
+  // per USER: the script sees {{username}} / login variables, so one user's rows must not be
+  // shown to the next user of the same browser
+  const _cvUserName = String(_cvUser?.username || _cvUser?.email || 'anon')
+  const CACHE_KEY = `cview_cache_${app}_${_cvUserName}_${view.viewid}`
+  const CACHE_MAX_AGE_MS = 30 * 60 * 1000
 
   const saveCache = (rows: any[]) => {
     try {
@@ -2265,7 +2349,14 @@ function CViewTab({ view, app, isActive }: CViewTabProps) {
   }
 
   const loadCache = (): { ts: string; rows: any[] } | null => {
-    try { const raw = localStorage.getItem(CACHE_KEY); if (!raw) return null; return JSON.parse(raw) }
+    try {
+      const raw = localStorage.getItem(CACHE_KEY); if (!raw) return null
+      const c = JSON.parse(raw)
+      // an empty result (old failed load) or an old one is a miss — it used to stick for good
+      if (!Array.isArray(c?.rows) || !c.rows.length) return null
+      if (!c.ts || Date.now() - new Date(c.ts).getTime() > CACHE_MAX_AGE_MS) return null
+      return c
+    }
     catch { return null }
   }
 
@@ -2285,11 +2376,15 @@ function CViewTab({ view, app, isActive }: CViewTabProps) {
 
   const loadFilterOptions = useCallback(async (v: CView, rows: any[], activeFv?: Record<string, any>) => {
     if (!v?.viewconfig?.filters?.length) return
+    const seq = ++optSeqRef.current
     const updated = await Promise.all(v.viewconfig.filters.map(async f => {
       if (!f.paramName) return f
       if (f.sql?.trim()) {
         try {
-          const { data } = await runCViewSQL(app, f.sql, {}, 500)
+          const { data } = await runCViewSQL(app, f.sql, cWithAppVars(f.sql, {}, appVarsRef.current), 500)
+          // a SQL error came back as an empty option list with no message
+          if (data?.status === false) { console.warn(`[cview] options for "${f.label || f.paramName}":`, data.message); return f }
+          if (data?.truncated) console.warn(`[cview] options for "${f.label || f.paramName}" capped at 500`)
           const sqlRows: any[] = data?.data?.rows || data?.rows || []
           const options = sqlRows.map((r: any) => {
             const rLow = Object.fromEntries(Object.entries(r).map(([k,v]) => [k.toLowerCase(), v]))
@@ -2337,6 +2432,7 @@ function CViewTab({ view, app, isActive }: CViewTabProps) {
     // We can't call setView here since view is a prop; instead we patch via a local
     // viewFilters ref — but since view is passed by parent, we store updated options
     // in a local override state.
+    if (seq !== optSeqRef.current) return   // a newer call started — its options win
     setFilterOptions(updated.map(f => ({ id: f.id, options: (f as any).options || [] })))
   }, [app, view])
 
@@ -2377,7 +2473,11 @@ function CViewTab({ view, app, isActive }: CViewTabProps) {
   const runPanels = useCallback((v: CView, fv: Record<string, any>, cf: Record<string, any>, rows: any[], dimMap?: Record<string,number>) => {
     const allPanels: CPanel[] = [
       ...(v.viewconfig.panels || []),
-      ...((v.viewconfig.containers || []).flatMap((c: any) => c.rows.flatMap((r: any) => r.panels))),
+      // tabs of a top-level container too — their panels never got data
+      ...((v.viewconfig.containers || []).flatMap((c: any) => [
+        ...(c.rows || []).flatMap((r: any) => r.panels),
+        ...(c.tabs || []).flatMap((t: any) => (t.rows || []).flatMap((r: any) => r.panels)),
+      ])),
       ...((v.viewconfig.sheets || []).flatMap((s: any) => (s.containers||[]).flatMap((ct: any) => [
         ...ct.rows.flatMap((r: any) => r.panels),
         ...(ct.tabs||[]).flatMap((t: any) => t.rows.flatMap((r: any) => r.panels)),
@@ -2455,23 +2555,29 @@ function CViewTab({ view, app, isActive }: CViewTabProps) {
         const val = fv[fil.paramName]; if (!val || (Array.isArray(val) && !val.length)) continue
         if (cfKeys.has(fil.paramName.toLowerCase())) continue
         if (v.viewconfig.filters.some(other => other.linkedColFilter === fil.paramName)) continue
-        if (fil.linkedColFilter) continue
-        if (fil.type === 'daterange' && Array.isArray(val)) {
-          const [from, to] = val
-          const rv = getRowVal(row, fil.paramName)
-          if (from && rv < from) return false
-          if (to && rv > to) return false
+        // same rules as the main filter above — this path used a two-way prefix match
+        // (blank rows matched everything, "10" matched "100") and dropped the dynamic-column
+        // date range, so a clicked source chart counted rows the other panels excluded
+        if (fil.linkedColFilter) {
+          const colName = String(fv[fil.linkedColFilter] || '').toLowerCase().replace(/\s+/g, ''); if (!colName) continue
+          if (fil.type === 'daterange' && Array.isArray(val)) {
+            const [from, to] = val; if (!from && !to) continue
+            const rv = getRowVal(row, colName); if (from && rv < from) return false; if (to && rv > to) return false
+          }
           continue
         }
         const rowVal = getRowVal(row, fil.paramName).trim()
-        if (Array.isArray(val)) {
-          const _tv = val.map((sv: string) => String(sv).trim())
-          if (!_tv.some(t => t === rowVal || t.toLowerCase() === rowVal.toLowerCase())) return false
+        if (fil.type === 'daterange' && Array.isArray(val)) {
+          const [from, to] = val; if (from && rowVal < from) return false; if (to && rowVal > to) return false
+        } else if (Array.isArray(val)) {
+          const _rv = rowVal.toLowerCase()
+          if (!val.some((sv: string) => String(sv).trim().toLowerCase() === _rv)) return false
         } else if (fil.type === 'text') {
           if (!rowVal.toLowerCase().includes(String(val).toLowerCase().trim())) return false
+        } else if (fil.type === 'date') {
+          const _sv = String(val).trim(); if (!rowVal || !(rowVal === _sv || rowVal.startsWith(_sv))) return false
         } else {
-          const _sv = String(val).trim()
-          if (_sv.toLowerCase() !== rowVal.toLowerCase() && !_sv.toLowerCase().startsWith(rowVal.toLowerCase()) && !rowVal.toLowerCase().startsWith(_sv.toLowerCase())) return false
+          if (String(val).trim().toLowerCase() !== rowVal.toLowerCase()) return false
         }
       }
       return true
@@ -2480,8 +2586,6 @@ function CViewTab({ view, app, isActive }: CViewTabProps) {
     const seriesMap: Record<string, any[]> = {}
     for (const panel of allPanels) {
       const lc = panel.labelCol?.toLowerCase(); const vc = panel.valueCol?.toLowerCase()
-      // treat whitespace-only sql as empty
-      if (panel.sql && !panel.sql.trim()) (panel as any).sql = ''
       if (!lc || !vc) { nd[panel.id] = filtered; continue }
       // clickFilter panel: exclude own filter from data so all bars show (QlikView source chart)
       // Check both clickFilters (bar-click) and filterValues (cascade) for the filter
@@ -2502,13 +2606,16 @@ function CViewTab({ view, app, isActive }: CViewTabProps) {
       const _nrmPR = (v: any) => String(v ?? '').replace(/\s+/g, ' ').trim().toLowerCase()
       // Source chart: show all series (exclude own filter so all bars remain visible)
       // Applies to both clickAction and clickFilter panels when series keys match filter values
-      const cfFilterVal = panel.clickFilter ? (clickFilters[panel.clickFilter] ?? fv[panel.clickFilterTarget || panel.clickFilter]) : null
+      // cf (this run's selections), not the clickFilters captured when runPanels was created
+      const cfFilterVal = panel.clickFilter ? (cf[panel.clickFilter] ?? fv[panel.clickFilterTarget || panel.clickFilter]) : null
       const cfFilterArr: string[] = cfFilterVal ? (Array.isArray(cfFilterVal) ? cfFilterVal.map(String) : [String(cfFilterVal)]) : []
       const effectiveFilterArr = caFilterArr.length > 0 ? caFilterArr : cfFilterArr
       const effectiveFilterKey = caFilterArr.length > 0 ? panelCaKey : panel.clickFilter || null
-      const seriesMatchesFilter = effectiveFilterKey && effectiveFilterArr.length > 0 && (panel.series?.length
-        ? panel.series.some((s: any) => effectiveFilterArr.some((f2: string) => _nrmPR(s.key) === _nrmPR(f2)))
-        : false)
+      // match against ALL series keys of the panel — panel.series used to be overwritten with
+      // only the series left after the last filter, so the result depended on run history
+      const _allSeriesKeys: string[] = [...(panel.series || []).map((s: any) => String(s.key)), ...(seriesKeysRef.current[panel.id] || [])]
+      const seriesMatchesFilter = effectiveFilterKey && effectiveFilterArr.length > 0 && _allSeriesKeys.length > 0
+        && _allSeriesKeys.some((k: string) => effectiveFilterArr.some((f2: string) => _nrmPR(k) === _nrmPR(f2)))
       const panelRows = panelCfKey
         ? filteredExcludingFv(panelCfKey)
         : seriesMatchesFilter
@@ -2516,7 +2623,7 @@ function CViewTab({ view, app, isActive }: CViewTabProps) {
           : filtered
       if (panel.type === 'kpi') {
         const kpiRows = filterRows(panelRows, panel.filterExpr)
-        const total = kpiRows.reduce((s, r) => { const v2 = parseFloat(String(r[vc] ?? 0)); return s + (isNaN(v2) ? 0 : v2) }, 0)
+        const total = kpiRows.reduce((s, r) => { const v2 = cNum(r[vc]); return s + (isNaN(v2) ? 0 : v2) }, 0)
         nd[panel.id] = [{ [vc]: total }]
       } else if (panel.type === 'kpi-multi' || panel.type === 'table' || panel.type === 'table-custom' || panel.type === 'plain' || panel.type === 'text') {
         nd[panel.id] = panelRows
@@ -2533,11 +2640,12 @@ function CViewTab({ view, app, isActive }: CViewTabProps) {
           const exprResult = Object.entries(exprGroups).map(([label, rows]: [string, any[]]) => {
             const scope: Record<string, number> = {}
             for (const key of Object.keys(rows[0] ?? {})) {
-              const nums = rows.map(r => parseFloat(String(r[key] ?? 0))).filter(v => !isNaN(v))
+              const nums = rows.map(r => cNum(r[key])).filter(v => !isNaN(v))
               scope[key.toLowerCase()] = nums.reduce((a,b) => a+b, 0)
             }
             let val = 0
-            try { val = Function(...Object.keys(scope), `return (${panel.expr})`)(...Object.values(scope)) } catch { val = 0 }
+            const _safe = cSafeScope(scope)
+            try { val = Function(...Object.keys(_safe), `return (${panel.expr})`)(...Object.values(_safe)) } catch { val = 0 }
             return { [lc]: label, [vc]: isNaN(val) ? 0 : val }
           })
           nd[panel.id] = exprResult
@@ -2548,7 +2656,7 @@ function CViewTab({ view, app, isActive }: CViewTabProps) {
           const label = String(row[lc] ?? '')
           if (!label) continue
           if (!grouped[label]) grouped[label] = []
-          const val = agg === 'count' ? 1 : parseFloat(String(row[vc] ?? 0))
+          const val = agg === 'count' ? 1 : cNum(row[vc])
           if (!isNaN(val)) grouped[label].push(val)
           else if (agg === 'count') grouped[label].push(1)
         }
@@ -2585,9 +2693,11 @@ function CViewTab({ view, app, isActive }: CViewTabProps) {
             const sKey = String(row[sc] ?? row[sc.toUpperCase()] ?? '').trim()
             if (!baseKey) continue
             if (!pivoted[xKey]) pivoted[xKey] = { [lc]: baseKey, ...(subKey ? { _subLabel: subKey, _xKey: xKey } : {}) }
-            const val = agg === 'count' ? 1 : parseFloat(String(row[vc] ?? 0))
+            const val = agg === 'count' ? 1 : cNum(row[vc])
             if (!pivoted[xKey][sKey]) pivoted[xKey][sKey] = []
-            pivoted[xKey][sKey].push(isNaN(val) ? 0 : val)
+            // a null / blank value is skipped (as in the non-series path) — pushing 0 pulled
+            // avg / min down
+            if (!isNaN(val)) pivoted[xKey][sKey].push(val)
           }
           const pivotedRows = Object.values(pivoted).map((row: any) => {
             const out: any = { [lc]: row[lc] }
@@ -2622,7 +2732,8 @@ function CViewTab({ view, app, isActive }: CViewTabProps) {
               color: matchedColor || existing?.color || COLORS[colorIdx % COLORS.length]
             }
           })
-          ;(panel as any).series = computedSeries
+          ;(panel as any).series = computedSeries   // still read by container panels for display
+          seriesKeysRef.current[panel.id] = allSeriesVals.map(String)
           seriesMap[panel.id] = computedSeries
 
         } else if (!activeSeriesCol) {
@@ -2634,10 +2745,20 @@ function CViewTab({ view, app, isActive }: CViewTabProps) {
               const bi = orderMap[String(b[lc]).trim().toUpperCase()] ?? 999
               return ai !== bi ? ai - bi : Number(b[vc]) - Number(a[vc])
             })
+            nd[panel.id] = rows_result   // an explicit order is kept whole
           } else {
-            rows_result = rows_result.sort((a, b) => Number(b[vc]) - Number(a[vc]))
+            // a date / month / year axis is a trend: keep every point, in time order (it used
+            // to keep the top 50 by value, so a daily chart showed 50 random days)
+            const _isTime = rows_result.length > 0 && rows_result.slice(0, 5).every(r =>
+              /^\d{4}(-\d{2}){0,2}/.test(String(r[lc])) || /^(jan|feb|mar|apr|may|jun|jul|aug|sep|oct|nov|dec)/i.test(String(r[lc]).trim()))
+            if (_isTime) {
+              nd[panel.id] = rows_result
+            } else {
+              rows_result = rows_result.sort((a, b) => Number(b[vc]) - Number(a[vc]))
+              nd[panel.id] = rows_result.slice(0, Number((panel as any).maxItems) > 0 ? Number((panel as any).maxItems) : 50)
+            }
           }
-          nd[panel.id] = rows_result.slice(0, 50)
+          if (!nd[panel.id]) nd[panel.id] = rows_result
         }
       }
     }
@@ -2683,7 +2804,7 @@ function CViewTab({ view, app, isActive }: CViewTabProps) {
       if (!panel.expr?.trim()) continue
       try {
         // Build scope: { panelTitle: value, valueColName: value, ...all panel values }
-        const scope: Record<string, number> = { ...globalScope }
+        const scope: Record<string, number> = cSafeScope(globalScope)
         const keys = Object.keys(scope)
         const vals = keys.map(k => scope[k])
         // eslint-disable-next-line no-new-func
@@ -2697,13 +2818,30 @@ function CViewTab({ view, app, isActive }: CViewTabProps) {
     if (Object.keys(seriesMap).length) setPanelSeries((prev: Record<string,any[]>) => ({ ...prev, ...seriesMap }))
   }, [])
 
-  const fetchFreshData = useCallback(async (v: CView) => {
+  const fetchFreshData = useCallback(async (v: CView, background = false) => {
     if (!app || !v?.viewconfig?.script) return
-    setReloading(true)
+    const seq = ++fetchSeqRef.current
+    if (!background) setReloading(true)
     try {
       const sql = v.viewconfig.script.split('\n').filter((l: string) => !l.trim().startsWith('//')).join('\n').replace(/;\s*$/, '').trim()
       if (!sql.toUpperCase().includes('SELECT')) return
-      const { data } = await runCViewSQL(app, sql, {}, 999999)
+      let data: any
+      try {
+        data = (await runCViewSQL(app, sql, cWithAppVars(sql, {}, appVarsRef.current), 999999)).data
+      } catch (e: any) {
+        data = { status: false, message: e?.response?.data?.message || e?.message || 'Request failed' }
+      }
+      if (seq !== fetchSeqRef.current) return          // a newer load started — drop this one
+      // a failed query (status:false / network) is SHOWN and never cached — it used to be
+      // saved as an empty view and every later open showed it blank without fetching again
+      if (data?.status === false) {
+        const msg = String(data.message || 'Query failed')
+        if (background) { console.warn('[cview] background refresh failed:', msg); return }   // keep the cached rows
+        setLoadError(msg); toast.error('cView: ' + msg)
+        return
+      }
+      setLoadError(null)
+      setTruncated(!!data?.truncated)
       const rows = (data?.data?.rows || data?.rows || []).map((r: any) => { const o: any = {}; for (const k of Object.keys(r)) o[k.toLowerCase()] = r[k]; return o })
       rowsRef.current = rows
       setCachedRows(rows)
@@ -2714,9 +2852,11 @@ function CViewTab({ view, app, isActive }: CViewTabProps) {
       const cur = filterValuesRef.current
       const fv = cur && Object.keys(cur).length ? cur : buildInitialFv(v.viewconfig.filters)
       void loadFilterOptions(v, rows, fv)
-      runPanels(v, fv, clickFiltersRef.current ?? {}, rows)
-    } catch {}
-    finally { setReloading(false); setDataLoading(false) }
+      runPanels(v, fv, clickFiltersRef.current ?? {}, rows, activeDimMapRef.current)
+    } catch (e: any) {
+      if (!background && seq === fetchSeqRef.current) { setLoadError(e?.message || 'Load failed'); console.error('[cview] load', e) }
+    }
+    finally { if (seq === fetchSeqRef.current) { setReloading(false); setDataLoading(false) } }
   }, [app, loadFilterOptions, runPanels])
 
   // On mount: try cache, else fetch
@@ -2730,10 +2870,14 @@ function CViewTab({ view, app, isActive }: CViewTabProps) {
       rowsRef.current = rows
       setCachedRows(rows)
       setLastReload(cached.ts)
-      runPanels(view, fv, clickFilters, rows)
+      runPanels(view, fv, {}, rows)
       void loadFilterOptions(view, rows, fv)
       setFilterValues(fv)
+      filterValuesRef.current = fv
       initializingRef.current = false
+      setLoadError(null)
+      // the cache is shown at once, then refreshed quietly (rows replaced only on success)
+      void fetchFreshData(view, true)
     } else {
       rowsRef.current = []
       setCachedRows([])
@@ -2750,6 +2894,7 @@ function CViewTab({ view, app, isActive }: CViewTabProps) {
   const cachedRowsRef   = useRef(cachedRows); cachedRowsRef.current = cachedRows
   const clickFiltersRef = useRef(clickFilters); clickFiltersRef.current = clickFilters
   const viewRef = useRef(view); viewRef.current = view
+  const activeDimMapRef = useRef<Record<string, number>>({}); activeDimMapRef.current = activeDimMap
 
   useEffect(() => {
     if (initializingRef.current) return
@@ -2898,7 +3043,9 @@ function CViewTab({ view, app, isActive }: CViewTabProps) {
         if (newVal === null) delete clickFiltersRef.current[seriesCol]
         else clickFiltersRef.current[seriesCol] = newVal
         setClickFilters((prev: Record<string,any>) => ({ ...prev, [seriesCol]: newVal }))
-        setFilterValues((prev: Record<string,any>) => ({ ...prev, [seriesCol]: newVal }))
+        // through handleFilterChange: cascade pruning + option refresh (a direct
+        // setFilterValues left the list boxes offering values that no longer exist)
+        handleFilterChange(seriesCol, newVal)
       } else if (panel.clickFilter) {
         // Month drag select
         const mirrorTarget = panel.clickFilterTarget || panel.clickFilter!
@@ -3022,15 +3169,15 @@ function CViewTab({ view, app, isActive }: CViewTabProps) {
   const handleCardClick = useCallback((panel: CPanel) => {
     if (!panel.clickAction) return
     const actions = panel.clickAction.split(';').map(s => s.trim()).filter(Boolean)
-    let newFv = { ...filterValues }; let changed = false
+    // each change goes through handleFilterChange (cascade + list-box options), like a
+    // list-box click; setFilterValues alone skipped both
     for (const action of actions) {
       const m = action.match(/setFilter\s*\(\s*['"](\w+)['"]\s*,\s*['"]([^'"]*)['"]\s*\)/)
-      if (m) { const [, col, val] = m; newFv[col] = newFv[col] === val ? null : val; changed = true }
+      if (m) { const [, col, val] = m; const cur = filterValuesRef.current?.[col]; handleFilterChange(col, cur === val ? null : val) }
       const mc = action.match(/clearFilter\s*\(\s*['"](\w+)['"]\s*\)/)
-      if (mc) { newFv[mc[1]] = null; changed = true }
+      if (mc) handleFilterChange(mc[1], null)
     }
-    if (changed) setFilterValues(newFv)
-  }, [filterValues])
+  }, [handleFilterChange])
 
   const clearAll = useCallback(() => {
     const cleared: Record<string, any> = {}; resolvedView.viewconfig.filters.forEach(f => { cleared[f.paramName] = null })
@@ -3112,6 +3259,12 @@ function CViewTab({ view, app, isActive }: CViewTabProps) {
         )}
         {lastReload && !reloading && (
           <span style={{ fontSize: 11, color: '#9ca3af', whiteSpace: 'nowrap' }}>🕐 {fmtReload(lastReload)}</span>
+        )}
+        {loadError && (
+          <span title={loadError} style={{ fontSize: 11, color: '#b91c1c', background: '#fef2f2', border: '1px solid #fecaca', borderRadius: 6, padding: '2px 8px', maxWidth: 360, overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>⚠ {loadError}</span>
+        )}
+        {truncated && !loadError && (
+          <span title="The row limit was reached — totals may be incomplete" style={{ fontSize: 11, color: '#92400e', background: '#fffbeb', border: '1px solid #fde68a', borderRadius: 6, padding: '2px 8px', whiteSpace: 'nowrap' }}>⚠ Row limit reached</span>
         )}
         {/* Export: PDF / HTML / Image */}
         <div style={{ position: 'relative' }}>
@@ -3407,17 +3560,23 @@ export default function CViewViewer({ viewIds }: CViewViewerProps = {}) {
   // Tab list — viewids of open tabs, in order opened
   const [openTabIds, setOpenTabIds]   = useState<string[]>([])
   const [activeTabId, setActiveTabId] = useState<string | null>(null)
+  const [listError, setListError]     = useState<string | null>(null)
   const fetchedRef = useRef(false)
-  useEffect(() => { fetchedRef.current = false }, [viewIds])
+  // another set of views requested → reload, and the tabs of the old set go
+  useEffect(() => { fetchedRef.current = false; setOpenTabIds([]); setActiveTabId(null) }, [viewIds])
 
   // ── Load cViews ─────────────────────────────────────────────────────────
   useEffect(() => {
     if (!app || fetchedRef.current) return
     fetchedRef.current = true
-    setLoading(true)
+    let cancelled = false   // viewIds changed while loading → this answer is stale
+    setLoading(true); setListError(null)
     // Pass allowedIds to server so only required views are fetched
     getCViews(app, allowedIds.length > 0 ? allowedIds.join(',') : undefined)
       .then(({ data }) => {
+        if (cancelled) return
+        // a server error (bad table, no access) used to end as "No cViews found"
+        if (data?.status === false) { setListError(String(data.message || 'Could not load cViews')); return }
         let loaded: CView[] = data.views || []
         if (allowedIds.length > 0) {
           const map = new Map(loaded.map(v => [v.viewid.toLowerCase().trim(), v]))
@@ -3430,8 +3589,9 @@ export default function CViewViewer({ viewIds }: CViewViewerProps = {}) {
           setActiveTabId(loaded[0].viewid)
         }
       })
-      .catch(() => {})
-      .finally(() => setLoading(false))
+      .catch((e: any) => { if (!cancelled) setListError(e?.response?.data?.message || e?.message || 'Could not load cViews') })
+      .finally(() => { if (!cancelled) setLoading(false) })
+    return () => { cancelled = true; fetchedRef.current = false }
     }, [app, viewIds])
   // ── Open a view as a tab (or focus if already open) ──────────────────────
   const openTab = useCallback((viewid: string) => {
@@ -3457,6 +3617,9 @@ export default function CViewViewer({ viewIds }: CViewViewerProps = {}) {
   const viewMap = new Map(views.map(v => [v.viewid, v]))
 
   if (loading) return <div style={{ padding: 32, textAlign: 'center', color: '#9ca3af', fontSize: 13 }}>Loading…</div>
+  if (listError) return (
+    <div style={{ padding: 32, textAlign: 'center', color: '#b91c1c', fontSize: 13 }}>⚠ {listError}</div>
+  )
   if (!views.length) return (
     <div style={{ padding: 32, textAlign: 'center', color: '#9ca3af', fontSize: 13 }}>
       No cViews found{allowedIds.length > 0 ? ` (requested: ${allowedIds.join(', ')})` : ''}

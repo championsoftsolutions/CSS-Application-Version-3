@@ -15,7 +15,7 @@
  */
 const express = require('express');
 const router  = express.Router();
-const { authenticate } = require('../middleware/auth');
+const { authenticate, requireSuperAdmin } = require('../middleware/auth');
 const { getPool, appQuery } = require('./appUsers');
 const { resolveDbType } = require('../services/db_router');
 const host = require('../services/plugins/host');
@@ -24,8 +24,8 @@ const host = require('../services/plugins/host');
 router.get('/', (req, res) => res.json({ status: true, data: host.list() }));
 
 // Install / uninstall a plugin (activates / deactivates it at runtime).
-router.post('/:pluginId/install',   authenticate, (req, res) => res.json(host.install(req.params.pluginId)));
-router.post('/:pluginId/uninstall', authenticate, (req, res) => res.json(host.uninstall(req.params.pluginId)));
+router.post('/:pluginId/install', authenticate, requireSuperAdmin, (req, res) => res.json(host.install(req.params.pluginId)));
+router.post('/:pluginId/uninstall', authenticate, requireSuperAdmin, (req, res) => res.json(host.uninstall(req.params.pluginId)));
 
 // Everything under /:app requires an app-user token.
 router.use('/:app', authenticate);

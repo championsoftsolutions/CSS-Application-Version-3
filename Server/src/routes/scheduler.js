@@ -983,8 +983,8 @@ function resolveTpl(template, currentRow, allRows) {
 }
 
 // ── Auth middleware (admin only) ──────────────────────────────────────────────
-const { authenticate } = require('../middleware/auth')
-router.use(authenticate)
+const { authenticate, requireSuperAdmin } = require('../middleware/auth')
+router.use(authenticate, requireSuperAdmin)
 
 // ── CRUD routes (PostgreSQL storage) ─────────────────────────────────────────
 

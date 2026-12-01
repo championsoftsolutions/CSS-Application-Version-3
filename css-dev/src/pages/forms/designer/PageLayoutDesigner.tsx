@@ -131,10 +131,13 @@ export default function PageLayoutDesigner({ docs, form, onFormChange }: Props) 
   const tabNames: string[] = Array.isArray(dcProps.tabs) ? dcProps.tabs : []
   const tabMembers = (t: string): string[] => (Array.isArray(dcProps[t]) ? dcProps[t] : [])
   const inTab = new Set(tabNames.flatMap(tabMembers))
+  // what a tab group may hold: grid DCs and non-grid (form) DCs; a pop grid opens from a button, so not that
+  const tabCandidates = visible.filter(d => !(d.asGrid && d.asPopGrid))
 
   const items = useMemo(() => {
     const list: { id: string; label: string; kind: string }[] = []
-    nonGrids.forEach((d, i) => list.push({ id: d.name, label: `${d.caption || d.name}`, kind: i === 0 ? 'Header' : 'Footer' }))
+    // a non-grid DC inside a tab group has no area of its own
+    nonGrids.filter(d => !inTab.has(d.name)).forEach((d, i) => list.push({ id: d.name, label: `${d.caption || d.name}`, kind: i === 0 ? 'Header' : 'Footer' }))
     tabNames.forEach(t => list.push({ id: t, label: `Tabs: ${tabMembers(t).join(', ') || '(empty)'}`, kind: 'Tab group' }))
     grids.filter(d => !inTab.has(d.name)).forEach(d => list.push({ id: d.name, label: `${d.caption || d.name}`, kind: 'Grid' }))
     return list
@@ -184,7 +187,8 @@ export default function PageLayoutDesigner({ docs, form, onFormChange }: Props) 
   const createGrid = () => {
     const c = ['360px', '1fr'], rw = ['1fr', '1fr', 'auto']
     const r: Record<string, Rect> = {}
-    const header = nonGrids[0]?.name, footers = nonGrids.slice(1).map(d => d.name)
+    const freeNonGrids = nonGrids.filter(d => !inTab.has(d.name))
+    const header = freeNonGrids[0]?.name, footers = freeNonGrids.slice(1).map(d => d.name)
     const standalone = grids.filter(d => !inTab.has(d.name)).map(d => d.name)
     const right = [...tabNames, ...standalone]
     if (header) r[header] = { r1: 0, c1: 0, r2: 1, c2: 0 }
@@ -228,9 +232,9 @@ export default function PageLayoutDesigner({ docs, form, onFormChange }: Props) 
   }
   const toggleMember = (t: string, dc: string) => {
     const next: any = { ...dcProps, tabs: tabNames }
-    tabNames.forEach(x => { next[x] = tabMembers(x).filter(n => n !== dc) })   // a grid belongs to one tab group only
+    tabNames.forEach(x => { next[x] = tabMembers(x).filter(n => n !== dc) })   // a DC belongs to one tab group only
     if (!tabMembers(t).includes(dc)) next[t] = [...next[t], dc]
-    // a grid that moved into a tab no longer has its own area
+    // a DC that moved into a tab no longer has its own area
     if (next[t].includes(dc) && rects[dc]) {
       const { [dc]: _z, ...rest } = rects
       writeGrid(rest, cols, rowz, { dcProps: next })
@@ -335,23 +339,23 @@ export default function PageLayoutDesigner({ docs, form, onFormChange }: Props) 
           Tab groups
           <button onClick={addTab} style={{ marginLeft: 'auto', fontSize: 11, border: '1px solid #d1d5db', background: '#fff', borderRadius: 4, cursor: 'pointer', padding: '1px 8px' }}>+ Add</button>
         </div>
-        {tabNames.length === 0 && <div style={small}>Group several grid documents into one tabbed area (e.g. “Expense Details | Offset”).</div>}
+        {tabNames.length === 0 && <div style={small}>Group several DCs — grids or forms — into one tabbed area (e.g. “Expense Details | Offset | Other Info”).</div>}
         {tabNames.map(t => (
           <div key={t} style={{ border: '1px solid #e5e7eb', borderRadius: 6, padding: 8, marginBottom: 6 }}>
             <div style={{ display: 'flex', alignItems: 'center', marginBottom: 4 }}>
               <b style={{ fontSize: 12 }}>{t}</b>
               <button onClick={() => delTab(t)} title="Delete tab group" style={{ marginLeft: 'auto', border: 'none', background: 'none', color: '#dc2626', cursor: 'pointer' }}>✕</button>
             </div>
-            {grids.map(g => (
+            {tabCandidates.map(g => (
               <label key={g.name} style={{ display: 'flex', alignItems: 'center', gap: 6, fontSize: 12, padding: '1px 0' }}>
                 <input type="checkbox" checked={tabMembers(t).includes(g.name)} onChange={() => toggleMember(t, g.name)} />
-                {g.caption || g.name} <span style={small}>({g.name})</span>
+                {g.caption || g.name} <span style={small}>({g.name}{g.asGrid ? '' : ' · form'})</span>
               </label>
             ))}
           </div>
         ))}
         <div style={{ ...small, lineHeight: 1.5, marginTop: 10 }}>
-          Tab height = the tallest member’s <b>Height</b> (grid DC property).
+          Tab height = the tallest member’s <b>Height</b> (DC property); a form DC scrolls inside the tab.
         </div>
       </div>
 

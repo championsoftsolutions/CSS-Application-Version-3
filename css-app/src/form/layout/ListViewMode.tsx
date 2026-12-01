@@ -10,6 +10,7 @@
 // Scroll fix: root + table-container both carry minHeight:0 so overflow:auto
 // activates correctly inside a flex-column parent.
 
+import { timeText } from '../fields/timeFormat'
 import { useState, useEffect, useMemo, useRef } from 'react'
 import type { CSSProperties, MouseEvent as ReactMouseEvent } from 'react'
 import { withPartitionFilter } from './partitionFilter'
@@ -28,7 +29,7 @@ type SortDir = 'asc' | 'desc'
 
 interface ColDef {
   name: string; caption: string
-  isNum: boolean; isDate: boolean; dateMode?: string
+  isNum: boolean; isDate: boolean; dateMode?: string; timeSeconds?: boolean
   decimal?: number
   isImage: boolean
   isBinary: boolean
@@ -245,6 +246,7 @@ function buildListQuery(schema: any, appVars: Record<string, any> = {}): { sql: 
       isNum: f.fieldType === 'numeric',
       isDate: f.fieldType === 'date' || f.fieldType === 'datetime',
       dateMode: f.dateMode,
+      timeSeconds: String((f as any).timeFormat ?? '').toUpperCase() === 'HH:MM:SS',
       decimal: f.fieldDecimal ?? 0,
       isImage: isImg,   // ← set image flag
       isBinary: f.fieldType === 'binary',
@@ -375,7 +377,7 @@ function buildListQuery(schema: any, appVars: Record<string, any> = {}): { sql: 
   // Keep :paramname syntax — the /query route handles :name → $N replacement.
   const filterParams: string[] = []
   const filterClause = schema.filterData
-    ? ' AND (' + schema.filterData.replace(/:([a-zA-Z_][a-zA-Z0-9_]*)/g, (_: string, name: string) => {
+    ? ' AND (' + schema.filterData.replace(/(?<!:):([a-zA-Z_][a-zA-Z0-9_]*)/g, (_: string, name: string) => {
         if (!filterParams.includes(name)) filterParams.push(name)
         return `:${name}`   // keep as-is; server replaces :name → $N
       }) + ')'
@@ -423,6 +425,7 @@ function fmtCell(val: any, col: ColDef): string {
   }
   if (val === null || val === undefined || val === '') return '—'
   if (col.isDate) {
+    if (col.dateMode === 'time') return timeText(val, !!col.timeSeconds)
     const d = new Date(val)
     if (isNaN(d.getTime())) return String(val)
     const dd = d.getDate().toString().padStart(2, '0')

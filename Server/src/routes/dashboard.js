@@ -8,7 +8,7 @@ const router  = require('express').Router()
 const fs      = require('fs')
 const path    = require('path')
 const { authenticate }  = require('../middleware/auth')
-const { appQuery }      = require('./appUsers')
+const { appQuery, _readOnlySqlError, _replaceInCode } = require('./appUsers')
 const { resolveDbType } = require('../services/db_router')
 
 const APP_ROOT = process.env.APP_ROOT || process.cwd()
@@ -201,7 +201,8 @@ router.get('/dashboards/:app', async (req, res) => {
     res.json({ status: true, data })
   } catch (err) {
     console.error('[dashboard/get]', err.message)
-    res.json({ status: false, message: err.message, data: [] })
+    // NOT 200 + data:[] — the designer took that as "no dashboards" and its next Save deleted them all
+    res.status(500).json({ status: false, message: err.message, data: [] })
   }
 })
 
@@ -252,13 +253,26 @@ router.put('/dashboards/:app', async (req, res) => {
           [String(dash.id), app, JSON.stringify(dash)])
       }
     } else {
-      // PostgreSQL
-      await appQuery(app, `DELETE FROM "cssdashboards" WHERE "appname" = $1`, [app])
-      for (const dash of dashboards) {
-        await appQuery(app,
-          `INSERT INTO "cssdashboards" ("dashid","appname","dashdata","updateon")
-           VALUES ($1,$2,$3,NOW())`,
-          [String(dash.id), app, JSON.stringify(dash)])
+      // PostgreSQL — one transaction: a failure half-way (or a second save running at the same
+      // time) can no longer leave the app with only some of its dashboards
+      const { getClient } = require('../services/db')
+      const client = await getClient(app)
+      try {
+        await client.query('BEGIN')
+        await client.query(`SELECT pg_advisory_xact_lock(hashtext('cssdashboards:' || $1))`, [app])   // saves of one app run one at a time
+        await client.query(`DELETE FROM "cssdashboards" WHERE "appname" = $1`, [app])
+        for (const dash of dashboards) {
+          await client.query(
+            `INSERT INTO "cssdashboards" ("dashid","appname","dashdata","updateon")
+             VALUES ($1,$2,$3,NOW())`,
+            [String(dash.id), app, JSON.stringify(dash)])
+        }
+        await client.query('COMMIT')
+      } catch (e) {
+        await client.query('ROLLBACK').catch(() => {})
+        throw e
+      } finally {
+        await client.release()
       }
     }
 
@@ -281,11 +295,16 @@ router.post('/query/:app', async (req, res) => {
     let { sql, params = {}, limit = 500 } = req.body
     if (!sql || !sql.trim())
       return res.status(400).json({ status: false, message: 'SQL is required' })
-    if (!sql.trim().toLowerCase().startsWith('select'))
+    if (!sql.trim().toLowerCase().startsWith('select') && !sql.trim().toLowerCase().startsWith('with'))
       return res.status(400).json({ status: false, message: 'Only SELECT statements are allowed' })
+    // one read-only statement only: a ';' could close the LIMIT wrapper and run a second statement
+    const _roErr = _readOnlySqlError(sql)
+    if (_roErr) return res.status(400).json({ status: false, message: _roErr })
 
     // Inject authenticated username so {{username}} always works
-    if (req.user?.username) params = { username: req.user.username, ...params }
+    // the logged-in user wins: a username sent by the browser (or a blank filter named username)
+    // must not replace it — that let a client read another user's rows
+    if (req.user?.username) params = { ...params, username: req.user.username }
 
     const app = req.params.app
     const dt  = resolveDbType(app)
@@ -300,7 +319,7 @@ router.post('/query/:app', async (req, res) => {
       s.replace(/\{\{([a-zA-Z_][a-zA-Z0-9_]*)\}\}/g, (_, k) => {
         if (!(k in seen)) { seen[k] = tokenOrder.length; tokenOrder.push(k) }
       })
-      s.replace(/(?<!:):([a-zA-Z_][a-zA-Z0-9_]*)/g, (_, k) => {
+      _replaceInCode(s, /(?<!:):([a-zA-Z_][a-zA-Z0-9_]*)/g, (_, k) => {
         if (!(k in seen)) { seen[k] = tokenOrder.length; tokenOrder.push(k) }
       })
     }
@@ -324,7 +343,9 @@ router.post('/query/:app', async (req, res) => {
     if (dt === 'oracle') {
       // Oracle: :b1, :b2 ... — FROM DUAL kept as-is (required for literal SELECTs)
       resolved = resolved.replace(/\{\{([a-zA-Z_][a-zA-Z0-9_]*)\}\}/g, (_, k) => `:b${seen[k] + 1}`)
-      resolved = resolved.replace(/(?<!:):([a-zA-Z_][a-zA-Z0-9_]*)/g, (_, k) => `:b${seen[k] + 1}`)
+      resolved = _replaceInCode(resolved, /(?<!:):([a-zA-Z_][a-zA-Z0-9_]*)/g, (_, k) =>
+        // a date filter sends YYYY-MM-DD: compare it as a DATE, not as text (ORA-01861)
+        /^\d{4}-\d{2}-\d{2}$/.test(String(params[k] ?? '')) ? `TO_DATE(:b${seen[k] + 1},'YYYY-MM-DD')` : `:b${seen[k] + 1}`)
       // Wrap with ROWNUM (not FETCH FIRST — Oracle requires ORDER BY before FETCH FIRST;
       // omitting it causes ORA-00911 "invalid character" on the FETCH keyword).
       const inner = resolved.trim().replace(/;+$/, '')
@@ -333,36 +354,37 @@ router.post('/query/:app', async (req, res) => {
       // MSSQL: @p1, @p2 ... — strip FROM DUAL (MSSQL has no DUAL table)
       resolved = stripDual(resolved)
       resolved = resolved.replace(/\{\{([a-zA-Z_][a-zA-Z0-9_]*)\}\}/g, (_, k) => `@p${seen[k] + 1}`)
-      resolved = resolved.replace(/(?<!:):([a-zA-Z_][a-zA-Z0-9_]*)/g, (_, k) => `@p${seen[k] + 1}`)
+      resolved = _replaceInCode(resolved, /(?<!:):([a-zA-Z_][a-zA-Z0-9_]*)/g, (_, k) => `@p${seen[k] + 1}`)
       const inner = resolved.trim().replace(/;+$/, '')
       resolved = `SELECT TOP ${safeLimit} * FROM (${inner}) __dq`
     } else if (dt === 'mysql') {
       // MySQL: ? — FROM DUAL kept (MySQL supports it identically to Oracle)
+      // one pass, in the order the tokens appear ({{key}} and :key mixed kept their order wrong
+      // when replaced in two passes), and never inside quotes / comments
       const mysqlParams = []
-      resolved = sql
-        .replace(/\{\{([a-zA-Z_][a-zA-Z0-9_]*)\}\}/g, (_, k) => {
-          mysqlParams.push(params[k] !== undefined ? params[k] : null)
-          return '?'
-        })
-        .replace(/(?<!:):([a-zA-Z_][a-zA-Z0-9_]*)/g, (_, k) => {
-          mysqlParams.push(params[k] !== undefined ? params[k] : null)
-          return '?'
-        })
+      resolved = _replaceInCode(sql, /\{\{([a-zA-Z_][a-zA-Z0-9_]*)\}\}|(?<!:):([a-zA-Z_][a-zA-Z0-9_]*)/g, (_, k1, k2) => {
+        const k = k1 || k2
+        mysqlParams.push(params[k] !== undefined ? params[k] : null)
+        return '?'
+      })
       const inner = resolved.trim().replace(/;+$/, '')
       resolved = `SELECT * FROM (${inner}) __dq LIMIT ${safeLimit}`
       const rows = await appQuery(app, resolved, mysqlParams)
-      return res.json({ status: true, rows: rows.rows || [], count: (rows.rows || []).length })
+      const mr = rows.rows || []
+      return res.json({ status: true, rows: mr, count: mr.length, limit: safeLimit, truncated: mr.length >= safeLimit })
     } else {
       // PostgreSQL: $1, $2 ... — strip FROM DUAL (PG has no DUAL table)
       resolved = stripDual(resolved)
       resolved = resolved.replace(/\{\{([a-zA-Z_][a-zA-Z0-9_]*)\}\}/g, (_, k) => `$${seen[k] + 1}`)
-      resolved = resolved.replace(/(?<!:):([a-zA-Z_][a-zA-Z0-9_]*)/g, (_, k) => `$${seen[k] + 1}`)
+      resolved = _replaceInCode(resolved, /(?<!:):([a-zA-Z_][a-zA-Z0-9_]*)/g, (_, k) => `$${seen[k] + 1}`)
       const inner = resolved.trim().replace(/;+$/, '')
       resolved = `SELECT * FROM (${inner}) __dq LIMIT ${safeLimit}`
     }
 
     const result = await appQuery(app, resolved, positional)
-    res.json({ status: true, rows: result.rows || [], count: (result.rows || []).length })
+    const rr = result.rows || []
+    // truncated: the row cap was hit — totals / charts built from these rows are incomplete
+    res.json({ status: true, rows: rr, count: rr.length, limit: safeLimit, truncated: rr.length >= safeLimit })
 
   } catch (err) {
     console.error('[dashboard/query]', err.message)
@@ -456,7 +478,9 @@ router.post('/exec/:app', authenticate, async (req, res) => {
     if (!allowed.some(kw => stmt.startsWith(kw)))
       return res.status(400).json({ status: false, message: 'Only DML statements (UPDATE/INSERT/DELETE/MERGE) are allowed' })
 
-    if (req.user?.username) params = { username: req.user.username, ...params }
+    // the logged-in user wins: a username sent by the browser (or a blank filter named username)
+    // must not replace it — that let a client read another user's rows
+    if (req.user?.username) params = { ...params, username: req.user.username }
 
     const app = req.params.app
     const dt  = resolveDbType(app)
@@ -468,7 +492,7 @@ router.post('/exec/:app', authenticate, async (req, res) => {
       s.replace(/\{\{([a-zA-Z_][a-zA-Z0-9_]*)\}\}/g, (_, k) => {
         if (!(k in seen)) { seen[k] = tokenOrder.length; tokenOrder.push(k) }
       })
-      s.replace(/(?<!:):([a-zA-Z_][a-zA-Z0-9_]*)/g, (_, k) => {
+      _replaceInCode(s, /(?<!:):([a-zA-Z_][a-zA-Z0-9_]*)/g, (_, k) => {
         if (!(k in seen)) { seen[k] = tokenOrder.length; tokenOrder.push(k) }
       })
     }
@@ -480,13 +504,13 @@ router.post('/exec/:app', authenticate, async (req, res) => {
 
     if (dt === 'oracle') {
       resolved = resolved.replace(/\{\{([a-zA-Z_][a-zA-Z0-9_]*)\}\}/g, (_, k) => `:b${seen[k] + 1}`)
-      resolved = resolved.replace(/(?<!:):([a-zA-Z_][a-zA-Z0-9_]*)/g, (_, k) => `:b${seen[k] + 1}`)
+      resolved = _replaceInCode(resolved, /(?<!:):([a-zA-Z_][a-zA-Z0-9_]*)/g, (_, k) => `:b${seen[k] + 1}`)
       const binds = {}
       tokenOrder.forEach((k, i) => { binds[`b${i+1}`] = positional[i] })
       result = await appQuery(app, resolved, binds)
     } else if (dt === 'mssql') {
       resolved = resolved.replace(/\{\{([a-zA-Z_][a-zA-Z0-9_]*)\}\}/g, (_, k) => `@p${seen[k] + 1}`)
-      resolved = resolved.replace(/(?<!:):([a-zA-Z_][a-zA-Z0-9_]*)/g, (_, k) => `@p${seen[k] + 1}`)
+      resolved = _replaceInCode(resolved, /(?<!:):([a-zA-Z_][a-zA-Z0-9_]*)/g, (_, k) => `@p${seen[k] + 1}`)
       result = await appQuery(app, resolved, positional)
     } else if (dt === 'mysql') {
       resolved = resolved.replace(/\{\{([a-zA-Z_][a-zA-Z0-9_]*)\}\}/g, (_, k) => '?')
@@ -495,7 +519,7 @@ router.post('/exec/:app', authenticate, async (req, res) => {
     } else {
       // postgres
       resolved = resolved.replace(/\{\{([a-zA-Z_][a-zA-Z0-9_]*)\}\}/g, (_, k) => `$${seen[k] + 1}`)
-      resolved = resolved.replace(/(?<!:):([a-zA-Z_][a-zA-Z0-9_]*)/g, (_, k) => `$${seen[k] + 1}`)
+      resolved = _replaceInCode(resolved, /(?<!:):([a-zA-Z_][a-zA-Z0-9_]*)/g, (_, k) => `$${seen[k] + 1}`)
       result = await appQuery(app, resolved, positional)
     }
 
@@ -594,6 +618,8 @@ router.put('/cviews/:app', async (req, res) => {
 router.delete('/cviews/:app/:viewid', async (req, res) => {
   try {
     const { app, viewid } = req.params
+    // same lock as save: a view another developer has open for editing must not vanish under them
+    if (require('../services/editLocks').blockIfLocked(req, res, app, 'cview', String(viewid))) return
     const dt  = resolveDbType(app)
     const sql = dt === 'oracle' ? `DELETE FROM csscviews WHERE viewid=:b1`
               : dt === 'mssql'  ? `DELETE FROM csscviews WHERE viewid=@p1`

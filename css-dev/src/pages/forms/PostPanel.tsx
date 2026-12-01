@@ -109,7 +109,7 @@ export default function PostPanel({ form, onFormChange, docs }: Props) {
                 borderBottom: '1px solid #f3f4f6',
               }}>
               <div style={{ fontWeight: 600, fontSize: 12,color:'black' }}>{(p as any).caption || p.postName}</div>
-              <div style={{ fontSize: 12, color: '#9ca3af', fontFamily: "'JetBrains Mono', monospace" }}>{p.appName || 'no app'}</div>
+              <div style={{ fontSize: 12, color: '#9ca3af', fontFamily: "'JetBrains Mono', monospace" }}>{(p as any).appDynamic && (p as any).appField ? `app = ${(p as any).appField}` : (p.appName || 'no app')}</div>
             </div>
           ))}
         </div>
@@ -193,6 +193,34 @@ function PostEditor({ post, docs, onChange }: {
   const activeDCMap = maps.find(m => m.dcname === activeMapDC) ?? null
   const activeDCDef = targetDocs.find(d => d.name === activeMapDC) ?? null
 
+  // Is Dynamic: the target application comes from a header (dc1) field's value at run time
+  const isDynamic = (post as any).appDynamic === true || String((post as any).appDynamic) === 'true'
+  const headerDoc = docs.find(d => d.name === 'dc1') ?? docs.find(d => !d.asGrid) ?? null
+  // The field's design-time value: its Default Value, or an Expression that is a plain literal
+  // ('Accounts' / "Accounts" / Accounts) — that names the application whose forms are mapped
+  const literalAppOf = (fname: string): string => {
+    const f: any = (headerDoc?.fields || []).find(x => x.name === fname)
+    if (!f) return ''
+    for (const raw of [f.defaultValue, f.expression]) {
+      const t = String(raw ?? '').trim()
+      if (!t) continue
+      const m = t.match(/^(['"])(.*)\1$/)
+      const v = (m ? m[2] : (/^[A-Za-z_][\w ]*$/.test(t) ? t : '')).trim()
+      if (v) return v
+    }
+    return ''
+  }
+  const fieldAppValue = isDynamic && (post as any).appField ? literalAppOf((post as any).appField) : ''
+  // the field's value names a different app than the one selected (e.g. accapp changed to 'Finance')
+  const fieldAppHit = fieldAppValue ? appList.find(a => a.toLowerCase() === fieldAppValue.toLowerCase()) : undefined
+  const appMismatch = !!fieldAppValue && (post.appName || '').toLowerCase() !== fieldAppValue.toLowerCase()
+  const pickAppField = (fname: string) => {
+    const v = fname ? literalAppOf(fname) : ''
+    const hit = v ? appList.find(a => a.toLowerCase() === v.toLowerCase()) : undefined
+    if (hit && hit !== post.appName) onChange({ appField: fname, appName: hit, targetPage: '', maps: [] } as any)
+    else onChange({ appField: fname } as any)
+  }
+
   return (
     <div style={{ flex: 1, overflowY: 'auto', padding: 20, display: 'flex', flexDirection: 'column', gap: 16 }}>
       <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr 1fr', gap: 16 }}>
@@ -218,11 +246,60 @@ function PostEditor({ post, docs, onChange }: {
 
       <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr 1fr', gap: 16 }}>
         <div>
+          <Lbl>Is Dynamic</Lbl>
+          <button type="button" role="switch" aria-checked={isDynamic}
+            onClick={() => onChange({ appDynamic: !isDynamic, ...(isDynamic ? { appField: '' } : {}) } as any)}
+            style={{ display: 'inline-flex', alignItems: 'center', gap: 8, border: 'none', background: 'none',
+              padding: '5px 0', cursor: 'pointer', fontFamily: 'inherit', fontSize: 13, color: '#374151' }}>
+            <span style={{ width: 38, height: 22, borderRadius: 11, position: 'relative', flexShrink: 0,
+              background: isDynamic ? '#0747bd' : '#d1d5db', transition: 'background .15s' }}>
+              <span style={{ position: 'absolute', top: 3, left: isDynamic ? 19 : 3, width: 16, height: 16,
+                borderRadius: '50%', background: '#fff', boxShadow: '0 1px 2px rgba(0,0,0,.25)', transition: 'left .15s' }} />
+            </span>
+            {isDynamic ? 'On' : 'Off'}
+          </button>
+        </div>
+        {isDynamic && (
+          <div>
+            <Lbl>Application Field (dc1)</Lbl>
+            <Sel value={(post as any).appField || ''} onChange={pickAppField}>
+              <option value="">— Select Field —</option>
+              {(headerDoc?.fields || []).map(f => (
+                <option key={f.name} value={f.name}>{f.hidden ? '[H] ' : ''}{f.caption ? `${f.caption} (${f.name})` : f.name}</option>
+              ))}
+            </Sel>
+            <span style={{ fontSize: 10.5, color: '#6b7280', display: 'block', marginTop: 3 }}>
+              This field's value is the target application name
+              {fieldAppValue ? <> — now <b>{fieldAppValue}</b></> : null}
+            </span>
+          </div>
+        )}
+        <div>
           <Lbl>Application (Target)</Lbl>
           <Sel value={post.appName || ''} onChange={v => onChange({ appName: v, targetPage: '', maps: [] })}>
             <option value="">— Select App —</option>
             {appList.map(a => <option key={a} value={a}>{a}</option>)}
           </Sel>
+          {isDynamic && !appMismatch && (
+            <span style={{ fontSize: 10.5, color: '#6b7280', display: 'block', marginTop: 3 }}>
+              Set from the field's value; its forms are listed in Target Form
+            </span>
+          )}
+          {appMismatch && (
+            <div style={{ marginTop: 4, padding: '5px 8px', borderRadius: 6, background: '#fff7ed',
+              border: '1px solid #fdba74', fontSize: 11, color: '#9a3412', display: 'flex', alignItems: 'center', gap: 6, flexWrap: 'wrap' }}>
+              <span>Field value is <b>{fieldAppValue}</b>, Application is <b>{post.appName || 'empty'}</b></span>
+              {fieldAppHit && (
+                <button type="button" onClick={() => onChange({ appName: fieldAppHit })}
+                  title="Switch the Application; Target Form and field mapping are kept"
+                  style={{ padding: '2px 8px', borderRadius: 4, border: '1px solid #ea580c', background: '#ea580c',
+                    color: '#fff', fontSize: 11, fontWeight: 600, cursor: 'pointer', fontFamily: 'inherit' }}>
+                  Use {fieldAppHit}
+                </button>
+              )}
+              {!fieldAppHit && <span>(no application named {fieldAppValue})</span>}
+            </div>
+          )}
         </div>
         <div>
           <Lbl>Target Form {loadingPages ? '(loading...)' : ''}</Lbl>
@@ -324,6 +401,11 @@ function FieldMappingTable({ fields, targetFields, sourceFields, onChange }: {
   sourceFields: { name: string; caption: string; hidden?: boolean }[]
   onChange: (f: PostMapField[]) => void
 }) {
+  // recid is a system column (not a form field) but the server's post data carries it,
+  // so offer it as a source — e.g. to store the source record id in the target.
+  const srcList = sourceFields.some(f => f.name.toLowerCase() === 'recid')
+    ? sourceFields
+    : [{ name: 'recid', caption: 'Record ID' }, ...sourceFields]
   return (
     <table style={{ width: '100%', borderCollapse: 'collapse', fontSize: 12 }}>
       <thead>
@@ -358,7 +440,7 @@ function FieldMappingTable({ fields, targetFields, sourceFields, onChange }: {
                 <select style={{ ...sel, fontSize: 12 }} value={row.sourceField ?? ''}
                   onChange={e => { const n = [...fields]; n[i] = { ...n[i], sourceField: e.target.value || '' }; onChange(n) }}>
                   <option value="">— (use default) —</option>
-                  {sourceFields.map(f => <option key={f.name} value={f.name}>{f.hidden ? `[H] ` : ''}{f.caption ? `${f.caption} (${f.name})` : f.name}</option>)}
+                  {srcList.map((f: { name: string; caption: string; hidden?: boolean }) => <option key={f.name} value={f.name}>{f.hidden ? `[H] ` : ''}{f.caption ? `${f.caption} (${f.name})` : f.name}</option>)}
                 </select>
                 <span style={{ position:'absolute',right:4,top:'50%',transform:'translateY(-50%)',pointerEvents:'none',fontSize:8,color:'#9ca3af' }}>▼</span>
               </div>

@@ -23,7 +23,7 @@ const crypto   = require('crypto');
 const multer   = require('multer');
 const unzipper = require('unzipper');
 const { Pool } = require('pg');
-const { authenticate }     = require('../middleware/auth');
+const { authenticate, requireSuperAdmin } = require('../middleware/auth');
 const { createDBDefTable } = require('../builder/defTable');
 const { addInstance }      = require('../services/instanceManager');
 
@@ -57,7 +57,9 @@ const SCRIPT_DIR = path.join((process.env.APP_ROOT || process.cwd()), 'Webservic
 // ── Multer: store upload in OS temp dir ──────────────────────────────────────
 const upload = multer({
   dest: os.tmpdir(),
-  limits: { fileSize: 200 * 1024 * 1024 }, // 200 MB
+  // the upload goes to a temp file on disk (not memory) — a full export with data easily passes
+  // 200 MB (a Payroll export was 397 MB and was refused with "File too large")
+  limits: { fileSize: 2 * 1024 * 1024 * 1024 }, // 2 GB
   fileFilter: (req, file, cb) => {
     if (!file.originalname.endsWith('.zip')) return cb(new Error('Only .zip files allowed'));
     cb(null, true);
@@ -107,58 +109,7 @@ async function runSchemaSql(sql, cfg, emit = () => {}) {
   try {
     await client.query(`SET search_path TO "${cfg.schemaName}", public`);
 
-    // Split SQL into statements, respecting both single-quote strings and
-    // dollar-quoted strings ($$...$$ or $TAG$...$TAG$) used for TEXT data.
-    const statements = [];
-    let current = '';
-    let inSingleQuote = false;
-    let dollarTag = '';        // non-empty while inside $TAG$...$TAG$
-    let i = 0;
-    while (i < sql.length) {
-      const ch = sql[i];
-
-      if (!inSingleQuote && !dollarTag) {
-        // Check for dollar-quote start: $[A-Za-z0-9_]*$
-        if (ch === '$') {
-          const end = sql.indexOf('$', i + 1);
-          if (end !== -1) {
-            const tag = sql.slice(i, end + 1);
-            if (/^\$[A-Za-z0-9_]*\$$/.test(tag)) {
-              dollarTag = tag;
-              current += tag;
-              i = end + 1;
-              continue;
-            }
-          }
-        }
-        if (ch === "'") { inSingleQuote = true; current += ch; i++; continue; }
-        if (ch === ';') {
-          const stmt = current.trim().replace(/--[^\n]*/g, '').trim();
-          if (stmt) statements.push(stmt);
-          current = ''; i++; continue;
-        }
-        current += ch; i++;
-      } else if (dollarTag) {
-        // Inside dollar-quote: look for closing tag
-        if (sql.startsWith(dollarTag, i)) {
-          current += dollarTag;
-          i += dollarTag.length;
-          dollarTag = '';
-        } else {
-          current += ch; i++;
-        }
-      } else {
-        // Inside single-quote
-        current += ch; i++;
-        if (ch === "'") {
-          if (sql[i] === "'") { current += sql[i++]; } // '' escaped quote
-          else inSingleQuote = false;
-        }
-      }
-    }
-    const last = current.trim().replace(/--[^\n]*/g, '').trim();
-    if (last) statements.push(last);
-
+    const statements = splitSqlStatements(sql);
     console.log(`[import] parsed ${statements.length} SQL statements`);
     let ok = 0, skip = 0, warn = 0;
     for (let si = 0; si < statements.length; si++) {
@@ -185,12 +136,82 @@ async function runSchemaSql(sql, cfg, emit = () => {}) {
   }
 }
 
+/**
+ * schema.sql → statements. Respects 'single-quoted' and $TAG$dollar-quoted$TAG$ strings, and
+ * skips -- line and \/* block *\/ comments ONLY outside them. (Comments used to be removed
+ * afterwards with a blind /--[^\n]*\/ — a view holding the text '--' lost the rest of its line,
+ * closing quote included, and failed with "unterminated quoted string": three Garment views
+ * were never created.)
+ */
+function splitSqlStatements(sql) {
+    const statements = [];
+    let current = '';
+    let inSingleQuote = false;
+    let dollarTag = '';        // non-empty while inside $TAG$...$TAG$
+    let i = 0;
+    while (i < sql.length) {
+      const ch = sql[i];
+
+      if (!inSingleQuote && !dollarTag) {
+        if (ch === '-' && sql[i + 1] === '-') {            // line comment → skip to end of line
+          const nl = sql.indexOf('\n', i);
+          if (nl === -1) break;
+          current += '\n'; i = nl + 1; continue;
+        }
+        if (ch === '/' && sql[i + 1] === '*') {            // block comment
+          const end = sql.indexOf('*/', i + 2);
+          if (end === -1) break;
+          current += ' '; i = end + 2; continue;
+        }
+        // Check for dollar-quote start: $[A-Za-z0-9_]*$
+        if (ch === '$') {
+          const end = sql.indexOf('$', i + 1);
+          if (end !== -1) {
+            const tag = sql.slice(i, end + 1);
+            if (/^\$[A-Za-z0-9_]*\$$/.test(tag)) {
+              dollarTag = tag;
+              current += tag;
+              i = end + 1;
+              continue;
+            }
+          }
+        }
+        if (ch === "'") { inSingleQuote = true; current += ch; i++; continue; }
+        if (ch === ';') {
+          const stmt = current.trim();
+          if (stmt) statements.push(stmt);
+          current = ''; i++; continue;
+        }
+        current += ch; i++;
+      } else if (dollarTag) {
+        // Inside dollar-quote: look for closing tag
+        if (sql.startsWith(dollarTag, i)) {
+          current += dollarTag;
+          i += dollarTag.length;
+          dollarTag = '';
+        } else {
+          current += ch; i++;
+        }
+      } else {
+        // Inside single-quote
+        current += ch; i++;
+        if (ch === "'") {
+          if (sql[i] === "'") { current += sql[i++]; } // '' escaped quote
+          else inSingleQuote = false;
+        }
+      }
+    }
+    const last = current.trim();
+    if (last) statements.push(last);
+    return statements;
+}
+
 
 // ── Import sessions (SSE progress) ───────────────────────────────────────────
 const importSessions = new Map(); // token → progress callback
 
 // ── POST /api/import/test-connection — superuser login + new schema must not exist yet ──
-router.post('/test-connection', authenticate, express.json(), async (req, res) => {
+router.post('/test-connection', authenticate, requireSuperAdmin, express.json(), async (req, res) => {
   const b = req.body || {};
   const missing = ['server', 'service', 'user', 'password', 'newUser'].filter(k => !b[k]);
   if (missing.length) return res.status(400).json({ success: false, message: `Missing: ${missing.join(', ')}` });
@@ -205,7 +226,7 @@ router.post('/test-connection', authenticate, express.json(), async (req, res) =
 // Step 1: POST to /import/start — returns an SSE token
 // Step 2: GET  /import/progress/:token — SSE stream
 // Step 3: The SSE stream runs the actual import and emits progress events
-router.post('/start', authenticate, upload.single('file'), async (req, res) => {
+router.post('/start', authenticate, requireSuperAdmin, upload.single('file'), async (req, res) => {
   if (!req.file) return res.status(400).json({ success: false, message: 'No ZIP file uploaded.' });
   const token = require('crypto').randomBytes(16).toString('hex');
   // Store req body + file path for SSE handler
@@ -219,7 +240,7 @@ router.post('/start', authenticate, upload.single('file'), async (req, res) => {
 });
 
 // ── GET /api/import/progress/:token — SSE stream that runs the import ─────────
-router.get('/progress/:token', authenticate, async (req, res) => {
+router.get('/progress/:token', authenticate, requireSuperAdmin, async (req, res) => {
   const session = importSessions.get(req.params.token);
   if (!session) return res.status(404).json({ message: 'Import session not found or expired.' });
   importSessions.delete(req.params.token);
@@ -1263,7 +1284,7 @@ WHEN NOT MATCHED THEN INSERT (${colSql}) VALUES (${phList})`;
 });
 
 // ── POST /api/import ─────────────────────────────────────────────────────────
-router.post('/', authenticate, upload.single('file'), async (req, res) => {
+router.post('/', authenticate, requireSuperAdmin, upload.single('file'), async (req, res) => {
   const tmpZip  = req.file?.path;
   const tmpDir  = tmpZip ? tmpZip + '_extracted' : null;
 
@@ -1623,7 +1644,7 @@ router.post('/', authenticate, upload.single('file'), async (req, res) => {
 // ── POST /api/import/grant/:app ───────────────────────────────────────────────
 // Repair grants for an already-imported app whose tables were created by
 // superuser (no privileges for the schema role). Call with superuser creds.
-router.post('/grant/:app', authenticate, async (req, res) => {
+router.post('/grant/:app', authenticate, requireSuperAdmin, async (req, res) => {
   const { app } = req.params;
   const { user, password } = req.body;
   if (!user || !password) return res.status(400).json({ success: false, message: 'user and password required' });
@@ -1654,3 +1675,6 @@ router.post('/grant/:app', authenticate, async (req, res) => {
 });
 
 module.exports = router;
+// reused by repair scripts (re-create objects an older import could not split correctly)
+module.exports.splitSqlStatements = splitSqlStatements;
+module.exports.decryptFile = decryptFile;

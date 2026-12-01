@@ -81,17 +81,31 @@ export interface ParamData {
   /** conditional colours: the first rule whose condition is true sets the button's colours */
   paramButtonRules?: { condition: string; bg?: string; color?: string }[]
   liveSearch?: boolean   // when true, re-queries server as user types instead of client-side filter
+  /** shown in the report's ⚙ Configure screen instead of the Filter popup / header (Tally F12 style) */
+  paramConfig?: boolean
 }
 
 export interface ColumnData {
   cname: string
   caption: string
   dataType: 'character' | 'numeric' | 'date' | 'image' | 'attachment'
+  /** image column: 'fit' (default — fills the cell), 'square' or 'round' (avatar) */
+  imageShape?: 'fit' | 'square' | 'round'
+  /** show the value as a coloured tag (pill) */
+  tag?: boolean
+  tagColor?: string                      // one colour for every value
+  tagColors?: Record<string, string>     // value → colour (overrides tagColor)
   colWith: number
   colDecimal: number
   alignment: 'center' | 'right' | 'left'
   colorPick: string
   fontPick: string | null
+  /** cell text style in css-app (header, totals keep the report's own style); empty = report default */
+  colFontSize?: number          // px
+  colFontFamily?: string        // CSS font-family e.g. "Arial" or "'Noto Sans Tamil', sans-serif"
+  colBgColor?: string           // cell background
+  colTextCase?: 'upper' | 'lower' | 'capitalize'
+  colTextDeco?: 'underline' | 'line-through'
   colLink: {
     lname: string; lcolName: string; ltype: string | null
     lstrName: string | null; lcate: string; popUp: boolean
@@ -112,6 +126,8 @@ export interface ColumnData {
   hidden: boolean
   allowSort: boolean       // column is sortable in the viewer
   allowFilter: boolean     // column shows filter icon in the viewer
+  /** column search box in the viewer's search row (default true) */
+  searchBox?: boolean
   allowResize: boolean     // column header is drag-resizable in the viewer
   colAction?: string       // action name to trigger on cell click (field must be CurrentRow)
   noRepeat?: boolean       // rowSpan this column — don't repeat same value per consecutive row
@@ -179,9 +195,29 @@ export interface GroupCondFmt {
   italic: boolean
   underline: boolean
   indent: number
+  fontFamily?: string                              // '' = the column's / report's font
+  textCase?: 'upper' | 'lower' | 'capitalize'      // undefined = as is
 }
 export interface PivotData { id: string; name: string; type: 'Pivot Column' | 'Value Column'; column: string; role?: 'row' | 'column' | 'measure' | 'kind'; kind?: 'dim' | 'measure'; agg?: 'sum' | 'count' | 'avg' | 'min' | 'max' | 'value'; orderBy?: string; orderDir?: 'asc' | 'desc'; split?: string }   // split: a value like "A|B|C" → one row per part (parts of split fields pair up by position)   // orderBy (ROWS / COLUMNS): sort this field's values by a column ('' = data order)   // role 'kind': the column is used as a Dimension / Measure regardless of its data type
-export interface PvViewData { id: string; name: string; caption: string; fields: PivotData[]; defaultType?: 'bar' | 'stacked' | 'line' | 'area' | 'pie'; title?: string }
+export interface PvViewData { id: string; name: string; caption: string; fields: PivotData[]; defaultType?: 'bar' | 'stacked' | 'line' | 'area' | 'pie'; title?: string; opts?: ChartOpts
+  noGroups?: boolean   // Pivot config: true = leave the report's Groups out of this pivot (the table keeps them) }
+}
+// css-app Chart options, per chart config (all optional — empty = the viewer's defaults)
+export interface ChartOpts {
+  height?: number                                      // chart height in px (default: fills the panel)
+  legend?: 'bottom' | 'top' | 'right' | 'none'         // legend position (default bottom)
+  labels?: 'auto' | 'none' | 'value' | 'percent' | 'name' | 'namePercent'   // data labels (auto: pie name + %, others none)
+  minLabelPct?: number                                 // pie: no label on slices under this % (default 3)
+  donut?: boolean                                      // pie: hollow centre with the total
+  horizontal?: boolean                                 // bar / stacked: bars run left → right
+  hideNegative?: boolean                               // leave negative values out (credits, on-account)
+  sortBy?: 'none' | 'valueDesc' | 'valueAsc'           // X values by their total (default: Order By / data order)
+  topN?: number                                        // keep the N largest X values, the rest summed as "Others"
+  compact?: boolean                                    // numbers as K / L / Cr
+  colors?: string                                      // series colours, comma separated (#hex …)
+  xAngle?: number                                      // X axis label angle (default -30; 0 = straight)
+  grid?: boolean                                       // grid lines (default true)
+}
 export interface TaskData  {
   key: string; caption: string; type: 'Group' | 'Task'; group?: string; action?: string; bg?: string; color?: string
   /**
@@ -361,6 +397,11 @@ const SUB_LINK_OPS: { v: SubLinkOp; l: string }[] = [
 export interface SubReportData {
   /** Identifies this sub report; a column opens it by this name. */
   name: string
+  /**
+   * Child sub reports (level 2, 3 …) opened from a row of THIS sub report. Same shape;
+   * their links' master side is a column of this sub report, and they always load on click.
+   */
+  children?: SubReportData[]
   enabled: boolean
   sqlData: string
   column: ColumnData[]
@@ -436,6 +477,8 @@ export interface IViewData {
   cardFullRowExpr?: string         // css-app Card view: per-record condition → true = that card takes the full row, e.g. status == 'Pending'
   cardMergeDir?: 'row' | 'column'  // css-app Card Merge Rows layout: row = one below the other (default), column = side by side
   cardMergeExpr?: string           // css-app Card view: consecutive records with the same result share one card, e.g. rowNo in (2,3) || rowNo in (6,7,8)
+  cardTableRowExpr?: string        // css-app Card view: per-record condition → true = shown as a normal table row (consecutive ones = one table), e.g. rowNo > 10 && rowNo < 20
+  cardTableCaptions?: string       // css-app Card view: header text of those tables only, e.g. type=Item, column1=Qty, column6=  (empty = column hidden there)
   // Card / Table view: left-border indicator strip
   cardIndicatorValue?: string      // css-app: expression for filled amount (e.g. grnqty)
   cardIndicatorMax?: string        // css-app: expression for total amount   (e.g. qty)
@@ -446,7 +489,11 @@ export interface IViewData {
   rowColorRules?: { condition: string; color: string }[]   // first matching rule wins; e.g. [{condition:"status=='Pending'",color:"#fef9c3"}]
   /** Show column-level search inputs below the header row */
   columnSearch?: boolean
-  showPivotChart?: boolean            // legacy: Pivot and Chart together (kept = showPivot || showChart for older viewers)
+  /** row / cell border lines in the report table (default true) */
+  gridLine?: boolean
+  /** css-app Table: rows for which this condition is true stay fixed under the column header while scrolling, e.g. ord == 0 */
+  freezeRowExpr?: string
+  showPivotChart?: boolean           // legacy: Pivot and Chart together (kept = showPivot || showChart for older viewers)
   showPivot?: boolean                 // toolbar Pivot button / Pivot table tab
   showChart?: boolean                 // toolbar Chart button / Chart tab
   pivotUserConfig?: boolean           // false → css-app Pivot view: no Show Fields / ⚙ Fields / Clear all (default true)
@@ -466,6 +513,7 @@ export interface IViewData {
     yAxis?: string[]        // legacy (kept in sync: the Chart Measures)
     title?: string
     fields?: PivotData[]    // the Chart's own Rows / Columns / Measure (+ aggregation, Order By, ⇄) — like the Pivot tab
+    opts?: ChartOpts        // the first chart config's options (kept in sync)
   }
   tasks: TaskData[]; actions: ReportAction[]
   title1: string; title2: string; title3: string
@@ -518,6 +566,7 @@ const defaultView = (): IViewData => ({
   grandTotal: false, hiddenCBox: false, rowHeight: 24,
   loadFormData: '', exportExcel: false, showColumn: false, autoFitColumn: true, filterButton: true,
   columnSearch: true,
+  gridLine: true,
   showPivotChart: true,
   defaultView: 'table',
   tasks: [], actions: [],
@@ -706,7 +755,18 @@ export default function ReportDesigner({ initialData, onClose, onSave, onRemove 
         }
 
         // width + decimal from pg typeModifier ───────────────────────────────
-        const { colWith, colDecimal: pgDecimal } = decodePgTypeModifier(rich.dbTypeName ?? '', rich.byteSize)
+        const { colWith, colDecimal: pgDecimal0 } = decodePgTypeModifier(rich.dbTypeName ?? '', rich.byteSize)
+        // No type modifier (sum(), round() without scale, plain numeric): take the decimals the
+        // sample rows actually carry (max 4) instead of 0, which showed 1234.56 as 1,235
+        let pgDecimal = pgDecimal0
+        if (dtype === 'numeric' && !((rich.byteSize ?? 0) > 0) && pgDecimal === 0) {
+          for (const r of rows.slice(0, 200)) {
+            const v = r?.[col.name]
+            if (typeof v !== 'number' || !isFinite(v)) continue
+            const frac = String(v).split('.')[1]
+            if (frac) pgDecimal = Math.max(pgDecimal, Math.min(4, frac.length))
+          }
+        }
 
         // "Generate from Screen": the screen's own caption / Decimal wins over
         // whatever the column type implies.
@@ -758,8 +818,9 @@ export default function ReportDesigner({ initialData, onClose, onSave, onRemove 
         }
       })
 
-      // ── 4. Merge: SQL cols in result order (preserving existing config),
-      //         then manual cols always appended at the end ──────────────────
+      // ── 4. Merge: the saved column order is kept — SQL columns and manual columns where the
+      //         user placed them (a manual column moved after adjamt stays there); SQL columns no
+      //         longer returned are dropped and new ones are added at the end ──────────────────
       setReport(prev => {
         const newColNames = new Set(colArray.map(c => c.cname))
         const prevColNames = new Set(prev.column.filter(c => !c.isManual).map(c => c.cname))
@@ -773,8 +834,9 @@ export default function ReportDesigner({ initialData, onClose, onSave, onRemove 
           // SQL columns unchanged — preserve user's column order exactly
           // Keep existing order, update any new metadata (dataType, colWith etc.) from colArray
           finalSqlCols = prev.column
-            .filter(c => !c.isManual && newColNames.has(c.cname))
+            .filter(c => c.isManual || newColNames.has(c.cname))
             .map(c => {
+              if (c.isManual) return c
               const fresh = colArray.find(fc => fc.cname === c.cname)
               // Preserve all user edits; only update dataType/colWith if user hasn't customised
               return { ...(fresh ?? c), ...c, dataType: c.dataType ?? fresh?.dataType ?? 'character' }
@@ -783,16 +845,30 @@ export default function ReportDesigner({ initialData, onClose, onSave, onRemove 
           // SQL columns added/removed — use SQL order but preserve existing config
           // Place existing columns first (in their current user order), then new ones
           const existingOrdered = prev.column
-            .filter(c => !c.isManual && newColNames.has(c.cname))
+            .filter(c => c.isManual || newColNames.has(c.cname))
+          // a manual (expression) column already using the name keeps it: two columns with one
+          // cname break totals / links, and ColumnTab's duplicate check never saw this case
+          const manualNames = new Set(prev.column.filter(c => c.isManual).map(c => c.cname))
+          const clash = colArray.filter(c => !prevColNames.has(c.cname) && manualNames.has(c.cname)).map(c => c.cname)
+          if (clash.length) setTimeout(() => toast(`SQL column${clash.length > 1 ? 's' : ''} ${clash.join(', ')} not added — a manual column already uses ${clash.length > 1 ? 'those names' : 'that name'}.`, { id: 'rd-col-clash' }), 0)
           const newCols = colArray
-            .filter(c => !prevColNames.has(c.cname))
-          finalSqlCols = [...existingOrdered, ...newCols]
+            .filter(c => !prevColNames.has(c.cname) && !manualNames.has(c.cname))
+          // no SQL columns yet (only manual ones): SQL columns first, the manual ones after them
+          finalSqlCols = prevColNames.size > 0 ? [...existingOrdered, ...newCols] : [...newCols, ...existingOrdered]
         }
 
-        // Manual columns: always keep (never dropped by re-execute)
-        const manualCols = prev.column.filter(c => c.isManual)
-        const merged       = [...finalSqlCols, ...manualCols]
-        const mergedParams = paramListData.length > 0 ? paramListData : prev.paramData
+        // Manual columns are part of finalSqlCols at their saved position (never dropped)
+        const merged = finalSqlCols
+        // A param the report already has keeps its saved definition (caption, type, hidden, list
+        // SQL and DEFAULT value) — the values typed in the Execute dialog are test values only,
+        // and re-generating from a screen must not reset the param settings either.
+        const prevByName = new Map(prev.paramData.map(p => [String(p.paramName).toLowerCase(), p]))
+        const mergedParams = paramListData.length > 0
+          ? paramListData.map(p => {
+              const old = prevByName.get(String(p.paramName).toLowerCase())
+              return old ? { ...old, pindex: p.pindex } : p
+            })
+          : prev.paramData.filter(p => p.paramType === 'custom')   // SQL has no :params any more
         return { ...prev, column: merged, paramData: mergedParams }
       })
 
@@ -962,9 +1038,10 @@ export default function ReportDesigner({ initialData, onClose, onSave, onRemove 
           {tab === 'Sub Report' && (
             <SubReportTab app={app ?? ''} reportName={report.rname} masterCols={report.column} params={report.paramData} value={report.subReports}
               onChange={list => upd({ subReports: list })}
-              onColChange={(cname, subName) => upd({
-                column: report.column.map(c => c.cname === cname ? { ...c, subReport: subName } : c),
-              })} />
+              onColChange={(cname, subName) =>
+                // functional update: two calls in one handler (unlink old column, link new one /
+                // unlink every column of a deleted sub report) must each see the previous result
+                setReport(r => ({ ...r, column: r.column.map(c => c.cname === cname ? { ...c, subReport: subName } : c) }))} />
           )}
           {tab === 'Summary' && (
             <SummaryTab columns={report.column} summary={report.summary} onChange={rows => upd({ summary: rows })} />
@@ -1066,7 +1143,7 @@ function SQLParamModal({ params, onSubmit, onCancel }: {
 }) {
   const [vals, setVals] = useState<ParamData[]>(params.map(p => ({ ...p })))
   const updVal = (i: number, v: string) => setVals(prev => prev.map((p, idx) => idx === i ? { ...p, paramDefaultValue: v } : p))
-  const visible = vals.filter(p => !p.paramHidden)
+  const visible = vals.filter(p => !p.paramHidden && !p.paramConfig)
 
   return (
     <div style={{ position: 'fixed', inset: 0, zIndex: 3000, background: 'rgba(0,0,0,.5)', backdropFilter: 'blur(3px)', display: 'flex', alignItems: 'center', justifyContent: 'center', fontFamily: "'Outfit', sans-serif" }}
@@ -1240,6 +1317,13 @@ function BasicTab({ report, nameError, captionError, executing, onUpdate, onName
       const missing = links.find(l => !built.meta[l.sub])
       if (missing) {
         notes.push(`"${dcName}" has no "${missing.sub}" column, so it was left out of the sub reports.`)
+        continue
+      }
+      // the master side too: with "mandatory only" the parent key is often not selected, and
+      // every row's link value would be undefined → empty sub reports with no warning
+      const missingMaster = links.find(l => !String(l.master).startsWith(':') && !meta[l.master])
+      if (missingMaster) {
+        notes.push(`The main SQL has no "${missingMaster.master}" column for "${dcName}" — turn off Mandatory only (or include that field) so the sub report can link.`)
         continue
       }
       const d = docs.find(x => x.name === dcName)
@@ -1635,6 +1719,11 @@ function ParameterTab({ params, onChange }: { params: ParamData[]; onChange: (p:
               <div style={{ display: 'flex', alignItems: 'center', gap: 8, paddingTop: 20 }}>
                 <span style={{ fontSize: 13, color: '#374151', fontWeight: 500 }}>Hidden:</span>
                 <CssToggle checked={sel.paramHidden} onChange={v => upd({ paramHidden: v })} />
+              </div>
+              <div style={{ display: 'flex', alignItems: 'center', gap: 8, paddingTop: 20 }}
+                title="Shown in the report's ⚙ Configure screen (not in the Filter popup / header). A Yes/No list shows as a switch, a short list as option buttons.">
+                <span style={{ fontSize: 13, color: '#374151', fontWeight: 500 }}>Config Screen:</span>
+                <CssToggle checked={!!sel.paramConfig} onChange={v => upd({ paramConfig: v })} />
               </div>
             </div>
 
@@ -2498,7 +2587,109 @@ function ColumnTab({ columns, onChange, app, params, actions }: { columns: Colum
                         else setDetailTab('Link')
                       }} />
                     </div>
+                    {sel.dataType === 'image' && (
+                      <div style={{ flex: '0 0 150px' }}>
+                        <FieldLabel>Image Shape</FieldLabel>
+                        <CssSelect value={sel.imageShape || 'fit'} onChange={v => upd({ imageShape: v as any })} options={[
+                          { value: 'fit',    label: 'Fit (fill cell)' },
+                          { value: 'square', label: 'Square'          },
+                          { value: 'round',  label: 'Round'           },
+                        ]} />
+                      </div>
+                    )}
+                    {sel.dataType !== 'image' && sel.dataType !== 'attachment' && (
+                      <div style={{ display: 'flex', flexDirection: 'column', gap: 5 }}>
+                        <FieldLabel>Tag</FieldLabel>
+                        <CssToggle checked={!!sel.tag} onChange={v => upd({ tag: v })} />
+                      </div>
+                    )}
                   </div>
+
+                  {/* Tag colours — one default for every value, plus colours for given values */}
+                  {sel.tag && sel.dataType !== 'image' && sel.dataType !== 'attachment' && (
+                    <div style={{ marginBottom: 16, padding: '10px 12px', border: '1px solid #e5e7eb', borderRadius: 8, background: '#fafafa' }}>
+                      <div style={{ display: 'flex', alignItems: 'center', gap: 8, marginBottom: 8, flexWrap: 'wrap' }}>
+                        <span style={{ fontSize: 11, fontWeight: 700, color: '#6b7280', letterSpacing: '.05em' }}>TAG COLOUR</span>
+                        <span style={{ fontSize: 12, color: '#374151' }}>Default (all values)</span>
+                        <input type="color" value={sel.tagColor || '#0747bd'} onChange={e => upd({ tagColor: e.target.value })}
+                          style={{ width: 40, height: 30, padding: 2, border: '1px solid #e5e7eb', borderRadius: 6, cursor: 'pointer', background: '#fff' }} />
+                        <span style={{ display: 'inline-block', padding: '1px 10px', borderRadius: 999, fontSize: 11, fontWeight: 600,
+                          color: sel.tagColor || '#0747bd', background: (sel.tagColor || '#0747bd') + '1f', border: `1px solid ${(sel.tagColor || '#0747bd')}55` }}>Sample</span>
+                        <button type="button" onClick={() => upd({ tagColors: { ...(sel.tagColors || {}), '': '#16a34a' } })}
+                          style={{ marginLeft: 'auto', padding: '3px 10px', fontSize: 11, borderRadius: 6, border: '1px solid #d1d5db', background: '#fff', cursor: 'pointer' }}>+ Value colour</button>
+                      </div>
+                      {Object.entries(sel.tagColors || {}).map(([val, color], ti) => (
+                        <div key={ti} style={{ display: 'flex', alignItems: 'center', gap: 8, marginBottom: 4 }}>
+                          <input value={val} placeholder="Value e.g. PAID"
+                            onChange={e => { const m = { ...(sel.tagColors || {}) }; delete m[val]; m[e.target.value.replace(/^\s+/, '')] = color; upd({ tagColors: m }) }}
+                            style={{ ...inputStyle(false), flex: '0 0 200px', padding: '5px 8px', fontSize: 12 }} />
+                          <input type="color" value={color} onChange={e => upd({ tagColors: { ...(sel.tagColors || {}), [val]: e.target.value } })}
+                            style={{ width: 40, height: 30, padding: 2, border: '1px solid #e5e7eb', borderRadius: 6, cursor: 'pointer', background: '#fff' }} />
+                          <span style={{ display: 'inline-block', padding: '1px 10px', borderRadius: 999, fontSize: 11, fontWeight: 600, color, background: color + '1f', border: `1px solid ${color}55` }}>{val || 'value'}</span>
+                          <button type="button" onClick={() => { const m = { ...(sel.tagColors || {}) }; delete m[val]; upd({ tagColors: m }) }}
+                            style={{ background: 'none', border: 'none', cursor: 'pointer', color: '#9ca3af', fontSize: 15 }}>✕</button>
+                        </div>
+                      ))}
+                    </div>
+                  )}
+
+                  {/* Row 2b: cell text style — Font Size / Font Family / Background / Text Case / Decoration */}
+                  {sel.dataType !== 'image' && sel.dataType !== 'attachment' && (
+                    <div style={{ display: 'flex', gap: 14, alignItems: 'flex-end', marginBottom: 16, flexWrap: 'wrap' }}>
+                      <div style={{ flex: '0 0 110px' }}>
+                        <FieldLabel>Font Size (px)</FieldLabel>
+                        <input type="number" min={8} max={40} value={sel.colFontSize ?? ''} placeholder="Default"
+                          onChange={e => { const n = parseInt(e.target.value, 10); upd({ colFontSize: n > 0 ? n : undefined }) }}
+                          style={inputStyle(false)} />
+                      </div>
+                      <div style={{ flex: '0 0 220px' }}>
+                        <FieldLabel>Font Family</FieldLabel>
+                        <input list="col-font-family-list" value={sel.colFontFamily ?? ''} placeholder="Default (report font)"
+                          onChange={e => upd({ colFontFamily: e.target.value.trim() ? e.target.value : undefined })}
+                          style={{ ...inputStyle(false), fontFamily: sel.colFontFamily || undefined }} />
+                        <datalist id="col-font-family-list">
+                          {['Outfit', 'Inter', 'Roboto', 'Segoe UI', 'Arial', 'Calibri', 'Tahoma', 'Verdana', 'Georgia',
+                            'Times New Roman', 'Courier New', 'JetBrains Mono', 'Noto Sans Tamil', 'Latha'].map(f => <option key={f} value={f} />)}
+                        </datalist>
+                      </div>
+                      <div style={{ flex: '0 0 150px' }}>
+                        <FieldLabel>Background</FieldLabel>
+                        <div style={{ display: 'flex', alignItems: 'center', gap: 6 }}>
+                          <input type="color" value={sel.colBgColor || '#ffffff'} onChange={e => upd({ colBgColor: e.target.value })}
+                            style={{ width: 48, height: 36, padding: 2, border: '1px solid #e5e7eb', borderRadius: 6, cursor: 'pointer', background: '#fff' }} />
+                          {sel.colBgColor
+                            ? <button type="button" onClick={() => upd({ colBgColor: undefined })} title="Clear background"
+                                style={{ padding: '4px 8px', borderRadius: 6, border: '1px solid #e5e7eb', background: '#fff', color: '#9ca3af', cursor: 'pointer', fontSize: 12 }}>✕</button>
+                            : <span style={{ fontSize: 11, color: '#9ca3af' }}>None</span>}
+                        </div>
+                      </div>
+                      <div style={{ flex: '0 0 150px' }}>
+                        <FieldLabel>Text Case</FieldLabel>
+                        <CssSelect value={sel.colTextCase || ''} onChange={v => upd({ colTextCase: (v || undefined) as any })} options={[
+                          { value: '',           label: '— As is —'  },
+                          { value: 'upper',      label: 'UPPER CASE' },
+                          { value: 'lower',      label: 'lower case' },
+                          { value: 'capitalize', label: 'Title Case' },
+                        ]} />
+                      </div>
+                      <div style={{ flex: '0 0 160px' }}>
+                        <FieldLabel>Decoration</FieldLabel>
+                        <CssSelect value={sel.colTextDeco || ''} onChange={v => upd({ colTextDeco: (v || undefined) as any })} options={[
+                          { value: '',             label: '— None —'      },
+                          { value: 'underline',    label: 'Underline'     },
+                          { value: 'line-through', label: 'Strike-through' },
+                        ]} />
+                      </div>
+                      <div style={{ flex: '1 1 160px', alignSelf: 'center', paddingTop: 18 }}>
+                        <span style={{ display: 'inline-block', padding: '4px 10px', border: '1px dashed #d1d5db', borderRadius: 6,
+                          fontSize: sel.colFontSize || 13, fontFamily: sel.colFontFamily || undefined, background: sel.colBgColor || '#fff',
+                          color: sel.colorPick && sel.colorPick !== '#000000' ? sel.colorPick : '#323130',
+                          fontWeight: sel.fontPick?.includes('bold') ? 700 : 400, fontStyle: sel.fontPick?.includes('italic') ? 'italic' : 'normal',
+                          textTransform: sel.colTextCase === 'upper' ? 'uppercase' : sel.colTextCase === 'lower' ? 'lowercase' : sel.colTextCase === 'capitalize' ? 'capitalize' : 'none',
+                          textDecoration: sel.colTextDeco || 'none' }}>Sample text 1,234.50</span>
+                      </div>
+                    </div>
+                  )}
 
                   {/* Row 3: Alignment + Color Picker + Font Style + Merge Group + Link Mode */}
                   <div style={{ display: 'flex', gap: 14, alignItems: 'flex-end', marginBottom: 16, flexWrap: 'wrap' }}>
@@ -2714,6 +2905,10 @@ function ColumnTab({ columns, onChange, app, params, actions }: { columns: Colum
                     <div style={{ display: 'flex', flexDirection: 'column', gap: 5 }}>
                       <FieldLabel>Filter</FieldLabel>
                       <CssToggle checked={sel.allowFilter ?? true} onChange={v => upd({ allowFilter: v })} />
+                    </div>
+                    <div style={{ display: 'flex', flexDirection: 'column', gap: 5 }}>
+                      <FieldLabel>Search Box</FieldLabel>
+                      <CssToggle checked={sel.searchBox ?? true} onChange={v => upd({ searchBox: v })} />
                     </div>
                     <div style={{ display: 'flex', flexDirection: 'column', gap: 5 }}>
                       <FieldLabel>Resize</FieldLabel>
@@ -2943,11 +3138,13 @@ function ColumnTab({ columns, onChange, app, params, actions }: { columns: Colum
                     })()}
 
                     {/* Orange sub-header */}
-                    <div style={{ background: '#f59e0b', padding: '7px 10px', display: 'grid', gridTemplateColumns: '1fr 60px 60px 54px 46px 46px 72px 54px 36px 64px', alignItems: 'center', gap: 0 }}>
+                    <div style={{ background: '#f59e0b', padding: '7px 10px', display: 'grid', gridTemplateColumns: '1fr 60px 60px 54px 130px 96px 46px 46px 72px 54px 36px 64px', alignItems: 'center', gap: 0 }}>
                       <span style={{ fontSize: 12, fontWeight: 700, color: '#fff' }}>Condition</span>
                       <span style={{ fontSize: 11, fontWeight: 700, color: '#fff', textAlign: 'center' }}>Fore<br/>Color</span>
                       <span style={{ fontSize: 11, fontWeight: 700, color: '#fff', textAlign: 'center' }}>Back<br/>Color</span>
                       <span style={{ fontSize: 11, fontWeight: 700, color: '#fff', textAlign: 'center' }}>Size</span>
+                      <span style={{ fontSize: 11, fontWeight: 700, color: '#fff', textAlign: 'center' }}>Font<br/>Family</span>
+                      <span style={{ fontSize: 11, fontWeight: 700, color: '#fff', textAlign: 'center' }}>Text<br/>Case</span>
                       <span style={{ fontSize: 11, fontWeight: 700, color: '#fff', textAlign: 'center' }}>Bold</span>
                       <span style={{ fontSize: 11, fontWeight: 700, color: '#fff', textAlign: 'center' }}>Italic</span>
                       <span style={{ fontSize: 11, fontWeight: 700, color: '#fff', textAlign: 'center' }}>Underline</span>
@@ -2956,12 +3153,16 @@ function ColumnTab({ columns, onChange, app, params, actions }: { columns: Colum
                       <button onClick={addCF} style={{ padding: '3px 8px', borderRadius: 20, border: 'none', background: '#ca0c45', color: '#fff', cursor: 'pointer', fontSize: 11, fontWeight: 700, display: 'flex', alignItems: 'center', gap: 3, justifyContent: 'center' }}>+ New</button>
                     </div>
 
+                    <datalist id="cf-font-family-list">
+                      {['Outfit', 'Inter', 'Roboto', 'Segoe UI', 'Arial', 'Calibri', 'Tahoma', 'Verdana', 'Georgia',
+                        'Times New Roman', 'Courier New', 'JetBrains Mono', 'Noto Sans Tamil', 'Latha'].map(f => <option key={f} value={f} />)}
+                    </datalist>
                     {/* Rows */}
                     <div style={{ border: '1px solid #e5e7eb', borderTop: 'none', borderRadius: '0 0 8px 8px', maxHeight: 400, overflowY: 'auto', background: '#fff' }}>
                       {cfs.length === 0 ? (
                         <div style={{ padding: '20px', textAlign: 'center', color: '#9ca3af', fontSize: 13 }}>No rules. Click + New to add a conditional format rule.</div>
                       ) : cfs.map((cf, ci) => (
-                        <div key={cf.id} style={{ display: 'grid', gridTemplateColumns: '1fr 60px 60px 54px 46px 46px 72px 54px 36px 64px', alignItems: 'center', gap: 0, padding: '6px 10px', borderBottom: '1px solid #f3f4f6', background: ci % 2 === 0 ? '#fff' : '#fafafa' }}>
+                        <div key={cf.id} style={{ display: 'grid', gridTemplateColumns: '1fr 60px 60px 54px 130px 96px 46px 46px 72px 54px 36px 64px', alignItems: 'center', gap: 0, padding: '6px 10px', borderBottom: '1px solid #f3f4f6', background: ci % 2 === 0 ? '#fff' : '#fafafa' }}>
 
                           {/* Condition */}
                           <input value={cf.condition} onChange={e => updCF(ci, { condition: e.target.value })}
@@ -2986,6 +3187,22 @@ function ColumnTab({ columns, onChange, app, params, actions }: { columns: Colum
                             style={{ ...tgInp, width: 44, textAlign: 'center' }}
                             onFocus={e => e.currentTarget.style.borderColor = '#0747bd'}
                             onBlur={e => e.currentTarget.style.borderColor = '#e5e7eb'} />
+
+                          {/* Font Family ('' = the column's / report's font) */}
+                          <input list="cf-font-family-list" value={cf.fontFamily ?? ''} placeholder="Default"
+                            onChange={e => updCF(ci, { fontFamily: e.target.value.trim() ? e.target.value : undefined })}
+                            style={{ ...tgInp, width: 120, fontFamily: cf.fontFamily || undefined }}
+                            onFocus={e => e.currentTarget.style.borderColor = '#0747bd'}
+                            onBlur={e => e.currentTarget.style.borderColor = '#e5e7eb'} />
+
+                          {/* Text Case */}
+                          <select value={cf.textCase ?? ''} onChange={e => updCF(ci, { textCase: (e.target.value || undefined) as any })}
+                            style={{ ...tgInp, width: 88, padding: '4px 2px', cursor: 'pointer' }}>
+                            <option value="">As is</option>
+                            <option value="upper">UPPER</option>
+                            <option value="lower">lower</option>
+                            <option value="capitalize">Title</option>
+                          </select>
 
                           {/* Bold */}
                           <div style={{ display: 'flex', justifyContent: 'center' }}>
@@ -5475,13 +5692,24 @@ function ReportPropertyTab({ report, onChange }: { report: IViewData; onChange: 
               <FieldLabel>Show Column</FieldLabel>
               <CssToggle checked={report.showColumn ?? false} onChange={v => onChange({ showColumn: v })} />
             </div>
-            <div style={cell}>
+            <div style={cell} title="On: columns fit their content when the report runs. Off: the designer's widths are kept — the 📏 Auto-fit button shows in the toolbar to fit on demand.">
               <FieldLabel>Auto Fit Column</FieldLabel>
               <CssToggle checked={report.autoFitColumn ?? true} onChange={v => onChange({ autoFitColumn: v })} />
             </div>
             <div style={cell}>
               <FieldLabel>Column Search</FieldLabel>
               <CssToggle checked={report.columnSearch ?? true} onChange={v => onChange({ columnSearch: v })} />
+            </div>
+            <div style={cell}>
+              <FieldLabel>Grid Line</FieldLabel>
+              <CssToggle checked={report.gridLine ?? true} onChange={v => onChange({ gridLine: v })} />
+            </div>
+            <div style={{ ...cell, gridColumn: 'span 2' }}
+              title={'Table view: rows for which this condition is true stay fixed under the column header while the other rows scroll.\nUse column names; also rowNo (record 1, 2, 3 …), rowCount, report parameters, app variables.  "x in (1,2)" works.\nExamples: ord == 0  (Ledger Opening Balance)  ·  rowNo == 1  ·  particulars == \'Opening Balance\''}>
+              <FieldLabel>Row Freeze Condition</FieldLabel>
+              <input value={report.freezeRowExpr ?? ''} placeholder="ord == 0"
+                onChange={e => onChange({ freezeRowExpr: e.target.value })}
+                style={{ padding: '6px 10px', border: '1px solid #e5e7eb', borderRadius: 6, fontSize: 13, fontFamily: 'var(--mono, monospace)', background: '#fff', color: '#111', boxSizing: 'border-box', width: '100%' }} />
             </div>
             <div style={cell}>
               <FieldLabel>Filter Button</FieldLabel>
@@ -5572,6 +5800,20 @@ function ReportPropertyTab({ report, onChange }: { report: IViewData; onChange: 
               <input value={report.cardMergeExpr ?? ''} placeholder="rowNo in (2,3) || rowNo in (6,7,8)"
                 onChange={e => onChange({ cardMergeExpr: e.target.value })} style={exprInput} />
             </div>
+            <div style={cell}
+              title={'Card view: condition checked for every record — true = that record is shown as a normal table row instead of a card.\nConsecutive true records form one table (column captions on top) across the full width; the other records stay cards.\nVariables: rowNo (record 1, 2, 3 …), the record\'s column names, rowCount, report parameters, app variables.  "x in (1,2)" works.\nExamples: rowNo > 10 && rowNo < 20  ·  qty >= 10 && qty <= 20  ·  status in (\'Closed\',\'Cancelled\')'}>
+              <FieldLabel>Table Row Condition</FieldLabel>
+              <input value={report.cardTableRowExpr ?? ''} placeholder="rowNo > 10 && rowNo < 20"
+                onChange={e => onChange({ cardTableRowExpr: e.target.value })} style={exprInput} />
+            </div>
+            {String(report.cardTableRowExpr ?? '').trim() !== '' && (
+              <div style={cell}
+                title={'Header text of the Table Row Condition tables only — the cards keep the column captions.\ncolumn=Caption, comma separated. A column given nothing (column6=) is left out of the table, e.g. the column that only marks the table rows.\nColumns not listed use their own caption. Columns empty in every row of a table are left out by "Card Hide Empty Fields".\nExample: type=Item, column1=Qty, column2=Rate, column3=Amount, column6='}>
+                <FieldLabel>Table Row Captions</FieldLabel>
+                <input value={report.cardTableCaptions ?? ''} placeholder="type=Item, column1=Qty, column6="
+                  onChange={e => onChange({ cardTableCaptions: e.target.value })} style={exprInput} />
+              </div>
+            )}
           </div>
         </div>
 
@@ -5851,8 +6093,10 @@ const SUMMARY_HELP: [string, string][] = [
 // Detail queries shown under a master row. A report can hold several — one per
 // sub-grid of the screen, say — and a column can open one on click, which is
 // how a grid's "Allow Sub Button" field behaves in the form.
-function SubReportTab({ app, reportName, masterCols, params, value, onChange, onColChange }: {
+function SubReportTab({ app, reportName, masterCols, params, value, onChange, onColChange, level = 1 }: {
   app: string
+  /** Nesting depth: 1 = sub report of the main report, 2 = child of a sub report … */
+  level?: number
   /** This report's own name — kept out of the source-report picker. */
   reportName?: string
   masterCols: ColumnData[]
@@ -5909,7 +6153,10 @@ function SubReportTab({ app, reportName, masterCols, params, value, onChange, on
   }, [app, srcName, rptMap])
 
   const add = () => {
-    const n = list.length + 1
+    // next free subN (list.length+1 repeats a name after a delete: [sub1, sub2] − sub1 + add → sub2 twice)
+    const used = new Set(list.map(x => x.name))
+    let n = list.length + 1
+    while (used.has(`sub${n}`)) n++
     onChange([...list, {
       name: `sub${n}`, enabled: true, sqlData: '', column: [], links: [{ master: '', sub: '' }],
       caption: `Detail ${n}`, showTotals: true, showHeader: true, collapsed: false, hideEmpty: false, accordion: false,
@@ -6420,7 +6667,7 @@ function SubReportTab({ app, reportName, masterCols, params, value, onChange, on
                 <table style={{ width: '100%', borderCollapse: 'collapse', fontSize: 12.5 }}>
                   <thead>
                     <tr style={{ background: '#f3f5fa' }}>
-                      {['', 'Column', 'Caption', 'Type', 'Width', 'Dec', 'Align', 'Total', 'Hidden'].map((h, i) => (
+                      {['', 'Column', 'Caption', 'Type', 'Width', 'Dec', 'Align', 'Total', 'Hidden', 'Image / Tag'].map((h, i) => (
                         <th key={i} style={{ padding: '7px 9px', textAlign: 'left', fontWeight: 700, color: '#374151', borderBottom: '1px solid #e5e7eb', whiteSpace: 'nowrap' }}>{h}</th>
                       ))}
                     </tr>
@@ -6470,12 +6717,59 @@ function SubReportTab({ app, reportName, masterCols, params, value, onChange, on
                           <input type="checkbox" checked={!!c.hidden} onChange={e => setCol(i, { hidden: e.target.checked })}
                             style={{ cursor: 'pointer', margin: 0 }} />
                         </td>
+                        {/* Image column → shape; other columns → Tag (pill) with a default colour and
+                            value colours typed as VALUE=#colour, comma separated */}
+                        <td style={{ padding: '4px 6px', borderBottom: '1px solid #f1f3f7', whiteSpace: 'nowrap' }}>
+                          {c.dataType === 'image' ? (
+                            <select value={c.imageShape || 'fit'} onChange={e => setCol(i, { imageShape: e.target.value as any })}
+                              style={{ padding: '4px 6px', border: '1px solid #e5e7eb', borderRadius: 5, fontSize: 12, background: '#fff', color: '#111', cursor: 'pointer' }}>
+                              <option value="fit">Fit</option><option value="square">Square</option><option value="round">Round</option>
+                            </select>
+                          ) : (
+                            <span style={{ display: 'inline-flex', alignItems: 'center', gap: 6 }}>
+                              <label style={{ display: 'inline-flex', alignItems: 'center', gap: 4, fontSize: 12, color: '#374151', cursor: 'pointer' }}>
+                                <input type="checkbox" checked={!!c.tag} onChange={e => setCol(i, { tag: e.target.checked })} style={{ margin: 0, cursor: 'pointer' }} /> Tag
+                              </label>
+                              {c.tag && <>
+                                <input type="color" value={c.tagColor || '#0747bd'} title="Default tag colour (all values)"
+                                  onChange={e => setCol(i, { tagColor: e.target.value })}
+                                  style={{ width: 28, height: 24, padding: 1, border: '1px solid #e5e7eb', borderRadius: 4, cursor: 'pointer', background: '#fff' }} />
+                                <input defaultValue={Object.entries(c.tagColors || {}).map(([k, v]) => `${k}=${v}`).join(', ')}
+                                  placeholder="PAID=#16a34a, DUE=#dc2626" title="Value colours: VALUE=#colour, comma separated"
+                                  onBlur={e => {
+                                    const m: Record<string, string> = {}
+                                    e.target.value.split(',').forEach(part => { const [k, v] = part.split('='); if (k?.trim() && v?.trim()) m[k.trim()] = v.trim() })
+                                    setCol(i, { tagColors: m })
+                                  }}
+                                  style={{ width: 170, padding: '4px 6px', border: '1px solid #e5e7eb', borderRadius: 5, fontSize: 11.5, background: '#fff', color: '#111', outline: 'none' }} />
+                              </>}
+                            </span>
+                          )}
+                        </td>
                       </tr>
                     ))}
                   </tbody>
                 </table>
               </div>
             )}
+
+            {/* Child sub reports — open from a row of this sub report (next level down).
+                The same editor, one level deeper: its master columns are this sub report's columns. */}
+            <div style={{ ...sectionBox, ...off, borderLeft: '3px solid #0747bd55' }}>
+              <div style={sectionBoxTitle}>Child Sub Reports · Level {level + 1}</div>
+              {!sr.column.length ? (
+                <div style={{ fontSize: 12, color: '#9ca3af' }}>Execute this sub report's SQL first — its columns are the master side of a child's links.</div>
+              ) : (
+                <SubReportTab app={app} reportName={reportName} masterCols={sr.column} params={params} level={level + 1}
+                  value={sr.children ?? []}
+                  onChange={kids => upd({ children: kids })}
+                  onColChange={(cname, subName) => upd({
+                    // one opener per child: linking a column clears the child from any other column
+                    column: sr.column.map(c => c.cname === cname ? { ...c, subReport: subName }
+                      : (subName && c.subReport === subName ? { ...c, subReport: undefined } : c)),
+                  })} />
+              )}
+            </div>
           </>
         )
       })()}
@@ -6651,11 +6945,23 @@ function SummaryTab({ columns, summary, onChange }: { columns: ColumnData[]; sum
 // ── Placeholder ───────────────────────────────────────────────────────────────
 // ── Chart Tab ─────────────────────────────────────────────────────────────────
 function ChartTab({ chartConfig, columns, onChange }: {
-  chartConfig: { defaultType?: string; xAxis?: string; yAxis?: string[]; title?: string; fields?: PivotData[] }
+  chartConfig: { defaultType?: string; xAxis?: string; yAxis?: string[]; title?: string; fields?: PivotData[]; opts?: ChartOpts }
   columns: ColumnData[]
   onChange: (cfg: any) => void
 }) {
   const upd = (patch: any) => onChange({ ...chartConfig, ...patch })
+  const o: ChartOpts = chartConfig.opts ?? {}
+  // an option set back to its default is removed, so the saved config stays small
+  const setO = (patch: Partial<ChartOpts>) => {
+    const next: any = { ...o, ...patch }
+    for (const k of Object.keys(next)) if (next[k] === undefined || next[k] === '' || next[k] === null) delete next[k]
+    upd({ opts: Object.keys(next).length ? next : undefined })
+  }
+  const oInp: React.CSSProperties = { width:'100%', padding:'6px 10px', border:'1px solid #e5e7eb', borderRadius:6, fontSize:13, fontFamily:"'Outfit',sans-serif", boxSizing:'border-box', background:'#fff', color:'#111' }
+  const oCell: React.CSSProperties = { display:'flex', flexDirection:'column', gap:4, minWidth:0 }
+  const seg = (on: boolean): React.CSSProperties => ({ padding:'5px 10px', borderRadius:5, border:'1px solid', fontSize:12, fontWeight:600, cursor:'pointer', fontFamily:"'Outfit',sans-serif",
+    borderColor: on ? '#0747bd' : '#d1d5db', background: on ? '#eff6ff' : '#fff', color: on ? '#0747bd' : '#374151' })
+  const numOr = (v: string) => v.trim() === '' ? undefined : Number(v)
   const chartTypes = ['bar','stacked','line','area','pie'] as const
   // the Chart's own fields — separate from the Pivot tab. Older reports: built from X-Axis / Y-Axis.
   const chartFields: PivotData[] = chartConfig.fields ?? [
@@ -6692,6 +6998,70 @@ function ChartTab({ chartConfig, columns, onChange }: {
         <input value={chartConfig.title||''} onChange={e=>upd({ title: e.target.value })}
           placeholder="Leave blank to use report caption"
           style={{ width:'100%', padding:'8px 10px', border:'1px solid #e5e7eb', borderRadius:6, fontSize:13, fontFamily:"'Outfit',sans-serif", boxSizing:'border-box' as const, background:'#fff', color:'#111' }} />
+      </div>
+      <div style={{ ...sectionBox, marginBottom: 20 }}>
+        <div style={sectionBoxTitle}>Chart Options <span style={{ textTransform:'none', letterSpacing:0, fontWeight:400, color:'#9ca3af' }}>— empty = default</span></div>
+        <div style={{ display:'grid', gridTemplateColumns:'repeat(auto-fill, minmax(200px, 1fr))', gap:14 }}>
+          <div style={oCell} title="Where the legend sits. None hides it.">
+            <FieldLabel>Legend</FieldLabel>
+            <div style={{ display:'flex', gap:4, flexWrap:'wrap' }}>
+              {(['bottom','top','right','none'] as const).map(v => <button key={v} onClick={() => setO({ legend: v === 'bottom' ? undefined : v })} style={seg((o.legend ?? 'bottom') === v)}>{v[0].toUpperCase() + v.slice(1)}</button>)}
+            </div>
+          </div>
+          <div style={oCell} title={'Values written on the chart.\nAuto: Pie = name + %, other charts = none.'}>
+            <FieldLabel>Data Labels</FieldLabel>
+            <select value={o.labels ?? 'auto'} onChange={e => setO({ labels: e.target.value === 'auto' ? undefined : e.target.value as any })} style={oInp}>
+              <option value="auto">Auto</option><option value="none">None</option><option value="value">Value</option>
+              <option value="percent">Percent (pie)</option><option value="name">Name</option><option value="namePercent">Name + %</option>
+            </select>
+          </div>
+          <div style={oCell} title="Pie: slices smaller than this share get no label (they stay in the legend and tooltip). Default 3.">
+            <FieldLabel>Pie: Min Label %</FieldLabel>
+            <input type="number" min={0} max={50} value={o.minLabelPct ?? ''} placeholder="3" onChange={e => setO({ minLabelPct: numOr(e.target.value) })} style={oInp} />
+          </div>
+          <div style={oCell} title="Pie: hollow centre that shows the total.">
+            <FieldLabel>Pie: Donut</FieldLabel>
+            <CssToggle checked={o.donut ?? false} onChange={v => setO({ donut: v || undefined })} />
+          </div>
+          <div style={oCell} title="Bar / Stacked: bars run left to right — long names (parties, items) read better.">
+            <FieldLabel>Horizontal Bars</FieldLabel>
+            <CssToggle checked={o.horizontal ?? false} onChange={v => setO({ horizontal: v || undefined })} />
+          </div>
+          <div style={oCell} title="Leave negative values out (credits, on-account, advances), so the axis does not run below zero.">
+            <FieldLabel>Hide Negative Values</FieldLabel>
+            <CssToggle checked={o.hideNegative ?? false} onChange={v => setO({ hideNegative: v || undefined })} />
+          </div>
+          <div style={oCell} title="Order the X values by their total. None = the fields' Order By / data order.">
+            <FieldLabel>Sort By Value</FieldLabel>
+            <select value={o.sortBy ?? 'none'} onChange={e => setO({ sortBy: e.target.value === 'none' ? undefined : e.target.value as any })} style={oInp}>
+              <option value="none">None</option><option value="valueDesc">Largest first</option><option value="valueAsc">Smallest first</option>
+            </select>
+          </div>
+          <div style={oCell} title="Keep only the N largest X values; the rest are added up as one &quot;Others&quot;. Empty = all.">
+            <FieldLabel>Top N (rest = Others)</FieldLabel>
+            <input type="number" min={1} value={o.topN ?? ''} placeholder="All" onChange={e => setO({ topN: numOr(e.target.value) })} style={oInp} />
+          </div>
+          <div style={oCell} title="Numbers on the axis, labels and tooltip as K / L / Cr (12.5 L).">
+            <FieldLabel>Compact Numbers</FieldLabel>
+            <CssToggle checked={o.compact ?? false} onChange={v => setO({ compact: v || undefined })} />
+          </div>
+          <div style={oCell} title="Show the grid lines behind bars / lines.">
+            <FieldLabel>Grid Lines</FieldLabel>
+            <CssToggle checked={o.grid ?? true} onChange={v => setO({ grid: v ? undefined : false })} />
+          </div>
+          <div style={oCell} title="X axis label angle in degrees. Default -30; 0 = straight.">
+            <FieldLabel>X Label Angle</FieldLabel>
+            <input type="number" min={-90} max={0} value={o.xAngle ?? ''} placeholder="-30" onChange={e => setO({ xAngle: numOr(e.target.value) })} style={oInp} />
+          </div>
+          <div style={oCell} title="Chart height in px. Empty = fills the panel.">
+            <FieldLabel>Height (px)</FieldLabel>
+            <input type="number" min={150} value={o.height ?? ''} placeholder="Auto" onChange={e => setO({ height: numOr(e.target.value) })} style={oInp} />
+          </div>
+          <div style={{ ...oCell, gridColumn:'span 2' }} title="Series / slice colours in order, comma separated. Empty = theme colours.">
+            <FieldLabel>Colors</FieldLabel>
+            <input value={o.colors ?? ''} placeholder="#22c55e, #f59e0b, #ef4444" onChange={e => setO({ colors: e.target.value })} style={oInp} />
+          </div>
+        </div>
       </div>
       <div style={{ ...sectionBox, marginBottom: 20, padding: 0, overflow: 'hidden' }}>
         <div style={{ ...sectionBoxTitle, padding: '14px 18px 0' }}>Chart Fields — Rows (X axis) · Columns (series) · Measure (Y values)</div>
@@ -6766,6 +7136,18 @@ function PivotViewsTab({ report, upd }: { report: IViewData; upd: (p: Partial<IV
   return (
     <div>
       <ViewConfigBar kind="Pivot" views={views} active={i} setActive={setActive} onChange={onChange} mode={report.pivotViewsMode ?? 'dropdown'} onMode={m => upd({ pivotViewsMode: m })} />
+      {/* always shown: groups can also come from report actions (setGroup) at run time, not only the Group tab */}
+      {(
+        <div style={{ ...sectionBox, margin: '12px 24px 0', display: 'flex', alignItems: 'center', gap: 12 }}
+          title={'On: the report\'s Groups — from the Group tab or set by a report action (setGroup) — also group this pivot: a band and a Sub Total per group value.\nOff: this pivot shows only its own Rows / Columns, while the table keeps its groups.\nUseful with View Switch "One By One", where the table and the pivot are on screen together.'}>
+          <CssToggle checked={views[i].noGroups !== true}
+            onChange={v => onChange(views.map((x, j) => j === i ? { ...x, noGroups: v ? undefined : true } : x))} />
+          <div>
+            <div style={{ fontSize: 13, fontWeight: 600, color: '#374151' }}>Use Report Groups in this pivot</div>
+            <div style={{ fontSize: 12, color: '#6b7280' }}>Off = the pivot leaves the report groups out (the table keeps them)</div>
+          </div>
+        </div>
+      )}
       <PivotTab key={views[i].id} pivots={views[i].fields} columns={report.column} onChange={f => onChange(views.map((x, j) => j === i ? { ...x, fields: f } : x))} />
     </div>
   )
@@ -6775,7 +7157,7 @@ function ChartViewsTab({ report, upd }: { report: IViewData; upd: (p: Partial<IV
   const [active, setActive] = useState(0)
   const cc = report.chartConfig ?? {}
   const views: PvViewData[] = report.chartViews?.length ? report.chartViews : [{
-    id: 'default', name: 'chart', caption: 'Chart', defaultType: cc.defaultType, title: cc.title,
+    id: 'default', name: 'chart', caption: 'Chart', defaultType: cc.defaultType, title: cc.title, opts: cc.opts,
     fields: cc.fields ?? [
       ...(cc.xAxis ? [{ id: 'cx', name: cc.xAxis.toUpperCase(), type: 'Pivot Column' as const, column: cc.xAxis, role: 'row' as const }] : []),
       ...(cc.yAxis ?? []).map((y, k) => ({ id: 'cy' + k, name: y.toUpperCase(), type: 'Pivot Column' as const, column: y, role: 'measure' as const })),
@@ -6783,15 +7165,15 @@ function ChartViewsTab({ report, upd }: { report: IViewData; upd: (p: Partial<IV
   }]
   const onChange = (list: PvViewData[]) => {
     const f = list[0]
-    upd({ chartViews: list, chartConfig: { defaultType: f?.defaultType, title: f?.title, fields: f?.fields ?? [],
+    upd({ chartViews: list, chartConfig: { defaultType: f?.defaultType, title: f?.title, fields: f?.fields ?? [], opts: f?.opts,
       xAxis: f?.fields.find(p => p.role === 'row')?.column ?? '', yAxis: (f?.fields ?? []).filter(p => p.role === 'measure').map(p => p.column) } })
   }
   const i = Math.min(active, views.length - 1), v = views[i]
   return (
     <div>
       <ViewConfigBar kind="Chart" views={views} active={i} setActive={setActive} onChange={onChange} mode={report.chartViewsMode ?? 'dropdown'} onMode={m => upd({ chartViewsMode: m })} />
-      <ChartTab key={v.id} chartConfig={{ defaultType: v.defaultType, title: v.title, fields: v.fields }} columns={report.column}
-        onChange={cfg => onChange(views.map((x, j) => j === i ? { ...x, defaultType: cfg.defaultType, title: cfg.title, fields: cfg.fields ?? x.fields } : x))} />
+      <ChartTab key={v.id} chartConfig={{ defaultType: v.defaultType, title: v.title, fields: v.fields, opts: v.opts }} columns={report.column}
+        onChange={cfg => onChange(views.map((x, j) => j === i ? { ...x, defaultType: cfg.defaultType, title: cfg.title, fields: cfg.fields ?? x.fields, opts: cfg.opts } : x))} />
     </div>
   )
 }

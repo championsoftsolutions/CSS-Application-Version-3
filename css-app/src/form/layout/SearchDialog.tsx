@@ -110,7 +110,7 @@ function buildSearchQuery(schema: any, appVars: Record<string, any> = {}): { sql
 
   const filterParams: string[] = []
   const filterClause = schema.filterData
-    ? ' AND (' + schema.filterData.replace(/:([a-zA-Z_][a-zA-Z0-9_]*)/g, (_: string, name: string) => {
+    ? ' AND (' + schema.filterData.replace(/(?<!:):([a-zA-Z_][a-zA-Z0-9_]*)/g, (_: string, name: string) => {
         if (!filterParams.includes(name)) filterParams.push(name)
         return `:${name}`
       }) + ')'

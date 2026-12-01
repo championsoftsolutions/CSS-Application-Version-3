@@ -349,6 +349,9 @@ export default function HeaderDocumentView({ doc, style, autoFocus: enableAutoFo
   // hidden fields (display:none → not visible).
   useEffect(() => {
     if (!enableAutoFocus) return   // only run on the designated first DC
+    // a screen opened beside a report (composite page load): focusing its first empty Select
+    // dropped that list open over the report's Filter dialog
+    if ((svc as any).noAutoFocus) return
     const container = bodyRef.current
     if (!container) return
     const t = setTimeout(() => {

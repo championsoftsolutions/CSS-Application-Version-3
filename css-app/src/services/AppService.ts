@@ -288,6 +288,12 @@ export class AppService {
   isLoginSubject:      Subject<any> = new Subject()
   notificationSubject: Subject<any[]> = new Subject()  // pushes notification rows
   latestNotifications: any[] = []                       // cache for late subscribers
+  /** All pending notifications for the badge — the list (latestNotifications) is capped */
+  notificationTotal = 0
+  /** Bumped on stop / logout / app switch: a poll answered after that is dropped */
+  private _notifGen = 0
+  /** Re-poll now (WebSocket push, after mark-all) — set while polling runs */
+  refreshNotifications: () => void = () => {}
 
   private _notifTimer: ReturnType<typeof setInterval> | null = null
 
@@ -446,14 +452,30 @@ export class AppService {
 
   private _stopNotifPoll = () => {
     if (this._notifTimer) { clearInterval(this._notifTimer); this._notifTimer = null }
+    this._notifGen++                     // an answer still on its way belongs to the old session
+    this.refreshNotifications = () => {}
   }
 
   // ── Mark a notification as read ───────────────────────────────────────────
-  markNotificationRead = async (notificationId: number | string) => {
+  /** true when the server took it — callers remove the card only then */
+  markNotificationRead = async (notificationId: number | string): Promise<boolean> => {
     try {
       // Use dedicated notification endpoint — handles all DB types
-      await apiInstance.put(`/api/notifications/${this.appName}/${notificationId}/read`)
-    } catch { /* silent */ }
+      const r = await apiInstance.put(`/api/notifications/${this.appName}/${notificationId}/read`)
+      if (r.data?.status === false) return false
+      this.notificationTotal = Math.max(0, this.notificationTotal - 1)
+      return true
+    } catch { return false }
+  }
+  /** Mark EVERY pending notification read (not just the ones in the capped list), then re-poll */
+  markAllNotificationsRead = async (): Promise<boolean> => {
+    try {
+      const r = await apiInstance.put(`/api/notifications/${this.appName}/read-all`)
+      if (r.data?.status === false) return false
+      this.notificationTotal = 0
+      this.refreshNotifications()
+      return true
+    } catch { return false }
   }
 
   // ── logout — mirrors Oracle logout ────────────────────────────────────────
@@ -478,6 +500,7 @@ export class AppService {
     this.menuSubject.next([])
     this.notificationSubject.next([])
     this.latestNotifications = []
+    this.notificationTotal = 0
     return true
   }
 
@@ -739,6 +762,8 @@ export class AppService {
       cardsPerRowExpr: typeof props?.cardsPerRowExpr === 'string' ? props.cardsPerRowExpr : '',   // Card view: cards per row expression
       cardFullRowExpr: typeof props?.cardFullRowExpr === 'string' ? props.cardFullRowExpr : '',   // Card view: full-row card condition
       cardMergeExpr: typeof props?.cardMergeExpr === 'string' ? props.cardMergeExpr : '',         // Card view: merge records into one card
+      cardTableRowExpr: typeof props?.cardTableRowExpr === 'string' ? props.cardTableRowExpr : '',   // Card view: records shown as normal table rows
+      cardTableCaptions: typeof props?.cardTableCaptions === 'string' ? props.cardTableCaptions : '',   // Card view: header text of those tables
       cardMergeDir: (props?.cardMergeDir === 'column' ? 'column' : 'row') as 'row' | 'column',     // merged records: one below the other / side by side
       cardIndicatorValue:   typeof props?.cardIndicatorValue  === 'string' ? props.cardIndicatorValue  : '',   // Card/Table indicator: filled-amount expression
       cardIndicatorMax:     typeof props?.cardIndicatorMax    === 'string' ? props.cardIndicatorMax    : '',   // Card/Table indicator: max/total expression
@@ -760,6 +785,8 @@ export class AppService {
       paramheaderlayout: (props?.paramheaderlayout === 'top' ? 'top' : 'left') as 'left' | 'top',
       paramApplyHidden: props?.paramApplyHidden === true,
       columnSearch:   props?.columnSearch !== false,
+      gridLine:       props?.gridLine !== false,
+      freezeRowExpr: typeof props?.freezeRowExpr === 'string' ? props.freezeRowExpr : '',   // Table: rows fixed under the header
       showPivotChart: props?.showPivotChart !== false,
       showPivot:      props?.showPivot === undefined ? undefined : props.showPivot !== false,
       showChart:      props?.showChart === undefined ? undefined : props.showChart !== false,
@@ -821,7 +848,9 @@ export class AppService {
 
     // ── Start notification polling if enabled ─────────────────────────────────
     this._stopNotifPoll()
-    if (this.appProperties?.others?.notifications) {
+    // same rule as the bell / dashboard tile: on unless App Settings turns it off
+    // (truthy-only meant an app with the setting unset showed the bell but never polled)
+    if (this.appProperties?.others?.notifications !== false) {
       const cfg      = this.profile?.notificationsConfig || {}
       const interval = cfg.checkInterval || 30000
       const maxRows  = cfg.maxNotifications || 5
@@ -832,8 +861,12 @@ export class AppService {
         Notification.requestPermission()
       }
 
-      let seenIds = new Set<string>()
+      // "New" = a higher notification_id than any seen before. A row merely sliding into the
+      // capped list (after another was read) is old and must not pop a desktop notice.
+      let maxSeenId = -Infinity
       let firstPoll = true
+      const gen = this._notifGen
+      const appAtStart = this.appName
 
       const showBrowserNotif = (row: any) => {
         if (!('Notification' in window) || Notification.permission !== 'granted') return
@@ -854,24 +887,23 @@ export class AppService {
       const poll = async () => {
         try {
           // Dedicated notification endpoint handles all DB types (PG/Oracle/MSSQL/MySQL)
-          const res = await apiInstance.get(`/api/notifications/${this.appName}?limit=${maxRows}`)
+          const res = await apiInstance.get(`/api/notifications/${appAtStart}?limit=${maxRows}`)
+          // logged out / switched app while this was in flight → not ours any more
+          if (gen !== this._notifGen || appAtStart !== this.appName) return
           const rows = (res.data?.rows ?? []).slice(0, maxRows)
+          this.notificationTotal = Number(res.data?.total ?? rows.length) || 0
           this.latestNotifications = rows
           this.notificationSubject.next(rows)
 
-          // Show browser notification only for NEW rows (not on first poll)
-          if (!firstPoll) {
-            for (const row of rows) {
-              const id = String(row.id ?? row.notification_id)
-              if (!seenIds.has(id)) showBrowserNotif(row)
-            }
-          }
+          const idOf = (r: any) => Number(r.id ?? r.notification_id)
+          if (!firstPoll) for (const row of rows) if (idOf(row) > maxSeenId) showBrowserNotif(row)
           firstPoll = false
-          seenIds = new Set(rows.map((r: any) => String(r.id ?? r.notification_id)))
+          for (const row of rows) { const n = idOf(row); if (isFinite(n) && n > maxSeenId) maxSeenId = n }
         } catch { /* silent */ }
       }
       poll()
       this._notifTimer = setInterval(poll, interval)
+      this.refreshNotifications = () => { if (gen === this._notifGen) void poll() }
     }
 
     // Mirror Oracle: inject parameters into variables (initialise to null first, then set value-type ones)
@@ -905,7 +937,7 @@ export class AppService {
             // fill {name} tokens (e.g. {username}_company_list) exactly like the Parameter window
             const sql = textFormat(d.value.trim().replace(/;+$/, ''), this.variables)
             // Extract param names from SQL and check if all are resolved
-            const sqlParams = (sql.match(/:([a-zA-Z_][a-zA-Z0-9_]*)/g) ?? [])
+            const sqlParams = (sql.match(/(?<!:):([a-zA-Z_][a-zA-Z0-9_]*)/g) ?? [])
               .map((m: string) => m.slice(1))
             const snapshot = { ...this.variables }
             // Skip if any required param is still null/undefined — defer to next pass

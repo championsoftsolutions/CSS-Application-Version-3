@@ -1,7 +1,7 @@
 import { useState, useEffect, useRef, useCallback } from 'react'
 import { createPortal } from 'react-dom'
 import { useAuthStore } from '../../store/auth'
-import { getDashboards, saveDashboards, runDashboardQuery, getForms, getReports } from '../../api'
+import { getDashboards, saveDashboards, runDashboardQuery, getForms, getReports, getAppProps } from '../../api'
 import { downloadPacked, unpackText, pickFileText } from '../../utils/cssPack'
 import GridLayout from 'react-grid-layout'
 import type { LayoutItem } from 'react-grid-layout'
@@ -139,6 +139,7 @@ interface Dashboard {
   gridCols?: number         // grid columns (default 12)
   gridRowHeight?: number    // grid row height px (default 50)
   gridGap?: number          // grid gap px (default 8)
+  fitScreen?: boolean       // css-app: rows share the screen height (no vertical scroll)
 }
 
 // ── Helpers ───────────────────────────────────────────────────────────────────
@@ -290,6 +291,26 @@ const DEFAULT_DASHBOARDS: Dashboard[] = [{
   ]
 }]
 
+// ── App variables for the designer preview ────────────────────────────────────
+// The viewer binds :login_company and the like from the logged-in session's app variables;
+// the designer has no session, so it works them out from App Settings → parameters (static
+// values, and Query values run in order) and binds them the same way.
+const designerAppVars = { current: {} as Record<string, any> }
+// set by DashboardPage on every render — lets the Tabs preview turn rows into widget data
+let designerParseCompData: ((type: any, rows: any[]) => any) | null = null
+
+function withAppVars(sql: string, params: Record<string, any> | undefined): Record<string, any> {
+  const out: Record<string, any> = { ...(params ?? {}) }
+  const vars = designerAppVars.current
+  for (const m of String(sql || '').matchAll(/(?<!:):([a-zA-Z_][a-zA-Z0-9_]*)/g)) {
+    const k = m[1]
+    if ((out[k] === undefined || out[k] === null || out[k] === '') && vars[k] !== undefined && vars[k] !== null) out[k] = vars[k]
+  }
+  return out
+}
+/** strip what a run adds (results, errors, drill state) — the saved dashboard is only its definition */
+const stripComp = ({ data, loading, error, drillLabel, truncated, ...c }: any) => c
+
 // ── Main Component ────────────────────────────────────────────────────────────
 export function DashboardPage() {
   const { app } = useAuthStore()
@@ -297,6 +318,41 @@ export function DashboardPage() {
   const editLock = useEditLock('dashboard', 'all')
   const editLockRef = useRef(editLock); editLockRef.current = editLock
   const [dashboards, setDashboards] = useState<Dashboard[]>(DEFAULT_DASHBOARDS.map(normaliseDash))
+  const dashboardsRef = useRef<Dashboard[]>(dashboards); dashboardsRef.current = dashboards   // latest, for timers
+  const loadOkRef = useRef(false)          // false until this app's dashboards really loaded
+  const saveChainRef = useRef<Promise<any>>(Promise.resolve())   // one save at a time
+  const { user } = useAuthStore() as any
+  // app variables for previews
+  useEffect(() => {
+    designerAppVars.current = {}
+    if (!app) return
+    let dead = false
+    ;(async () => {
+      try {
+        const r = await getAppProps(app)
+        const props = r.data?.data ?? r.data ?? {}
+        const list: any[] = props?.parameters ?? props?.appProperties?.parameters ?? []
+        const vars: Record<string, any> = { username: user?.username ?? '' }
+        for (const pv of list) {
+          if (!pv?.name) continue
+          const vt = String(pv.valueType ?? '').toLowerCase()
+          if (vt === 'query' && String(pv.value ?? '').trim()) {
+            const sql = String(pv.value).replace(/\{username\}/g, String(user?.username ?? ''))
+            const q = await runDashboardQuery(app, sql, withVars(sql, vars)).catch(() => null)
+            const row = q?.data?.rows?.[0]
+            if (row) vars[pv.name] = row[Object.keys(row)[0]]
+          } else if (pv.value !== undefined && pv.value !== null && pv.value !== '') vars[pv.name] = pv.value
+        }
+        if (!dead) { designerAppVars.current = vars; window.dispatchEvent(new Event('css:dashAppVars')) }
+      } catch { /* preview without app variables */ }
+    })()
+    function withVars(sql: string, vars: Record<string, any>) {
+      const out: Record<string, any> = {}
+      for (const m of sql.matchAll(/(?<!:):([a-zA-Z_][a-zA-Z0-9_]*)/g)) if (vars[m[1]] !== undefined) out[m[1]] = vars[m[1]]
+      return out
+    }
+    return () => { dead = true }
+  }, [app, user?.username])
   const [activeId, setActiveId]     = useState<string>('d1')
   const [modal, setModal]           = useState<null|'addDash'|'dashSettings'|'addComp'|'editComp'|'sqlView'|'addContainer'|'editContainer'>(null)
   const [layoutEdit, setLayoutEdit] = useState(false)
@@ -316,8 +372,13 @@ export function DashboardPage() {
   const isOverview = activeDash?.id === OVERVIEW_ID
 
   useEffect(() => {
+    // a new app starts clean — the previous app's dashboards must not stay (and be saved into it)
+    loadOkRef.current = false
+    setDashboards(DEFAULT_DASHBOARDS.map(normaliseDash)); setActiveId(OVERVIEW_ID); setDirty(false)
     if (!app) return
     getDashboards(app).then(r => {
+      if (r.data?.status === false) throw new Error(r.data?.message || 'load failed')
+      loadOkRef.current = true
       const data: Dashboard[] = r.data?.data
       if (data && data.length) {
         // Always keep Overview as first tab — never from DB
@@ -325,28 +386,40 @@ export function DashboardPage() {
         setDashboards([...DEFAULT_DASHBOARDS.map(normaliseDash), ...withoutOverview])
         setActiveId(withoutOverview[0]?.id ?? OVERVIEW_ID)
       }
-    }).catch(() => {})
+    }).catch((e: any) => toast.error(`Dashboards could not be loaded — saving is off until a reload: ${e?.response?.data?.message || e?.message || ''}`))
   }, [app])
 
   const persist = useCallback((dbs: Dashboard[]) => {
     if (!app) return
     if (editLockRef.current.readOnly) { toast.error(`${editLockRef.current.message} — not saved`); return }
-    // Never save the Overview dashboard — it's always built-in
-    const toSave = dbs.filter(d => d.id !== OVERVIEW_ID)
-    // Trace definitions live in the same list but are edited in the Trace tab — keep them untouched
-    getDashboards(app).then(r => (r.data?.data ?? []).filter((d: any) => d.kind === 'trace')).catch(() => [])
+    // the save replaces every stored dashboard — never after a failed load (it would wipe them)
+    if (!loadOkRef.current) { toast.error('Dashboards were not loaded — not saved (reload the page)'); return }
+    // Never save the Overview dashboard — it's always built-in; never save run results
+    const toSave = dbs.filter(d => d.id !== OVERVIEW_ID).map(stripRuntime)
+    // Trace definitions live in the same list but are edited in the Trace tab — keep them untouched.
+    // If they cannot be read, do NOT save: a [] here would delete them.
+    saveChainRef.current = saveChainRef.current.catch(() => {}).then(() =>
+      getDashboards(app).then(r => {
+        if (r.data?.status === false) throw new Error(r.data?.message || 'could not read trace definitions')
+        return (r.data?.data ?? []).filter((d: any) => d.kind === 'trace')
+      })
       .then((traces: any[]) => saveDashboards(app, [...toSave.filter((d: any) => d.kind !== 'trace'), ...traces]))
-      .then(() => { setDirty(false); toast.success('Saved') }).catch(() => toast.error('Save failed'))
+      .then((res: any) => {
+        if (res?.data?.status === false) throw new Error(res.data.message || 'Save failed')
+        setDirty(false); toast.success('Saved')
+      })
+      .catch((e: any) => toast.error(`Save failed: ${e?.response?.data?.message || e?.message || ''}`)))
   }, [app])
 
   const update = (dbs: Dashboard[]) => { setDashboards(dbs); setDirty(true) }
 
   // ── Export / Import (.cssdash — encoded, an edited file is refused) ─────────
-  const stripRuntime = (d: Dashboard) => JSON.parse(JSON.stringify({
+  function stripRuntime(d: Dashboard) { return JSON.parse(JSON.stringify({
     ...d,
-    components: (d.components ?? []).map(({ data, loading, error, ...c }: any) => c),
-    rows: (d.rows ?? []).map(r => ({ ...r, components: ((r as any).components ?? []).map(({ data, loading, error, ...c }: any) => c) })),
-  }))
+    components: (d.components ?? []).map(stripComp),
+    rows: (d.rows ?? []).map(r => ({ ...r, components: ((r as any).components ?? []).map(stripComp) })),
+    containers: ((d as any).containers ?? []).map((ct: any) => ({ ...ct, components: (ct.components ?? []).map(stripComp) })),
+  })) }
   const exportDashboards = (list: Dashboard[], file: string) => {
     const items = list.filter(d => d.id !== OVERVIEW_ID)
     if (!items.length) { toast.error('Nothing to export (Overview is built-in)'); return }
@@ -378,7 +451,7 @@ export function DashboardPage() {
     if (!app) return
     const paramValues: Record<string, any> = {}
     dash.params.forEach(p => { paramValues[p.key] = p.value })
-    const comp = (dash.components ?? []).find(c => c.id === compId)
+    const comp = [...(dash.components ?? []), ...((dash as any).containers ?? []).flatMap((ct: any) => ct.components ?? [])].find((c: Component) => c.id === compId)
     if (!comp) return
     try {
       // Skip query if staticHtml is set or sql is empty
@@ -390,13 +463,14 @@ export function DashboardPage() {
         }))
         return
       }
-      const r = await runDashboardQuery(app, comp.sql, paramValues)
+      const r = await runDashboardQuery(app, comp.sql, withAppVars(comp.sql, paramValues))
       const errMsg = r.data?.status === false ? (r.data.message || 'Query error') : null
       const rows: any[] = r.data?.rows ?? []
       setDashboards(prev => prev.map(d => {
         if (d.id !== dash.id) return d
         const updated = (c: Component) => c.id === compId ? { ...c, loading: false, error: errMsg || undefined, data: errMsg ? undefined : parseCompData(comp.type, rows) } : c
-        return { ...d, components: (d.components ?? []).map(updated), rows: (d.rows ?? []).map(r => ({ ...r, components: r.components.map(updated) })) }
+        return { ...d, components: (d.components ?? []).map(updated), rows: (d.rows ?? []).map(r => ({ ...r, components: r.components.map(updated) })),
+          containers: ((d as any).containers ?? []).map((ct: any) => ({ ...ct, components: (ct.components ?? []).map(updated) })) }
       }))
     } catch (e: any) {
       setDashboards(prev => prev.map(d => {
@@ -414,10 +488,11 @@ export function DashboardPage() {
       ? { ...d, rows, components: rows.flatMap(r => r.components) }
       : d))
   }
-  const addRow = (dashId: string) => {
+  const addRow = (dashId: string, rowId: string = uid()) => {
     const dash = dashboards.find(d => d.id === dashId)
-    if (!dash) return
-    updateRows(dashId, [...(dash.rows ?? []), { id: uid(), components: [] }])
+    if (!dash) return rowId
+    updateRows(dashId, [...(dash.rows ?? []), { id: rowId, components: [] }])
+    return rowId
   }
   const deleteRow = (dashId: string, rowId: string) => {
     const dash = dashboards.find(d => d.id === dashId)
@@ -497,6 +572,13 @@ export function DashboardPage() {
   const updateCompInRow = (dashId: string, comp: Component) => {
     const dash = dashboards.find(d => d.id === dashId)
     if (!dash) return
+    // a component in a container lives in containers[].components, not in rows
+    const inContainer = ((dash as any).containers ?? []).some((ct: any) => (ct.components ?? []).some((c: Component) => c.id === comp.id))
+    if (inContainer) {
+      update(dashboards.map(d => d.id === dashId ? { ...d,
+        containers: ((d as any).containers ?? []).map((ct: any) => ({ ...ct, components: (ct.components ?? []).map((c: Component) => c.id === comp.id ? comp : c) })) } as any : d))
+      return
+    }
     updateRows(dashId, (dash.rows ?? []).map(r => ({ ...r, components: r.components.map(c => c.id === comp.id ? comp : c) })))
   }
   const deleteCompFromRow = (dashId: string, compId: string) => {
@@ -542,12 +624,15 @@ export function DashboardPage() {
     const paramValues: Record<string, any> = {}
     dash.params.forEach(p => { paramValues[p.key] = p.value })
 
-    const newComps = await Promise.all((dash.components ?? []).map(async comp => {
+    // container widgets too (they live only in containers[].components)
+    const all = [...(dash.components ?? []), ...((dash as any).containers ?? []).flatMap((ct: any) => ct.components ?? [])
+      .filter((c: Component) => !(dash.components ?? []).some(x => x.id === c.id))]
+    const newComps = await Promise.all(all.map(async (comp: Component) => {
       try {
         // Skip query if staticHtml is set or sql is empty
         if (comp.config?.staticHtml || !comp.sql?.trim())
           return { ...comp, loading: false, error: undefined }
-        const r = await runDashboardQuery(app, comp.sql, paramValues)
+        const r = await runDashboardQuery(app, comp.sql, withAppVars(comp.sql, paramValues))
         const errMsg = r.data?.status === false ? (r.data.message || 'Query error') : null
         const rows: any[] = r.data?.rows ?? []
         return { ...comp, loading: false, error: errMsg || undefined, data: errMsg ? undefined : parseCompData(comp.type, rows) }
@@ -557,10 +642,12 @@ export function DashboardPage() {
     }))
     setDashboards(prev => prev.map(d => {
       if (d.id !== dash.id) return d
-      // Update both components[] and rows[] so Canvas re-renders
-      const compMap = new Map(newComps.map(c => [c.id, c]))
-      const newRows = (d.rows ?? []).map(r => ({ ...r, components: r.components.map(c => compMap.get(c.id) ?? c) }))
-      return { ...d, components: newComps, rows: newRows }
+      // Merge only the RESULTS into the current components: the run started from an older
+      // snapshot, so replacing whole components reverted edits made while it ran
+      const res = new Map(newComps.map((c: any) => [c.id, c]))
+      const merge = (c: Component) => { const x: any = res.get(c.id); return x ? { ...c, loading: false, error: x.error, data: x.data } : c }
+      return { ...d, components: (d.components ?? []).map(merge), rows: (d.rows ?? []).map(r => ({ ...r, components: r.components.map(merge) })),
+        containers: ((d as any).containers ?? []).map((ct: any) => ({ ...ct, components: (ct.components ?? []).map(merge) })) }
     }))
   }, [app])
 
@@ -577,7 +664,8 @@ export function DashboardPage() {
       if (!comp.config.autoRefresh) return
       const mins = Math.max(0.5, comp.config.refreshInterval ?? 5)
       const id = setInterval(() => {
-        const dash = dashboards.find(d => d.id === activeDash.id)
+        // the dashboard as it is now (params / SQL edited since the timer was set)
+        const dash = dashboardsRef.current.find(d => d.id === activeDash.id)
         if (dash) runComp(dash, comp.id)
       }, mins * 60 * 1000)
       timers.push(id)
@@ -587,6 +675,7 @@ export function DashboardPage() {
   }, [activeId, (activeDash?.components ?? []).map(c => `${c.id}:${c.config.autoRefresh}:${c.config.refreshInterval}`).join(',')])
 
   // ── Parse server rows into component data format ─────────────────────────────
+  designerParseCompData = (t: any, rows: any[]) => parseCompData(t, rows)
   function parseCompData(type: CompType, rows: any[]): any {
     if (!rows.length) {
       if (['list','trend','progress','scatter','heatmap'].includes(type)) return []
@@ -736,9 +825,9 @@ export function DashboardPage() {
           onAddComp={isOverview ? undefined : (() => {
               const rows = activeDash?.rows ?? []
               if (rows.length === 0 && activeId) {
-                const newRowId = uid()
-                addRow(activeId)
-                setTargetRowId(newRowId)
+                // the row gets THIS id — addRow used to make its own, so the component went nowhere
+                const newRowId = addRow(activeId, uid())
+                setTargetRowId(newRowId ?? null)
               } else {
                 setTargetRowId(rows[rows.length - 1]?.id ?? null)
               }
@@ -945,7 +1034,7 @@ export function DashboardPage() {
       )}
 
       {modal === 'editComp' && activeDash && editTarget && <EditCompModal
-        comp={(activeDash.components ?? []).find(c => c.id === editTarget)!}
+        comp={[...(activeDash.components ?? []), ...((activeDash as any).containers ?? []).flatMap((ct: any) => ct.components ?? [])].find((c: Component) => c.id === editTarget)!}
         dash={activeDash}
         onClose={() => setModal(null)}
         onSave={(updated: Component) => {
@@ -961,7 +1050,7 @@ export function DashboardPage() {
           }, 50)
         }} />}
       {modal === 'sqlView' && activeDash && editTarget && <SQLViewModal
-        comp={(activeDash.components ?? []).find(c => c.id === editTarget)!}
+        comp={[...(activeDash.components ?? []), ...((activeDash as any).containers ?? []).flatMap((ct: any) => ct.components ?? [])].find((c: Component) => c.id === editTarget)!}
         dash={activeDash}
         onClose={() => setModal(null)} />}
     </div>
@@ -1098,6 +1187,16 @@ function ParamPill({ param, onChange }: { param: DashParam; onChange: (v: string
       setOpts(rows.map(row => ({ val: String(row[keys[0]] ?? ''), label: String(row[keys[1]] ?? row[keys[0]] ?? '') })))
     }).catch(() => {})
   }, [param.sql, param.type, app])
+  // a plain name (login_company) is an app variable — resolved once they have loaded
+  useEffect(() => {
+    const expr = param.expression?.trim()
+    if (!expr || !/^[a-zA-Z_][a-zA-Z0-9_]*$/.test(expr)) return
+    const apply = () => { const v = designerAppVars.current[expr]; if (v !== undefined && v !== null && !param.value) onChange(String(v)) }
+    apply()
+    window.addEventListener('css:dashAppVars', apply)
+    return () => window.removeEventListener('css:dashAppVars', apply)
+  // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [param.expression])
   useEffect(() => {
     const expr = param.expression?.trim()
     if (!expr || /^[a-zA-Z_][a-zA-Z0-9_.]*$/.test(expr)) return
@@ -1184,7 +1283,10 @@ function Canvas({ dash, onEdit, onDelete, onCopy, onSqlView, onRefreshComp, onNa
   const compLayout = allComps.map((c) => {
     const a = autoPos[c.id]
     const placed = c.x != null && c.y != null
-    return { i: c.id, x: placed ? c.x! : a.x, y: placed ? c.y! : a.y, w: c.w ?? a.w, h: c.h ?? a.h, minW: 2, minH: 3 }
+    // a KPI / number / text card may be as low as 1 row (every widget was held at 3 rows, so a
+    // KPI card could not be made shorter); charts / tables keep 2 rows
+    const minH = ['kpi', 'kpis', 'number', 'text'].includes(c.type) ? 1 : 2
+    return { i: c.id, x: placed ? c.x! : a.x, y: placed ? c.y! : a.y, w: c.w ?? a.w, h: c.h ?? a.h, minW: 1, minH }
   })
   const ctLayout = (dash.containers ?? []).map((ct: any) => ({
     i: ct.id, x: ct.x ?? 0, y: ct.y ?? 0, w: ct.w ?? 4, h: ct.h ?? 6,
@@ -1447,7 +1549,7 @@ function CompCard({ comp, onEdit, onDelete, onSqlView, onRefreshComp, onNavigate
         style={{ padding: '4px 14px 14px', flex: 1, overflow: 'hidden', minHeight: 0, cursor: comp.config?.linkType && comp.config?.linkName ? 'pointer' : 'default' }}>
         {comp.loading ? <div style={{ color: '#9ca3af', fontSize: 12 }}>Loading…</div>
          : comp.error  ? <div style={{ color: '#ca0c45', fontSize: 11 }}>{comp.error}</div>
-         : <CompBody comp={comp} chartRefs={chartRefs} onRowClick={(rowData: any) => {
+         : <CompBody comp={comp} chartRefs={chartRefs} dashParams={dashParams} onRowClick={(rowData: any) => {
              if (comp.config?.linkType && comp.config?.linkName)
                onNavigate(comp.config.linkType, comp.config.linkName, undefined, comp.config.linkPopup)
              if (comp.config?.relations?.length) onRelationClick?.(comp, rowData)
@@ -1823,7 +1925,7 @@ function KpiCardsBody({ config, data, onRowClick }: { config: any; data: any; on
   )
 }
 
-function CompBody({ comp, chartRefs, onRowClick }: { comp: Component; chartRefs: any; onRowClick?: (rowData: any) => void }) {
+function CompBody({ comp, chartRefs, onRowClick, dashParams }: { comp: Component; chartRefs: any; onRowClick?: (rowData: any) => void; dashParams?: DashParam[] }) {
   const canvasRef = useRef<HTMLCanvasElement>(null)
   const { type, config, data } = comp
 
@@ -2305,20 +2407,67 @@ function CompBody({ comp, chartRefs, onRowClick }: { comp: Component; chartRefs:
     return <div style={{ fontSize: 13, color: '#374151', lineHeight: 1.6 }} dangerouslySetInnerHTML={{ __html: html }} />
   }
   if (type === 'tabs') {
-    return <TabsPreview config={config} />
+    return <TabsPreview comp={comp} dashParams={dashParams} />
   }
   return <div style={{ color: '#9ca3af', fontSize: 12 }}>No data</div>
 }
 
-function TabsPreview({ config }: { config: any }) {
+function TabsPreview({ comp, dashParams }: { comp: Component; dashParams?: DashParam[] }) {
+  const { app } = useAuthStore()
+  const config: any = comp.config ?? {}
   const tabItems: any[] = config?.tabItems ?? []
   const [activeTab, setActiveTab] = useState(0)
+  const [tabComps, setTabComps] = useState<Record<number, any>>({})
+  const [loading, setLoading] = useState<Record<number, boolean>>({})
+  const chartRefs = useRef<Record<string, any>>({})
   const tab = tabItems[activeTab]
+
+  // filters or a tab's SQL / type changed → every tab runs again
+  const paramsKey = JSON.stringify((dashParams ?? []).map(p => `${p.key}=${p.value}`))
+  const tabsKey = JSON.stringify(tabItems.map(t => `${t.compType}|${t.sql}|${t.staticHtml ?? ''}`))
+  useEffect(() => { setTabComps({}) }, [paramsKey, tabsKey])
+
+  useEffect(() => {
+    if (!tab || tabComps[activeTab]) return
+    const type = tab.compType || 'table'
+    const id = `${comp.id}_tab_${activeTab}`
+    const cfg = Object.keys(tab.config || {}).length ? tab.config : config
+    const parse = (rows: any[]) => designerParseCompData ? designerParseCompData(type, rows) : { rows }
+    if (tab.staticHtml?.trim()) {
+      setTabComps(d => ({ ...d, [activeTab]: { id, type: 'text', title: '', sql: '', config: { ...cfg, staticHtml: tab.staticHtml }, data: { content: tab.staticHtml } } }))
+      return
+    }
+    if (!tab.sql?.trim() || !app) {
+      setTabComps(d => ({ ...d, [activeTab]: { id, type, title: '', sql: '', config: cfg, data: parse([]) } }))
+      return
+    }
+    let dead = false
+    const idx = activeTab
+    const bind: Record<string, any> = {}
+    for (const p of (dashParams ?? [])) bind[p.key] = p.value
+    setLoading(l => ({ ...l, [idx]: true }))
+    runDashboardQuery(app, tab.sql, withAppVars(tab.sql, bind))
+      .then(r => {
+        if (dead) return
+        if (r.data?.status === false) {
+          setTabComps(d => ({ ...d, [idx]: { id, type, title: '', sql: tab.sql, config: cfg, error: String(r.data.message || 'Query error') } }))
+          return
+        }
+        const rows: any[] = r.data?.rows ?? []
+        setTabComps(d => ({ ...d, [idx]: { id, type, title: '', sql: tab.sql, config: cfg, data: parse(rows) } }))
+      })
+      .catch((e: any) => { if (!dead) setTabComps(d => ({ ...d, [idx]: { id, type, title: '', sql: tab.sql, config: cfg, error: e?.response?.data?.message || e?.message || 'Query failed' } })) })
+      .finally(() => setLoading(l => ({ ...l, [idx]: false })))
+    return () => { dead = true }
+  // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [activeTab, paramsKey, tabsKey, app, tabComps[activeTab] === undefined])
+
+  const active = tabComps[activeTab]
   return (
     <div style={{ display: 'flex', flexDirection: 'column', height: '100%', minHeight: 0 }}>
       <div style={{ display: 'flex', gap: 2, borderBottom: '2px solid #e5e8f0', marginBottom: 8, flexShrink: 0 }}>
         {tabItems.map((t: any, i: number) => (
-          <button key={i} onClick={() => setActiveTab(i)}
+          <button key={i} onClick={e => { e.stopPropagation(); setActiveTab(i) }}
             style={{ padding: '5px 14px', fontSize: 12, border: 'none', borderBottom: activeTab===i ? '2px solid #0747bd' : '2px solid transparent',
               marginBottom: -2, background: 'none', cursor: 'pointer', fontWeight: activeTab===i ? 600 : 400,
               color: activeTab===i ? '#0747bd' : '#6b7280' }}>
@@ -2326,8 +2475,12 @@ function TabsPreview({ config }: { config: any }) {
           </button>
         ))}
       </div>
-      <div style={{ flex: 1, display: 'flex', alignItems: 'center', justifyContent: 'center', color: '#9ca3af', fontSize: 12 }}>
-        {tab ? `${tab.compType || 'table'} — ${tab.sql?.trim() ? 'SQL configured' : 'No SQL'}` : 'No tabs configured'}
+      <div style={{ flex: 1, minHeight: 0, overflow: 'auto', position: 'relative' }}>
+        {!tab ? <div style={{ color: '#9ca3af', fontSize: 12, textAlign: 'center', paddingTop: 12 }}>No tabs configured</div>
+         : loading[activeTab] || !active ? <div style={{ color: '#9ca3af', fontSize: 12 }}>Loading…</div>
+         : active.error ? <div style={{ color: '#ca0c45', fontSize: 11 }}>{active.error}</div>
+         : active.type === 'tabs' ? <div style={{ color: '#9ca3af', fontSize: 12 }}>Tabs inside Tabs is not supported</div>
+         : <CompBody comp={active} chartRefs={chartRefs} dashParams={dashParams} />}
       </div>
     </div>
   )
@@ -2485,6 +2638,16 @@ function DashSettingsModal({ dash, onClose, onSave }: any) {
             {d.useCache !== false
               ? 'Enabled — component data cached for faster load'
               : 'Disabled — always re-query from DB on open'}
+          </span>
+        </label>
+      </div>
+      <div style={{ display: 'flex', alignItems: 'center', gap: 10, padding: '8px 0', borderBottom: '1px solid #f3f4f6', marginBottom: 8 }}>
+        <span style={{ fontSize: 12, fontWeight: 600, color: '#374151' }}>Fit to screen</span>
+        <label style={{ display: 'flex', alignItems: 'center', gap: 6, cursor: 'pointer' }}>
+          <input type="checkbox" checked={!!d.fitScreen} onChange={e => set('fitScreen', e.target.checked)}
+            style={{ width: 14, height: 14, accentColor: '#0747bd', cursor: 'pointer' }} />
+          <span style={{ fontSize: 12, color: '#6b7280' }}>
+            {d.fitScreen ? 'On — in css-app the rows share the screen height (no scrolling)' : 'Off — fixed row height, the page scrolls when it is taller than the screen'}
           </span>
         </label>
       </div>

@@ -135,20 +135,22 @@ export default function App() {
         <Route element={<AdminLayout />}>
           <Route index                element={<Navigate to="/dashboard" replace />} />
           <Route path="/dashboard"    element={<Dashboard />} />
-          <Route path="/applications" element={<Applications />} />
+          {/* superadmin-only pages are guarded here too — the sidebar hid them, but an admin
+              could still open them by typing the URL */}
+          <Route path="/applications" element={<SuperAdminOnly><Applications /></SuperAdminOnly>} />
           <Route path="/users"        element={<Users />} />
           <Route path="/connections"   element={<Connections />} />
           <Route path="/roles"        element={<Roles />} />
           <Route path="/usergroups"   element={<UserGroups />} />
           <Route path="/security"         element={<Security />} />
           <Route path="/trace"            element={<TraceBuilder />} />
-          <Route path="/appsetting"       element={<AppSettingPage />} />
-          <Route path="/licencesettings"  element={<LicenceSettings />} />
-          <Route path="/plugins"       element={<Plugins />} />
-          <Route path="/export"        element={<ExportPage />} />
-          <Route path="/convert"       element={<ConvertPage />} />
-          <Route path="/oracle-migrate" element={<OracleMigrate />} />
-          <Route path="/oldapp"        element={<OldApp />} />
+          <Route path="/appsetting"       element={<SuperAdminOnly><AppSettingPage /></SuperAdminOnly>} />
+          <Route path="/licencesettings"  element={<SuperAdminOnly><LicenceSettings /></SuperAdminOnly>} />
+          <Route path="/plugins"       element={<SuperAdminOnly><Plugins /></SuperAdminOnly>} />
+          <Route path="/export"        element={<SuperAdminOnly><ExportPage /></SuperAdminOnly>} />
+          <Route path="/convert"       element={<SuperAdminOnly><ConvertPage /></SuperAdminOnly>} />
+          <Route path="/oracle-migrate" element={<SuperAdminOnly><OracleMigrate /></SuperAdminOnly>} />
+          <Route path="/oldapp"        element={<SuperAdminOnly><OldApp /></SuperAdminOnly>} />
           <Route path="/scheduler"      element={<SuperAdminOnly><SchedulerPage /></SuperAdminOnly>} />
           <Route path="/chatbot"         element={<SuperAdminOnly><ChatbotPage /></SuperAdminOnly>} />
           <Route path="/ai-agent"        element={<SuperAdminOnly><AIAgentAdmin /></SuperAdminOnly>} />

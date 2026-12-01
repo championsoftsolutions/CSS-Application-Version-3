@@ -25,9 +25,11 @@ interface FormPreviewProps {
   onSaveClose?: () => void              // called after successful save (for popup Save & Close)
   onValues?: (values: Record<string, any>) => void   // emit scalar field values on change (composite-page master)
   onModifiedChange?: (modified: boolean) => void     // emit modified state for popup save button enable/disable
+  /** do not focus the first field (and so not drop its list open) — a screen beside a report on a composite page */
+  noAutoFocus?: boolean
 }
 
-export default function FormPreview({ page, openRecId, initialValues, hideToolbarSave, onSaveClose, onValues, onModifiedChange }: FormPreviewProps) {
+export default function FormPreview({ page, openRecId, initialValues, hideToolbarSave, onSaveClose, onValues, onModifiedChange, noAutoFocus }: FormPreviewProps) {
   const appSvc = useAppService()
 
   // Normalise the page object to IFormMeta — handles both v1.7 and older shapes
@@ -48,14 +50,16 @@ export default function FormPreview({ page, openRecId, initialValues, hideToolba
       appVars={{ ...(appSvc.variables ?? {}), ...(appSvc.appFunctions ?? {}) }}
       screenPerms={screenPerms}
     >
-      <FormShell openRecId={openRecId} initialValues={initialValues} onSaveClose={onSaveClose} onValues={onValues} onModifiedChange={onModifiedChange} />
+      <FormShell openRecId={openRecId} initialValues={initialValues} onSaveClose={onSaveClose} onValues={onValues} onModifiedChange={onModifiedChange} noAutoFocus={noAutoFocus} />
     </FormServiceProvider>
   )
 }
 
 // ── FormShell — inner component that can use useFormState ──────────────────
-function FormShell({ openRecId, initialValues, onSaveClose, onValues, onModifiedChange }: { openRecId?: number | string; initialValues?: Record<string,any>; onSaveClose?: () => void; onValues?: (values: Record<string, any>) => void; onModifiedChange?: (modified: boolean) => void }) {
+function FormShell({ openRecId, initialValues, onSaveClose, onValues, onModifiedChange, noAutoFocus }: { openRecId?: number | string; initialValues?: Record<string,any>; onSaveClose?: () => void; onValues?: (values: Record<string, any>) => void; onModifiedChange?: (modified: boolean) => void; noAutoFocus?: boolean }) {
   const svc = useFormState()
+  // read by HeaderDocumentView / GridDocumentView before they auto-focus the first field
+  ;(svc as any).noAutoFocus = !!noAutoFocus
   const [searchOpen, setSearchOpen] = useState(false)
   const [debugOpen, setDebugOpen] = useState(false)
   const [navList,    setNavList]    = useState<number[]>([])
@@ -152,6 +156,9 @@ function FormShell({ openRecId, initialValues, onSaveClose, onValues, onModified
         })
       }
       svc.newForm(extra)
+      // Opened from a link to create a record (report "Add Group" → Ledger Group with its parent):
+      // start on the form, not the screen's default List View
+      if (initialValues && Object.keys(initialValues).length) svc.setFormMode('page')
     }
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [])
@@ -632,6 +639,10 @@ function normaliseDoc(doc: any) {
     uniqueFields: doc.uniqueFields,          // field names whose combination must be unique per row
     popSRCDC:    doc.popSRCDC,
     tableWidth:  doc.tableWidth,
+    // grid Row Entry: 'popup' / 'both' → Add / Edit a row in a form popup (absent = inline grid)
+    rowEntry:      doc.rowEntry === 'popup' || doc.rowEntry === 'both' ? doc.rowEntry : undefined,
+    rowEntryCols:  doc.rowEntryCols,
+    rowEntryWidth: doc.rowEntryWidth,
   }
 }
 
@@ -665,6 +676,7 @@ function normaliseField(f: any) {
     relatedFields: f.relatedFields ?? [],
     dateMode:     f.dateMode     ?? 'date',
     dateFormat:   f.dateFormat,
+    timeFormat:   f.timeFormat,
     colWith:      f.colWith,
     mColWith:     f.mColWith,
     tColWith:     f.tColWith,

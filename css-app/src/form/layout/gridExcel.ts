@@ -97,7 +97,7 @@ async function optionsFor(f: AnyField, rowCtx: Record<string, any>, svc: any, al
   }
   const sql = String(f.sql?.sql ?? '')
   if (!sql.trim()) return (svc.fieldOptions?.[f.name] ?? []) as any[]
-  const names = [...new Set((sql.match(/:([A-Za-z_]\w*)/g) ?? []).map(x => x.slice(1)))]
+  const names = [...new Set((sql.match(/(?<!:):([A-Za-z_]\w*)/g) ?? []).map(x => x.slice(1)))]
   const params: Record<string, any> = {}, types: Record<string, string> = {}
   for (const n of names) {
     const fld = allFields.find(x => String(x.name).toLowerCase() === n.toLowerCase())

@@ -100,6 +100,22 @@ function DefaultView({ docs }: { docs: IDocument[] }) {
 
   const isGridLayout = 'gridTemplateAreas' in formStyles || 'gridTemplateColumns' in formStyles
 
+  // DOM order is the keyboard Tab order. gridArea only moves a DC on screen, so the DCs are put in
+  // the DOM in the designer's reading order of gridTemplateAreas (row by row, left to right). A
+  // mobile/tablet branch without its own areas stacks the DCs in the desktop reading order.
+  // DCs not named in the areas keep their old relative order, after the named ones.
+  const areaRank = useMemo<Map<string, number>>(() => {
+    const rank = new Map<string, number>()
+    let parsed: any = rawStyles
+    try { if (typeof parsed === 'string') parsed = JSON.parse(parsed) } catch { parsed = null }
+    const areas = String((formStyles as any).gridTemplateAreas ?? parsed?.desktop?.gridTemplateAreas ?? parsed?.gridTemplateAreas ?? '')
+    for (const n of areas.replace(/["']/g, ' ').split(/\s+/)) if (n && n !== '.' && !rank.has(n)) rank.set(n, rank.size)
+    return rank
+  }, [rawStyles, formStyles])
+  const inReadingOrder = (items: { name: string; node: React.ReactNode }[]) =>
+    (areaRank.size ? [...items].sort((a, b) => (areaRank.get(a.name) ?? 1e9) - (areaRank.get(b.name) ?? 1e9)) : items)
+      .map(i => i.node)
+
   // ── dcProps: build tab-group membership set ─────────────────────────────────
   // dcProps shape: { tabs: ['tab1'], tab1: ['dc2','dc4','dc7','dc5'], ... }
   const dcProps = (formStyles as any)?.dcProps as
@@ -119,23 +135,29 @@ function DefaultView({ docs }: { docs: IDocument[] }) {
   if (isGridLayout) {
     // Grids NOT in any tab group → render at their own gridArea
     const standaloneGrids = grids.filter(dc => !tabDocNames.has(dc.name))
+    // a non-grid (form) DC can be a tab too — then it has no area of its own; the first one
+    // left outside the tab groups is the header
+    const freeNonGrids = nonGrids.filter(d => !tabDocNames.has(d.name))
+    const gHeaderDoc = freeNonGrids[0]
+    const gFooterDocs = freeNonGrids.slice(1)
 
-    return (
-      <>
-        {/* Header (non-grid) doc */}
-        {headerDoc && (
-          <div style={{ gridArea: headerDoc.name, overflow: 'auto', ...layoutStyles(headerDoc.styles) }}>
-            <HeaderDocumentView doc={headerDoc} autoFocus />
-          </div>
-        )}
+    const items: { name: string; node: React.ReactNode }[] = []
 
-        {/* dcProps tab groups — each tab group occupies its named grid area */}
-        {dcProps?.tabs?.map((tabName: string) => {
+    // Header (non-grid) doc
+    if (gHeaderDoc) items.push({ name: gHeaderDoc.name, node: (
+      <div key={gHeaderDoc.name} style={{ gridArea: gHeaderDoc.name, overflow: 'auto', ...layoutStyles(gHeaderDoc.styles) }}>
+        <HeaderDocumentView doc={gHeaderDoc} autoFocus />
+      </div>
+    ) })
+
+    // dcProps tab groups — each tab group occupies its named grid area
+    dcProps?.tabs?.forEach((tabName: string) => items.push({ name: tabName, node: (() => {
           const memberNames: string[] = Array.isArray(dcProps[tabName])
             ? (dcProps[tabName] as string[])
             : []
+          // grid and non-grid (form) DCs; a pop grid opens from its button, so never a tab
           const tabDocs = memberNames
-            .map(n => grids.find(dc => dc.name === n))
+            .map(n => visible.find(dc => dc.name === n && !(dc.asGrid && dc.asPopGrid)))
             .filter((dc): dc is IDocument => !!dc)
 
           if (!tabDocs.length) return null
@@ -159,10 +181,10 @@ function DefaultView({ docs }: { docs: IDocument[] }) {
               <TabGroupView docs={tabDocs} />
             </div>
           )
-        })}
+        })() }))
 
-        {/* Standalone grids (not in any tab group) */}
-        {standaloneGrids.map((dc, idx) => (
+    // Standalone grids (not in any tab group)
+    standaloneGrids.forEach((dc, idx) => items.push({ name: dc.name, node: (
           <div
             key={dc.name}
             style={{
@@ -175,65 +197,58 @@ function DefaultView({ docs }: { docs: IDocument[] }) {
               ...layoutStyles(dc.styles),
             }}
           >
-            <GridDocumentView doc={dc} autoFocus={!headerDoc && idx === 0} />
+            <GridDocumentView doc={dc} autoFocus={!gHeaderDoc && idx === 0} />
           </div>
-        ))}
+    ) }))
 
-        {/* Footer (non-grid) docs */}
-        {footerDocs.map(doc => (
-          <div key={doc.name} style={{ gridArea: doc.name, overflow: 'auto', ...layoutStyles(doc.styles) }}>
-            <HeaderDocumentView doc={doc} />
-          </div>
-        ))}
-      </>
-    )
+    // Footer (non-grid) docs
+    gFooterDocs.forEach(doc => items.push({ name: doc.name, node: (
+      <div key={doc.name} style={{ gridArea: doc.name, overflow: 'auto', ...layoutStyles(doc.styles) }}>
+        <HeaderDocumentView doc={doc} />
+      </div>
+    ) }))
+
+    return <>{inReadingOrder(items)}</>
   }
+
+  const stacked: { name: string; node: React.ReactNode }[] = []
+  if (headerDoc) stacked.push({ name: headerDoc.name, node: (
+    <div key={headerDoc.name} style={{ flexShrink: 0, ...layoutStyles(headerDoc.styles) }}>
+      <HeaderDocumentView doc={headerDoc} autoFocus />
+    </div>
+  ) })
+  // When designer sets height (e.g. 300px):
+  //   - flex: 0 0 300px  → exact fixed size, no grow/shrink
+  //   - minHeight + maxHeight = 300 → hard lock
+  // When no height set:
+  //   - flex: 1 1 300px  → grows to fill remaining space, min 300px
+  // GridDocumentView inner wrapper has flex:1+minHeight:0 so it fills this wrapper.
+  grids.forEach((dc, idx) => stacked.push({ name: dc.name, node: (
+    <div key={dc.name} style={{
+      flex: dc.height && dc.height > 50 ? `0 0 ${dc.height}px` : '1 1 300px',
+      minHeight: dc.height && dc.height > 50 ? dc.height : 300,
+      maxHeight: dc.height && dc.height > 50 ? dc.height : undefined,
+      overflow: 'hidden',
+      display: 'flex',
+      flexDirection: 'column',
+      ...layoutStyles(dc.styles),
+    }}>
+      <GridDocumentView doc={dc} autoFocus={!headerDoc && idx === 0} />
+    </div>
+  ) }))
+  // footer panels are white cards like the header (HeaderDocumentView draws the card)
+  footerDocs.forEach(doc => stacked.push({ name: doc.name, node: (
+    <div key={doc.name} style={{ flexShrink: 0, overflow: 'auto', ...layoutStyles(doc.styles) }}>
+      <HeaderDocumentView doc={doc} />
+    </div>
+  ) }))
 
   return (
     // Light grey page with white cards spaced by a 12px gap — the panels read as sections
     // of one document instead of tinted bands glued together.
     <div ref={outerRef} style={{ display: 'flex', flexDirection: 'column', overflow: 'auto', height: '100%', WebkitOverflowScrolling: 'touch',
       background: 'var(--pf-page-bg, #f3f5f8)', padding: winWidth <= 600 ? 8 : 12, gap: winWidth <= 600 ? 8 : 12, boxSizing: 'border-box' } as React.CSSProperties}>
-      {/* Header document */}
-      {headerDoc && (
-        <div style={{ flexShrink: 0, ...layoutStyles(headerDoc.styles) }}>
-          <HeaderDocumentView doc={headerDoc} autoFocus />
-        </div>
-      )}
-
-      {/* Grid documents */}
-      {/* When designer sets height (e.g. 300px):
-            - flex: 0 0 300px  → exact fixed size, no grow/shrink
-            - minHeight + maxHeight = 300 → hard lock
-          When no height set:
-            - flex: 1 1 300px  → grows to fill remaining space, min 300px
-          GridDocumentView inner wrapper has flex:1+minHeight:0 so it fills this wrapper. */}
-      {grids.map((dc, idx) => (
-        <div key={dc.name} style={{
-          flex: dc.height && dc.height > 50 ? `0 0 ${dc.height}px` : '1 1 300px',
-          minHeight: dc.height && dc.height > 50 ? dc.height : 300,
-          maxHeight: dc.height && dc.height > 50 ? dc.height : undefined,
-          overflow: 'hidden',
-          display: 'flex',
-          flexDirection: 'column',
-          ...layoutStyles(dc.styles),
-        }}>
-          <GridDocumentView doc={dc} autoFocus={!headerDoc && idx === 0} />
-        </div>
-      ))}
-
-      {/* Footer documents */}
-      {footerDocs.map(doc => {
-        // footer panels are white cards like the header (HeaderDocumentView draws the card)
-        return (
-          <div key={doc.name} style={{
-            flexShrink: 0, overflow: 'auto',
-            ...layoutStyles(doc.styles),
-          }}>
-            <HeaderDocumentView doc={doc} />
-          </div>
-        )
-      })}
+      {inReadingOrder(stacked)}
     </div>
   )
 }
@@ -468,9 +483,11 @@ function TabGroupView({ docs }: { docs: IDocument[] }) {
           ))}
         </div>
       )}
-      <div style={{ flex: 1, overflow: 'hidden', display: 'flex', flexDirection: 'column',
+      <div style={{ flex: 1, overflow: activeDoc && !activeDoc.asGrid ? 'auto' : 'hidden', display: 'flex', flexDirection: 'column',
         ...(activeDoc?.styles ?? {}) }}>
-        {activeDoc && <GridDocumentView key={activeDoc.name} doc={activeDoc} />}
+        {activeDoc && (activeDoc.asGrid
+          ? <GridDocumentView key={activeDoc.name} doc={activeDoc} />
+          : <HeaderDocumentView key={activeDoc.name} doc={activeDoc} />)}
       </div>
     </div>
   )

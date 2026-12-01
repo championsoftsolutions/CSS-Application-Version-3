@@ -13,6 +13,8 @@ import FillGridPanel from '../FillGridPanel'
 import PostPanel from '../PostPanel'
 import MDMapPanel from '../MDMapPanel'
 import PrintTab from '../print/PrintTab'
+import FormLayoutDesigner from './FormLayoutDesigner'
+import VisualDesigner from './VisualDesigner'
 import MonacoEditor from '@monaco-editor/react'
 import { useEditLock, EditLockBanner } from '../../../hooks/useEditLock'
 
@@ -103,7 +105,7 @@ function syncFieldRelations(
   if (isSQLMode) {
     const allFieldNames = allFields.map(f => f.name)
     // Extract :paramname from sql text directly
-    const bindRe = /:([a-zA-Z_][a-zA-Z0-9_]*)/g
+    const bindRe = /(?<!:):([a-zA-Z_][a-zA-Z0-9_]*)/g
     const fromSQL: string[] = []
     let bm: RegExpExecArray | null
     while ((bm = bindRe.exec(field.sql?.sql || '')) !== null) {
@@ -171,7 +173,7 @@ function syncFieldRelations(
 }
 
 // ── Constants ─────────────────────────────────────────────────────────────────
-const TOP_TABS_BASE = ['Documents', 'Action', 'Fill', 'Post', 'Map', 'Print', 'DataStore', 'Functions', 'Properties', 'Styles', 'Schema', 'Preview']
+const TOP_TABS_BASE = ['Documents', 'Action', 'Fill', 'Post', 'Map', 'Print', 'DataStore', 'Functions', 'Properties', 'Styles', 'Designer', 'Visual Designer', 'Schema', 'Preview']
 const DOC_SUBTABS = ['Fields', 'Properties', 'Styles']
 const FIELD_TABS = ['Field Info', 'Appearance', 'Data Source', 'Expression', 'Validation', 'Events', 'Pop Events', 'Styles']
 const LAYOUTS: IFormBase['layout'][] = ['default', 'tabbed', 'header-tabbed-footer']
@@ -1865,6 +1867,10 @@ export default function FormDesigner({ formName, formCaption, initialData, onClo
         <FunctionsPanel form={form} onFormChange={setForm} />
       ) : topTab === 'Styles' ? (
         <FormStylesPanel form={form} onFormChange={setForm} docs={docs} setDocs={setDocs} />
+      ) : topTab === 'Designer' ? (
+        <FormLayoutDesigner docs={docs} setDocs={setDocs} form={form} onFormChange={setForm} />
+      ) : topTab === 'Visual Designer' ? (
+        <VisualDesigner docs={docs} setDocs={setDocs} form={form} onFormChange={setForm} />
       ) : topTab === 'Preview' ? (
         <PreviewPanel form={form} docs={docs} formName={formName} />
       ) : topTab === 'DataStore' ? (
@@ -2598,6 +2604,43 @@ function DCPropertiesPanel({ doc, docs, setDocs, activeDoc, advancedMode }: {
                 )}
               </div>
 
+              {/* Row Entry — add / edit a grid row in a form popup (non-grid layout) */}
+              {doc.asGrid && (
+                <div style={{ border: '1px solid #e5e7eb', borderRadius: 8, padding: '14px 16px', marginBottom: 12, background: '#fafafa' }}>
+                  <div style={{ fontSize: 13, fontWeight: 600, color: '#374151', marginBottom: 4 }}>Row Entry</div>
+                  <div style={{ fontSize: 11, color: '#6b7280', marginBottom: 10 }}>
+                    Popup: + Add Row and Edit (double-click a row, ✎, or right-click → Edit Row) open the row's fields as a form.
+                  </div>
+                  <div style={{ display: 'flex', flexWrap: 'wrap', alignItems: 'center', gap: '10px 16px' }}>
+                    <div style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
+                      <span style={{ fontSize: 12, color: '#374151', flexShrink: 0 }}>Mode</span>
+                      <select value={(doc as any).rowEntry || 'grid'} onChange={e => patch({ rowEntry: e.target.value === 'grid' ? undefined : e.target.value } as any)}
+                        style={{ ...pinp, width: 250 }}>
+                        <option value="grid">Grid — edit in the row (default)</option>
+                        <option value="popup">Popup — add / edit in a form popup</option>
+                        <option value="both">Both — edit in the row, or in the popup</option>
+                      </select>
+                    </div>
+                    {(doc as any).rowEntry && (doc as any).rowEntry !== 'grid' && (<>
+                      <div style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
+                        <span style={{ fontSize: 12, color: '#374151', flexShrink: 0 }}>Columns</span>
+                        <select value={(doc as any).rowEntryCols || 2} onChange={e => patch({ rowEntryCols: parseInt(e.target.value) || 2 } as any)} style={{ ...pinp, width: 70 }}>
+                          {[1, 2, 3, 4].map(n => <option key={n} value={n}>{n}</option>)}
+                        </select>
+                      </div>
+                      <div style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
+                        <span style={{ fontSize: 12, color: '#374151', flexShrink: 0 }}>Width (px)</span>
+                        <input type="number" min={360} max={1400} value={(doc as any).rowEntryWidth || 720}
+                          onChange={e => patch({ rowEntryWidth: Math.min(1400, Math.max(360, parseInt(e.target.value) || 720)) } as any)}
+                          style={{ ...pinp, width: 90 }}
+                          onFocus={e => e.currentTarget.style.borderColor = '#0747bd'}
+                          onBlur={e => e.currentTarget.style.borderColor = '#e5e7eb'} />
+                      </div>
+                    </>)}
+                  </div>
+                </div>
+              )}
+
               {/* Grid toggles */}
               <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: '10px 16px', marginBottom: 12 }}>
                 {([
@@ -2929,6 +2972,8 @@ function FieldInfoPanel({
           { label: 'Text', value: FieldType.character },
           { label: 'Number', value: FieldType.numeric },
           { label: 'Date', value: FieldType.date },
+          // a Time / DateTime field is fieldType 'datetime' — without this option it showed as "Text"
+          { label: 'Date & Time', value: FieldType.datetime },
           { label: 'Boolean', value: FieldType.binary },
         ]} disabled={field.modeOfEntry !== InputType.Fill} />
         {field.modeOfEntry !== InputType.Fill && (
@@ -3131,6 +3176,13 @@ function AppearancePanel({ field, onChange, docs }: { field: IField; onChange: (
             { label: 'Date', value: 'date' },
             { label: 'Time', value: 'time' },
             { label: 'DateTime', value: 'datetime' },
+          ]} />
+      </Row>
+      <Row label="Time Format" hidden={!(isDateDT && field.dateMode === 'time')}>
+        <Sel value={field.timeFormat || 'HH:MM'} onChange={v => set('timeFormat', v as IField['timeFormat'])}
+          options={[
+            { label: 'HH:MM', value: 'HH:MM' },
+            { label: 'HH:MM:SS', value: 'HH:MM:SS' },
           ]} />
       </Row>
       <Row label="Date Format" hidden={!(isDateDT || field.fieldType === FieldType.date)}>
@@ -3573,7 +3625,7 @@ function ExpressionPanel({ field, onChange, docs }: { field: IField; onChange: (
               onChange={v => {
                 const sqlText = (v ?? '')
                 // Auto-extract :paramname bind variables
-                const bindRe = /:([a-zA-Z_][a-zA-Z0-9_]*)/g
+                const bindRe = /(?<!:):([a-zA-Z_][a-zA-Z0-9_]*)/g
                 const params: string[] = []
                 let bm: RegExpExecArray | null
                 while ((bm = bindRe.exec(sqlText)) !== null) {
@@ -4479,7 +4531,7 @@ function DataSourcePanel({ field, onChange, docs }: { field: IField; onChange: (
                 value={field.sql.sql || ''}
                 onChange={v => {
                   const sqlText = (v ?? '')
-                  const bindRe = /:([a-zA-Z_][a-zA-Z0-9_]*)/g
+                  const bindRe = /(?<!:):([a-zA-Z_][a-zA-Z0-9_]*)/g
                   const params: string[] = []
                   let bm: RegExpExecArray | null
                   while ((bm = bindRe.exec(sqlText)) !== null) {
@@ -4508,7 +4560,7 @@ function DataSourcePanel({ field, onChange, docs }: { field: IField; onChange: (
             </div>
 
             {/* Params detected — with the DC of each field; red when the form has no field of that name */}
-            <ParamChips docs={docs} names={Array.from(new Set(Array.from(String(field.sql?.sql ?? '').matchAll(/:([a-zA-Z_][a-zA-Z0-9_]*)\*?/g)).map(m => m[1])))} />
+            <ParamChips docs={docs} names={Array.from(new Set(Array.from(String(field.sql?.sql ?? '').matchAll(/(?<!:):([a-zA-Z_][a-zA-Z0-9_]*)\*?/g)).map(m => m[1])))} />
 
             {/* Run bar */}
             <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', padding: '6px 10px', background: '#f9fafb', borderRadius: 6, border: '1px solid #e5e7eb' }}>

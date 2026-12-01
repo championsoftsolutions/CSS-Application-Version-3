@@ -147,6 +147,9 @@ export default function ReportsPage() {
         cardsPerRowExpr: props?.cardsPerRowExpr ?? raw.cardsPerRowExpr ?? '',
         cardFullRowExpr: props?.cardFullRowExpr ?? raw.cardFullRowExpr ?? '',
         cardMergeExpr: props?.cardMergeExpr ?? raw.cardMergeExpr ?? '',
+        cardTableRowExpr: props?.cardTableRowExpr ?? raw.cardTableRowExpr ?? '',
+        freezeRowExpr: props?.freezeRowExpr ?? raw.freezeRowExpr ?? '',
+        cardTableCaptions: props?.cardTableCaptions ?? raw.cardTableCaptions ?? '',
         cardMergeDir: props?.cardMergeDir ?? raw.cardMergeDir ?? 'row',
         cardIndicatorValue:   props?.cardIndicatorValue   ?? raw.cardIndicatorValue   ?? '',
         cardIndicatorMax:     props?.cardIndicatorMax     ?? raw.cardIndicatorMax     ?? '',
@@ -167,6 +170,7 @@ export default function ReportsPage() {
         paramheaderlayout: (props?.paramheaderlayout === 'top' ? 'top' : 'left') as 'left' | 'top',
         paramApplyHidden: props?.paramApplyHidden ?? false,
         columnSearch: props?.columnSearch !== false,
+        gridLine:     props?.gridLine !== false,
         showPivotChart: props?.showPivotChart !== false,
         showPivot: props?.showPivot === undefined ? undefined : props.showPivot !== false,
         showChart: props?.showChart === undefined ? undefined : props.showChart !== false,
@@ -181,16 +185,10 @@ export default function ReportsPage() {
         viewSwitch: (props?.viewSwitch === 'tabs' || props?.viewSwitch === 'onebyone' ? props.viewSwitch : 'default') as 'default' | 'onebyone' | 'tabs',
       })
       setDesignerOpen(true)
-    } catch {
-      // Fallback — open with list-row fields only
-      setDesignerData({
-        iviewId:    report.iviewid,
-        rname:      report.rname,
-        rcaption:   report.rcaption,
-        grandTotal: report.grandtotal,
-        rowHeight:  report.rowheight,
-      })
-      setDesignerOpen(true)
+    } catch (err: any) {
+      // Do NOT open the designer with list-row fields only: it would start with empty SQL,
+      // columns and params, and a Save would overwrite the stored report with that blank one.
+      toast.error(`Could not load report "${report.rcaption || report.rname}" — ${err?.response?.data?.message || err?.message || 'load failed'}. Try again.`)
     } finally { setLoadingDesigner(false) }
   }
 
@@ -545,6 +543,9 @@ function rowToIViewData(raw: any, report: any): any {
     cardsPerRowExpr: props?.cardsPerRowExpr ?? raw.cardsPerRowExpr ?? '',
     cardFullRowExpr: props?.cardFullRowExpr ?? raw.cardFullRowExpr ?? '',
     cardMergeExpr: props?.cardMergeExpr ?? raw.cardMergeExpr ?? '',
+    cardTableRowExpr: props?.cardTableRowExpr ?? raw.cardTableRowExpr ?? '',
+    freezeRowExpr: props?.freezeRowExpr ?? raw.freezeRowExpr ?? '',
+    cardTableCaptions: props?.cardTableCaptions ?? raw.cardTableCaptions ?? '',
     cardMergeDir: props?.cardMergeDir ?? raw.cardMergeDir ?? 'row',
     cardIndicatorValue:   props?.cardIndicatorValue   ?? raw.cardIndicatorValue   ?? '',
     cardIndicatorMax:     props?.cardIndicatorMax     ?? raw.cardIndicatorMax     ?? '',
@@ -565,6 +566,7 @@ function rowToIViewData(raw: any, report: any): any {
     paramheaderlayout: (props?.paramheaderlayout === 'top' ? 'top' : 'left') as 'left' | 'top',
     paramApplyHidden: props?.paramApplyHidden ?? false,
     columnSearch: props?.columnSearch !== false,
+    gridLine:     props?.gridLine !== false,
     showPivotChart: props?.showPivotChart !== false,
     showPivot: props?.showPivot === undefined ? undefined : props.showPivot !== false,
     showChart: props?.showChart === undefined ? undefined : props.showChart !== false,

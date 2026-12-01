@@ -257,7 +257,7 @@ app.get('/api/ai/mappings/:app', (req, res) => {
 })
 
 // ── AI Mappings — POST /api/ai/mappings/:app ──────────────────────────────────
-app.post('/api/ai/mappings/:app', express.json({ limit: '1mb' }), (req, res) => {
+app.post('/api/ai/mappings/:app', express.json({ limit: '1mb' }), require('./middleware/auth').authenticate, require('./middleware/auth').requireSuperAdmin, (req, res) => {
   const fs  = require('fs')
   const dir = path.join(staticRoot, 'data', 'ai_mappings')
   if (!fs.existsSync(dir)) fs.mkdirSync(dir, { recursive: true })
@@ -347,20 +347,35 @@ app.use('/data',    express.static(path.join(staticRoot, 'data'),    { ...static
 // POST /api/dash-cache/:app/:dash        — write/merge one component into cache
 // DEL  /api/dash-cache/:app/:dash        — delete dashboard cache file
 
-app.get('/api/dash-cache/:app/:dash', (req, res) => {
+// The cache holds query RESULTS — they depend on the user (:username, :login_company …), so
+// each user has a file of their own; the names are checked so a crafted app / dash name
+// ('..') cannot reach a file outside data/inmemory/<app>/.
+const { authenticate: _dashCacheAuth } = require('./middleware/auth')
+const _dashSafe = (s) => /^[A-Za-z0-9 _.\-]{1,120}$/.test(String(s ?? '')) && !/^\.+$/.test(String(s))
+function dashCacheFile(req) {
+  const { app, dash } = req.params
+  if (!_dashSafe(app) || !_dashSafe(dash)) return null
+  const user = String(req.user?.username || 'anon').replace(/[^A-Za-z0-9_.\-]/g, '_')
+  const dir  = path.join(staticRoot, 'data', 'inmemory', app)
+  const file = path.join(dir, `${dash}__${user}.json`)
+  if (!file.startsWith(path.join(staticRoot, 'data', 'inmemory') + path.sep)) return null
+  return { dir, file }
+}
+
+app.get('/api/dash-cache/:app/:dash', _dashCacheAuth, (req, res) => {
   const fs  = require('fs')
-  const dir  = path.join(staticRoot, 'data', 'inmemory', req.params.app)
-  const file = path.join(dir, req.params.dash + '.json')
+  const loc = dashCacheFile(req); if (!loc) return res.status(400).json({ error: 'bad name' })
+  const { dir, file } = loc
   if (!fs.existsSync(file)) return res.status(404).json({ error: 'not found' })
   try {
     res.json(JSON.parse(fs.readFileSync(file, 'utf8')))
   } catch { res.status(500).json({ error: 'read error' }) }
 })
 
-app.post('/api/dash-cache/:app/:dash', express.json({ limit: '50mb' }), (req, res) => {
+app.post('/api/dash-cache/:app/:dash', _dashCacheAuth, express.json({ limit: '50mb' }), (req, res) => {
   const fs  = require('fs')
-  const dir  = path.join(staticRoot, 'data', 'inmemory', req.params.app)
-  const file = path.join(dir, req.params.dash + '.json')
+  const loc = dashCacheFile(req); if (!loc) return res.status(400).json({ error: 'bad name' })
+  const { dir, file } = loc
   fs.mkdirSync(dir, { recursive: true })
   try {
     // Merge: read existing then update the one component
@@ -376,10 +391,10 @@ app.post('/api/dash-cache/:app/:dash', express.json({ limit: '50mb' }), (req, re
 })
 
 // POST /api/dash-cache/:app/:dash/bulk — save all components at once
-app.post('/api/dash-cache/:app/:dash/bulk', express.json({ limit: '50mb' }), (req, res) => {
+app.post('/api/dash-cache/:app/:dash/bulk', _dashCacheAuth, express.json({ limit: '50mb' }), (req, res) => {
   const fs   = require('fs')
-  const dir  = path.join(staticRoot, 'data', 'inmemory', req.params.app)
-  const file = path.join(dir, req.params.dash + '.json')
+  const loc  = dashCacheFile(req); if (!loc) return res.status(400).json({ error: 'bad name' })
+  const { dir, file } = loc
   fs.mkdirSync(dir, { recursive: true })
   try {
     // req.body.components = { compName: { rows: [] }, ... }
@@ -388,9 +403,10 @@ app.post('/api/dash-cache/:app/:dash/bulk', express.json({ limit: '50mb' }), (re
   } catch (e) { res.status(500).json({ error: 'write error' }) }
 })
 
-app.delete('/api/dash-cache/:app/:dash', (req, res) => {
+app.delete('/api/dash-cache/:app/:dash', _dashCacheAuth, (req, res) => {
   const fs  = require('fs')
-  const file = path.join(staticRoot, 'data', 'inmemory', req.params.app, req.params.dash + '.json')
+  const loc = dashCacheFile(req); if (!loc) return res.status(400).json({ error: 'bad name' })
+  const { file } = loc
   try {
     if (fs.existsSync(file)) fs.unlinkSync(file)
     res.json({ ok: true })

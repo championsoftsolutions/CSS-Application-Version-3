@@ -2,6 +2,7 @@ import { useState, useEffect, useCallback } from 'react'
 import toast from 'react-hot-toast'
 import { useAuthStore } from '../../store/auth'
 import { getMenu, updateMenuBulk, createMenuItem, patchMenuItem, deleteMenuItem, getDashboards, getCViews } from '../../api'
+import { MENU_ICON_GROUPS, MENU_ICON_PATHS, EMOJI_TO_ICON, iconLabel, MenuIconView } from './menuIcons'
 
 // ── Types ─────────────────────────────────────────────────────────────────────
 
@@ -18,6 +19,7 @@ interface MenuItem {
   pagecat: string | null
   pagedata: string | null
   url: string | null
+  icon?: string | null   // menu icon — a named icon (see menuIcons) or any emoji / symbol
 }
 
 interface TreeNode extends MenuItem {
@@ -212,7 +214,7 @@ function isAncestor(nodes: TreeNode[], ancestorName: string, nodeName: string): 
 interface EditModalProps {
   item: TreeNode
   onClose: () => void
-  onSave: (caption: string, visible: string, pagecat: string, url: string, pagetype: string, pagedata: string, orientation?: string) => void
+  onSave: (caption: string, visible: string, pagecat: string, url: string, pagetype: string, pagedata: string, orientation?: string, icon?: string) => void
 }
 
 function EditModal({ item, onClose, onSave }: EditModalProps) {
@@ -233,6 +235,8 @@ function EditModal({ item, onClose, onSave }: EditModalProps) {
   const [cviewList, setCviewList] = useState<{viewid: string; viewcaption: string}[]>([])
   const [inputFocused, setInputFocused] = useState(false)
   const [isVertical, setIsVertical] = useState(item.orientation === 'vertical')
+  const [icon, setIcon] = useState<string>(item.icon ?? '')
+  const iconNamed = icon && (MENU_ICON_PATHS[icon] ? icon : EMOJI_TO_ICON[icon.trim()])
   const { app } = useAuthStore()
 
   // Load available dashboards when pagetype is Dashboard
@@ -259,7 +263,10 @@ function EditModal({ item, onClose, onSave }: EditModalProps) {
       display: 'flex', alignItems: 'center', justifyContent: 'center',
     }} onClick={e => e.target === e.currentTarget && onClose()}>
       <div style={{
-        background: '#ffffff', borderRadius: 16, width: 460,
+        // header + footer stay put, the body scrolls (a later overflow:'hidden' here used to
+        // cancel the overflowY:'auto', so a long form could not be scrolled at all)
+        background: '#ffffff', borderRadius: 16, width: 460, maxHeight: '92vh',
+        display: 'flex', flexDirection: 'column',
         boxShadow: '0 32px 80px rgba(0,0,0,.18), 0 0 0 1px rgba(0,0,0,.06)',
         animation: 'slideIn .18s ease',
         overflow: 'hidden',
@@ -293,7 +300,7 @@ function EditModal({ item, onClose, onSave }: EditModalProps) {
         </div>
 
         {/* Body */}
-        <div style={{ padding: '20px 22px 8px' }}>
+        <div style={{ padding: '20px 22px 8px', flex: 1, minHeight: 0, overflowY: 'auto' }}>
 
           {/* Caption field */}
           <div style={{ marginBottom: 18 }}>
@@ -343,6 +350,49 @@ function EditModal({ item, onClose, onSave }: EditModalProps) {
               </span>
             </div>
           )}
+
+          {/* Menu icon — groups and pages (css-app shows it in the sidebar, flyouts and module cards) */}
+          <div style={{ marginBottom: 18 }}>
+            <label style={{ display: 'block', fontSize: 11, fontWeight: 700, letterSpacing: '0.07em', textTransform: 'uppercase', color: '#374151', marginBottom: 7, fontFamily: "'Outfit', sans-serif" }}>
+              MENU ICON
+            </label>
+            <div style={{ display: 'flex', alignItems: 'center', gap: 12, marginBottom: 10 }}>
+              <div style={{ width: 44, height: 44, borderRadius: 10, border: `2px solid ${icon ? '#bbf7d0' : '#e2e8f0'}`, background: icon ? '#f0fdf4' : '#f9fafb', display: 'flex', alignItems: 'center', justifyContent: 'center', color: '#16a34a', flexShrink: 0 }}>
+                <MenuIconView icon={icon} size={22} color="#16a34a" fallback={<span style={{ fontSize: 20 }}>{item.type === 'h' ? '📁' : '📄'}</span>} />
+              </div>
+              <div style={{ flex: 1, minWidth: 0 }}>
+                <div style={{ fontSize: 12, color: '#6b7280' }}>{icon ? 'Selected icon' : 'No icon — the default is used'}</div>
+                <div style={{ fontSize: 13, fontWeight: 600, color: '#111827' }}>{icon ? (iconNamed ? iconLabel(iconNamed) : icon) : (item.type === 'h' ? 'Folder' : 'By page type')}</div>
+              </div>
+              {icon && (
+                <button type="button" onClick={() => setIcon('')}
+                  style={{ padding: '6px 12px', borderRadius: 8, border: '1.5px solid #e2e8f0', background: '#fff', color: '#374151', fontSize: 12, cursor: 'pointer' }}>Clear</button>
+              )}
+            </div>
+            <div style={{ display: 'flex', alignItems: 'center', gap: 8, marginBottom: 8 }}>
+              <input value={MENU_ICON_PATHS[icon] ? '' : icon} onChange={e => setIcon(e.target.value)} maxLength={8}
+                placeholder="Or type custom: ₹ 🏠 $ € £ ¥ ★ ✦ ✿ …"
+                style={{ flex: 1, boxSizing: 'border-box', padding: '9px 12px', borderRadius: 10, border: '2px solid #e2e8f0', background: '#ffffff', color: '#111827', fontSize: 14, outline: 'none', fontFamily: "'Outfit', sans-serif" }} />
+              <span style={{ fontSize: 11, color: '#9ca3af', whiteSpace: 'nowrap' }}>emoji / symbol</span>
+            </div>
+            <div style={{ border: '2px solid #e2e8f0', borderRadius: 10, background: '#f9fafb', maxHeight: 190, overflowY: 'auto', padding: '6px 8px' }}>
+              {MENU_ICON_GROUPS.map(g => (
+                <div key={g.title}>
+                  <div style={{ fontSize: 10, fontWeight: 700, color: '#9ca3af', textTransform: 'uppercase', letterSpacing: '.06em', margin: '6px 2px 2px' }}>{g.title}</div>
+                  <div style={{ display: 'grid', gridTemplateColumns: 'repeat(8, 1fr)', gap: 2 }}>
+                    {g.names.map(n => (
+                      <button key={n} type="button" title={iconLabel(n)} onClick={() => setIcon(n)}
+                        style={{ height: 34, borderRadius: 8, cursor: 'pointer', display: 'flex', alignItems: 'center', justifyContent: 'center',
+                          border: icon === n ? '2px solid #16a34a' : '2px solid transparent', background: icon === n ? '#f0fdf4' : 'transparent', color: icon === n ? '#16a34a' : '#374151' }}>
+                        <MenuIconView icon={n} size={17} />
+                      </button>
+                    ))}
+                  </div>
+                </div>
+              ))}
+            </div>
+            <div style={{ fontSize: 11, color: '#9ca3af', marginTop: 5 }}>Click an icon above — or type any symbol / emoji in the box</div>
+          </div>
 
           {/* Visible toggle */}
           <div style={{ marginBottom: 22 }}>
@@ -556,7 +606,7 @@ function EditModal({ item, onClose, onSave }: EditModalProps) {
               const finalPagedata = pagetype === 'cView'
                 ? selectedViewIds.join(',')
                 : pagedata
-              onSave(caption, visible, pagecat, url, pagetype, finalPagedata, item.type === 'h' ? (isVertical ? 'vertical' : 'horizontal') : undefined)
+              onSave(caption, visible, pagecat, url, pagetype, finalPagedata, item.type === 'h' ? (isVertical ? 'vertical' : 'horizontal') : undefined, icon.trim())
             }}
             style={{
               padding: '9px 28px', borderRadius: 10, border: 'none',
@@ -713,7 +763,7 @@ function MenuRow({
         color: isGroup ? '#f59e0b' : '#6366f1',
         filter: isHidden ? 'grayscale(1)' : 'none',
       }}>
-        {isGroup ? '📁' : '📄'}
+        <MenuIconView icon={node.icon} size={15} color={isGroup ? '#d97706' : '#6366f1'} fallback={isGroup ? '📁' : '📄'} />
       </span>
 
       {/* Caption */}
@@ -826,6 +876,13 @@ export default function MenuPage() {
   const [saving, setSaving] = useState(false)
   const [showHidden, setShowHidden] = useState(false)
   const [editItem, setEditItem] = useState<TreeNode | null>(null)
+  const [orderDirty, setOrderDirty] = useState(false)   // moved by drag, not applied yet
+  useEffect(() => {
+    if (!orderDirty) return
+    const h = (e: BeforeUnloadEvent) => { e.preventDefault(); e.returnValue = '' }
+    window.addEventListener('beforeunload', h)
+    return () => window.removeEventListener('beforeunload', h)
+  }, [orderDirty])
 
   // Drag state
   const [dragName, setDragName] = useState<string | null>(null)
@@ -838,6 +895,7 @@ export default function MenuPage() {
     try {
       const { data } = await getMenu(app)
       setTree(buildTree(data.menu || []))
+      setOrderDirty(false)
     } catch {
       toast.error('Failed to load menu')
     } finally {
@@ -866,6 +924,7 @@ export default function MenuPage() {
     try {
       const flat = treeToFlat(tree)
       await updateMenuBulk(app, flat)
+      setOrderDirty(false)
       toast.success('Menu changes applied')
     } catch {
       toast.error('Failed to save menu')
@@ -894,19 +953,21 @@ export default function MenuPage() {
   }
 
   // Edit save
-  const handleEditSave = async (caption: string, visible: string, pagecat: string, url: string, pagetype: string, pagedata: string, orientation?: string) => {
+  const handleEditSave = async (caption: string, visible: string, pagecat: string, url: string, pagetype: string, pagedata: string, orientation?: string, icon?: string) => {
     if (!app || !editItem) return
     try {
       // Strip 'Name (id)' format for Dashboard — cView pagedata is already clean comma-separated ids
       const cleanPagedata = pagetype === 'cView'
         ? (pagedata || null)
         : pagedata ? (pagedata.match(/\(([^)]+)\)$/) ? pagedata.match(/\(([^)]+)\)$/)![1] : pagedata) : null
-      const patchData: any = { caption, visible, pagecat: pagecat || null, url: url || null, pagetype: pagetype || null, pagedata: cleanPagedata }
+      const patchData: any = { caption, visible, pagecat: pagecat || null, url: url || null, pagetype: pagetype || null, pagedata: cleanPagedata, icon: icon || null }
       if (editItem.type === 'h') patchData.orientation = orientation || 'horizontal'
       await patchMenuItem(app, editItem.name, patchData)
       setTree(prev => {
         const updateNode = (nodes: TreeNode[]): TreeNode[] => nodes.map(n => {
-          if (n.name === editItem.name) return { ...n, caption, visible, pagecat: pagecat || null, pagetype: pagetype || null, pagedata: cleanPagedata || null, ...(editItem.type === 'h' ? { orientation: orientation || 'horizontal' } : {}) }
+          // url and icon too — the tree is what "Apply Changes" sends back, so a field left out
+          // here was reverted to its old value by the next Apply
+          if (n.name === editItem.name) return { ...n, caption, visible, pagecat: pagecat || null, pagetype: pagetype || null, pagedata: cleanPagedata || null, url: url || null, icon: icon || null, ...(editItem.type === 'h' ? { orientation: orientation || 'horizontal' } : {}) }
           if (n.children.length) return { ...n, children: updateNode(n.children) }
           return n
         })
@@ -922,9 +983,19 @@ export default function MenuPage() {
   // Delete
   const handleDelete = async (name: string) => {
     if (!app) return
-    if (!confirm('Delete this menu item?')) return
+    // a group's items go with it — deleting only the group row left them in the database with
+    // a missing parent, and they reappeared at the top level after a reload
+    const subtree: string[] = []
+    const collect = (ns: TreeNode[], inside: boolean) => ns.forEach(n => {
+      const hit = inside || n.name === name
+      if (hit) subtree.push(n.name)
+      collect(n.children, hit)
+    })
+    collect(tree, false)
+    const extra = subtree.length - 1
+    if (!confirm(extra > 0 ? `Delete this group and its ${extra} item(s)?` : 'Delete this menu item?')) return
     try {
-      await deleteMenuItem(app, name)
+      for (const nm of subtree.reverse()) await deleteMenuItem(app, nm)   // children first
       setTree(prev => removeFromTree(prev, name))
       toast.success('Deleted')
     } catch {
@@ -1000,6 +1071,7 @@ export default function MenuPage() {
     if (dropPosition === 'inside' && dragName === overName) { resetDrag(); return }
 
     setTree(prev => moveNode(prev, dragName, overName, dropPosition))
+    setOrderDirty(true)
     resetDrag()
   }
 
@@ -1038,13 +1110,18 @@ export default function MenuPage() {
           <ToolBtn
             label="↺ Reload"
             color="#0747bd" hoverColor="#0636a0"
-            onClick={loadMenu}
+            onClick={() => { if (!orderDirty || confirm('Discard the moves you have not applied?')) loadMenu() }}
           />
         </div>
       </div>
 
       {/* Stats bar */}
       <div style={{ display: 'flex', gap: 8, marginBottom: 14, flexWrap: 'wrap' }}>
+        {orderDirty && (
+          <div style={{ padding: '5px 12px', borderRadius: 20, background: '#fffbeb', border: '1px solid #fde68a', fontSize: 13, fontWeight: 600, color: '#92400e' }}>
+            ● Order changed — click Apply Changes to save
+          </div>
+        )}
         <StatChip label="Total Menu Items" value={total} bg="#f3f4f6" color="#374151" />
         <StatChip label="Total Groups" value={groups} bg="#eef2ff" color="#4338ca" />
         <StatChip label="Visible" value={visible} bg="#f0fdf4" color="#15803d" />

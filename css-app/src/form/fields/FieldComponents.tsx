@@ -1,6 +1,7 @@
 // @refresh reset
 // ── FieldComponents.tsx ───────────────────────────────────────────────────────
 // Field component library for css-app.
+import { timeText, timeHasSeconds } from './timeFormat'
 import ReactDOM from 'react-dom'
 // Mirrors BSS createFieldProps capabilities without Formily:
 //   • All modeOfEntry variants from the full platform
@@ -21,6 +22,7 @@ import { useFormState, FormServiceContext } from '../service/FormContext'
 import toast from 'react-hot-toast'
 import { isPasteDownKey, gridCellOf, pasteTargets, copyCellValue, applyFillFields } from '../layout/gridPaste'
 import { ensureReadable } from '../layout/themeTokens'
+import { RowEntryPopup, closeInlineDropdowns, isEmptyRowValue } from '../layout/RowEntryPopup'
 import FormPreview from '../FormPreview'
 import jsQR from 'jsqr'
 
@@ -171,7 +173,7 @@ function validateOnInput(field: IField, value: any): ValidationResult {
     // time-only fields store "HH:MM" — not a full date, skip date validation
     if ((field as any).dateMode === 'time') {
       if (value && !/^\d{2}:\d{2}(:\d{2})?$/.test(String(value)))
-        return { valid: false, message: 'Invalid time (HH:MM)' }
+        return { valid: false, message: `Invalid time (${timeHasSeconds(field) ? 'HH:MM:SS' : 'HH:MM'})` }
     } else {
       const d = new Date(value)
       if (isNaN(d.getTime())) return { valid: false, message: 'Invalid date' }
@@ -475,9 +477,9 @@ export function useFieldOptions(
   // ── :param = required (null blocks fetch), :param* = optional (null allowed) ──
   const sqlStr0Raw = field.sql?.sql ?? ''
   // Strip * suffix from param names in SQL before sending to server
-  const sqlStr0 = sqlStr0Raw.replace(/:([a-zA-Z_][a-zA-Z0-9_]*)\*/g, ':$1')
+  const sqlStr0 = sqlStr0Raw.replace(/(?<!:):([a-zA-Z_][a-zA-Z0-9_]*)\*/g, ':$1')
   // Extract all param names (with or without *)
-  const _allParamMatches = sqlStr0Raw.match(/:([a-zA-Z_][a-zA-Z0-9_]*)\*?/g) ?? []
+  const _allParamMatches = sqlStr0Raw.match(/(?<!:):([a-zA-Z_][a-zA-Z0-9_]*)\*?/g) ?? []
   // Optional params — those marked with * suffix in SQL (null allowed, fetch still fires)
   const optionalParamNames = new Set<string>(
     (_allParamMatches)
@@ -1570,7 +1572,7 @@ function headerParamEmpty(field: IField, ctx: any): boolean {
   const sql = String((field as any)?.sql?.sql ?? '')
   if (!sql || !ctx) return false
   // :param* = optional — an empty header value is allowed, it does not block the auto-pick
-  const names = [...new Set((sql.match(/:([A-Za-z_]\w*)(?!\w|\*)/g) ?? []).map(x => x.slice(1).toLowerCase()))]
+  const names = [...new Set((sql.match(/(?<!:):([A-Za-z_]\w*)(?!\w|\*)/g) ?? []).map(x => x.slice(1).toLowerCase()))]
   if (!names.length) return false
   const headerFields = new Set<string>(((ctx.schema?.documents ?? []) as any[])
     .filter(d => !d.asGrid && !d.asPopGrid).flatMap(d => (d.fields ?? []).map((f: any) => String(f.name).toLowerCase())))
@@ -1615,7 +1617,7 @@ export function useAutoSelect(
   const headerParamSig = (() => {
     const sql = String((field as any)?.sql?.sql ?? '')
     if (!sql || !ctx) return ''
-    const names = [...new Set((sql.match(/:([A-Za-z_]\w*)/g) ?? []).map(x => x.slice(1).toLowerCase()))]
+    const names = [...new Set((sql.match(/(?<!:):([A-Za-z_]\w*)/g) ?? []).map(x => x.slice(1).toLowerCase()))]
     const vals: Record<string, any> = (ctx as any).values ?? {}
     return names.map(n => {
       const k = Object.keys(vals).find(x => x.toLowerCase() === n)
@@ -1750,10 +1752,10 @@ function ReadPretty({ field, value, options,controlStyle }: {
   if ((field.fieldType === 'date' || field.fieldType === 'datetime') && value) {
     try {
       const d = new Date(value)
-      if (!isNaN(d.getTime())) {
-        if (field.dateMode === 'time') {
-          display = d.toTimeString().slice(0, 5)
-        } else {
+      if (field.dateMode === 'time') {
+        display = timeText(value, timeHasSeconds(field))
+      } else if (!isNaN(d.getTime())) {
+        {
           // Format as DD-MM-YYYY (consistent with DateInput browser rendering)
           const dd = String(d.getDate()).padStart(2, '0')
           const mm = String(d.getMonth() + 1).padStart(2, '0')
@@ -1926,15 +1928,8 @@ export function DateInput({ field, value, onChange, disabled, readOnly, borderle
   if (value) {
     try {
       if (type === 'time') {
-        // Handle plain time strings: "14:30", "14:30:00", "14:30:00.000"
-        const timeStr = String(value)
-        if (/^\d{2}:\d{2}/.test(timeStr)) {
-          displayVal = timeStr.slice(0, 5)  // "HH:MM"
-        } else {
-          // ISO timestamp — extract time part
-          const d = new Date(timeStr)
-          if (!isNaN(d.getTime())) displayVal = d.toTimeString().slice(0, 5)
-        }
+        // "14:30", "14:30:00", or an ISO timestamp → HH:MM / HH:MM:SS (Field → Time Format)
+        displayVal = timeText(value, timeHasSeconds(field))
       } else {
         const s = String(value)
         const pad = (n: number) => String(n).padStart(2, '0')
@@ -1976,6 +1971,8 @@ export function DateInput({ field, value, onChange, disabled, readOnly, borderle
     <>
       <input
         type={type} value={displayVal} disabled={disabled} readOnly={isRO}
+        // HH:MM:SS → the browser's time picker asks for seconds too
+        step={type === 'time' ? (timeHasSeconds(field) ? 1 : 60) : undefined}
         title={isRO && displayVal ? String(displayVal) : undefined}
         style={sty}
         onChange={e => { onInput(e.target.value); onChange(field.name, e.target.value || null) }}
@@ -2298,6 +2295,9 @@ function sgEvalRowExpr(expression: string, row: Record<string, any>, allRows?: a
       } else {
         const flat = v
         rowValues[k] = (flat === null || flat === undefined || flat === '') ? 0
+          // a binary (switch) value stays true/false — Number(true) = 1 broke `smp === true`
+          // (mpcnt stayed 0, so the Subparts OK check "cons === 100 && mpcnt" always failed)
+          : typeof flat === 'boolean' ? flat
           : (typeof flat === 'string' && /^-?0\d/.test(flat.trim())) ? flat   // "00123" is a code, not 123
           : (isNaN(Number(flat)) ? flat : Number(flat))
       }
@@ -2470,7 +2470,9 @@ function sgApplyRowExpressions(
       // $rowIndex in scope for sumWhereTill / getRowValue expressions
       // dcName proxy (e.g. dc6) uses filtered allRows so sumWhereTill sees only this parent's rows
       const dcScope: Record<string, any> = selfProxy && dcName ? { [dcName]: selfProxy } : {}
-      const result = sgEvalRowExpr(f.expression!, sgUnwrapScope({ ...dcScope, ...formValues, ...updated, $rowIndex: rowIdx }), allRows)
+      let result = sgEvalRowExpr(f.expression!, sgUnwrapScope({ ...dcScope, ...formValues, ...updated, $rowIndex: rowIdx }), allRows)
+      // a division by an empty / 0 cell gives 0, not NaN
+      if (f.fieldType === 'numeric' && typeof result === 'number' && !Number.isFinite(result)) result = 0
       if (result !== null && result !== undefined) {
         const rounded = (f.fieldType === 'numeric' && typeof result === 'number')
           ? parseFloat(result.toFixed(f.fieldDecimal ?? 2))
@@ -2482,7 +2484,15 @@ function sgApplyRowExpressions(
         // A Select field's expression gives its LABEL (e.g. dcparty → 'VICTUS DYEING'): use the real
         // option (its id as value) when the options are loaded — a {value: label} object saved the
         // label into the id column (null / not-null error on save)
-        const _realOpt = (typeof rounded === 'string' && isSelectLike) ? sgFindOption(f.name, rounded) : undefined
+        let _realOpt = (typeof rounded === 'string' && isSelectLike) ? sgFindOption(f.name, rounded) : undefined
+        // Options not loaded yet: an expression that is just another field (stkdesc = stdesc, the
+        // parent row's Style Desc) copies that field's option object — its id, not only its label.
+        // A {value: 'SHORT'} object saved 'SHORT' into the bigint column → null → not-null error.
+        if (!_realOpt && isSelectLike && typeof rounded === 'string' && /^\s*[A-Za-z_]\w*\s*$/.test(f.expression!)) {
+          const src = ({ ...formValues, ...updated } as any)[f.expression!.trim()]
+          if (src && typeof src === 'object' && !Array.isArray(src) && 'value' in src &&
+              String(src.label ?? '') === rounded && String(src.value ?? '') !== rounded) _realOpt = src
+        }
         const finalVal = _realOpt ?? ((
           typeof rounded === 'string' && isSelectLike &&
           typeof (updated[f.name] ?? null) !== 'object'
@@ -2519,6 +2529,17 @@ function sgFindOption(fieldName: string, text: any): any | undefined {
 const sgIsSynthetic = (v: any, opts: any[]) => !!v && typeof v === 'object' && 'value' in v &&
   String(v.value ?? '') === String(v.label ?? '') && !opts.some((o: any) => String(o.value) === String(v.value))
 
+// Full no-param option list loaded per FormService → its size. Opening a record seeds fieldOptions with
+// only the values its rows use (Order Registration Size pop grid: S/M/L/XL), so "has options" is not
+// "has the list": after the Size Template changed to 36 - 48 the refilled sizes had no option and the
+// Sizes dropdown stayed empty. The cache counts as full only while it holds that many options.
+const _sgFullOptions = new WeakMap<object, Map<string, number>>()
+function sgFullOptions(svc: object): Map<string, number> {
+  let m = _sgFullOptions.get(svc)
+  if (!m) { m = new Map(); _sgFullOptions.set(svc, m) }
+  return m
+}
+
 // Pre-loads no-param SQL Select options for pop-grid fields (mirrors useGridSelectOptions)
 function useSubGridSelectOptions(doc: IDocument, appName: string) {
   const ctx = useContext(FormServiceContext)
@@ -2552,8 +2573,9 @@ function useSubGridSelectOptions(doc: IDocument, appName: string) {
     const fields = doc.fields.filter(f => {
       if (f.modeOfEntry !== 'Select' && f.selectMode !== 'sql') return false
       if (!f.sql?.sql?.trim()) return false
-      if ((ctx.fieldOptions[f.name] ?? []).length > 0) return false
-      const params = (f.sql.sql.match(/:([a-zA-Z_][a-zA-Z0-9_]*)/g) ?? [])
+      const full = sgFullOptions(ctx).get(f.name)
+      if (full && (ctx.fieldOptions[f.name] ?? []).length >= full) return false
+      const params = (f.sql.sql.match(/(?<!:):([a-zA-Z_][a-zA-Z0-9_]*)/g) ?? [])
       return params.length === 0
     })
     if (!fields.length) return
@@ -2572,8 +2594,10 @@ function useSubGridSelectOptions(doc: IDocument, appName: string) {
           for (const c of cols) opt[c] = row[c]
           return opt
         })
-        // Store options
-        ctx.fieldOptions = { ...ctx.fieldOptions, [f.name]: opts }
+        // Store options (keep already-resolved option objects the full list does not contain)
+        const extra = (ctx.fieldOptions[f.name] ?? []).filter((e: any) => !opts.some((o: any) => String(o.value) === String(e?.value)))
+        ctx.fieldOptions = { ...ctx.fieldOptions, [f.name]: [...opts, ...extra] }
+        sgFullOptions(ctx).set(f.name, opts.length)
         const gridRows: any[] = ctx.values[doc.tableName] ?? []
         if (gridRows.length > 0) {
           const srcFieldLower = (f.sql!.sourceField ?? '').toLowerCase()
@@ -2631,10 +2655,10 @@ let _subGridSeq = 0
 /** Sub-grid read-only cell: a date value as DD/MM/YYYY (datetime: + HH:MM, time: HH:MM), local time — same as the grid */
 function subGridDateText(raw: any, f: any): string {
   try {
+    if (f?.dateMode === 'time') return timeText(raw, timeHasSeconds(f))
     const d = raw instanceof Date ? raw : new Date(raw)
     if (isNaN(d.getTime())) return String(raw)
     const p2 = (n: number) => String(n).padStart(2, '0')
-    if (f?.dateMode === 'time') return `${p2(d.getHours())}:${p2(d.getMinutes())}`
     const dt = `${p2(d.getDate())}/${p2(d.getMonth() + 1)}/${d.getFullYear()}`
     return f?.dateMode === 'datetime' ? `${dt} ${p2(d.getHours())}:${p2(d.getMinutes())}` : dt
   } catch { return String(raw) }
@@ -2664,6 +2688,24 @@ function SubGridDialog({ open, onClose, onDone, onSetback, onRefresh, onClear, o
 
   // Active row tracks which row has editable fields (inactive rows show readonly display)
   const [activeRow, setActiveRow] = useState<number | null>(null)
+  // Row Entry (css-dev DC property) — 'popup': Add / Edit open the row as a form popup, the grid only
+  // displays; 'both': inline editing stays and Add / Edit use the popup too. ri = this parent's row index.
+  const sgRowEntry = String((doc as any)?.rowEntry || 'grid')
+  const sgUsePopup = sgRowEntry === 'popup' || sgRowEntry === 'both'
+  const sgPopupOnly = sgRowEntry === 'popup'
+  const [sgRowForm, setSgRowForm] = useState<{ ri: number; isNew: boolean; snap: any | null } | null>(null)
+  const [sgRowFormErr, setSgRowFormErr] = useState<Record<string, string>>({})
+  // Row right-click → Insert Row Above / Below, Delete Row (same rules as + Add Row / ✕)
+  const [rowMenu, setRowMenu] = useState<{ x: number; y: number; ri: number } | null>(null)
+  useEffect(() => {
+    if (!rowMenu) return
+    const close = () => setRowMenu(null)
+    const onKey = (e: KeyboardEvent) => { if (e.key === 'Escape') { e.stopPropagation(); close() } }
+    window.addEventListener('mousedown', close)
+    window.addEventListener('scroll', close, true)
+    window.addEventListener('keydown', onKey, true)
+    return () => { window.removeEventListener('mousedown', close); window.removeEventListener('scroll', close, true); window.removeEventListener('keydown', onKey, true) }
+  }, [rowMenu])
   // popOkControl error shown inline above the Done button
   const [okError, setOkError]     = useState<string>('')
   // Ref to the dialog content box — used to focus the first input on open
@@ -2746,7 +2788,7 @@ function SubGridDialog({ open, onClose, onDone, onSetback, onRefresh, onClear, o
           if (sf.name in upd) continue
           const cur = row[sf.name]
           if (onlyIfEmpty && cur !== null && cur !== undefined && cur !== '' && cur !== 0) continue
-          const names = [...new Set<string>((sf.sql.sql.match(/:([a-zA-Z_][a-zA-Z0-9_]*)/g) ?? []).map((x: string) => x.slice(1).toLowerCase()))]
+          const names = [...new Set<string>((sf.sql.sql.match(/(?<!:):([a-zA-Z_][a-zA-Z0-9_]*)/g) ?? []).map((x: string) => x.slice(1).toLowerCase()))]
           // wait for SQL fields of this row that this one depends on
           if (pass < 4 && names.some(n => sqlFields.some(o => o.name.toLowerCase() === n && !(o.name in upd) && o.name !== sf.name))) continue
           const params: Record<string, any> = {}, types: Record<string, string> = {}
@@ -2893,6 +2935,49 @@ function SubGridDialog({ open, onClose, onDone, onSetback, onRefresh, onClear, o
       }
     }
 
+    // Fill cells (modeOfEntry:Fill) of THIS parent's rows that are still empty — e.g. Main Part
+    // (smp ← subpart.MPS) of a row added while the parent's Main Parts was off, so the Parts
+    // lookup had no options then. Re-opening the dialog after switching it on fills them.
+    if (doc && (doc.fields as any[]).some(f => f.modeOfEntry === 'Fill' && f.fillSource && f.fillTarget)) {
+      const tbl = doc.tableName
+      const subNoFld = `subno${doc.name}`
+      const parentKeyFld = parentDoc?.name ? `subkey${parentDoc.name}` : ''
+      const parentKey = rowData && parentKeyFld ? rowData[parentKeyFld] : null
+      ;((svc.values[tbl] as any[]) ?? []).forEach((r: any, i: number) => {
+        if (parentKey != null && r?.[subNoFld] !== parentKey) return
+        void (svc as any)._applyRowFillFields?.(doc.name, tbl, i)
+      })
+    }
+
+    // Select cells copied from a parent field by a bare expression (stkdesc = stdesc) that hold
+    // only the label ({value:'SHORT', label:'SHORT'}) get the parent's option, i.e. its id —
+    // otherwise Save sends 'SHORT' to the bigint column (not-null error on cutsub.stkdesc).
+    if (doc && rowData) {
+      const tbl = doc.tableName
+      const subNoFld = `subno${doc.name}`
+      const parentKey = parentDoc?.name ? rowData[`subkey${parentDoc.name}`] : null
+      const copyFields = (doc.fields as any[]).filter(f => f.exprMode === 'expr' &&
+        /^\s*[A-Za-z_]\w*\s*$/.test(f.expression ?? '') &&
+        (f.modeOfEntry === 'Select' || f.isReference || (f.selectMode === 'sql' && f.sql?.sql?.trim())))
+      if (copyFields.length) {
+        const all: any[] = (svc.values[tbl] as any[]) ?? []
+        let changed = false
+        const next = all.map((r: any) => {
+          if (parentKey != null && r?.[subNoFld] !== parentKey) return r
+          let out = r
+          for (const f of copyFields) {
+            const cur = r?.[f.name]
+            const src = rowData[String(f.expression).trim()]
+            if (!(cur && typeof cur === 'object' && 'value' in cur && String(cur.value) === String(cur.label ?? ''))) continue
+            if (!(src && typeof src === 'object' && 'value' in src && String(src.label ?? '') === String(cur.label ?? '') && String(src.value) !== String(cur.value))) continue
+            out = { ...out, [f.name]: src }; changed = true
+          }
+          return out
+        })
+        if (changed) svc.setGridRows(tbl, next, undefined, undefined, true)
+      }
+    }
+
     setActiveRow(0)
     svc.setActiveRowIndex(dcName, 0)
     // Focus the first editable visible cell of the first data row.
@@ -2985,7 +3070,7 @@ function SubGridDialog({ open, onClose, onDone, onSetback, onRefresh, onClear, o
       // Resolve only the named params referenced in the SQL (:paramName)
       // Extract scalar values from reference objects {value, label, ...}
       const sql = fill.sql?.sql ?? ''
-      const paramNames = (sql.match(/:([a-zA-Z_][a-zA-Z0-9_]*)/g) ?? []).map((m: string) => m.slice(1))
+      const paramNames = (sql.match(/(?<!:):([a-zA-Z_][a-zA-Z0-9_]*)/g) ?? []).map((m: string) => m.slice(1))
       const params: Record<string, any> = {}
       const rawValues: Record<string, any> = { ...(svc.values as any), ...(rowDataRef.current ?? {}) }
       // Build a lookup of field schemas across all DC docs for param resolution
@@ -3305,7 +3390,12 @@ function SubGridDialog({ open, onClose, onDone, onSetback, onRefresh, onClear, o
     toast.success(`${fl?.caption || fieldName}: pasted to ${abs.size} row${abs.size === 1 ? '' : 's'}${groupKey ? ' of this group' : ''}`)
   }
 
-  const addRow = () => {
+  // at: insert at that row of THIS parent's rows (row right-click → Insert Row Above / Below);
+  // omitted (or an onClick event) = append. The pop table holds every parent's rows, so the
+  // position is translated to the row's place in the whole table.
+  const addRow = (at?: unknown, popup?: boolean) => {
+    const localAt = typeof at === 'number' && at >= 0 && at < rows.length ? at : -1
+    const absAt = localAt >= 0 ? allPopRows.indexOf(rows[localAt]) : -1
     const newRow: any = { [`${doc.tableName}id`]: 0 }
     for (const f of doc.fields) newRow[f.name] = f.defaultValue ?? null
     if (subKey != null && subKey !== '') newRow[subNoField] = subKey
@@ -3313,17 +3403,63 @@ function SubGridDialog({ open, onClose, onDone, onSetback, onRefresh, onClear, o
     // like "stylecat" can reference dc2 fields (e.g. stylecatid, gardesc)
     const parentScope = { ...(svc.appVars ?? {}), ...svc.values, ...(rowDataRef.current ?? {}) }
     const initialised = sgApplyRowExpressions(newRow, doc.fields, { ...parentScope, ...svc.rowPositionVars(dcName, newRow, ((svc.values[doc.tableName] as any[]) ?? []).indexOf(newRow)) }, true, new Set(), 0, undefined, dcName)
-    const newAllPopRows = [...allPopRows, initialised]
+    const newAllPopRows = absAt >= 0
+      ? [...allPopRows.slice(0, absAt), initialised, ...allPopRows.slice(absAt)]
+      : [...allPopRows, initialised]
+    if (absAt >= 0) (svc as any)._shiftRowStateOnInsert?.(doc.name, doc.tableName, absAt)
     svc.setGridRows(doc.tableName, newAllPopRows)
-    void runSqlExprFields([((svc.values[doc.tableName] as any[]) ?? []).slice(-1)[0]].filter(Boolean))
-    setActiveRow(rows.length)    // auto-activate the new row
-    svc.setActiveRowIndex(doc.name, rows.length)
+    const _newRowIdx = absAt >= 0 ? absAt : newAllPopRows.length - 1
+    void runSqlExprFields([((svc.values[doc.tableName] as any[]) ?? [])[_newRowIdx]].filter(Boolean))
+    const localIdx = localAt >= 0 ? localAt : rows.length
+    setActiveRow(localIdx)    // auto-activate the new row
+    svc.setActiveRowIndex(doc.name, localIdx)
     svc.runSchemeActions(18, doc.name)                      // OnRowAdd
     ;(svc as any).fireDCEvent?.(doc.name, 'onRowAdd')
     // Apply Fill fields for the new row (modeOfEntry=Fill fillSource→fillTarget)
     // e.g. combo expr=color → chkfild/test1 fillSource=combo fillTarget=CHK
-    const _newRowIdx = newAllPopRows.length - 1
     void (svc as any)._applyRowFillFields?.(doc.name, doc.tableName, _newRowIdx)
+    // Row Entry popup: the new row opens as a form (Tab out of the last cell passes false)
+    if (popup ?? sgUsePopup) { closeInlineDropdowns(); setSgRowFormErr({}); setSgRowForm({ ri: localIdx, isNew: true, snap: null }) }
+  }
+
+  // ── Row Entry popup (shared RowEntryPopup; same SmartField + setCell as the inline row) ──
+  const openSgRowForm = (ri: number) => {
+    if (!rows[ri]) return
+    closeInlineDropdowns()
+    setActiveRow(ri); svc.setActiveRowIndex(doc.name, ri)
+    setSgRowFormErr({})
+    setSgRowForm({ ri, isNew: false, snap: { ...rows[ri] } })
+  }
+  const cancelSgRowForm = () => {
+    if (!sgRowForm) return
+    const { ri, isNew, snap } = sgRowForm
+    setSgRowForm(null); setSgRowFormErr({})
+    const cur = rows[ri]
+    if (!cur) return
+    if (isNew) {
+      // the new row never existed — removed without OnRowDelete
+      svc.setGridRows(doc.tableName, allPopRows.filter(r => r !== cur))
+      setActiveRow(prev => prev === ri ? null : prev !== null && prev > ri ? prev - 1 : prev)
+    } else if (snap) {
+      svc.setGridRows(doc.tableName, allPopRows.map(r => r === cur ? snap : r))   // back as it was
+    }
+  }
+  const okSgRowForm = (thenAdd = false) => {
+    if (!sgRowForm) return
+    const ri = sgRowForm.ri
+    ;(document.activeElement as HTMLElement | null)?.blur()   // a cell's pending commit goes in first
+    setTimeout(() => {
+      const all: any[] = (svc.values[doc.tableName] as any[]) ?? []
+      const mine = subKey != null && subKey !== '' ? all.filter(r => r[subNoField] === subKey) : all
+      const row = mine[ri] ?? {}
+      const errs: Record<string, string> = {}
+      for (const f of visibleFields) if ((f as any).allowEmpty === false && isEmptyRowValue(row[f.name])) errs[f.name] = `${String(f.caption || f.name).replace(/~/g, ' ')} is required`
+      if (Object.keys(errs).length) { setSgRowFormErr(errs); toast.error(Object.values(errs)[0]); return }
+      setSgRowForm(null); setSgRowFormErr({})
+      svc.runSchemeActions(17, doc.name)                      // OnRowChange — the row is complete
+      ;(svc as any).fireDCEvent?.(doc.name, 'onRowChange')
+      if (thenAdd) setTimeout(() => addRow(undefined, true), 0)
+    }, 650)   // after the 600ms "final" setCell of the last typed value
   }
 
   const deleteRow = (idx: number) => {
@@ -3383,6 +3519,85 @@ function SubGridDialog({ open, onClose, onDone, onSetback, onRefresh, onClear, o
         display: 'flex', alignItems: 'center', justifyContent: 'center',
       }}
     >
+      {rowMenu && createPortal((() => {
+        const ro = isDisabled || !!svc.rowOverrides?.[doc.name]?.[rowMenu.ri]?.readonly
+        const items: { label: string; icon: string; on: () => void; enabled: boolean; danger?: boolean }[] = [
+          ...(sgUsePopup ? [{ label: 'Edit Row', icon: '✎', enabled: !ro, on: () => openSgRowForm(rowMenu.ri) }] : []),
+          { label: 'Insert Row Above', icon: '↥', enabled: !!doc.allowNewRow, on: () => addRow(rowMenu.ri) },
+          { label: 'Insert Row Below', icon: '↧', enabled: !!doc.allowNewRow, on: () => addRow(rowMenu.ri + 1 < rows.length ? rowMenu.ri + 1 : undefined) },
+          { label: `Delete Row ${rowMenu.ri + 1}`, icon: '✕', enabled: !!doc.allowDelRow && !ro, danger: true, on: () => deleteRow(rowMenu.ri) },
+        ]
+        const W = 200
+        const left = Math.max(8, Math.min(rowMenu.x, window.innerWidth - W - 8))
+        const top = Math.max(8, Math.min(rowMenu.y, window.innerHeight - (items.length * 34 + 16)))
+        return (
+          <div role="menu" aria-label={`Row ${rowMenu.ri + 1}`} onMouseDown={e => e.stopPropagation()} onContextMenu={e => e.preventDefault()}
+            style={{ position: 'fixed', left, top, width: W, zIndex: 10000, background: '#fff', border: '1px solid #e2e8f0',
+              borderRadius: 8, boxShadow: '0 10px 28px rgba(15,23,42,.16)', padding: 4, fontFamily: 'var(--pf-font)' }}>
+            {items.map(it => (
+              <button key={it.label} role="menuitem" disabled={!it.enabled}
+                onClick={() => { if (!it.enabled) return; setRowMenu(null); it.on() }}
+                style={{ display: 'flex', alignItems: 'center', gap: 8, width: '100%', textAlign: 'left', padding: '7px 10px', border: 'none',
+                  background: 'transparent', borderRadius: 6, cursor: it.enabled ? 'pointer' : 'not-allowed', fontSize: 13,
+                  color: !it.enabled ? '#cbd5e1' : it.danger ? '#dc2626' : '#0f172a' }}
+                onMouseEnter={e => { if (it.enabled) e.currentTarget.style.background = it.danger ? '#fef2f2' : '#f1f5f9' }}
+                onMouseLeave={e => { e.currentTarget.style.background = 'transparent' }}>
+                <span style={{ width: 14, textAlign: 'center' }}>{it.icon}</span>{it.label}
+              </button>
+            ))}
+          </div>
+        )
+      })(), document.body)}
+      {sgRowForm && rows[sgRowForm.ri] && (() => {
+        const ri = sgRowForm.ri
+        const row = rows[ri]
+        const rowOverride = svc.rowOverrides?.[doc.name]?.[ri]
+        return (
+          <RowEntryPopup
+            title={`${resolvedCaption} — ${sgRowForm.isNew ? 'New Row' : `Row ${ri + 1}`}`}
+            fields={visibleFields as any}
+            captionOf={(f: any) => String(f.caption || f.name).replace(/~/g, ' ')}
+            cols={Math.min(4, Math.max(1, Number((doc as any).rowEntryCols) || 2))}
+            width={Math.max(360, Number((doc as any).rowEntryWidth) || 720)}
+            storeKey={`css-rowform:${svc.schema?.name ?? ''}:${doc.name}`}
+            primary={primary}
+            errors={sgRowFormErr}
+            isNew={sgRowForm.isNew}
+            canAddMore={!!doc.allowNewRow}
+            zIndex={1300}
+            focusKey={`${ri}:${sgRowForm.isNew}`}
+            onCancel={cancelSgRowForm}
+            onOk={okSgRowForm}
+            renderField={(fld: any) => {
+              const f = fld as IField
+              const locked = !!f.readonly || !!(rowOverride?.fieldOverrides?.[f.name]?.readonly) || (f.exprMode === 'expr' && f.isCalculated !== false)
+              return (
+                <SmartField
+                  field={f}
+                  value={f.fieldType === 'numeric' && row[f.name] != null && typeof row[f.name] !== 'object'
+                    ? parseFloat(Number(row[f.name]).toFixed(f.fieldDecimal ?? 2)) : row[f.name]}
+                  onChange={(name, val) => {
+                    // same as the inline row: a quick commit while typing, the final one 600ms later
+                    setCell(ri, name, val, false)
+                    clearTimeout((window as any).__setCellFinal)
+                    ;(window as any).__setCellFinal = setTimeout(() => { setCell(ri, name, val, true) }, 600)
+                    if (sgRowFormErr[name]) setSgRowFormErr(p => { const { [name]: _x, ...rest } = p; return rest })
+                  }}
+                  disabled={!(f as any).allowSubButton && (isDisabled || locked)}
+                  readOnly={(f as any).allowSubButton ? false : locked}
+                  subReadonly={false}
+                  appName={svc.appName}
+                  formValues={svc.values}
+                  appVars={svc.appVars}
+                  rowData={{ ...(rowData ?? {}), ...row }}
+                  parentDoc={doc}
+                  rowIdx={ri}
+                />
+              )
+            }}
+          />
+        )
+      })()}
       <div ref={dialogRef} style={{
         background: '#fff', borderRadius: 8,
         width: (doc as any)?.width && (doc as any).width > 50 ? Math.min((doc as any).width, window.innerWidth - 16) : '82vw',
@@ -3487,6 +3702,13 @@ function SubGridDialog({ open, onClose, onDone, onSetback, onRefresh, onClear, o
                 return (
                   <tr key={ri} data-rowindex={ri}
                     onClick={() => { if (!rowReadonly) { setActiveRow(ri); svc.setActiveRowIndex(doc.name, ri) } }}
+                    onDoubleClick={() => { if (sgUsePopup && !rowReadonly) openSgRowForm(ri) }}
+                    onContextMenu={e => {
+                      // nothing this grid allows → keep the browser's own menu
+                      if (isDisabled || (!doc.allowNewRow && !doc.allowDelRow && !sgUsePopup)) return
+                      e.preventDefault(); e.stopPropagation()
+                      setRowMenu({ x: e.clientX, y: e.clientY, ri })
+                    }}
                     onKeyDown={e => {
                       if (e.key !== 'Tab' || e.shiftKey || rowReadonly || activeRow !== ri) return
                       const focusable = Array.from((e.currentTarget as HTMLElement).querySelectorAll<HTMLElement>(
@@ -3511,7 +3733,7 @@ function SubGridDialog({ open, onClose, onDone, onSetback, onRefresh, onClear, o
                             if (firstInput?.tagName === 'INPUT') (firstInput as HTMLInputElement).select()
                           }))
                         } else if (doc.allowNewRow) {
-                          addRow()
+                          addRow(undefined, false)   // Tab keeps typing in the grid (no popup)
                         } else {
                           // Last row, no new row allowed — focus Done button
                           requestAnimationFrame(() => doneBtnRef.current?.focus())
@@ -3529,13 +3751,22 @@ function SubGridDialog({ open, onClose, onDone, onSetback, onRefresh, onClear, o
                   >
                     <td style={{ padding: '2px 8px', textAlign: 'center', fontSize: 11,
                       color: '#6b7280', fontFamily: 'var(--mono)',
-                      width: 12, minWidth: 12 }}>{ri + 1}</td>
+                      width: 12, minWidth: 12 }}>
+                      {sgUsePopup && !rowReadonly
+                        ? <button type="button" title="Edit row (double-click the row)" aria-label={`Edit row ${ri + 1}`}
+                            onClick={e => { e.stopPropagation(); openSgRowForm(ri) }}
+                            style={{ display: 'inline-flex', alignItems: 'center', gap: 3, border: 'none', background: 'transparent', cursor: 'pointer',
+                              padding: 0, font: 'inherit', color: 'inherit', whiteSpace: 'nowrap' }}>
+                            {ri + 1}<span style={{ color: primary, fontSize: 11 }}>✎</span>
+                          </button>
+                        : ri + 1}
+                    </td>
 
                     {visibleFields.map(f => (
                       <td key={f.name} data-field={f.name} style={{ padding: '2px 4px', overflow: (f as any).allowSubButton ? 'visible' : undefined }}>
                         {/* sub-button fields (e.g. fplan dc5 "Yarn Dye / LF" → dc7) always keep their ▦ icon —
                             same rule as the main grid, so a read-only form can still open the nested grid */}
-                        {!(f as any).allowSubButton && (rowReadonly || activeRow !== ri) ? (
+                        {!(f as any).allowSubButton && (rowReadonly || activeRow !== ri || sgPopupOnly) ? (
                           // ── Readonly display (inactive row) ──────────────
                           <FieldHint field={f} rowData={row} formValues={(svc as any).values} appVars={(svc as any).appVars}>
                           <span
@@ -4278,7 +4509,7 @@ export function CSSSelect({ field, value, onChange, disabled, readOnly, subReado
   // the last fetch ran with the param missing → options were cleared. The Reload
   // button already fixes this manually; this effect fires it automatically on open.
   const sqlParamNamesForReload: string[] = (field.sql?.sql ?? '')
-    .match(/:([a-zA-Z_][a-zA-Z0-9_]*)/g)?.map((m: string) => m.slice(1)) ?? []
+    .match(/(?<!:):([a-zA-Z_][a-zA-Z0-9_]*)/g)?.map((m: string) => m.slice(1)) ?? []
   const hasRowParamsForReload = rowData != null && sqlParamNamesForReload.some(k => k in rowData)
   useEffect(() => {
     if (!open) return
@@ -4959,10 +5190,13 @@ export const SearchableSelect = CSSSelect
 // formValues is a new object ref on every notify(), so without this the component
 // re-renders on every keystroke anywhere in the form.
 export const AutoGenerateInput = React.memo(function AutoGenerateInput(
-  { field, value, disabled, appName, formValues, onChange, controlStyles }: FieldProps
+  { field, value, disabled, appName, formValues, onChange, controlStyles, rowData }: FieldProps
 ) {
   const primary  = getPrimary()
   const [loading, setLoading] = useState(false)
+  const svc = useContext(FormServiceContext)
+  const svcRef = useRef(svc)
+  svcRef.current = svc
 
   // Refs so refresh() always reads the latest values/callback without re-renders
   const formValuesRef = useRef(formValues)
@@ -4974,6 +5208,19 @@ export const AutoGenerateInput = React.memo(function AutoGenerateInput(
     if (!appName) return
     setLoading(true)
     try {
+      // Header field on a live form: regenerate through the SAME path the
+      // automatic numbering uses (FormService.resolveAutoGenerateFields →
+      // getAutoGenerateValue), which also refreshes the {name}prefix /
+      // {name}sequence companion fields. The hand-rolled query below used to
+      // diverge from it — e.g. Expression mode built "<docidprefix><sep><n>"
+      // although docidprefix already ends with the separator, giving
+      // "HO/IND/26 - 27//00018" — and it read formValues through a memoised
+      // ref that is stale for the companion fields.
+      const s = svcRef.current
+      if (s && !rowData && typeof (s as any).resolveAutoGenerateFields === 'function') {
+        await (s as any).resolveAutoGenerateFields([field.name])
+        return
+      }
       const fv  = formValuesRef.current
       const sep = field.agSeparator ?? ''
       const agType = field.agSourceType || 'Field'
@@ -4989,6 +5236,9 @@ export const AutoGenerateInput = React.memo(function AutoGenerateInput(
         const pfxVal = fv?.[field.name + 'prefix']
         const seqVal = fv?.[field.name + 'sequence']
         colPrefix = pfxVal ? String(pfxVal) : null
+        // {name}prefix is stored WITH the trailing separator — strip it, the
+        // separator is added back once below (else "PFX//00001").
+        if (colPrefix && sep && colPrefix.endsWith(sep)) colPrefix = colPrefix.slice(0, -sep.length)
         if (!colPrefix) return
         whereClause = seqVal
           ? `WHERE ${seqCol} = '${String(seqVal).replace(/'/g, "''")}'`
@@ -6183,14 +6433,16 @@ function ImagePreviewModal({ src, onClose }: { src: string; onClose: () => void 
     return () => document.removeEventListener('keydown', handler)
   }, [onClose])
 
+  // Clicks inside the modal must not reach the React parent of the portal (a thumbnail / cell
+  // whose onClick opens the preview again) — stop them here.
   const modal = (
-    <div onClick={onClose}
+    <div onClick={e => { e.stopPropagation(); onClose() }}
       style={{ position: 'fixed', inset: 0, zIndex: 2147483647, background: 'rgba(0,0,0,.85)',
         display: 'flex', alignItems: 'center', justifyContent: 'center', cursor: 'zoom-out' }}>
       <div onClick={e => e.stopPropagation()} style={{ position: 'relative', maxWidth: '90vw', maxHeight: '90vh' }}>
         <img src={src} alt="" style={{ maxWidth: '90vw', maxHeight: '90vh', objectFit: 'contain',
           borderRadius: 8, boxShadow: '0 25px 80px rgba(0,0,0,.6)' }} />
-        <button onClick={onClose}
+        <button onClick={e => { e.stopPropagation(); onClose() }}
           style={{ position: 'absolute', top: -14, right: -14, width: 30, height: 30, borderRadius: '50%',
             background: '#fff', border: 'none', cursor: 'pointer', fontSize: 16, fontWeight: 700,
             display: 'flex', alignItems: 'center', justifyContent: 'center', boxShadow: '0 2px 8px rgba(0,0,0,.3)' }}>✕</button>
@@ -6376,8 +6628,12 @@ export function ImageInput({ field, value, onChange, disabled, readOnly }: Field
   return (
     <>
       {/* ── Thumbnail box ── */}
+      {/* One preview, rendered OUTSIDE the thumbnail: React events bubble through a portal to
+          its React parent, so a modal inside the thumbnail re-opened on every close click, and
+          the image click also opened a second preview (the thumbnail's own) under it. */}
+      {imgPreviewOpen && imgSrc && <ImagePreviewModal src={imgSrc} onClose={() => setImgPreviewOpen(false)} />}
       <div
-        onClick={() => value && setPreview(true)}
+        onClick={() => imgSrc && setImgPreviewOpen(true)}
         style={{
           width: '100%',
           aspectRatio: '3 / 3.5',
@@ -6391,13 +6647,11 @@ export function ImageInput({ field, value, onChange, disabled, readOnly }: Field
           position: 'relative',
         }}
       >
-        {imgPreviewOpen && imgSrc && <ImagePreviewModal src={imgSrc} onClose={() => setImgPreviewOpen(false)} />}
         {imgSrc ? (
           <img
             src={imgSrc}
             alt={field.caption}
             style={{ width: '100%', height: '100%', objectFit: 'contain', cursor: 'zoom-in' }}
-            onClick={() => setImgPreviewOpen(true)}
           />
         ) : (
           // Placeholder icon — image frame
@@ -6927,7 +7181,7 @@ function FocusHintHost({ hint, props, children }: { hint: string; props: any; ch
     const k = Object.keys(obj).find(x => x.toLowerCase() === name.toLowerCase())
     return k === undefined ? undefined : obj[k]
   }
-  const text = hint.replace(/:([A-Za-z_]\w*)/g, (m, name: string) => {
+  const text = hint.replace(/(?<!:):([A-Za-z_]\w*)/g, (m, name: string) => {
     for (const src of [props.rowData, props.formValues, ctx?.values, props.appVars]) {
       const v = pick(src, name)
       if (v !== undefined) return fmt(v)
@@ -7053,7 +7307,7 @@ function SmartFieldCore({ field, value, onChange, onProgrammaticChange, disabled
 
   // Row-param detection: check if any SQL bind param comes from rowData
   const sqlParamNames: string[] = (field.sql?.sql ?? '')
-    .match(/:([a-zA-Z_][a-zA-Z0-9_]*)/g)?.map((m: string) => m.slice(1)) ?? []
+    .match(/(?<!:):([a-zA-Z_][a-zA-Z0-9_]*)/g)?.map((m: string) => m.slice(1)) ?? []
   const hasRowParams = (rowData != null && sqlParamNames.some(k => k in rowData)) || crossGrid
 
   // Script-set options (from loadDatasource) always win, but only for non-row-param fields

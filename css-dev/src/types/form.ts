@@ -219,6 +219,7 @@ export interface IField {
   recalcOnLoad?: boolean  // true: always recalculate expression on record open, ignore stored DB value
   status?: 'new' | 'drop' | 'alter' | 'none' | 'modify'
   dateMode?: 'date' | 'time' | 'datetime' | 'none'
+  timeFormat?: 'HH:MM' | 'HH:MM:SS'   // Date Mode = Time: show / enter seconds too (default HH:MM)
   inputType?: 'text' | 'time' | 'week' | 'month'
   selectMode: 'list' | 'sql' | 'api' | 'variable'
   relations: FieldRelation[]
@@ -266,6 +267,11 @@ export interface IDocumentData {
   dbTriggers?: IDbTrigger[]   // PostgreSQL triggers attached to this document's table
   height: number; showTitle: boolean; showTotal: boolean
   tableWidth?: number   // grid table width in % (default 100)
+  /** Grid row entry: 'grid' (inline, default) · 'popup' (Add / Edit in a form popup, grid is display only)
+   *  · 'both' (inline editing, and Add / Edit can use the popup) */
+  rowEntry?: 'grid' | 'popup' | 'both'
+  rowEntryCols?: number    // popup form columns (1-4, default 2)
+  rowEntryWidth?: number   // popup width in px (default 720)
   groups: ContainerType[]
   styles?: string
   uniqueFields?: string[]  // field names whose combination must be unique across grid rows

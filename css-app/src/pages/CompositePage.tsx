@@ -47,6 +47,51 @@ interface ScreenFeed { mode: 'load' | 'new'; params: Record<string, any>; key: n
 // A screen/report dynamically placed into a (plain) container by a button action.
 interface Slot { kind: 'screen' | 'report' | 'pdf'; name: string; mode: 'load' | 'new'; params: Record<string, any>; key: number; printName?: string }
 
+// ── Page variables ────────────────────────────────────────────────────────────
+// Input / select values of a page are kept PER PAGE (Home keeps every page tab mounted: two
+// pages with a select named "comp" used to drive each other). They are still mirrored into
+// the app variables for the screens / reports inside the page — but a real application
+// variable (login_company, username …) is never overwritten by a component of the same name.
+const PAGE_WRITTEN = new Set<string>()           // app-variable keys that came from a page
+interface PageVarsCtx { scope: string; vars: Record<string, any>; setVar: (k: string, v: any) => void; getVar: (k: string) => any }
+const PageVars = React.createContext<PageVarsCtx | null>(null)
+function writeAppVar(svc: any, k: string, v: any) {
+  if (!svc) return
+  if (!svc.variables) svc.variables = {}
+  if (k in svc.variables && !PAGE_WRITTEN.has(k)) return    // a real app variable — leave it alone
+  PAGE_WRITTEN.add(k)
+  svc.variables[k] = v
+}
+
+/** HTML from a page's html container shown inline: scripts, on* handlers and javascript:
+ *  URLs removed (it is rendered into the app itself, next to the user's session) */
+function sanitizeHtml(html: string): string {
+  try {
+    const doc = new DOMParser().parseFromString(String(html || ''), 'text/html')
+    doc.querySelectorAll('script, iframe, object, embed, link[rel="import"], meta[http-equiv]').forEach(el => el.remove())
+    doc.querySelectorAll('*').forEach(el => {
+      for (const a of Array.from(el.attributes)) {
+        const n = a.name.toLowerCase(), v = String(a.value || '').trim().toLowerCase()
+        if (n.startsWith('on')) el.removeAttribute(a.name)
+        else if ((n === 'href' || n === 'src' || n === 'xlink:href' || n === 'action' || n === 'formaction') && /^(javascript|vbscript|data:text\/html)/.test(v)) el.removeAttribute(a.name)
+      }
+    })
+    return doc.body.innerHTML
+  } catch { return '' }
+}
+
+/** a screen / report NAME taken from data (a row column) is opened only when the user may
+ *  open it — the menu filters by permissions, a data-driven name skipped that */
+function canOpenByName(svc: any, kind: 'screen' | 'report', name: string): boolean {
+  const vars = svc?.variables ?? {}
+  const perms = vars.permissions
+  const role = String(vars.userrole ?? '').trim().toLowerCase(), grp = String(vars.usergroup ?? '').trim().toLowerCase()
+  if (!Array.isArray(perms) || ['admin', 'default'].includes(role) || ['admin', 'default'].includes(grp)) return true
+  const allowed = new Set(perms.map((p: any) => String(typeof p === 'string' ? p : p?.screen ?? '').trim().toLowerCase()).filter(Boolean))
+  const n = String(name || '').trim().toLowerCase()
+  return allowed.has(n) || allowed.has((kind === 'report' ? 'rpt' : 'page') + n)
+}
+
 // CSS declarations string → React style object
 function cssToObj(css?: string): React.CSSProperties {
   const out: any = {}
@@ -98,7 +143,9 @@ export function Pane({ kind, name, onCellClick, onLinkClick, feed, onValues, ext
     ? (params._recid ?? (Object.values(params)[0] as any) ?? undefined)
     : undefined
   const initialValues = feed?.mode === 'new' ? params : undefined
-  return <FormPreview key={feed?.key ?? 'base'} page={page} openRecId={openRecId} initialValues={initialValues} onValues={onValues} />
+  // page load (no feed yet): no auto-focus, so the empty form does not open a dropdown over the
+  // report beside it; after a report row / Add link feeds it, focusing its first field is wanted
+  return <FormPreview key={feed?.key ?? 'base'} page={page} openRecId={openRecId} initialValues={initialValues} onValues={onValues} noAutoFocus={!feed} />
 }
 
 // ── One component inside a container ──────────────────────────────────────────
@@ -106,15 +153,28 @@ function ComponentView({ m, onAction }: { m: PageComp; onAction?: (script: strin
   const css = cssToObj(m.css)
   // eslint-disable-next-line react-hooks/rules-of-hooks
   const _appSvc = useAppService()
+  // eslint-disable-next-line react-hooks/rules-of-hooks
+  const _pv = React.useContext(PageVars)
+  // a page variable first, then the application variable
+  const getV = (k: string) => _pv ? _pv.getVar(k) : (_appSvc as any)?.variables?.[k]
+  const setV = (k: string, v: any) => {
+    if (_pv) { _pv.setVar(k, v); return }
+    writeAppVar(_appSvc, k, v)
+    window.dispatchEvent(new CustomEvent('css-page-var-change', { detail: { key: k, value: v } }))
+  }
+  // events of ANOTHER page are ignored
+  const _mine = (e: Event) => { const sc = (e as CustomEvent).detail?.scope; return !sc || !_pv || sc === _pv.scope }
   switch (m.type) {
     case 'select': {
       // Resolve {variable} tokens in defaultValue from appVars/variables
       const rawDefault = (m as any).defaultValue ?? ''
       const resolvedDefault = rawDefault.replace(/\{([^}]+)\}/g, (_: string, key: string) =>
-        String((_appSvc as any)?.variables?.[key.trim()] ?? '')
+        String(getV(key.trim()) ?? '')
       )
       // eslint-disable-next-line react-hooks/rules-of-hooks
       const [selVal, setSelVal] = React.useState(resolvedDefault)
+      // eslint-disable-next-line react-hooks/rules-of-hooks
+      const selValRef = React.useRef(selVal); selValRef.current = selVal
       // eslint-disable-next-line react-hooks/rules-of-hooks
       const [selOpts, setSelOpts] = React.useState<{value:string;label:string}[]>([])
 
@@ -128,7 +188,7 @@ function ComponentView({ m, onAction }: { m: PageComp; onAction?: (script: strin
       ))
       // Build fresh params from variables on every render (varTick ensures re-render on change)
       const sqlParams = Object.fromEntries(
-        sqlParamNames.map(k => [k, (_appSvc as any)?.variables?.[k] ?? ''])
+        sqlParamNames.map(k => [k, getV(k) ?? ''])
       )
       const sqlParamsKey = JSON.stringify(sqlParams)
 
@@ -141,12 +201,11 @@ function ComponentView({ m, onAction }: { m: PageComp; onAction?: (script: strin
         if (!sqlParamNames.length) return
         const handler = (e: Event) => {
           const key = (e as CustomEvent).detail?.key
-          if (sqlParamNames.includes(key)) setVarTick(t => t + 1)
+          if (_mine(e) && sqlParamNames.includes(key)) setVarTick(t => t + 1)
         }
         window.addEventListener('css-page-var-change', handler)
         // Also trigger immediately in case params are already set (e.g. comp already has login_company)
-        const vars = (_appSvc as any)?.variables ?? {}
-        const allReady = sqlParamNames.every(k => vars[k] !== undefined && vars[k] !== '')
+        const allReady = sqlParamNames.every(k => getV(k) !== undefined && getV(k) !== '')
         if (allReady) setVarTick(t => t + 1)
         return () => window.removeEventListener('css-page-var-change', handler)
       // eslint-disable-next-line react-hooks/exhaustive-deps
@@ -159,42 +218,36 @@ function ComponentView({ m, onAction }: { m: PageComp; onAction?: (script: strin
         const hasEmpty = sqlParamNames.some(k => !sqlParams[k] && sqlParams[k] !== 0)
         if (hasEmpty) return
         const appName = (_appSvc as any)?.appName ?? ''
+        let dead = false   // a newer parameter value started another fetch — this answer is stale
         apiInstance.post(`/api/app-users/${appName}/query`, { sql, params: sqlParams })
           .then(res => {
+            if (dead) return
             const rows: any[] = res.data?.rows ?? []
             if (!rows.length) { setSelOpts([]); return }
             const keys = Object.keys(rows[0])
             const opts = rows.map(r => ({ value: String(r[keys[0]] ?? ''), label: String(r[keys[1]] ?? r[keys[0]] ?? '') }))
             setSelOpts(opts)
-            // Auto-select resolved default or first option
-            setSelVal((prev: string) => {
-              const defResolved = rawDefault.replace(/\{([^}]+)\}/g, (_2: string, key: string) =>
-                String((_appSvc as any)?.variables?.[key.trim()] ?? '')
-              )
-              const chosen = (defResolved && opts.some(o => o.value === defResolved || o.label === defResolved))
-                ? defResolved : (prev || opts[0]?.value || '')
-              // Immediately store in variables and notify dependent selects
-              if (chosen) {
-                if (!(_appSvc as any).variables) (_appSvc as any).variables = {}
-                ;(_appSvc as any).variables[m.name] = chosen
-                window.dispatchEvent(new CustomEvent('css-page-var-change', { detail: { key: m.name, value: chosen } }))
-              }
-              return chosen
-            })
+            // Auto-select resolved default or first option (side effects OUTSIDE the state
+            // updater — it runs twice in StrictMode)
+            const defResolved = rawDefault.replace(/\{([^}]+)\}/g, (_2: string, key: string) => String(getV(key.trim()) ?? ''))
+            const prev = selValRef.current
+            const chosen = (defResolved && opts.some(o => o.value === defResolved || o.label === defResolved))
+              ? defResolved : ((prev && opts.some(o => o.value === prev)) ? prev : (opts[0]?.value || ''))
+            setSelVal(chosen)
+            if (chosen) setV(m.name, chosen)
           }).catch(() => {})
+        return () => { dead = true }
       // eslint-disable-next-line react-hooks/exhaustive-deps
       }, [sql, sqlParamsKey, (_appSvc as any)?.appName, varTick])
       // eslint-disable-next-line react-hooks/rules-of-hooks
-      React.useEffect(() => { if (onAction) onAction?.(`__setVar__${m.name}__${JSON.stringify(selVal)}`) }, [selVal])
+      React.useEffect(() => { setV(m.name, selVal) }, [selVal])
       return (
         <div style={{ display: 'flex', flexDirection: 'column', gap: 3, flex: '0 0 auto', minWidth: 120, ...css }}>
           {(m as any).placeholder && <span style={{ fontSize: 11, fontWeight: 600, color: '#6b7280' }}>{(m as any).placeholder}</span>}
           <select value={selVal} onChange={e => {
               const v = e.target.value
               setSelVal(v)
-              if (!(_appSvc as any).variables) (_appSvc as any).variables = {}
-              ;(_appSvc as any).variables[m.name] = v
-              window.dispatchEvent(new CustomEvent('css-page-var-change', { detail: { key: m.name, value: v } }))
+              setV(m.name, v)
             }}
             style={{ height: 34, padding: '0 8px', border: '1px solid #d1d5db', borderRadius: 6, fontSize: 13, outline: 'none', background: '#fff', minWidth: 120 }}>
             {selOpts.map(o => <option key={o.value} value={o.value}>{o.label}</option>)}
@@ -213,7 +266,7 @@ function ComponentView({ m, onAction }: { m: PageComp; onAction?: (script: strin
       const pNames: string[] = Array.from(new Set<string>(
         (sqlK.match(/(?<!:):([a-zA-Z_][a-zA-Z0-9_]*)/g) ?? []).map((x: string) => x.slice(1))
       ))
-      const pVals = Object.fromEntries(pNames.map(k => [k, (_appSvc as any)?.variables?.[k] ?? '']))
+      const pVals = Object.fromEntries(pNames.map(k => [k, getV(k) ?? '']))
       const pKey = JSON.stringify(pVals)
       // eslint-disable-next-line react-hooks/rules-of-hooks
       const [kRows, setKRows] = React.useState<any[]>([])
@@ -224,7 +277,7 @@ function ComponentView({ m, onAction }: { m: PageComp; onAction?: (script: strin
       // eslint-disable-next-line react-hooks/rules-of-hooks
       React.useEffect(() => {
         if (!pNames.length) return
-        const h = (e: Event) => { if (pNames.includes((e as CustomEvent).detail?.key)) setKTick(t => t + 1) }
+        const h = (e: Event) => { if (_mine(e) && pNames.includes((e as CustomEvent).detail?.key)) setKTick(t => t + 1) }
         window.addEventListener('css-page-var-change', h)
         return () => window.removeEventListener('css-page-var-change', h)
       // eslint-disable-next-line react-hooks/exhaustive-deps
@@ -232,8 +285,9 @@ function ComponentView({ m, onAction }: { m: PageComp; onAction?: (script: strin
       // eslint-disable-next-line react-hooks/rules-of-hooks
       React.useEffect(() => {
         if (!sqlK) { setKRows([]); setKLoading(false); return }
+        // a parameter is still empty → nothing to show (the cards spun "loading" forever)
+        if (pNames.some(k => !pVals[k] && pVals[k] !== 0)) { setKRows([]); setKLoading(false); return }
         setKLoading(true)
-        if (pNames.some(k => !pVals[k] && pVals[k] !== 0)) return   // a parameter is still empty
         const appName = (_appSvc as any)?.appName ?? ''
         let alive = true
         apiInstance.post(`/api/app-users/${appName}/query`, { sql: sqlK, params: pVals })
@@ -266,12 +320,12 @@ function ComponentView({ m, onAction }: { m: PageComp; onAction?: (script: strin
       // eslint-disable-next-line react-hooks/rules-of-hooks
       React.useEffect(() => {
         if (!namesT.length) return
-        const h = (e: Event) => { if (namesT.includes((e as CustomEvent).detail?.key)) setTTick(t => t + 1) }
+        const h = (e: Event) => { if (_mine(e) && namesT.includes((e as CustomEvent).detail?.key)) setTTick(t => t + 1) }
         window.addEventListener('css-page-var-change', h)
         return () => window.removeEventListener('css-page-var-change', h)
       // eslint-disable-next-line react-hooks/exhaustive-deps
       }, [namesT.join(',')])
-      const varsT: Record<string, any> = (_appSvc as any)?.variables ?? {}
+      const varsT: Record<string, any> = { ...((_appSvc as any)?.variables ?? {}), ...(_pv?.vars ?? {}) }
       const hasV = (k: string) => Object.prototype.hasOwnProperty.call(varsT, k)
       const textT = rawT
         .replace(/\{\{?\s*([A-Za-z_]\w*)\s*\}?\}/g, (all: string, k: string) => hasV(k) ? String(varsT[k] ?? '') : all)
@@ -293,7 +347,7 @@ function ComponentView({ m, onAction }: { m: PageComp; onAction?: (script: strin
       const initVal = resolvedDefault || (m.inputType === 'date' ? todayISO : '')
       const [val, setVal] = React.useState(initVal)
       // Store value in svc.variables so button actions can read it via getVar(name)
-      React.useEffect(() => { if (onAction) onAction?.(`__setVar__${m.name}__${JSON.stringify(val)}`) }, [val])
+      React.useEffect(() => { setV(m.name, val) }, [val])
       return (
         <div style={{ display: 'flex', flexDirection: 'column', gap: 3, minWidth: 120, flex: '0 0 auto', ...css }}>
           {m.placeholder && <span style={{ fontSize: 11, fontWeight: 600, color: '#6b7280' }}>{m.placeholder}</span>}
@@ -418,8 +472,9 @@ function ContainerView({ c, extra, onCellClick, onLink, feed, onAction, slot, on
     const html = c.htmlContent || ''
     const isFullHtml = /<(!DOCTYPE|html|script)/i.test(html)
     body = isFullHtml
-      ? <iframe srcDoc={html} style={{ width: '100%', height: '100%', flex: 1, minHeight: 0, border: 'none', display: 'block' }} sandbox="allow-scripts allow-same-origin allow-popups allow-forms" title={c.name} />
-      : <div style={{ fontSize: 13, color: '#374151', lineHeight: 1.6, overflow: 'auto', flex: 1 }} dangerouslySetInnerHTML={{ __html: html }} />
+      // no allow-same-origin: with it the frame's script could reach the app (parent, its token)
+      ? <iframe srcDoc={html} style={{ width: '100%', height: '100%', flex: 1, minHeight: 0, border: 'none', display: 'block' }} sandbox="allow-scripts allow-popups allow-forms" title={c.name} />
+      : <div style={{ fontSize: 13, color: '#374151', lineHeight: 1.6, overflow: 'auto', flex: 1 }} dangerouslySetInnerHTML={{ __html: sanitizeHtml(html) }} />
   } else if (c.kind === 'screen') {
     body = slot ? slotPane : (c.screen?.trim() ? <div style={paneWrap}><Pane kind="screen" name={c.screen.trim()} feed={feed} onValues={onValues} /></div> : null)
   } else if (c.kind === 'report') {
@@ -441,6 +496,19 @@ export default function CompositePage({ config, onExternalLink }: { config: Comp
 
 function V2Page({ config, onExternalLink }: { config: CompositeConfig; onExternalLink?: (info: LinkClickInfo) => void }) {
   const containers = config.containers!
+  const _svcPV = useAppService()
+  const pageVarsRef = useRef<Record<string, any>>({})
+  const pageScope = useMemo(() => 'pg_' + Math.random().toString(36).slice(2, 10), [])
+  const pageVarsCtx = useMemo<PageVarsCtx>(() => ({
+    scope: pageScope,
+    vars: pageVarsRef.current,
+    getVar: (k: string) => (k in pageVarsRef.current ? pageVarsRef.current[k] : (_svcPV as any)?.variables?.[k]),
+    setVar: (k: string, v: any) => {
+      pageVarsRef.current[k] = v
+      writeAppVar(_svcPV, k, v)     // screens / reports inside the page still read it
+      window.dispatchEvent(new CustomEvent('css-page-var-change', { detail: { key: k, value: v, scope: pageScope } }))
+    },
+  }), [pageScope, _svcPV])
   const relations = Array.isArray(config.relations) ? config.relations : []
 
   // Detail feeds: master row-click → mapped params → detail screen Load/New.
@@ -504,6 +572,8 @@ function V2Page({ config, onExternalLink }: { config: CompositeConfig; onExterna
       const kind: 'report' | 'screen' = kindVal
         ? (/^(screen|s|form|f|tstruct|entry)$/.test(kindVal) ? 'screen' : 'report')
         : (rel.openKind === 'screen' ? 'screen' : 'report')
+      // a name that comes from the DATA is opened only when the user has the right to it
+      if (rel.openDynamic && !canOpenByName(svcRef.current, kind, openName)) { toast.error(`No access to ${kind} "${openName}"`); return }
       const detailIsFrame = (!rel.openTarget || rel.openTarget === 'container') && !!rel.detail &&
         contRef.current.some(c => c.name === rel.detail && c.kind === 'iframe')
       if (detailIsFrame) {
@@ -529,6 +599,7 @@ function V2Page({ config, onExternalLink }: { config: CompositeConfig; onExterna
     return consumed
   }, [])
 
+  const svcRef = useRef<any>(null); svcRef.current = _svcPV
   const masterNames = useMemo(() => new Set(relations.map(r => r.master)), [relations])
   const detailNames = useMemo(() => new Set(relations.map(r => r.detail)), [relations])
   const layout = config.layout || 'column'
@@ -536,6 +607,8 @@ function V2Page({ config, onExternalLink }: { config: CompositeConfig; onExterna
   // Screen → Report relation: when the master screen's field values change (and
   // Auto refresh is on), map them to the report's params and (re)run the report.
   const valueTimers = useRef<Record<string, any>>({})
+  const lastFeedRef = useRef<Record<string, string>>({})   // detail → last params sent from a screen master
+  useEffect(() => () => { Object.values(valueTimers.current).forEach(t => clearTimeout(t)) }, [])
   // Button actions read the page's current data: row('report1') = last clicked row of a report container,
   // values('screen1') = current field values of a screen container
   const pageRowsRef = useRef<Record<string, any>>({})
@@ -566,7 +639,12 @@ function V2Page({ config, onExternalLink }: { config: CompositeConfig; onExterna
                 if (v && typeof v === 'object') v = part === 'label' ? (v.label ?? v.value) : (v.value ?? v.label)
                 params[(m.target || '').trim()] = v ?? ''
               })
-              next[rel.detail] = { mode: 'load', params, key: Date.now() }
+              // only when the mapped values really changed — a new feed REMOUNTS the detail, and a
+              // detail screen lost the user's typing 400 ms after any master field changed
+              const sig = JSON.stringify(params)
+              if (lastFeedRef.current[rel.detail] === sig) return
+              lastFeedRef.current[rel.detail] = sig
+              next[rel.detail] = { mode: rel.detailMode === 'new' ? 'new' : 'load', params, key: Date.now() }
             })
             return next
           })
@@ -607,14 +685,13 @@ function V2Page({ config, onExternalLink }: { config: CompositeConfig; onExterna
     if (!script || !script.trim()) return
     // Internal: input/select components store their value via __setVar__name__value
     if (script.startsWith('__setVar__')) {
-      const parts = script.split('__').filter(Boolean)
-      if (parts.length >= 3) {
-        const k = parts[1]; const v = JSON.parse(parts.slice(2).join('__'))
-        if (!svc.variables) svc.variables = {}
-        svc.variables[k] = v
-        // Dispatch event so dependent selects (with :param SQL) know to re-fetch
-        window.dispatchEvent(new CustomEvent('css-page-var-change', { detail: { key: k, value: v } }))
-      }
+      // __setVar__<name>__<json>: the value is the JSON after the LAST "__" that starts JSON —
+      // split('__') broke names / values containing "__" (and threw inside an effect)
+      try {
+        const body = script.slice('__setVar__'.length)
+        const at = body.search(/__(?=["\[{\dtfn-])/)
+        if (at > 0) pageVarsCtx.setVar(body.slice(0, at), JSON.parse(body.slice(at + 2)))
+      } catch (e) { console.warn('[page] __setVar__', e) }
       return
     }
     const norm = (n: any) => String(n ?? '').trim()
@@ -665,7 +742,7 @@ function V2Page({ config, onExternalLink }: { config: CompositeConfig; onExterna
           const w = window.open('', '_blank')     // open now (inside the click) so the pop-up blocker allows it
           if (w) w.document.write('<p style="font:14px sans-serif;color:#6b7280;padding:20px">Preparing print…</p>')
           import('../form/print/screenPdf').then(m => m.screenPrintPdf(svc, scr, recid, pn))
-            .then(r => { if (w) w.location.href = r.url; else window.open(r.url, '_blank') })
+            .then(r => { if (w) w.location.href = r.url; else window.open(r.url, '_blank'); setTimeout(() => URL.revokeObjectURL(r.url), 60000) })
             .catch(e => { w?.close(); toast.error('Print failed: ' + (e?.message || e)) })
           return
         }
@@ -696,7 +773,8 @@ function V2Page({ config, onExternalLink }: { config: CompositeConfig; onExterna
         if (pc && !pageValsRef.current[key]) {
           const out: Record<string, any> = {}
           const walk = (list: PageComp[] = []) => list.forEach(m => { if (m.children?.length) walk(m.children); else if (m.name) out[m.name] = svc.variables?.[m.name] ?? '' })
-          walk(pc.components)
+          ;(function walk2(list: PageComp[] = []) { list.forEach(m => { if (m.children?.length) walk2(m.children); else if (m.name) out[m.name] = pageVarsCtx.getVar(m.name) ?? '' }) })(pc.components)
+          void walk
           return out
         }
         const v = pageValsRef.current[key] ?? {}
@@ -705,8 +783,8 @@ function V2Page({ config, onExternalLink }: { config: CompositeConfig; onExterna
         return out
       },
       api: async (url: string, opts?: any) => { try { const r = await fetch(url, opts); return await r.json() } catch (e) { console.error('[page action api]', e); return null } },
-      setVar: (k: string, v: any) => { if (!svc.variables) svc.variables = {}; svc.variables[k] = v },
-      getVar: (k: string) => svc.variables?.[k],
+      setVar: (k: string, v: any) => pageVarsCtx.setVar(k, v),
+      getVar: (k: string) => pageVarsCtx.getVar(k),
       svc, toast,
       alert: (m: any) => window.alert(String(m)),
       console,
@@ -716,7 +794,7 @@ function V2Page({ config, onExternalLink }: { config: CompositeConfig; onExterna
       // script — e.g. openIn('reports','bslib',{ comp: login_company }). A snapshot at click time.
       const RESERVED = new Set(['card', 'arguments', 'eval', 'break', 'case', 'catch', 'class', 'const', 'continue', 'debugger', 'default', 'delete', 'do', 'else', 'enum', 'export', 'extends', 'false', 'finally', 'for', 'function', 'if', 'import', 'in', 'instanceof', 'let', 'new', 'null', 'return', 'super', 'switch', 'this', 'throw', 'true', 'try', 'typeof', 'var', 'void', 'while', 'with', 'yield', 'await', 'static', 'implements', 'interface', 'package', 'private', 'protected', 'public'])
       const appVars: Record<string, any> = {}
-      Object.entries((svc as any)?.variables ?? {}).forEach(([k, v]) => {
+      Object.entries({ ...((svc as any)?.variables ?? {}), ...pageVarsRef.current }).forEach(([k, v]) => {
         if (/^[A-Za-z_$][A-Za-z0-9_$]*$/.test(k) && !RESERVED.has(k) && !(k in ctx)) appVars[k] = v ?? ''
       })
       const allCtx: Record<string, any> = { ...ctx, ...appVars }
@@ -727,7 +805,7 @@ function V2Page({ config, onExternalLink }: { config: CompositeConfig; onExterna
       console.error('[page action]', e)
       toast.error('Action error: ' + (e?.message || e))
     }
-  }, [containers, svc])
+  }, [containers, svc, pageVarsCtx])
 
   // printPdf(..., '<container>') from a REPORT action inside this page → show the PDF in that container
   useEffect(() => {
@@ -775,7 +853,7 @@ function V2Page({ config, onExternalLink }: { config: CompositeConfig; onExterna
 
   const root = pageStyle(config.page)
   const pdfPop = pdfPopup ? <PdfPopup p={pdfPopup} onClose={closePdfPopup} /> : null
-  if (layout === 'tab') return <><TabbedContainers containers={containers} root={root} render={renderContainer} />{pdfPop}</>
+  if (layout === 'tab') return <PageVars.Provider value={pageVarsCtx}><TabbedContainers containers={containers} root={root} render={renderContainer} />{pdfPop}</PageVars.Provider>
 
   // custom / row / column → one flow container
   const wrap: React.CSSProperties = { ...root, height: (root as any).height || '100%' }
@@ -788,12 +866,14 @@ function V2Page({ config, onExternalLink }: { config: CompositeConfig; onExterna
   }
 
   return (
+    <PageVars.Provider value={pageVarsCtx}>
     <div style={{ flex: 1, overflow: 'auto', height: '100%' }}>
       <div style={wrap}>
         {containers.map((c, i) => <React.Fragment key={i}>{renderContainer(c)}</React.Fragment>)}
       </div>
       {pdfPop}
     </div>
+    </PageVars.Provider>
   )
 }
 

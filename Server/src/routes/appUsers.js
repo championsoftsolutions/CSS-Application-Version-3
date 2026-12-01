@@ -15,7 +15,7 @@ const bcrypt  = require('bcryptjs');
 const jwt     = require('jsonwebtoken');
 const crypto  = require('crypto');
 const { Pool } = require('pg');
-const { authenticate } = require('../middleware/auth');
+const { authenticate, isSuperAdminReq } = require('../middleware/auth');
 const mfa = require('../services/mfa');
 const frxRender = require('../services/frxRender');
 const { convertFr3 } = require('../services/fr3Convert');
@@ -172,6 +172,41 @@ function resolveParamVal(name, params) {
   return raw
 }
 
+// ── SQL text helpers: quoted strings / comments are not code ─────────────────
+// Splits SQL into [isCode, text] parts: '...' ('' escape), "..." identifiers, $tag$...$tag$,
+// -- line and /* */ block comments are kept as non-code so :params / keywords inside them
+// are left alone (e.g. to_char(dt,'HH24:MI') must not turn :MI into a bind).
+function _sqlParts(sql) {
+  const out = []; let i = 0, start = 0; const n = sql.length;
+  const push = (code, a, b) => { if (b > a) out.push([code, sql.slice(a, b)]); };
+  while (i < n) {
+    const c = sql[i], d = sql[i + 1];
+    let end = -1;
+    if (c === "'") { let j = i + 1; while (j < n) { if (sql[j] === "'") { if (sql[j + 1] === "'") { j += 2; continue; } break; } j++; } end = Math.min(j + 1, n); }
+    else if (c === '"') { const j = sql.indexOf('"', i + 1); end = j < 0 ? n : j + 1; }
+    else if (c === '-' && d === '-') { const j = sql.indexOf('\n', i); end = j < 0 ? n : j; }
+    else if (c === '/' && d === '*') { const j = sql.indexOf('*/', i + 2); end = j < 0 ? n : j + 2; }
+    else if (c === '$') { const m = /^\$[A-Za-z_]*\$/.exec(sql.slice(i)); if (m) { const j = sql.indexOf(m[0], i + m[0].length); end = j < 0 ? n : j + m[0].length; } }
+    if (end > 0) { push(true, start, i); push(false, i, end); i = start = end; }
+    else i++;
+  }
+  push(true, start, n);
+  return out;
+}
+// String.replace applied to the code parts only
+function _replaceInCode(sql, re, fn) {
+  return _sqlParts(String(sql)).map(([code, t]) => (code ? t.replace(re, fn) : t)).join('');
+}
+// Report / lookup SQL must only read: one statement, no data-changing CTE
+// (WITH d AS (DELETE ... RETURNING *) SELECT 1 starts with WITH but deletes rows).
+function _readOnlySqlError(sql) {
+  const code = _sqlParts(String(sql)).filter(([c]) => c).map(([, t]) => t).join(' ').trim().replace(/;+\s*$/, '');
+  if (code.includes(';')) return 'Only one SELECT statement is allowed.';
+  if (/\b(insert\s+into|update\s+[\w."]+\s+set|delete\s+from|merge\s+into|truncate|drop|alter|create|grant|revoke|copy)\b/i.test(code))
+    return 'Only SELECT statements are allowed (no INSERT / UPDATE / DELETE / DDL).';
+  return null;
+}
+
 function buildParamSQL(sql, params, paramTypes = {}) {
   const paramValues = [];
   const paramMap    = {};
@@ -212,13 +247,16 @@ function buildParamSQL(sql, params, paramTypes = {}) {
 
   // Step 1: rewrite  IN (:param)  →  = ANY(string_to_array($N, ','))
   // Matches: IN ( :name ) with optional whitespace, case-insensitive
-  let processed = sql.trim().replace(/;+$/, '').replace(
+  let processed = _replaceInCode(sql.trim().replace(/;+$/, ''), 
     /\bIN\s*\(\s*:([a-zA-Z_][a-zA-Z0-9_]*)\s*\)/gi,
     (_, name) => {
       if (!(name in paramMap)) {
         paramMap[name] = idx++;
-        const raw = params[name] !== undefined ? params[name] : null;
-        paramValues.push(raw !== null ? String(raw) : null);
+        // same lookup as single params: case-insensitive, :_x = value / :x = label, option objects
+        let raw = resolveParamVal(name, params);
+        if (Array.isArray(raw)) raw = raw.map(v => (v && typeof v === 'object') ? (v.value ?? v.label ?? '') : v).join(',');
+        else if (raw && typeof raw === 'object') raw = raw.value ?? raw.label ?? null;
+        paramValues.push(raw !== null && raw !== undefined && raw !== '' ? String(raw) : null);
         paramCasts[name] = '';
       }
       return `= ANY(string_to_array($${paramMap[name]}, ','))`;
@@ -227,7 +265,7 @@ function buildParamSQL(sql, params, paramTypes = {}) {
 
   // Step 2: remaining :param → $N::cast
   // Supports :_field (value/FK) and :field (label/text) conventions
-  processed = processed.replace(/(?<!:):([a-zA-Z_][a-zA-Z0-9_]*)/g, (_, name) => {
+  processed = _replaceInCode(processed, /(?<!:):([a-zA-Z_][a-zA-Z0-9_]*)/g, (_, name) => {
     if (!(name in paramMap)) {
       paramMap[name] = idx++;
       let resolved = resolveParamVal(name, params)
@@ -544,6 +582,36 @@ const _gridDocsOf = (schema, rows) => {
 };
 // sdPost may be stored as "" / null / an object by older designer versions — only a real array counts
 const _trimSdPost = (arr) => (Array.isArray(arr) ? arr : []).map(p => p && typeof p === 'object' ? { ...p, ...(typeof p.appName === 'string' ? { appName: p.appName.trim() } : {}), ...(typeof p.sourcePage === 'string' ? { sourcePage: p.sourcePage.trim() } : {}), ...(typeof p.targetPage === 'string' ? { targetPage: p.targetPage.trim() } : {}) } : p)
+
+// ── Post tab → Application (Target) "Is Dynamic" ───────────────────────────────
+// post.appDynamic = true + post.appField = a header (dc1) field: that field's value on the
+// source record is the target application (post.appName stays the design-time / fallback app).
+const _isDynPost = (p) => !!p && (p.appDynamic === true || String(p.appDynamic).toLowerCase() === 'true') && !!String(p.appField || '').trim();
+function _applyDynamicPostApp(post, rec) {
+  if (!_isDynPost(post) || !rec || typeof rec !== 'object') return post;
+  const f = String(post.appField).trim().toLowerCase();
+  const k = Object.keys(rec).find(x => x.toLowerCase() === f);
+  let v = k ? rec[k] : undefined;
+  if (v && typeof v === 'object' && 'value' in v) v = v.value;
+  v = String(v ?? '').trim();
+  if (!v) return post;                                  // empty → keep the design-time app
+  try {   // databases.json labels are matched exactly by resolveApp — use the configured spelling
+    const { display = [] } = JSON.parse(fs.readFileSync(DB_JSON, 'utf8'));
+    const hit = display.find(d => String(d.lable || '').trim().toLowerCase() === v.toLowerCase());
+    if (hit) post.appName = hit.lable;
+    // not a configured app (e.g. a record saved as 'Accounts' before the app was renamed
+    // 'Finance') → keep the post's own Application instead of failing the save
+    else console.warn(`[sdPost:${post.postName}] ${post.appField} = "${v}" is not an application — using "${post.appName || '(current app)'}"`);
+  } catch { post.appName = v; }
+  return post;
+}
+// Same, reading the source header row from the database (delete / cancel paths)
+async function _applyDynamicPostAppsFromDb(app, posts, tableName, pkCol, id, client) {
+  if (!Array.isArray(posts) || !posts.some(_isDynPost)) return;
+  const q = `SELECT * FROM "${tableName}" WHERE "${pkCol}" = $1`;
+  const r = await (client ? client.query(q, [id]) : appQuery(app, q, [id])).catch(() => ({ rows: [] }));
+  posts.forEach(p => _applyDynamicPostApp(p, r.rows?.[0]));
+}
 
 
 // ── csstrace: stock-trace metadata (one row per Trace Type × traced Post) ────────────────────
@@ -1184,7 +1252,7 @@ router.post('/:app/logout', async (req, res) => {
     }
     if (username) {
       const _dbtL = resolveDbType(app)
-      const doLogout = () => appQuery(app, CSS_SQL.deleteConnection(_dbtL), [username])
+      const doLogout = () => appQuery(app, CSS_SQL.deleteOneConnection(_dbtL), [username])
         .catch(e => console.error('[logout] cssconnections delete failed:', e.message))
       cancelPendingLogout(app, username)
       if (queryToken && BEACON_LOGOUT_DELAY_MS > 0) {
@@ -1192,6 +1260,7 @@ router.post('/:app/logout', async (req, res) => {
         const k = `${String(app).toLowerCase()}|${username}`
         _pendingLogouts.set(k, setTimeout(() => { _pendingLogouts.delete(k); doLogout() }, BEACON_LOGOUT_DELAY_MS))
       } else {
+        // one session only — see CSS_SQL.deleteOneConnection
         await doLogout()
       }
     }
@@ -1212,10 +1281,17 @@ router.get('/:app/session', authenticate, async (req, res) => {
     if (!username) return res.status(401).json({ valid: false, reason: 'no_user' });
     cancelPendingLogout(app, username)   // page came back after a refresh
 
+    // chat / chatbot: per-user flags returned with every poll, so a change made in
+    // css-admin → Users takes effect without signing in again
     const { rows } = await appQuery(app,
-      `SELECT isactive FROM cssusers WHERE username = $1`, [username]);
+      `SELECT isactive, chat, chatbot FROM cssusers WHERE username = $1`, [username])
+      .catch(() => appQuery(app, `SELECT isactive FROM cssusers WHERE username = $1`, [username]));
     if (!rows[0]) return res.status(403).json({ valid: false, reason: 'user_not_found', code: 'USER_INACTIVE' });
     if (rows[0].isactive === 'F') return res.status(403).json({ valid: false, reason: 'inactive', code: 'USER_INACTIVE' });
+    const _flags = {
+      chat:    rows[0].chat    ?? rows[0].CHAT    ?? null,
+      chatbot: rows[0].chatbot ?? rows[0].CHATBOT ?? null,
+    };
 
     // Also check cssconnections (kicked users have no row)
     const conn = await appQuery(app,
@@ -1233,7 +1309,7 @@ router.get('/:app/session', authenticate, async (req, res) => {
     }[_dbtS] || `UPDATE cssconnections SET logintime = NOW() WHERE username = $1`
     try { await appQuery(app, updateActiveSql, [username]) } catch (_) {}
 
-    res.json({ valid: true });
+    res.json({ valid: true, user: _flags });
   } catch (err) {
     res.status(500).json({ valid: false, reason: 'error' });
   }
@@ -1374,8 +1450,15 @@ router.get('/:app/forms/:name/prints', async (req, res, next) => {
 router.get('/:app/screen/:formname/image/:recid/:filename', (req, res) => {
   const { app, formname, recid, filename } = req.params;
   const filePath = path.join((process.env.APP_ROOT || process.cwd()), 'data', app, 'screen', formname, 'image', String(recid), filename);
-  if (!fs.existsSync(filePath)) return res.status(404).json({ message: 'Image not found.' });
-  res.sendFile(filePath);
+  if (fs.existsSync(filePath)) return res.sendFile(filePath);
+  // The record can name garimage.jpg while the upload was saved as garimage.png (re-uploaded in
+  // another format) — serve the same base name with another image extension.
+  try {
+    const dir = path.dirname(filePath), base = path.parse(filename).name.toLowerCase();
+    const alt = fs.readdirSync(dir).find(f => path.parse(f).name.toLowerCase() === base && /\.(jpe?g|png|gif|webp|bmp)$/i.test(f));
+    if (alt) return res.sendFile(path.join(dir, alt));
+  } catch { /* folder missing */ }
+  res.status(404).json({ message: 'Image not found.' });
 });
 
 // ── GET  /api/app-users/:app/registerimage/:recid ─────────────────────────────
@@ -2142,20 +2225,38 @@ router.post('/:app/pages', authenticate, async (req, res, next) => {
     const { rows: cntRows } = await appQuery(app, `SELECT COUNT(*) AS cnt FROM csspages`);
     const _pgDbt = resolveDbType(app)
     const _pgCnt = parseInt(cntRows[0]?.cnt ?? cntRows[0]?.CNT ?? 0)
-    // Check if page exists
+    // Check if page exists — only a COMPOSITE row with this name is "this page"; any other
+    // row (a folder / screen / report menu row) is a clash — the UPDATE below used to take it
+    // over and turn it into a page
     const _pgChk = await appQuery(app,
       _pgDbt === 'oracle'
-        ? `SELECT id FROM csspages WHERE TRIM(name) = :b1 AND ROWNUM <= 1`
-        : `SELECT id FROM csspages WHERE TRIM(name) = $1 LIMIT 1`, [name])
-    if ((_pgChk.rows||[]).length > 0) {
+        ? `SELECT id, pagetype FROM csspages WHERE LOWER(TRIM(name)) = LOWER(:b1)`
+        : `SELECT id, pagetype FROM csspages WHERE LOWER(TRIM(name)) = LOWER($1)`, [name])
+    const _pgRows = _pgChk.rows || []
+    const _isComp = (r) => String(r.pagetype ?? r.PAGETYPE ?? '').trim() === 'Composite'
+    if (_pgRows.some(r => !_isComp(r)))
+      return res.status(409).json({ status: false, message: `"${name}" is already used by a menu item — choose another page name.` });
+    if (b.isNew && _pgRows.length)
+      return res.status(409).json({ status: false, message: `A page named "${name}" already exists.` });
+    if (!_pgRows.length) {
+      // a NEW page must not take a screen's name (Home keyed tabs by it, and the old delete
+      // removed that screen) nor look like a screen / report menu row (page<x> / rpt<x>)
+      if (/^(page|rpt)./i.test(name))
+        return res.status(400).json({ status: false, message: `A page name cannot start with "page" or "rpt".` });
+      const _clash = await appQuery(app,
+        `SELECT name FROM cssforms WHERE LOWER(TRIM(name)) = LOWER($1)`, [name]).catch(() => ({ rows: [] }));
+      if ((_clash.rows || []).length)
+        return res.status(409).json({ status: false, message: `"${name}" is already a screen name — choose another page name.` });
+    }
+    if (_pgRows.length > 0) {
       // UPDATE existing
       if (_pgDbt === 'oracle') {
         await appQuery(app,
-          `UPDATE csspages SET caption=:b1, pagetype='Composite', pagecat=:b2, pagedata=:b3, updateby=:b4, updateon=SYSDATE WHERE TRIM(name)=:b5`,
+          `UPDATE csspages SET caption=:b1, pagetype='Composite', pagecat=:b2, pagedata=:b3, updateby=:b4, updateon=SYSDATE WHERE LOWER(TRIM(name))=LOWER(:b5) AND pagetype='Composite'`,
           [caption, name, pagedata, user, name])
       } else {
         await appQuery(app,
-          `UPDATE csspages SET caption=$1, pagetype='Composite', pagecat=$2, pagedata=$3, updateby=$4, updateon=NOW() WHERE TRIM(name)=$5`,
+          `UPDATE csspages SET caption=$1, pagetype='Composite', pagecat=$2, pagedata=$3, updateby=$4, updateon=NOW() WHERE LOWER(TRIM(name))=LOWER($5) AND pagetype='Composite'`,
           [caption, name, pagedata, user, name])
       }
     } else {
@@ -2186,77 +2287,12 @@ router.delete('/:app/pages/:name', authenticate, async (req, res, next) => {
     const { app } = req.params;
     const name = String(req.params.name ?? '').trim();
     if (!name) return res.status(400).json({ status: false, message: 'name is required.' });
-
-    // ── 1. Get all data tables used by this form (before deleting metadata) ──
-    let dataTableRows = [];
-    try {
-      const { rows } = await appQuery(app,
-        `SELECT DISTINCT TRIM(tablename) AS tablename FROM cssdocuments WHERE TRIM(tscreen) = $1`,
-        [name]
-      );
-      dataTableRows = rows;
-    } catch { /* cssdocuments may not exist */ }
-
-    // ── 1b. Auto-migrate cssdcfields — add new columns when missing ─────────────
-    if (_fsDbt !== 'oracle') {
-      await appQuery(app,
-        `ALTER TABLE cssdcfields ADD COLUMN IF NOT EXISTS cindex boolean DEFAULT false`
-      ).catch(() => {});
-    }
-
-    // ── 2. Delete all metadata ─────────────────────────────────────────────────
-    // cssdcfields — field-level metadata
-    await appQuery(app, `DELETE FROM cssdcfields  WHERE TRIM(tscreen) = $1`, [name]).catch(() => {});
-    // cssdocuments — document/DC metadata
-    await appQuery(app, `DELETE FROM cssdocuments WHERE TRIM(tscreen) = $1`, [name]).catch(() => {});
-    // cssforms — form schema/datafile
-    await appQuery(app, `DELETE FROM cssforms     WHERE TRIM(name)    = $1`, [name]).catch(() => {});
-    await appQuery(app, `DELETE FROM csstrace WHERE TRIM(screenname) = $1`, [name]).catch(() => {});
-    // csspages — Screen forms use name='page{name}', pagecat=name
-    //            Reports  use name='rpt{rname}',  pagecat=rname
-    //            Composite use name=name directly
-    await appQuery(app,
-      `DELETE FROM csspages WHERE TRIM(pagecat) = $1 OR TRIM(name) = $2 OR TRIM(name) = $3`,
-      [name, name, `page${name}`]
-    ).catch(() => {});
-
-    // ── 3. DROP the actual data tables ────────────────────────────────────────
-    const droppedTables = [];
-    for (const row of dataTableRows) {
-      const tbl = (row.tablename || '').trim().toLowerCase();
-      if (!tbl) continue;
-      // Safety: never drop system/CSS metadata tables
-      const systemTables = new Set([
-        'cssforms','cssdocuments','cssdcfields','csspages','cssconnections',
-        'cssscreens','cssuseraccess','cssusers','cssroles','cssusergroups',
-        'adminsetup','vouchertype','company','branch','master','financial_year',
-        'css_schedules','css_schedule_logs'
-      ]);
-      if (systemTables.has(tbl)) continue;
-      try {
-        const _dtDbt = resolveDbType(app);
-        if (_dtDbt === 'oracle') {
-          // Oracle: no IF EXISTS, no CASCADE — wrap in BEGIN/EXCEPTION
-          await appQuery(app, `
-            BEGIN
-              EXECUTE IMMEDIATE 'DROP TABLE ${tbl.toUpperCase()}';
-            EXCEPTION
-              WHEN OTHERS THEN
-                IF SQLCODE = -942 THEN NULL;
-                ELSE RAISE;
-                END IF;
-            END;`);
-        } else {
-          await appQuery(app, `DROP TABLE IF EXISTS "${tbl}" CASCADE`);
-        }
-        droppedTables.push(tbl);
-        console.log(`[deleteForm] Dropped table "${tbl}" for form "${name}" in app "${app}"`);
-      } catch (e) {
-        console.warn(`[deleteForm] Could not drop table "${tbl}":`, e.message);
-      }
-    }
-
-    res.json({ status: true, deleted: 1, droppedTables });
+    // A page owns ONE csspages row (pagetype 'Composite') and nothing else. This route was a
+    // copy of the form delete: it removed cssforms / cssdocuments / cssdcfields / csstrace
+    // and DROPPED the data tables of a screen with the same name (it only failed because of
+    // an undefined variable — so a page could never be deleted at all).
+    await appQuery(app, `DELETE FROM csspages WHERE TRIM(name) = $1 AND pagetype = 'Composite'`, [name]);
+    res.json({ status: true, deleted: 1 });
   } catch (err) { next(err); }
 });
 
@@ -2635,7 +2671,10 @@ router.post('/:app/execute-sql', async (req, res, next) => {
         dbTypeName:  typeInfo.dbTypeName,
         nullable:    true,
       };
-      if (f.columnLength && f.columnLength > 0) meta.byteSize = f.columnLength;
+      // node-pg gives the type modifier as dataTypeModifier (numeric(12,2) → decimals, varchar(n) → width);
+      // columnLength never exists on a pg field, so decimals were always 0
+      const _tm = f.dataTypeModifier ?? f.columnLength;
+      if (_tm && _tm > 0) meta.byteSize = _tm;
       return meta;
     });
 
@@ -2896,6 +2935,8 @@ router.post('/:app/query', async (req, res, next) => {
     const normalized = sql.trim().toLowerCase();
     if (!normalized.startsWith('select') && !normalized.startsWith('with'))
       return res.status(400).json({ status: false, message: 'Only SELECT statements are allowed.' });
+    const _roErr = _readOnlySqlError(sql);
+    if (_roErr) return res.status(400).json({ status: false, message: _roErr });
 
     // Server-side live search: wrap the user SELECT in a subquery and filter the
     // chosen columns with ILIKE, capped by LIMIT. Column names are sanitised to
@@ -2944,6 +2985,8 @@ router.post('/:app/query', async (req, res, next) => {
       });
       // DO NOT use buildParamSQL — it adds PG-specific $N::cast syntax
       // Instead pass the named :param SQL directly to appQuery which handles Oracle binding
+      if (cfg.dbtype === 'mssql')   // report server paging: LIMIT n OFFSET m is not T-SQL
+        _preSql = _preSql.replace(/\bLIMIT\s+(\d+)\s+OFFSET\s+(\d+)\s*$/i, 'ORDER BY (SELECT NULL) OFFSET $2 ROWS FETCH NEXT $1 ROWS ONLY');
       let oraSQL = cfg.dbtype === 'oracle' ? rewriteSqlForOracle(_preSql) : _preSql;
 
       // Replace :PARAMNAME with :bN positional binds for Oracle
@@ -2954,7 +2997,7 @@ router.post('/:app/query', async (req, res, next) => {
       // Oracle counts each occurrence as a separate bind placeholder (NJS-098).
       // Do NOT deduplicate — push the value again for every occurrence.
       // For date params (paramTypes[name]==='date'|'datetime'), wrap with TO_DATE().
-      oraSQL = oraSQL.replace(/(?<!:):([a-zA-Z_][a-zA-Z0-9_]*)/g, (_, name) => {
+      oraSQL = _replaceInCode(oraSQL, /(?<!:):([a-zA-Z_][a-zA-Z0-9_]*)/g, (_, name) => {
         const upperName = name.toUpperCase();
         const lowerName = name.toLowerCase();
         // Use resolveParamVal: :_field=value(FK), :field=label(text)
@@ -2990,7 +3033,10 @@ router.post('/:app/query', async (req, res, next) => {
       const client = await pool.connect();
       try {
         await client.query(`SET search_path TO "${cfg.schemaName}", public`);
-        result = await client.query(paramSQL, paramValues);
+        // read-only transaction: even a function / CTE that writes is refused by Postgres
+        await client.query('BEGIN READ ONLY');
+        try { result = await client.query(paramSQL, paramValues); }
+        finally { await client.query('ROLLBACK').catch(() => {}); }
       } finally {
         client.release();
       }
@@ -3345,6 +3391,9 @@ router.post('/:app/reports', async (req, res, next) => {
       cardsPerRowExpr: typeof b.cardsPerRowExpr === 'string' ? b.cardsPerRowExpr.trim() : '',
       cardFullRowExpr: typeof b.cardFullRowExpr === 'string' ? b.cardFullRowExpr.trim() : '',
       cardMergeExpr:   typeof b.cardMergeExpr === 'string' ? b.cardMergeExpr.trim() : '',
+      cardTableRowExpr: typeof b.cardTableRowExpr === 'string' ? b.cardTableRowExpr.trim() : '',
+      freezeRowExpr: typeof b.freezeRowExpr === 'string' ? b.freezeRowExpr.trim() : '',
+      cardTableCaptions: typeof b.cardTableCaptions === 'string' ? b.cardTableCaptions.trim() : '',
       cardMergeDir:    b.cardMergeDir === 'column' ? 'column' : 'row',
       cardIndicatorValue:   typeof b.cardIndicatorValue   === 'string' ? b.cardIndicatorValue.trim()   : '',
       cardIndicatorMax:     typeof b.cardIndicatorMax     === 'string' ? b.cardIndicatorMax.trim()     : '',
@@ -3360,6 +3409,7 @@ router.post('/:app/reports', async (req, res, next) => {
       paramheaderlayout: b.paramheaderlayout === 'top' ? 'top' : 'left',
       paramApplyHidden:  toBool(b.paramApplyHidden),
       columnSearch:      b.columnSearch === false ? false : true,
+      gridLine:          b.gridLine === false ? false : true,
       showPivotChart:    b.showPivotChart === false ? false : true,
       showPivot:         b.showPivot === undefined ? undefined : b.showPivot !== false,
       showChart:         b.showChart === undefined ? undefined : b.showChart !== false,
@@ -3509,6 +3559,9 @@ router.put('/:app/reports/:iviewId', async (req, res, next) => {
       cardsPerRowExpr: typeof b.cardsPerRowExpr === 'string' ? b.cardsPerRowExpr.trim() : '',
       cardFullRowExpr: typeof b.cardFullRowExpr === 'string' ? b.cardFullRowExpr.trim() : '',
       cardMergeExpr:   typeof b.cardMergeExpr === 'string' ? b.cardMergeExpr.trim() : '',
+      cardTableRowExpr: typeof b.cardTableRowExpr === 'string' ? b.cardTableRowExpr.trim() : '',
+      freezeRowExpr: typeof b.freezeRowExpr === 'string' ? b.freezeRowExpr.trim() : '',
+      cardTableCaptions: typeof b.cardTableCaptions === 'string' ? b.cardTableCaptions.trim() : '',
       cardMergeDir:    b.cardMergeDir === 'column' ? 'column' : 'row',
       cardIndicatorValue:   typeof b.cardIndicatorValue   === 'string' ? b.cardIndicatorValue.trim()   : '',
       cardIndicatorMax:     typeof b.cardIndicatorMax     === 'string' ? b.cardIndicatorMax.trim()     : '',
@@ -3524,6 +3577,7 @@ router.put('/:app/reports/:iviewId', async (req, res, next) => {
       paramheaderlayout:  b.paramheaderlayout === 'top' ? 'top' : 'left',
       paramApplyHidden:   toBool(b.paramApplyHidden),
       columnSearch:       b.columnSearch === false ? false : true,
+      gridLine:           b.gridLine === false ? false : true,
       showPivotChart:     b.showPivotChart === false ? false : true,
       showPivot:         b.showPivot === undefined ? undefined : b.showPivot !== false,
       showChart:         b.showChart === undefined ? undefined : b.showChart !== false,
@@ -3686,12 +3740,14 @@ router.delete('/:app/reports/:iviewId', async (req, res, next) => {
 router.post('/:app/selectparam', async (req, res, next) => {
   try {
     const app = req.params.app;
-    const { sql: _sqlIn, params = {}, paramTypes = {} } = req.body;
+    const { sql: _sqlIn, params = {}, paramTypes = {}, limit: _reqLimit } = req.body;
     const sql = sqlTokens(_sqlIn, req);   // {username}_company_list → ravi_company_list
     if (!sql || !sql.trim())
       return res.status(400).json({ status: false, message: 'SQL is required.' });
     if (!sql.trim().toLowerCase().startsWith('select') && !sql.trim().toLowerCase().startsWith('with'))
       return res.status(400).json({ status: false, message: 'Only SELECT statements are allowed.' });
+    const _roErr = _readOnlySqlError(sql);
+    if (_roErr) return res.status(400).json({ status: false, message: _roErr });
 
     const dt = resolveDbType(app);
 
@@ -3730,7 +3786,7 @@ router.post('/:app/selectparam', async (req, res, next) => {
       s.replace(/\{\{([a-zA-Z_][a-zA-Z0-9_]*)\}\}/g, (_, k) => {
         if (!(k in seen)) { seen[k] = tokenOrder.length; tokenOrder.push(k); }
       });
-      s.replace(/(?<!:):([a-zA-Z_][a-zA-Z0-9_]*)/g, (_, k) => {
+      _replaceInCode(s, /(?<!:):([a-zA-Z_][a-zA-Z0-9_]*)/g, (_, k) => {
         if (!(k in seen)) { seen[k] = tokenOrder.length; tokenOrder.push(k); }
       });
     };
@@ -3742,18 +3798,19 @@ router.post('/:app/selectparam', async (req, res, next) => {
     // Rewrite placeholders per dialect
     let resolved = sqlToProcess;
     const stripDual = (s) => s.replace(/FROM\s+DUAL/gi, '');
-    const safeLimit = 500;
+    // 500 for dropdown lists; report sub reports ask for more (they load all detail rows at once)
+    const safeLimit = Math.min(Math.max(parseInt(_reqLimit, 10) || 500, 1), 100000);
 
     let finalSQL, finalParams;
     if (dt === 'oracle') {
       resolved = resolved.replace(/\{\{([a-zA-Z_][a-zA-Z0-9_]*)\}\}/g, (_, k) => `:b${seen[k] + 1}`);
-      resolved = resolved.replace(/(?<!:):([a-zA-Z_][a-zA-Z0-9_]*)/g,   (_, k) => `:b${seen[k] + 1}`);
+      resolved = _replaceInCode(resolved, /(?<!:):([a-zA-Z_][a-zA-Z0-9_]*)/g, (_, k) => `:b${seen[k] + 1}`);
       finalSQL    = `SELECT * FROM (${resolved.trim().replace(/;+$/, '')}) WHERE ROWNUM <= ${safeLimit}`;
       finalParams = positional;
     } else if (dt === 'mssql') {
       resolved = stripDual(resolved);
       resolved = resolved.replace(/\{\{([a-zA-Z_][a-zA-Z0-9_]*)\}\}/g, (_, k) => `@p${seen[k] + 1}`);
-      resolved = resolved.replace(/(?<!:):([a-zA-Z_][a-zA-Z0-9_]*)/g,  (_, k) => `@p${seen[k] + 1}`);
+      resolved = _replaceInCode(resolved, /(?<!:):([a-zA-Z_][a-zA-Z0-9_]*)/g, (_, k) => `@p${seen[k] + 1}`);
       finalSQL    = `SELECT TOP ${safeLimit} * FROM (${resolved.trim().replace(/;+$/, '')}) __q`;
       finalParams = positional;
     } else if (dt === 'mysql') {
@@ -3768,7 +3825,7 @@ router.post('/:app/selectparam', async (req, res, next) => {
       // PostgreSQL
       resolved = stripDual(resolved);
       resolved = resolved.replace(/\{\{([a-zA-Z_][a-zA-Z0-9_]*)\}\}/g, (_, k) => `$${seen[k] + 1}`);
-      resolved = resolved.replace(/(?<!:):([a-zA-Z_][a-zA-Z0-9_]*)/g,  (_, k) => `$${seen[k] + 1}`);
+      resolved = _replaceInCode(resolved, /(?<!:):([a-zA-Z_][a-zA-Z0-9_]*)/g, (_, k) => `$${seen[k] + 1}`);
       finalSQL    = `SELECT * FROM (${resolved.trim().replace(/;+$/, '')}) __q LIMIT ${safeLimit}`;
       finalParams = positional;
     }
@@ -5822,6 +5879,16 @@ function coerceForColumn(value, dataType, dbtype) {
 
   // ── Date / timestamp types ─────────────────────────────────────────────────
   if (dt === 'date' || dt.includes('timestamp') || dt.includes('time')) {
+    // A time-only value ("09:30", "09:30:15") from a time control — new Date("09:30") is
+    // Invalid, so it was saved as NULL (KGPayroll Test Time → stime). A TIME column takes it
+    // as it is; a DATE-TIME / TIMESTAMP column gets today's date with that time.
+    const _tm = typeof value === 'string' ? value.trim().match(/^(\d{1,2}):(\d{2})(?::(\d{2}))?(?:\.\d+)?$/) : null
+    if (_tm) {
+      const hh = _tm[1].padStart(2, '0'), mi = _tm[2], ss = _tm[3] || '00'
+      if (dt.startsWith('time') && !dt.includes('timestamp')) return `${hh}:${mi}:${ss}`
+      const now = new Date()
+      return new Date(now.getFullYear(), now.getMonth(), now.getDate(), +hh, +mi, +ss)
+    }
     // Oracle: delegate to adapter.coerce() which produces { __oraDate: 'YYYY-MM-DD' }
     // markers for DATE columns. The Oracle query() method then rewrites the SQL
     // placeholder to TO_DATE(:bN, 'YYYY-MM-DD') — fixing ORA-01861.
@@ -7582,7 +7649,9 @@ async function cancelRecordTree(app, formName, id, client, user, out, later, dep
   }
   out.push({ app, form: formName, id: String(id) })
   const df = JSON.parse((await appQuery(app, 'SELECT datafile FROM cssforms WHERE TRIM(name) = $1', [formName.trim()]).then(x => x.rows[0]?.datafile)) || '{}')
-  for (const post of _trimSdPost(df.sdPost)) {
+  const _cPosts = _trimSdPost(df.sdPost)
+  await _applyDynamicPostAppsFromDb(app, _cPosts, tableName, pkCol, id, client)
+  for (const post of _cPosts) {
     try {
       const t = await _postTargetIds(app, formName, id, tableName, post)
       if (!t) continue
@@ -7630,6 +7699,16 @@ router.post('/:app/form/:name/:id/cancel', async (req, res, next) => {
   }
 })
 
+// A child grid table that does not exist, or has no link column to the master, simply has nothing
+// to delete. Only those two cases may be skipped: the same SQLSTATEs raised from inside a trigger on
+// the child table (e.g. a trigger using a column that is not there) are real failures.
+function _missingChild(e, childTable, masterTable) {
+  const msg = String(e?.message || '')
+  if (e?.code === '42P01') return msg.includes(`"${childTable}"`) && !e.where
+  if (e?.code === '42703') return msg.includes(`"${masterTable}id"`) && !e.where
+  return false
+}
+
 router.delete('/:app/form/:name/:id', async (req, res, next) => {
   const { app, name, id } = req.params;
   const client = await getClient(app);
@@ -7640,7 +7719,7 @@ router.delete('/:app/form/:name/:id', async (req, res, next) => {
 
     // A cancelled record is the audit trail of a cancelled transaction — it cannot be deleted
     // (its maps were already taken back when it was cancelled)
-    const _cur = await client.query(`SELECT cancel FROM "${tableName}" WHERE "${pkCol}" = $1`, [id]).catch(() => ({ rows: [] }));
+    const _cur = await client.query(`SELECT * FROM "${tableName}" WHERE "${pkCol}" = $1`, [id]).catch(() => ({ rows: [] }));
     if (_cur.rows?.[0] && String(_cur.rows[0].cancel ?? '').toUpperCase() === 'T') {
       await client.query('ROLLBACK');
       return res.status(409).json({ status: false, error: { errMessage: 'This record is cancelled — cancelled records cannot be deleted.' } });
@@ -7690,11 +7769,13 @@ router.delete('/:app/form/:name/:id', async (req, res, next) => {
         console.log(`${_tag}   DELETE FROM ${c.table} WHERE ${tableName}id = ${id} → ${n} row(s)`);
       } catch (e) {
         await client.query('ROLLBACK TO SAVEPOINT css_delchild');
-        if (e.code === '42P01' || e.code === '42703') {   // table / link column not there (DC never saved) — nothing to delete
+        if (_missingChild(e, c.table, tableName)) {   // table / link column not there (DC never saved) — nothing to delete
           console.warn(`\x1b[33m${_tag}   SKIP ${c.table}: ${e.message}\x1b[0m`);
           continue;
         }
+        // anything else (e.g. a trigger on the child table failing) is the real reason — say so
         console.error(`\x1b[31m${_tag}   FAILED ${c.table}: ${e.message}\x1b[0m`);
+        e.message = `Cannot delete rows of "${c.table}": ${e.message}`;
         throw e;
       }
     }
@@ -7711,7 +7792,8 @@ router.delete('/:app/form/:name/:id', async (req, res, next) => {
           if (n) { found += n; console.log(`\x1b[33m${_tag}   pass ${pass}: DELETE FROM ${c.table} → ${n} row(s) created during the delete (trigger?)\x1b[0m`); }
         } catch (e) {
           await client.query('ROLLBACK TO SAVEPOINT css_delchild');
-          if (e.code === '42P01' || e.code === '42703') continue;
+          if (_missingChild(e, c.table, tableName)) continue;
+          e.message = `Cannot delete rows of "${c.table}": ${e.message}`;
           throw e;
         }
       }
@@ -7762,6 +7844,7 @@ router.delete('/:app/form/:name/:id', async (req, res, next) => {
     const schemaDel = JSON.parse((await appQuery(app, 'SELECT datafile FROM cssforms WHERE TRIM(name) = $1', [name.trim()])
       .then(r => r.rows[0]?.datafile)) || '{}');
     const sdPostsDel = _trimSdPost(schemaDel.sdPost);
+    if (_cur.rows?.[0]) sdPostsDel.forEach(p => _applyDynamicPostApp(p, _cur.rows[0]));
     if (sdPostsDel.length) {
       const user = req.user?.username || req.user?.email || 'user';
       for (const post of sdPostsDel) {
@@ -7895,6 +7978,7 @@ async function executeSDPostsUpdateInTx(sourceApp, sourceClient, sdPosts, savedD
   try {
     for (const post of sdPosts) {
       try {
+        _applyDynamicPostApp(post, savedData);
         if (!(post.appName || '').trim()) post.appName = sourceApp;
         const targetApp = post.appName.trim() || sourceApp;
         const postResults = await parsePost(post, savedData, user, sourceApp);
@@ -8072,6 +8156,7 @@ async function executeSDPostsInTx(sourceApp, sourceClient, sdPosts, savedData, u
   try {
     for (const post of sdPosts) {
       try {
+        _applyDynamicPostApp(post, savedData);
         if (!(post.appName || '').trim()) post.appName = sourceApp;
         const targetApp = post.appName.trim() || sourceApp;
         const postResults = await parsePost(post, savedData, user, sourceApp);
@@ -8440,6 +8525,10 @@ async function cascadeDeleteSDPost(targetApp, targetPage, recordId, pkCol, clien
     const tSchema = JSON.parse(tSchemaRows[0].datafile || '{}');
     const tSdPosts = _trimSdPost(tSchema.sdPost);
     if (!tSdPosts.length) return;
+    if (tSdPosts.some(_isDynPost)) {
+      const { tableName: _dTbl, pkCol: _dPk } = await getMasterTablePK(targetApp, targetPage).catch(() => ({}));
+      if (_dTbl) await _applyDynamicPostAppsFromDb(targetApp, tSdPosts, _dTbl, _dPk, recordId, client);
+    }
 
     for (const post of tSdPosts) {
       try {
@@ -8558,6 +8647,7 @@ async function cascadeSDPost(targetApp, targetPage, targetData, id, pkCol, clien
     // Do NOT use executeSDPostsInTx/UpdateInTx — those manage their own transaction lifecycle
     // and would conflict with the outer transaction already in progress on `client`.
     for (const post of tSdPosts) {
+      _applyDynamicPostApp(post, savedData);
       if (!(post.appName || '').trim()) post.appName = targetApp;
       try {
         if (operation === 'insert') {
@@ -8987,7 +9077,7 @@ router.put('/:app/menu', async (req, res, next) => {
                   pagecat  = :b7,
                   pagedata = :b8,
                   url      = :b9,
-                  icon     = :b10,
+                  icon     = CASE WHEN :b13 = 'T' THEN :b10 ELSE icon END,
                   updateby = :b11,
                   updateon = SYSDATE
             WHERE TRIM(name) = :b12`,
@@ -9004,6 +9094,7 @@ router.put('/:app/menu', async (req, res, next) => {
             item.icon     ?? null,
             user,
             item.name,
+            item.icon === undefined ? 'F' : 'T',   // an item sent without icon keeps its icon
           ]
         );
       } else {
@@ -9018,7 +9109,7 @@ router.put('/:app/menu', async (req, res, next) => {
                   pagecat  = $7,
                   pagedata = $8,
                   url      = $9,
-                  icon     = $10,
+                  icon     = CASE WHEN $13 THEN $10 ELSE icon END,
                   updateby = $11,
                   updateon = NOW()
             WHERE name = $12`,
@@ -9035,6 +9126,7 @@ router.put('/:app/menu', async (req, res, next) => {
             item.icon     ?? null,
             user,
             item.name,
+            item.icon !== undefined,   // an item sent without icon keeps its icon (it was wiped)
           ]
         );
       }
@@ -9129,10 +9221,12 @@ router.patch('/:app/menu/:name', async (req, res, next) => {
 // ── DELETE /api/app-users/:app/menu/:name ────────────────────────────────────
 router.delete('/:app/menu/:name', async (req, res, next) => {
   try {
-    const { rowCount } = await appQuery(req.params.app,
+    const r = await appQuery(req.params.app,
       `DELETE FROM csspages WHERE TRIM(name) = $1`, [req.params.name]
     );
-    if (!rowCount) return res.status(404).json({ message: 'Menu item not found.' });
+    // Oracle reports the count as rowsAffected — "rowCount undefined" turned a delete into a 404
+    const n = r?.rowCount ?? r?.rowsAffected ?? r?.rows?.rowsAffected
+    if (n === 0) return res.status(404).json({ message: 'Menu item not found.' });
     res.json({ success: true });
   } catch (err) { next(err); }
 });
@@ -9836,8 +9930,7 @@ router.get('/:app/form/:name/:id/lock', appUserAuth, (req, res) => {
 // ADMIN-ONLY ROUTES — app-user tokens are blocked below this line
 // ══════════════════════════════════════════════════════════════════════════════
 
-// css-admin role: the admin token's role is 'superadmin' or 'admin' (authController normalises it)
-const isSuperAdminReq = (req) => String(req.user?.role || '').toLowerCase() === 'superadmin';
+// isSuperAdminReq comes from middleware/auth (shared with requireSuperAdmin)
 async function userHasBuild(app, username) {
   try {
     const r = await appQuery(app, CSS_SQL.selectUser(resolveDbType(app)), [username]);
@@ -10174,3 +10267,5 @@ module.exports.closeAllPools = closeAllPools;
 module.exports.getPool = getPool;
 module.exports.appQuery = appQuery;
 module.exports.resolveDbType = resolveDbType;
+module.exports._readOnlySqlError = _readOnlySqlError;
+module.exports._replaceInCode = _replaceInCode;

@@ -137,18 +137,18 @@ rem ── 7. Reload PM2 ──────────────────�
 echo === Reloading PM2 ===
 cd /d "%HOST%"
 
-pm2 describe css-server >nul 2>&1
+call pm2 describe css-server >nul 2>&1
 if errorlevel 1 (
     echo [INFO] Starting css-server for the first time
-    pm2 start ecosystem.config.js --env production
+    call pm2 start ecosystem.config.js --env production
 ) else (
     echo [INFO] Reloading existing css-server
-    pm2 reload css-server
+    call pm2 reload css-server
 )
-pm2 save
+call pm2 save
 
-pm2 list
-pm2 logs css-server --lines 30 --nostream
+call pm2 list
+call pm2 logs css-server --lines 30 --nostream
 
 echo.
 echo ==========================================

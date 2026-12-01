@@ -1,4 +1,4 @@
-import React, { useState, useEffect, useCallback, useLayoutEffect, useRef, createContext, useContext, startTransition } from 'react'
+import React, { useState, useEffect, useCallback, useLayoutEffect, useRef, useMemo, createContext, useContext, startTransition } from 'react'
 import { createPortal } from 'react-dom'
 import { useNavigate, useLocation } from 'react-router-dom'
 import toast from 'react-hot-toast'
@@ -8,6 +8,7 @@ import { useAppService, useMenu } from '../services/AppServiceContext'
 import { logoutApp, checkSession, apiInstance, csrfHeader } from '../api'
 import { on } from '../services/eventBus'
 import CSSLogo from '../components/CSSLogo'
+import { APP_VERSION_SHORT } from '../version'
 import FormPreview from '../form/FormPreview'
 import { applyGridHeadVars } from '../form/layout/themeTokens'
 import AppParameterModal from '../components/AppParameterModal'
@@ -54,6 +55,10 @@ interface PageTab {
 
 // ── Icons ─────────────────────────────────────────────────────────────────────
 function PageIcon({ pagetype }: { pagetype: string }) {
+  return <MenuIconBox><PageIconInner pagetype={pagetype} /></MenuIconBox>
+}
+
+function PageIconInner({ pagetype }: { pagetype: string }) {
   if (pagetype === 'Dashboard') return (
     <svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round">
       <rect x="3" y="3" width="7" height="7"/><rect x="14" y="3" width="7" height="7"/>
@@ -122,6 +127,7 @@ const MENU_ICON_PATHS: Record<string, string> = {
   'file-text':    'M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8zm0 0v6h6M16 13H8m8 4H8m2-8H8',
   'clipboard':    'M16 4h2a2 2 0 0 1 2 2v14a2 2 0 0 1-2 2H6a2 2 0 0 1-2-2V6a2 2 0 0 1 2-2h2M9 2h6a1 1 0 0 1 1 1v2a1 1 0 0 1-1 1H9a1 1 0 0 1-1-1V3a1 1 0 0 1 1-1zm-1 9h8m-8 4h5',
   'mail':         'M4 4h16c1.1 0 2 .9 2 2v12c0 1.1-.9 2-2 2H4c-1.1 0-2-.9-2-2V6c0-1.1.9-2 2-2zm0 0l8 8 8-8',
+  'message-circle': 'M21 11.5a8.38 8.38 0 0 1-.9 3.8 8.5 8.5 0 0 1-7.6 4.7 8.38 8.38 0 0 1-3.8-.9L3 21l1.9-5.7a8.38 8.38 0 0 1-.9-3.8 8.5 8.5 0 0 1 4.7-7.6 8.38 8.38 0 0 1 3.8-.9h.5a8.48 8.48 0 0 1 8 8v.5z',
   'printer':      'M6 9V2h12v7M6 18H4a2 2 0 0 1-2-2v-5a2 2 0 0 1 2-2h16a2 2 0 0 1 2 2v5a2 2 0 0 1-2 2h-2M6 14h12v8H6z',
   // System & Settings
   'settings':     'M12 15a3 3 0 1 0 0-6 3 3 0 0 0 0 6zm0 0v3m0-12V3m9 9h-3M6 12H3m15.36 6.36-2.12-2.12M7.76 7.76 5.64 5.64m12.72 0-2.12 2.12M7.76 16.24l-2.12 2.12',
@@ -171,8 +177,38 @@ const MENU_ICON_PATHS: Record<string, string> = {
   'hanger':       'M12 4a2 2 0 0 1 2 2c0 .75-.5 1.5-1 2L3 18h18L11 8c-.5-.5-1-1.25-1-2a2 2 0 0 1 2-2z',
 }
 
-function FolderIcon({ open = false, icon, size = 13, color }: { open?: boolean; icon?: string | null; size?: number; color?: string }) {
-  const iconPath = icon ? MENU_ICON_PATHS[icon] : null
+// Emoji typed as a menu icon → the matching line icon, so every menu row uses one icon style.
+// An emoji with no match still renders, but inside the same fixed-width box (see MenuIconBox).
+const EMOJI_TO_ICON: Record<string, string> = {
+  '📊': 'chart-bar', '📈': 'trending-up', '📉': 'activity', '🥧': 'pie-chart',
+  '🛠️': 'tool', '🛠': 'tool', '🔧': 'tool', '⚙️': 'settings', '⚙': 'settings',
+  '🧵': 'thread', '🧶': 'yarn', '➰': 'knitting', '🪡': 'sewing', '🧻': 'fabric', '👕': 'hanger', '👗': 'hanger',
+  '✂️': 'scissors', '✂': 'scissors', '👍': 'approval', '✅': 'approval', '✔️': 'approval',
+  '🛒': 'shopping-cart', '🛍️': 'shopping-bag', '📦': 'package', '🏷️': 'tag', '💰': 'dollar-sign', '💵': 'dollar-sign',
+  '₹': 'rupee', '💳': 'credit-card', '🏦': 'landmark', '🧾': 'receipt', '🏭': 'factory', '🚚': 'truck', '🚢': 'ship',
+  '👥': 'users', '👤': 'user-check', '💼': 'briefcase', '📄': 'file-text', '📋': 'clipboard', '📝': 'clipboard',
+  '✉️': 'mail', '📧': 'mail', '🖨️': 'printer', '🔒': 'lock', '🔑': 'key', '🛡️': 'shield', '🗄️': 'database',
+  '🏠': 'home', '🌐': 'globe', '📅': 'calendar', '📆': 'calendar', '🔔': 'bell', '🔍': 'search', '📍': 'map-pin',
+  '📞': 'phone', '📏': 'ruler', '🏢': 'building', '💻': 'computer', '🖥️': 'monitor', '⏰': 'clock', '🕒': 'clock',
+  '📖': 'book-open', '📒': 'journal', '🧮': 'calculator', '⚖️': 'balance',
+}
+
+/** Every menu icon sits in the same 16px box, so labels line up whatever the icon is. */
+function MenuIconBox({ children }: { children: React.ReactNode }) {
+  return (
+    <span style={{ width: 16, height: 16, flexShrink: 0, display: 'inline-flex', alignItems: 'center', justifyContent: 'center', lineHeight: 1 }}>
+      {children}
+    </span>
+  )
+}
+
+function FolderIcon(props: { open?: boolean; icon?: string | null; size?: number; color?: string }) {
+  return <MenuIconBox><FolderIconInner {...props} /></MenuIconBox>
+}
+
+function FolderIconInner({ open = false, icon, size = 13, color }: { open?: boolean; icon?: string | null; size?: number; color?: string }) {
+  const named = icon ? (MENU_ICON_PATHS[icon] ? icon : EMOJI_TO_ICON[icon.trim()]) : null
+  const iconPath = named ? MENU_ICON_PATHS[named] : null
   if (iconPath) {
     // Named SVG icon
     return (
@@ -185,7 +221,7 @@ function FolderIcon({ open = false, icon, size = 13, color }: { open?: boolean; 
   if (icon && icon.trim().length > 0) {
     // Custom text / emoji / symbol (e.g. ₹ 🏠 $ ★)
     return (
-      <span style={{ fontSize: size + 2, lineHeight: 1, color: color || 'currentColor', display: 'inline-flex', alignItems: 'center' }}>
+      <span style={{ fontSize: size, lineHeight: 1, color: color || 'currentColor', display: 'inline-flex', alignItems: 'center' }}>
         {icon}
       </span>
     )
@@ -262,15 +298,38 @@ function FlyoutSiblings({ items, activePageName, onSelect, primary, depth = 0, c
   return (
     <>
       {items.map((child, ci) => (
-        <FlyoutMenuItem key={child.name} item={child}
+        <React.Fragment key={child.name}>
+        {!horizontal && depth === 0 && startsScreenSection(items, ci) && <MenuSectionLabel text="Screens" />}
+        <FlyoutMenuItem item={child}
           isLast={ci === items.length - 1}
           isOpen={openName === child.name}
           onToggle={name => setOpenName(prev => (prev === name ? null : name))}
           closeLevel={closeLevel}
           activePageName={activePageName} onSelect={onSelect}
           primary={primary} depth={depth} closeAll={closeAllLevels} openLeft={openLeft} horizontal={horizontal} path={path} customTheme={customTheme} />
+        </React.Fragment>
       ))}
     </>
+  )
+}
+
+/**
+ * Where the menu switches from groups to plain screens for good: a screen right after a
+ * group, with only screens after it. Menus that mix groups and screens throughout
+ * (e.g. Accounts) get the label once at most, never between groups.
+ */
+function startsScreenSection(items: MenuItem[], i: number) {
+  const isGroup = (m?: MenuItem) => (m?.children?.length ?? 0) > 0
+  return i > 0 && !isGroup(items[i]) && isGroup(items[i - 1])
+    && items.slice(i + 1).every(m => !isGroup(m))
+}
+
+function MenuSectionLabel({ text }: { text: string }) {
+  return (
+    <div style={{ padding: '12px 16px 4px', fontSize: 10.5, fontWeight: 700, letterSpacing: '.07em',
+      color: '#9ca3af', textTransform: 'uppercase' }}>
+      {text}
+    </div>
   )
 }
 
@@ -433,7 +492,12 @@ function FlyoutMenuItem({ item, activePageName, onSelect, primary, depth = 0, cl
   if (item.orientation === 'vertical' && hasChildren && !horizontal) {
     return (
       <div style={{ ...(customTheme ? { margin: '1px 6px' } : null), ...rootLine }}>
-        <div data-menuname={item.name} onClick={() => setAccordionOpen(o => !o)}
+        <div data-menuname={item.name} onClick={() => {
+            // first-level module: expanding it also opens the module dashboard (sub menus + pages),
+            // collapsing it closes that tab
+            if (depth === 0) window.dispatchEvent(new CustomEvent(accordionOpen ? 'css:closeModuleDash' : 'css:openModuleDash', { detail: item }))
+            setAccordionOpen(o => !o)
+          }}
           onMouseEnter={e => {
             if (!accordionOpen) (e.currentTarget as HTMLElement).style.background =
               customTheme ? primary + '18' : primary + '18'
@@ -617,17 +681,19 @@ function MobileTreeItem({ item, activePageName, onSelect, primary, depth = 0, cl
         <div onClick={() => setOpen(o => !o)} style={{
           display: 'flex', alignItems: 'center', gap: 8,
           padding: `8px ${indent}px`, cursor: 'pointer', userSelect: 'none',
+          borderLeft: '3px solid transparent',   // same left edge as a screen row
           color: '#4b5563', fontSize: 13, fontWeight: 600,
           background: open ? '#f3f4f6' : 'transparent',
         }}>
+          <FolderIcon open={open} icon={item.icon} color={primary} />
+          <span style={{ flex: 1, overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>{item.caption || item.name}</span>
+          {/* chevron on the right, the same side as the desktop menu */}
           <span style={{
-            color: primary, transition: 'transform .15s',
+            color: primary + 'aa', transition: 'transform .15s', flexShrink: 0,
             transform: open ? 'rotate(90deg)' : 'rotate(0)', display: 'inline-flex', alignItems: 'center'
           }}>
             <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2.8" strokeLinecap="round" strokeLinejoin="round"><polyline points="9 18 15 12 9 6"/></svg>
           </span>
-          <FolderIcon open={open} icon={item.icon} color={primary} />
-          <span style={{ flex: 1 }}>{item.caption || item.name}</span>
         </div>
         {open && item.children!.map(child => (
           <MobileTreeItem key={child.name} item={child} depth={depth + 1}
@@ -643,7 +709,7 @@ function MobileTreeItem({ item, activePageName, onSelect, primary, depth = 0, cl
       onMouseEnter={e => { if (!isActive) (e.currentTarget as HTMLElement).style.background = primary + '18' }}
       onMouseLeave={e => { if (!isActive) (e.currentTarget as HTMLElement).style.background = isActive ? `${primary}15` : 'transparent' }}
       style={{
-      padding: `8px ${indent + 8}px`, cursor: 'pointer', fontSize: 13,
+      padding: `8px ${indent}px`, cursor: 'pointer', fontSize: 13,
       background: isActive ? `${primary}15` : 'transparent',
       color: isActive ? primary : '#374151',
       fontWeight: isActive ? 600 : 500,
@@ -684,9 +750,12 @@ function MenuRoot({ menu, activePageName, onSelect, primary, horizontal, customT
     return () => window.removeEventListener('resize', handler)
   }, [])
   if (isMobile) {
-    return <>{menu.map(item => (
-      <MobileTreeItem key={item.name} item={item} depth={0}
-        activePageName={activePageName} onSelect={onSelect} primary={primary} />
+    return <>{menu.map((item, i) => (
+      <React.Fragment key={item.name}>
+        {startsScreenSection(menu, i) && <MenuSectionLabel text="Screens" />}
+        <MobileTreeItem item={item} depth={0}
+          activePageName={activePageName} onSelect={onSelect} primary={primary} />
+      </React.Fragment>
     ))}</>
   }
   // Desktop: top-level siblings (Master/Transaction/Stock…) are mutually exclusive too.
@@ -870,14 +939,20 @@ interface PopupDialogProps {
   saveDisabled?: boolean
   initialWidth?: number
   initialHeight?: number
+  /** position in the popup stack (0 = first) — a popup opened from a popup sits above it */
+  depth?: number
 }
 
-function PopupDialog({ title, onClose, isReport, children, saveDisabled = false, initialWidth, initialHeight }: PopupDialogProps) {
+function PopupDialog({ title, onClose, isReport, children, saveDisabled = false, initialWidth, initialHeight, depth = 0 }: PopupDialogProps) {
   const MIN_W = 400; const MIN_H = 300
-  const initW = initialWidth  ? Math.min(initialWidth,  window.innerWidth  - 20) : Math.round(window.innerWidth  * 0.92)
-  const initH = initialHeight ? Math.min(initialHeight, window.innerHeight - 20) : Math.round(window.innerHeight * 0.90)
+  // a nested popup is a little smaller and offset, so the one under it stays visible
+  const shrink = Math.min(depth, 4) * 24
+  const initW = initialWidth  ? Math.min(initialWidth,  window.innerWidth  - 20) : Math.round(window.innerWidth  * 0.92) - shrink * 2
+  const initH = initialHeight ? Math.min(initialHeight, window.innerHeight - 20) : Math.round(window.innerHeight * 0.90) - shrink * 2
   const initX = Math.round((window.innerWidth  - initW) / 2)
   const initY = Math.round((window.innerHeight - initH) / 2)
+  // this popup's own content — Save / Save & Close look for the form inside it, not the first one on the page
+  const rootRef = useRef<HTMLDivElement>(null)
 
   const svc = useAppService()
   // Re-read primary on every render (storage event triggers re-render via themeKey)
@@ -946,8 +1021,8 @@ function PopupDialog({ title, onClose, isReport, children, saveDisabled = false,
   const btnB: React.CSSProperties = { padding: '8px 22px', borderRadius: 6, fontSize: 13, fontWeight: 600, cursor: 'pointer', border: 'none', fontFamily:"'Outfit',sans-serif" }
 
   return (
-    <div style={{ position: 'fixed', inset: 0, zIndex: 2000, pointerEvents: 'none' }}>
-      <div style={{ position: 'absolute', left: box.x, top: box.y, width: box.w, height: box.h,
+    <div style={{ position: 'fixed', inset: 0, zIndex: 2000 + depth, pointerEvents: 'none' }}>
+      <div ref={rootRef} style={{ position: 'absolute', left: box.x, top: box.y, width: box.w, height: box.h,
         background: '#fff', borderRadius: 8, boxShadow: '0 8px 40px rgba(0,0,0,.35)',
         display: 'flex', flexDirection: 'column', overflow: 'hidden', pointerEvents: 'all' }}>
 
@@ -1043,13 +1118,13 @@ function PopupDialog({ title, onClose, isReport, children, saveDisabled = false,
             <button
               disabled={saveDisabled}
               style={{ ...btnB, background: saveDisabled ? '#94a3b8' : primary, color: '#fff', cursor: saveDisabled ? 'not-allowed' : 'pointer', opacity: saveDisabled ? 0.6 : 1 }}
-              onClick={() => { if (!saveDisabled) (document.querySelector('[data-popup-form-save]') as HTMLButtonElement)?.click() }}
+              onClick={() => { if (!saveDisabled) (rootRef.current?.querySelector('[data-popup-form-save]') as HTMLButtonElement)?.click() }}
               onMouseEnter={e => { if (!saveDisabled) e.currentTarget.style.background='#0636a0' }}
               onMouseLeave={e => { e.currentTarget.style.background = saveDisabled ? '#94a3b8' : primary }}>💾 Save &amp; Close</button>
             <button
               disabled={saveDisabled}
               style={{ ...btnB, background: saveDisabled ? '#94a3b8' : '#059669', color: '#fff', cursor: saveDisabled ? 'not-allowed' : 'pointer', opacity: saveDisabled ? 0.6 : 1 }}
-              onClick={() => { if (!saveDisabled) (document.querySelector('[data-form-save-btn]') as HTMLButtonElement)?.click() }}
+              onClick={() => { if (!saveDisabled) (rootRef.current?.querySelector('[data-form-save-btn]') as HTMLButtonElement)?.click() }}
               onMouseEnter={e => { if (!saveDisabled) e.currentTarget.style.background='#047857' }}
               onMouseLeave={e => { e.currentTarget.style.background = saveDisabled ? '#94a3b8' : '#059669' }}>💾 Save</button>
             <button style={{ ...btnB, background: '#fff', color: '#374151', border: '1px solid #e5e7eb' }}
@@ -1072,26 +1147,40 @@ const TabContent = React.memo(function TabContent({ tab, onOpenTab, onCaptionCha
 }) {
   const svc = useAppService()
   const { app: tabApp } = useAuthStore()
-  const [popup, setPopup] = useState<{ page: any; params: Record<string,any>; lcate: string; refOnClose: boolean; _key: number; popupWidth?: number; popupHeight?: number } | null>(null)
+  // Popups are a STACK: a link inside a popup (Party View → a party's R/P Address) opens a new
+  // popup above it. It used to be one slot, so the second popup replaced the first and closing it
+  // left nothing — the Party View report closed with it.
+  type TabPopup = { page: any; params: Record<string,any>; lcate: string; refOnClose: boolean; _key: number; popupWidth?: number; popupHeight?: number }
+  const [popups, setPopups] = useState<TabPopup[]>([])
   const [refreshSignal, setRefreshSignal] = useState(0)
   const popupOpenCount = useRef(0)
   const [popupModified, setPopupModified] = useState(false)
 
-  // Close popup; if refOnClose=true, increment refreshSignal to re-run the report
-  const closePopup = useCallback((refOnClose?: boolean) => {
-    setPopup(null)
-    if (refOnClose) setRefreshSignal(s => s + 1)
+  // Close the TOP popup. refOnClose → refresh what is under it: the popup report below
+  // (remounted so it re-runs), or the tab's own report when it was the last popup.
+  const popTop = useCallback((refOnClose?: boolean) => {
+    setPopups(stack => {
+      const top = stack[stack.length - 1]
+      const rest = stack.slice(0, -1)
+      const refresh = refOnClose ?? top?.refOnClose
+      if (refresh) {
+        const below = rest[rest.length - 1]
+        if (below && below.page?._pageType === 'Report') {
+          popupOpenCount.current += 1
+          return [...rest.slice(0, -1), { ...below, _key: popupOpenCount.current }]
+        }
+        setRefreshSignal(s => s + 1)
+      }
+      return rest
+    })
+    setPopupModified(false)
   }, [])
+  const closePopup = useCallback((refOnClose?: boolean) => popTop(refOnClose ?? false), [popTop])
 
-  // ── css:closePopup — closes the tab-level popup (link/report popup) ──────
-  // Also triggers refOnClose refresh so parent report/form reloads data.
+  // ── css:closePopup — closes the top tab-level popup (link/report popup) ──────
+  // Also triggers refOnClose refresh so the report / form under it reloads data.
   useEffect(() => {
-    const handler = () => {
-      setPopup(p => {
-        if (p?.refOnClose) setRefreshSignal(s => s + 1)
-        return null
-      })
-    }
+    const handler = () => { popTop(undefined) }
     window.addEventListener('css:closePopup', handler)
     return () => window.removeEventListener('css:closePopup', handler)
   }, [])
@@ -1126,7 +1215,8 @@ const TabContent = React.memo(function TabContent({ tab, onOpenTab, onCaptionCha
           // This ensures FormPreview fully remounts even when the same form
           // is reopened (same page object, same schema.name) with different params.
           popupOpenCount.current += 1
-          setPopup({ page, params: info.params, lcate: info.lcate, refOnClose: info.refOnClose, _key: popupOpenCount.current, popupWidth: info.popupWidth, popupHeight: info.popupHeight })
+          const next: TabPopup = { page, params: info.params, lcate: info.lcate, refOnClose: info.refOnClose, _key: popupOpenCount.current, popupWidth: info.popupWidth, popupHeight: info.popupHeight }
+          setPopups(stack => [...stack, next])   // above the popup it was opened from
           setPopupModified(false)
         })
       } else {
@@ -1153,7 +1243,11 @@ const TabContent = React.memo(function TabContent({ tab, onOpenTab, onCaptionCha
   }
   return (
     <div style={{ flex: 1, display: 'flex', flexDirection: 'column', overflow: 'auto' }}>
-      {tab.page?._aiAgent
+      {tab.page?._notifView
+        ? <NotificationsView key={tab.loadKey || 'nv'} focusId={tab.page.focusId} />
+        : tab.page?._module
+        ? <ModuleDashboard item={tab.page._module} />
+        : tab.page?._aiAgent
         ? (() => { try { return <AIAgent primary='#0747bd' app={tabApp || ''} /> } catch(e) { return <div style={{padding:20,color:'red'}}>AIAgent Error: {String(e)}</div> } })()
         : tab.page?._composite
         ? <CompositePage config={tab.page._composite} onExternalLink={handleLinkClick} />
@@ -1171,6 +1265,10 @@ const TabContent = React.memo(function TabContent({ tab, onOpenTab, onCaptionCha
                 const parsed = JSON.parse(tab.linkParams._notifParam)
                 if (parsed && typeof parsed === 'object') {
                   notifFeedParams = parsed
+                  notifAutoRun    = true
+                } else if (parsed !== null && parsed !== '') {
+                  // a bare value ("123", 45) — same as an unparsable string: { value }
+                  notifFeedParams = { value: parsed }
                   notifAutoRun    = true
                 }
               } catch {
@@ -1202,14 +1300,18 @@ const TabContent = React.memo(function TabContent({ tab, onOpenTab, onCaptionCha
       }
 
       {/* Draggable + Resizable Popup Dialog */}
-      {popup && (
+      {popups.map((popup, depth) => {
+        const isTop = depth === popups.length - 1
+        return (
         <PopupDialog
+          key={popup._key}
+          depth={depth}
           title={popup.page?.rcaption || popup.page?.caption || popup.page?.name || ''}
           onClose={() => closePopup(false)}
           initialWidth={popup.popupWidth}
           initialHeight={popup.popupHeight}
           isReport={popup.page?._pageType === 'Report'}
-          saveDisabled={popup.page?._pageType !== 'Report' && !popupModified}>
+          saveDisabled={popup.page?._pageType !== 'Report' && (!isTop || !popupModified)}>
           {popup.page?._pageType === 'Report'
             // Link / report action → Popup: the passed params win (autoRun + feedParams, like a Tab) — not the
             // values remembered from the report's last run, nor its Parameter Expression
@@ -1225,11 +1327,12 @@ const TabContent = React.memo(function TabContent({ tab, onOpenTab, onCaptionCha
                   : undefined}
                 initialValues={popup.lcate === 'open' && popup.params ? popup.params : undefined}
                 onSaveClose={() => closePopup(popup.refOnClose)}
-                onModifiedChange={setPopupModified}
+                onModifiedChange={isTop ? setPopupModified : undefined}
               />
           }
         </PopupDialog>
-      )}
+        )
+      })}
     </div>
   )
 })
@@ -1237,41 +1340,476 @@ const TabContent = React.memo(function TabContent({ tab, onOpenTab, onCaptionCha
 // Stable memo wrapper — onCaptionChange is inline so use tab.id for key instead
 const TabContentMemo = TabContent
 // ── Empty state ───────────────────────────────────────────────────────────────
-function EmptyState() {
+// ── HomeDashboard — what the user sees when no screen is open ────────────────
+// Everything on it is real data the app already has: the menu, the user's
+// favourites and recently opened screens, and the latest notifications.
+const pageKind = (t?: string) =>
+  t === 'Dashboard' ? 'Dashboard' : (t === 'View' || t === 'Report') ? 'Report' : 'Screen'
+
+// ── ModuleDashboard — opened by expanding a first-level accordion menu in the sidebar ──
+// The module at a glance: its sub menus as sections, each with its pages (Screen / Report /
+// Dashboard …) as cards. Pages straight under the module come first; deeper levels are
+// flattened under their sub menu with the path shown. A card opens the page like the menu.
+function ModuleDashboard({ item }: { item: MenuItem }) {
+  const primary = (getComputedStyle(document.documentElement).getPropertyValue('--css-primary').trim())
+    || (window as any).__cssAppPrimary || '#0747bd'
+  const svc = useAppService()
+  const [q, setQ] = useState('')
+  // Pending notifications whose link is a screen / report of THIS module. The bell's list is
+  // capped (5), so the module asks for up to 100 itself and re-asks whenever the bell polls.
+  const [notifs, setNotifs] = useState<any[]>([])
+  const notifsOn = (svc.appProperties as any)?.others?.notifications !== false
+  useEffect(() => {
+    if (!notifsOn || !svc.appName) return
+    let dead = false
+    const load = () => apiInstance.get(`/api/notifications/${svc.appName}?limit=100`)
+      .then(r => { if (!dead) setNotifs(r.data?.rows ?? []) }).catch(() => {})
+    load()
+    const sub = svc.notificationSubject.subscribe(() => load())
+    return () => { dead = true; sub() }
+  }, [svc, notifsOn])
+  const leavesOf = (m: MenuItem, path: string[] = []): { it: MenuItem; path: string[] }[] =>
+    (m.children ?? []).flatMap(c => (c.children?.length ?? 0) > 0 ? leavesOf(c, [...path, c.caption || c.name]) : [{ it: c, path }])
+  const direct = (item.children ?? []).filter(c => !(c.children?.length))
+  const groups = (item.children ?? []).filter(c => (c.children?.length ?? 0) > 0)
+  const sections = [
+    ...(direct.length ? [{ key: '__direct', title: item.caption || item.name, icon: item.icon, rows: direct.map(it => ({ it, path: [] as string[] })) }] : []),
+    ...groups.map(g => ({ key: g.name, title: g.caption || g.name, icon: g.icon, rows: leavesOf(g) })),
+  ]
+  const ql = q.trim().toLowerCase()
+  const shown = sections.map(sec => ({ ...sec, rows: ql ? sec.rows.filter(r => `${r.it.caption} ${r.it.name} ${r.path.join(' ')}`.toLowerCase().includes(ql)) : sec.rows }))
+    .filter(sec => sec.rows.length)
+  const all = sections.flatMap(sec => sec.rows)
+  const counts = { Screen: 0, Report: 0, Dashboard: 0 } as Record<string, number>
+  all.forEach(r => { counts[pageKind(r.it.pagetype)]++ })
+  const open = (it: MenuItem) => window.dispatchEvent(new CustomEvent('css:openMenuItem', { detail: it }))
+  // this module's pages by their page name (what a notification's link holds)
+  const pageByKey = new Map<string, MenuItem>()
+  all.forEach(r => { pageByKey.set(String(r.it.pagecat || r.it.name).trim().toLowerCase(), r.it); pageByKey.set(String(r.it.name).trim().toLowerCase(), r.it) })
+  const modNotifs = notifs.filter(n => n?.link && pageByKey.has(String(n.link).trim().toLowerCase()))
+  const markRead = async (n: any) => {
+    if (await svc.markNotificationRead(n.id ?? n.notification_id)) {
+      setNotifs(prev => prev.filter(x => (x.id ?? x.notification_id) !== (n.id ?? n.notification_id)))
+      svc.refreshNotifications()
+    }
+  }
+  const card: React.CSSProperties = { background: '#fff', borderRadius: 12, border: '1px solid #e5e7eb', boxShadow: '0 1px 3px rgba(16,24,40,.05)' }
+  return (
+    <div style={{ flex: 1, overflowY: 'auto', background: '#f5f7fa' }}>
+      <div style={{ maxWidth: 1180, margin: '0 auto', padding: '18px 20px 32px', display: 'flex', flexDirection: 'column', gap: 14 }}>
+        {/* header */}
+        <div style={{ ...card, padding: '16px 20px', display: 'flex', alignItems: 'center', gap: 14, flexWrap: 'wrap',
+          background: `linear-gradient(120deg, ${primary} 0%, ${primary}cc 70%, ${primary}99 100%)`, color: '#fff', border: 'none' }}>
+          <span style={{ width: 44, height: 44, borderRadius: 12, background: 'rgba(255,255,255,.18)', display: 'inline-flex', alignItems: 'center', justifyContent: 'center' }}>
+            <FolderIconInner icon={item.icon} size={22} color="#fff" />
+          </span>
+          <div style={{ flex: 1, minWidth: 180 }}>
+            <div style={{ fontSize: 20, fontWeight: 700 }}>{item.caption || item.name}</div>
+            <div style={{ fontSize: 12.5, opacity: .9, marginTop: 3 }}>
+              {groups.length} sub menu{groups.length === 1 ? '' : 's'} · {counts.Screen} screens · {counts.Report} reports · {counts.Dashboard} dashboards
+            </div>
+          </div>
+          <input value={q} onChange={e => setQ(e.target.value)} placeholder="Search in this module…"
+            style={{ width: 240, maxWidth: '100%', padding: '8px 12px', borderRadius: 8, border: 'none', fontSize: 13, outline: 'none', color: '#111827' }} />
+          <button type="button" title="Close this module and go back to Home"
+            onClick={() => window.dispatchEvent(new CustomEvent('css:goHome', { detail: { closeId: `mod_${item.name}` } }))}
+            style={{ display: 'inline-flex', alignItems: 'center', gap: 6, padding: '8px 14px', borderRadius: 8, cursor: 'pointer',
+              border: '1px solid rgba(255,255,255,.55)', background: 'rgba(255,255,255,.16)', color: '#fff',
+              fontSize: 13, fontWeight: 600, fontFamily: 'inherit', whiteSpace: 'nowrap' }}
+            onMouseEnter={e => { e.currentTarget.style.background = 'rgba(255,255,255,.28)' }}
+            onMouseLeave={e => { e.currentTarget.style.background = 'rgba(255,255,255,.16)' }}>
+            <FolderIconInner icon="home" size={15} color="#fff" /> Back to Home
+          </button>
+        </div>
+        {/* Pending notifications for this module's screens / reports */}
+        {modNotifs.length > 0 && (
+          <div style={{ ...card, padding: 16, borderLeft: '4px solid #ef4444' }}>
+            <div style={{ display: 'flex', alignItems: 'center', gap: 8, marginBottom: 10, fontSize: 13.5, fontWeight: 700, color: '#111827' }}>
+              <FolderIconInner icon="bell" size={15} color="#ef4444" />
+              Pending Notifications
+              <span style={{ fontSize: 11, fontWeight: 700, color: '#fff', background: '#ef4444', borderRadius: 999, padding: '1px 8px' }}>{modNotifs.length}</span>
+            </div>
+            <div style={{ display: 'flex', flexDirection: 'column', gap: 8, maxHeight: 320, overflowY: 'auto' }}>
+              {modNotifs.slice(0, 50).map(n => {
+                const pg = pageByKey.get(String(n.link).trim().toLowerCase())
+                return <NotifRow key={n.id ?? n.notification_id} n={n} primary={primary} pageCaption={pg ? (pg.caption || pg.name) : undefined} onRead={markRead} />
+              })}
+            </div>
+          </div>
+        )}
+        {!shown.length && <div style={{ ...card, padding: 24, textAlign: 'center', color: '#9ca3af', fontSize: 13 }}>{ql ? 'No page matches your search.' : 'This module has no pages yet.'}</div>}
+        {shown.map(sec => (
+          <div key={sec.key} style={{ ...card, padding: 16 }}>
+            <div style={{ display: 'flex', alignItems: 'center', gap: 8, marginBottom: 12, fontSize: 13.5, fontWeight: 700, color: '#111827' }}>
+              <FolderIconInner icon={sec.icon} size={15} color={primary} />
+              {sec.title}
+              <span style={{ fontSize: 11, fontWeight: 600, color: primary, background: primary + '14', borderRadius: 999, padding: '1px 8px' }}>{sec.rows.length}</span>
+            </div>
+            <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fill, minmax(190px, 1fr))', gap: 10 }}>
+              {sec.rows.map(({ it, path }) => (
+                <button key={it.name} type="button" onClick={() => open(it)} title={it.caption || it.name}
+                  style={{ border: '1px solid #e5e7eb', borderRadius: 10, background: '#fff', padding: '11px 12px', cursor: 'pointer',
+                    display: 'flex', alignItems: 'center', gap: 10, textAlign: 'left', fontFamily: 'inherit', minWidth: 0 }}
+                  onMouseEnter={e => { e.currentTarget.style.borderColor = primary; e.currentTarget.style.background = primary + '08' }}
+                  onMouseLeave={e => { e.currentTarget.style.borderColor = '#e5e7eb'; e.currentTarget.style.background = '#fff' }}>
+                  <span style={{ width: 32, height: 32, borderRadius: 8, background: primary + '14', color: primary, display: 'inline-flex', alignItems: 'center', justifyContent: 'center', flexShrink: 0 }}>
+                    <PageIconInner pagetype={it.pagetype} />
+                  </span>
+                  <span style={{ minWidth: 0, display: 'flex', flexDirection: 'column', gap: 2 }}>
+                    <span style={{ fontSize: 13, fontWeight: 600, color: '#111827', overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>{it.caption || it.name}</span>
+                    <span style={{ fontSize: 10.5, color: '#9ca3af', overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>
+                      {pageKind(it.pagetype).toUpperCase()}{path.length ? ` · ${path.join(' › ')}` : ''}
+                    </span>
+                  </span>
+                </button>
+              ))}
+            </div>
+          </div>
+        ))}
+      </div>
+    </div>
+  )
+}
+
+// ── Notification row (module dashboard card + full Notifications view) ─────────
+function NotifRow({ n, pageCaption, primary, highlight, onRead }: {
+  n: any; pageCaption?: string; primary: string; highlight?: boolean; onRead: (n: any) => void
+}) {
+  const tc = n.type === 'error' ? '#ef4444' : n.type === 'warning' ? '#f59e0b' : n.type === 'success' ? '#22c55e' : primary
+  return (
+    <div data-notif-id={String(n.id ?? n.notification_id)}
+      style={{ display: 'flex', gap: 10, alignItems: 'flex-start', padding: '9px 11px',
+        border: `1px solid ${highlight ? primary : '#f0f0f0'}`, borderLeft: `3px solid ${tc}`, borderRadius: 8,
+        background: highlight ? primary + '0d' : '#fff', boxShadow: highlight ? `0 0 0 2px ${primary}22` : undefined }}>
+      <div style={{ flex: 1, minWidth: 0 }}>
+        <div style={{ display: 'flex', alignItems: 'center', gap: 8, flexWrap: 'wrap' }}>
+          <span style={{ fontSize: 13, fontWeight: 700, color: '#111827' }}>{n.title || 'Notification'}</span>
+          {pageCaption && <span style={{ fontSize: 10.5, fontWeight: 600, color: primary, background: primary + '14', borderRadius: 999, padding: '1px 8px' }}>{pageCaption}</span>}
+          {n.priority === 'high' && <span style={{ fontSize: 10, fontWeight: 700, color: '#b91c1c' }}>HIGH</span>}
+        </div>
+        {n.message && <div style={{ fontSize: 12, color: '#4b5563', marginTop: 3, whiteSpace: 'pre-wrap', wordBreak: 'break-word' }}>{n.message}</div>}
+        {n.created_date && <div style={{ fontSize: 10.5, color: '#9ca3af', marginTop: 3 }}>{new Date(n.created_date).toLocaleString()}</div>}
+      </div>
+      <div style={{ display: 'flex', gap: 6, flexShrink: 0 }}>
+        {(n.linktype || n.link || n.url) && (
+          <button type="button" onClick={() => window.dispatchEvent(new CustomEvent('css:openNotification', { detail: n }))}
+            style={{ padding: '4px 10px', fontSize: 11.5, fontWeight: 600, borderRadius: 6, border: 'none', background: primary, color: '#fff', cursor: 'pointer' }}>Open</button>
+        )}
+        <button type="button" onClick={() => onRead(n)}
+          style={{ padding: '4px 10px', fontSize: 11.5, fontWeight: 600, borderRadius: 6, border: `1px solid ${tc}55`, background: '#fff', color: tc, cursor: 'pointer' }}>✓ Read</button>
+      </div>
+    </div>
+  )
+}
+
+// ── NotificationsView — every pending notification, grouped by module ──────────
+// Opened from the main dashboard's Notifications card (an item or View all). Same rows as a
+// module dashboard's card; the item that was clicked is highlighted and scrolled to.
+function NotificationsView({ focusId }: { focusId?: string }) {
+  const primary = (getComputedStyle(document.documentElement).getPropertyValue('--css-primary').trim())
+    || (window as any).__cssAppPrimary || '#0747bd'
+  const svc = useAppService()
+  const menu = useMenu()
+  const [rows, setRows] = useState<any[] | null>(null)
+  const [q, setQ] = useState('')
+  useEffect(() => {
+    if (!svc.appName) return
+    let dead = false
+    const load = () => apiInstance.get(`/api/notifications/${svc.appName}?limit=100`)
+      .then(r => { if (!dead) setRows(r.data?.rows ?? []) }).catch(() => { if (!dead) setRows([]) })
+    load()
+    const unsub = svc.notificationSubject.subscribe(() => load())
+    return () => { dead = true; unsub() }
+  }, [svc])
+  useEffect(() => {
+    if (!focusId || !rows) return
+    const el = document.querySelector(`[data-notif-id="${CSS.escape(focusId)}"]`)
+    el?.scrollIntoView({ block: 'center', behavior: 'smooth' })
+  }, [focusId, rows])
+  // page name → { page, module }
+  const pageInfo = new Map<string, { page: MenuItem; module: MenuItem | null }>()
+  const walk = (items: MenuItem[], mod: MenuItem | null) => items.forEach(it => {
+    if ((it.children?.length ?? 0) > 0) walk(it.children!, mod ?? it)
+    else {
+      const info = { page: it, module: mod }
+      pageInfo.set(String(it.pagecat || it.name).trim().toLowerCase(), info)
+      pageInfo.set(String(it.name).trim().toLowerCase(), info)
+    }
+  })
+  walk(menu as MenuItem[], null)
+  const ql = q.trim().toLowerCase()
+  const list = (rows ?? []).filter(n => !ql || `${n.title} ${n.message} ${n.link}`.toLowerCase().includes(ql))
+  const groups = new Map<string, { title: string; icon?: string | null; items: any[] }>()
+  for (const n of list) {
+    const info = n.link ? pageInfo.get(String(n.link).trim().toLowerCase()) : undefined
+    const key = info?.module?.name ?? '__other'
+    if (!groups.has(key)) groups.set(key, { title: info?.module ? (info.module.caption || info.module.name) : 'General', icon: info?.module?.icon, items: [] })
+    groups.get(key)!.items.push(n)
+  }
+  const read = async (n: any) => {
+    if (await svc.markNotificationRead(n.id ?? n.notification_id)) {
+      setRows(prev => (prev ?? []).filter(x => (x.id ?? x.notification_id) !== (n.id ?? n.notification_id)))
+      svc.refreshNotifications()
+    }
+  }
+  const readAll = async () => { if (await svc.markAllNotificationsRead()) setRows([]) }
+  const card: React.CSSProperties = { background: '#fff', borderRadius: 12, border: '1px solid #e5e7eb', boxShadow: '0 1px 3px rgba(16,24,40,.05)' }
+  return (
+    <div style={{ flex: 1, overflowY: 'auto', background: '#f5f7fa' }}>
+      <div style={{ maxWidth: 1180, margin: '0 auto', padding: '18px 20px 32px', display: 'flex', flexDirection: 'column', gap: 14 }}>
+        <div style={{ ...card, padding: '16px 20px', display: 'flex', alignItems: 'center', gap: 14, flexWrap: 'wrap',
+          background: `linear-gradient(120deg, ${primary} 0%, ${primary}cc 70%, ${primary}99 100%)`, color: '#fff', border: 'none' }}>
+          <span style={{ width: 44, height: 44, borderRadius: 12, background: 'rgba(255,255,255,.18)', display: 'inline-flex', alignItems: 'center', justifyContent: 'center' }}>
+            <FolderIconInner icon="bell" size={22} color="#fff" />
+          </span>
+          <div style={{ flex: 1, minWidth: 180 }}>
+            <div style={{ fontSize: 20, fontWeight: 700 }}>Notifications</div>
+            <div style={{ fontSize: 12.5, opacity: .9, marginTop: 3 }}>
+              {rows === null ? 'Loading…' : `${(rows ?? []).length} pending · ${groups.size} module${groups.size === 1 ? '' : 's'}`}
+            </div>
+          </div>
+          <input value={q} onChange={e => setQ(e.target.value)} placeholder="Search notifications…"
+            style={{ width: 220, maxWidth: '100%', padding: '8px 12px', borderRadius: 8, border: 'none', fontSize: 13, outline: 'none', color: '#111827' }} />
+          {(rows ?? []).length > 0 && (
+            <button type="button" onClick={readAll}
+              style={{ padding: '8px 12px', borderRadius: 8, border: '1px solid rgba(255,255,255,.6)', background: 'rgba(255,255,255,.15)', color: '#fff', fontSize: 12.5, fontWeight: 600, cursor: 'pointer' }}>✓ Mark all as read</button>
+          )}
+        </div>
+        {rows !== null && !list.length && (
+          <div style={{ ...card, padding: 28, textAlign: 'center', color: '#9ca3af', fontSize: 13 }}>
+            {ql ? 'No notification matches your search.' : "You're all caught up — no pending notifications."}
+          </div>
+        )}
+        {[...groups.entries()].map(([key, g]) => (
+          <div key={key} style={{ ...card, padding: 16 }}>
+            <div style={{ display: 'flex', alignItems: 'center', gap: 8, marginBottom: 10, fontSize: 13.5, fontWeight: 700, color: '#111827' }}>
+              <FolderIconInner icon={g.icon ?? 'bell'} size={15} color={primary} />
+              {g.title}
+              <span style={{ fontSize: 11, fontWeight: 700, color: '#fff', background: '#ef4444', borderRadius: 999, padding: '1px 8px' }}>{g.items.length}</span>
+            </div>
+            <div style={{ display: 'flex', flexDirection: 'column', gap: 8 }}>
+              {g.items.map(n => {
+                const info = n.link ? pageInfo.get(String(n.link).trim().toLowerCase()) : undefined
+                return <NotifRow key={n.id ?? n.notification_id} n={n} primary={primary}
+                  pageCaption={info ? (info.page.caption || info.page.name) : undefined}
+                  highlight={!!focusId && String(n.id ?? n.notification_id) === focusId} onRead={read} />
+              })}
+            </div>
+          </div>
+        ))}
+      </div>
+    </div>
+  )
+}
+
+function HomeDashboard({ username, appTitle, menu, leaves, mostUsedItems, usage, recentItems, notifications, notifTotal, showNotifications = true, chatUnread, onOpenChat, primary, onOpen, onOpenMenu, onOpenNotifications }: {
+  /** chat on (plugin + Security + user): unread chat count tile; click opens the chat room. Omit to hide */
+  chatUnread?: number; onOpenChat?: () => void
+  /** css-admin → Security → Notifications off: no Notifications tile / card */
+  showNotifications?: boolean
+  username: string; appTitle: string
+  menu: MenuItem[]; leaves: MenuItem[]; mostUsedItems: MenuItem[]; usage: Record<string, number>; recentItems: MenuItem[]
+  notifications: any[]; primary: string
+  /** all pending on the server (the list is capped) */
+  notifTotal?: number
+  onOpen: (item: MenuItem) => void
+  /** open the side menu; with a group name, expand/open that group */
+  onOpenMenu: (groupName?: string) => void
+  onOpenNotifications: () => void
+}) {
   const svc = useAppService()
   const bgPath = (svc.profile as any)?.backgroundPath
     || (svc.appProperties as any)?.backgroundPath
     || (svc.appProperties as any)?.others?.backgroundPath
-    console.log('xx',bgPath,svc.profile,svc)
 
-  if (bgPath) {
-    return (
-      <div style={{
-        width: '100%', height: '100%',
-        backgroundImage: `url(${bgPath})`,
-        backgroundSize: 'cover',
-        backgroundPosition: 'center',
-        backgroundRepeat: 'no-repeat',
-      }} />
-    )
+  const now = new Date()
+  const hour = now.getHours()
+  const greeting = hour < 12 ? 'Good morning' : hour < 17 ? 'Good afternoon' : 'Good evening'
+  const dateText = now.toLocaleDateString(undefined, { weekday: 'long', day: 'numeric', month: 'long', year: 'numeric' })
+
+  const counts = { Screen: 0, Report: 0, Dashboard: 0 } as Record<string, number>
+  leaves.forEach(l => { counts[pageKind(l.pagetype)]++ })
+  const groups = menu.filter(m => (m.children?.length ?? 0) > 0)
+  const countLeaves = (m: MenuItem): number =>
+    (m.children?.length ?? 0) > 0 ? m.children!.reduce((s, c) => s + countLeaves(c), 0) : 1
+
+  const card: React.CSSProperties = {
+    background: '#fff', borderRadius: 12, border: '1px solid #e5e7eb',
+    boxShadow: '0 1px 3px rgba(16,24,40,.05)', padding: 18, minWidth: 0,
   }
+  const cardTitle: React.CSSProperties = {
+    fontSize: 13, fontWeight: 700, color: '#111827', marginBottom: 12,
+    display: 'flex', alignItems: 'center', gap: 8,
+  }
+  const hint: React.CSSProperties = { fontSize: 12.5, color: '#9ca3af', lineHeight: 1.6 }
+  const row: React.CSSProperties = {
+    display: 'flex', alignItems: 'center', gap: 10, padding: '8px 10px', borderRadius: 8,
+    cursor: 'pointer', fontSize: 13, color: '#374151', border: 'none', background: 'transparent',
+    width: '100%', textAlign: 'left', fontFamily: 'inherit',
+  }
+  const hover = {
+    onMouseEnter: (e: React.MouseEvent<HTMLElement>) => { e.currentTarget.style.background = primary + '12' },
+    onMouseLeave: (e: React.MouseEvent<HTMLElement>) => { e.currentTarget.style.background = 'transparent' },
+  }
+  const KindBadge = ({ t }: { t?: string }) => (
+    <span style={{ marginLeft: 'auto', fontSize: 10, fontWeight: 600, letterSpacing: '.05em', color: '#9ca3af', textTransform: 'uppercase', flexShrink: 0 }}>
+      {pageKind(t)}
+    </span>
+  )
 
   return (
-    <div style={{
-      width: '100%', height: '100%', display: 'flex',
-      alignItems: 'center', justifyContent: 'center',
-      flexDirection: 'column', gap: 12, color: '#9ca3af'
-    }}>
-      <CSSLogo size={56} />
-      {/* NexGen brand (follows the theme colour) + tagline */}
-      <div style={{ display: 'flex', flexDirection: 'column', alignItems: 'center', gap: 6, marginTop: 2 }}>
-        <NexGenWord color="var(--css-primary, #0d5eaa)" size={34} />
-        <div style={{ fontSize: 12.5, fontStyle: 'italic', fontWeight: 500, color: 'var(--css-primary, #0d5eaa)', opacity: .85, letterSpacing: '.2px', marginTop: 6 }}>
-          {PRODUCT_TAGLINE}
+    <div style={{ flex: 1, overflowY: 'auto', background: '#f5f7fa' }}>
+      <div style={{ maxWidth: 1180, margin: '0 auto', padding: '20px 20px 32px', display: 'flex', flexDirection: 'column', gap: 16 }}>
+
+        {/* Hero — greeting; the app's background image, when one is set, sits behind it */}
+        <div style={{
+          borderRadius: 14, padding: '22px 24px', color: '#fff', position: 'relative', overflow: 'hidden',
+          background: bgPath
+            ? `linear-gradient(90deg, ${primary}ee 0%, ${primary}aa 55%, ${primary}33 100%), url(${bgPath}) center/cover no-repeat`
+            : `linear-gradient(120deg, ${primary} 0%, ${primary}cc 60%, ${primary}99 100%)`,
+          display: 'flex', alignItems: 'center', gap: 18, flexWrap: 'wrap',
+        }}>
+          <div style={{ background: '#fff', borderRadius: 12, padding: 8, display: 'inline-flex', flexShrink: 0 }}>
+            <CSSLogo size={40} />
+          </div>
+          <div style={{ flex: 1, minWidth: 200 }}>
+            <div style={{ fontSize: 22, fontWeight: 700, lineHeight: 1.25 }}>{greeting}, {username}</div>
+            <div style={{ fontSize: 13, opacity: .9, marginTop: 4 }}>{dateText} · {appTitle}</div>
+          </div>
+          <div style={{ display: 'flex', flexDirection: 'column', alignItems: 'flex-end', gap: 4 }}>
+            <NexGenWord color="#fff" size={24} />
+            <div style={{ fontSize: 11.5, fontStyle: 'italic', opacity: .85 }}>{PRODUCT_TAGLINE}</div>
+          </div>
         </div>
-      </div>
-      <div style={{ fontSize: 14, fontWeight: 500, color: '#6b7280', marginTop: 10, textAlign: 'center' }}>
-        Select a screen from the menu
+
+        {/* Stats — counts from the menu this user can see */}
+        <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(150px, 1fr))', gap: 12 }}>
+          {[
+            { label: 'Modules', value: groups.length, icon: 'layers' },
+            { label: 'Screens', value: counts.Screen, icon: 'monitor' },
+            { label: 'Reports', value: counts.Report, icon: 'file-text' },
+            { label: 'Dashboards', value: counts.Dashboard, icon: 'chart-bar' },
+            ...(showNotifications ? [{ label: 'Notifications', value: Math.max(notifTotal ?? 0, notifications.length), icon: 'bell', onClick: onOpenNotifications }] : []),
+            ...(onOpenChat ? [{ label: 'Chat', value: chatUnread ?? 0, icon: 'message-circle', onClick: onOpenChat }] : []),
+          ].map((s: { label: string; value: number; icon: string; onClick?: () => void }) => (
+            <div key={s.label} onClick={s.onClick}
+              style={{ ...card, padding: '14px 16px', display: 'flex', alignItems: 'center', gap: 12, cursor: s.onClick ? 'pointer' : 'default' }}>
+              <span style={{ width: 38, height: 38, borderRadius: 10, background: primary + '14', display: 'inline-flex', alignItems: 'center', justifyContent: 'center', flexShrink: 0 }}>
+                <FolderIconInner icon={s.icon} size={18} color={primary} />
+              </span>
+              <div style={{ minWidth: 0 }}>
+                <div style={{ fontSize: 22, fontWeight: 700, color: '#111827', lineHeight: 1.1 }}>{s.value}</div>
+                <div style={{ fontSize: 12, color: '#6b7280', marginTop: 2 }}>{s.label}</div>
+              </div>
+            </div>
+          ))}
+        </div>
+
+        <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(300px, 1fr))', gap: 16, alignItems: 'start' }}>
+          {/* Most used — this user's top screens by open count (nothing hard-coded) */}
+          <div style={card}>
+            <div style={cardTitle}>
+              <FolderIconInner icon="trending-up" size={14} color={primary} /> Most used
+            </div>
+            {mostUsedItems.length === 0
+              ? <div style={hint}>Your most-used screens will appear here automatically as you work.</div>
+              : <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fill, minmax(130px, 1fr))', gap: 8 }}>
+                  {mostUsedItems.map(it => (
+                    <button key={favKey(it)} type="button" title={it.caption || it.name} onClick={() => onOpen(it)}
+                      style={{ border: '1px solid #e5e7eb', borderRadius: 10, background: '#fff', padding: '12px 10px',
+                        cursor: 'pointer', display: 'flex', flexDirection: 'column', alignItems: 'flex-start', gap: 8,
+                        fontFamily: 'inherit', textAlign: 'left', minWidth: 0 }}
+                      onMouseEnter={e => { e.currentTarget.style.borderColor = primary; e.currentTarget.style.background = primary + '08' }}
+                      onMouseLeave={e => { e.currentTarget.style.borderColor = '#e5e7eb'; e.currentTarget.style.background = '#fff' }}>
+                      <span style={{ color: primary }}>
+                        {it.icon ? <FolderIcon icon={it.icon} color={primary} /> : <PageIcon pagetype={it.pagetype} />}
+                      </span>
+                      <span style={{ fontSize: 12.5, fontWeight: 600, color: '#1f2937', lineHeight: 1.35, overflow: 'hidden',
+                        display: '-webkit-box', WebkitLineClamp: 2, WebkitBoxOrient: 'vertical' } as React.CSSProperties}>
+                        {it.caption || it.name}
+                      </span>
+                      <span style={{ fontSize: 11, color: '#9ca3af' }}>
+                        Opened {usage[favKey(it)]} {usage[favKey(it)] === 1 ? 'time' : 'times'}
+                      </span>
+                    </button>
+                  ))}
+                </div>}
+          </div>
+
+          {/* Recently opened */}
+          <div style={card}>
+            <div style={cardTitle}>
+              <FolderIconInner icon="clock" size={14} color={primary} /> Recently opened
+            </div>
+            {recentItems.length === 0
+              ? <div style={hint}>Screens you open will appear here so you can get back to them in one click.</div>
+              : recentItems.map(it => (
+                  <button key={favKey(it)} type="button" style={row} onClick={() => onOpen(it)} {...hover}>
+                    <span style={{ color: primary + 'cc' }}><PageIcon pagetype={it.pagetype} /></span>
+                    <span style={{ overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>{it.caption || it.name}</span>
+                    <KindBadge t={it.pagetype} />
+                  </button>
+                ))}
+          </div>
+
+          {/* Notifications (hidden when css-admin → Security → Notifications is off) */}
+          {showNotifications && <div style={card}>
+            <div style={cardTitle}>
+              <FolderIconInner icon="bell" size={14} color={primary} /> Notifications
+              {notifications.length > 0 && (
+                <button type="button" onClick={() => window.dispatchEvent(new CustomEvent('css:openNotifView', { detail: {} }))}
+                  style={{ marginLeft: 'auto', border: 'none', background: 'none', color: primary, fontSize: 12, fontWeight: 600, cursor: 'pointer', padding: 0 }}>
+                  View all
+                </button>
+              )}
+            </div>
+            {notifications.length === 0
+              ? <div style={hint}>You're all caught up — no new notifications.</div>
+              : notifications.slice(0, 5).map((n, i) => {
+                  const c = n.type === 'error' ? '#ef4444' : n.type === 'warning' ? '#f59e0b' : n.type === 'success' ? '#22c55e' : primary
+                  return (
+                    <button key={n.id || i} type="button" style={{ ...row, alignItems: 'flex-start' }} {...hover}
+                      onClick={() => window.dispatchEvent(new CustomEvent('css:openNotifView', { detail: { focusId: String(n.id ?? n.notification_id) } }))}>
+                      <span style={{ width: 8, height: 8, borderRadius: 4, background: c, marginTop: 5, flexShrink: 0 }} />
+                      <span style={{ minWidth: 0 }}>
+                        <span style={{ display: 'block', fontWeight: 600, color: '#111827', overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>{n.title}</span>
+                        {n.message && <span style={{ display: 'block', fontSize: 12, color: '#6b7280', overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>{n.message}</span>}
+                      </span>
+                    </button>
+                  )
+                })}
+          </div>}
+        </div>
+
+        {/* Modules — the top-level menu groups */}
+        {groups.length > 0 && (
+          <div style={card}>
+            <div style={cardTitle}>
+              <FolderIconInner icon="layers" size={14} color={primary} /> Modules
+              <span style={{ marginLeft: 'auto', fontSize: 12, fontWeight: 500, color: '#9ca3af' }}>Opens the module</span>
+            </div>
+            <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fill, minmax(190px, 1fr))', gap: 8 }}>
+              {groups.map(g => (
+                <button key={g.name} type="button" title={g.caption || g.name}
+                  onClick={() => {
+                    // same as clicking the module in the side menu: the group opens there, and
+                    // the module dashboard (its sub menus + pages) opens in a tab
+                    onOpenMenu(g.name)
+                    window.dispatchEvent(new CustomEvent('css:openModuleDash', { detail: g }))
+                  }}
+                  style={{ ...row, border: '1px solid #eef0f3', padding: '10px 12px' }} {...hover}>
+                  <span style={{ width: 30, height: 30, borderRadius: 8, background: primary + '12', display: 'inline-flex', alignItems: 'center', justifyContent: 'center', flexShrink: 0 }}>
+                    <FolderIcon icon={g.icon} color={primary} />
+                  </span>
+                  <span style={{ minWidth: 0 }}>
+                    <span style={{ display: 'block', fontWeight: 600, color: '#1f2937', overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>{g.caption || g.name}</span>
+                    <span style={{ display: 'block', fontSize: 11.5, color: '#9ca3af' }}>{countLeaves(g)} items</span>
+                  </span>
+                </button>
+              ))}
+            </div>
+          </div>
+        )}
       </div>
     </div>
   )
@@ -1416,11 +1954,20 @@ export default function Home() {
   // ── Session validity polling — detects kick/deactivation every 10s ──────────
   // Only while this browser tab is visible (a background tab polled the server forever);
   // coming back to the tab checks straight away.
+  // The poll also returns the user's current chat / chatbot flags (css-admin → Users),
+  // so switching them takes effect without signing in again (the login copy was stale).
+  const [liveUserFlags, setLiveUserFlags] = useState<{ chat?: string | null; chatbot?: string | null } | null>(null)
   useEffect(() => {
     if (!app) return
     const poll = async () => {
       if (document.hidden) return
-      try { await checkSession(app) } catch { /* interceptor handles USER_INACTIVE → logout */ }
+      try {
+        const r: any = await checkSession(app)
+        const f = r?.data?.user
+        if (f && typeof f === 'object') {
+          setLiveUserFlags(prev => (prev && prev.chat === f.chat && prev.chatbot === f.chatbot) ? prev : { chat: f.chat, chatbot: f.chatbot })
+        }
+      } catch { /* interceptor handles USER_INACTIVE → logout */ }
     }
     poll()
     const id = setInterval(poll, 10_000)
@@ -1464,7 +2011,8 @@ export default function Home() {
   const [chatPluginAvail, setChatPluginAvail] = useState(false)
   // chatEnabled = plugin installed AND Security→Chat=true AND user chat='T'
   const _appChatOn = (svc.appProperties as any)?.others?.chat === true
-  const _userChatOn = String((user as any)?.chat ?? 'F').trim().toUpperCase() === 'T'
+  // live flag from the session poll wins over the copy saved at login
+  const _userChatOn = String(liveUserFlags?.chat ?? (user as any)?.chat ?? 'F').trim().toUpperCase() === 'T'
   const chatEnabled = !isQRLogin && chatPluginAvail && _appChatOn && _userChatOn
   // Chatbot: separate from chat plugin — reads chatbot_config.enabled from server
   const [chatbotEnabled, setChatbotEnabled] = useState(false)
@@ -1502,12 +2050,12 @@ export default function Home() {
   useEffect(() => {
     if (!app) return
     // Read directly from auth store user — most reliable source
-    const userChatbot = String((user as any)?.chatbot ?? 'F').trim().toUpperCase()
+    const userChatbot = String(liveUserFlags?.chatbot ?? (user as any)?.chatbot ?? 'F').trim().toUpperCase()
     if (userChatbot !== 'T') { setChatbotEnabled(false); return }
     apiInstance.get(`/api/chatbot/${app}/config`)
       .then(r => { setChatbotEnabled(r.data?.config?.enabled === true) })
       .catch(() => { setChatbotEnabled(false) })
-  }, [app, user])
+  }, [app, user, liveUserFlags?.chatbot])
 
   // ── Check if com.css.chat plugin is installed ───────────────────────────
   useEffect(() => {
@@ -1515,7 +2063,10 @@ export default function Home() {
       .then((r: any) => {
         const list: any[] = r.data?.data ?? []
         // Chat available only when installed AND running (status !== 'Not Installed')
-        setChatPluginAvail(list.some((p: any) => p.id === 'com.css.chat' && p.installed === true))
+        // /api/plugins reports status ('Running' / 'Not Installed'), not an `installed`
+        // flag — checking installed === true alone meant chat never appeared for anyone
+        setChatPluginAvail(list.some((p: any) => p.id === 'com.css.chat' &&
+          (p.installed === true || (p.status != null && !/not\s*installed|disabled|stopped/i.test(String(p.status))))))
       })
       .catch(() => setChatPluginAvail(false))
   }, [])
@@ -1646,7 +2197,7 @@ export default function Home() {
     }
     // Seed from already-loaded notifications (first poll may have fired before mount)
     if (svc.latestNotifications?.length > 0) {
-      setNotifications(svc.latestNotifications)
+      setNotifications(svc.latestNotifications); setNotifTotal(svc.notificationTotal)
       if (!notifShownRef.current) {
         notifShownRef.current = true
         if (isMobile) showMobilePopup(svc.latestNotifications)
@@ -1655,7 +2206,7 @@ export default function Home() {
     }
 
     const unsub = svc.notificationSubject.subscribe((rows: any[]) => {
-      setNotifications(rows)
+      setNotifications(rows); setNotifTotal(svc.notificationTotal)
       if (!notifShownRef.current && rows.length > 0) {
         notifShownRef.current = true
         if (isMobile) showMobilePopup(rows)
@@ -1680,6 +2231,29 @@ export default function Home() {
       return next
     })
   }, [favStoreKey])
+  // Recently opened screens (per app + user, newest first) — shown on the home dashboard
+  const recentStoreKey = `css_recent_${app || ''}_${user?.username || ''}`
+  const [recents, setRecents] = useState<string[]>(() => {
+    try { return JSON.parse(localStorage.getItem(recentStoreKey) || '[]') } catch { return [] }
+  })
+  // How often each screen was opened (per app + user) — drives "Most used" on the home dashboard
+  const usageStoreKey = `css_usage_${app || ''}_${user?.username || ''}`
+  const [usage, setUsage] = useState<Record<string, number>>(() => {
+    try { return JSON.parse(localStorage.getItem(usageStoreKey) || '{}') } catch { return {} }
+  })
+  const recordRecentRef = useRef<(key: string) => void>(() => {})
+  recordRecentRef.current = (key: string) => {
+    setRecents(prev => {
+      const next = [key, ...prev.filter(k => k !== key)].slice(0, 8)
+      try { localStorage.setItem(recentStoreKey, JSON.stringify(next)) } catch { /* ignore */ }
+      return next
+    })
+    setUsage(prev => {
+      const next = { ...prev, [key]: (prev[key] || 0) + 1 }
+      try { localStorage.setItem(usageStoreKey, JSON.stringify(next)) } catch { /* ignore */ }
+      return next
+    })
+  }
   // Favourites section expand/collapse (persisted)
   const favCollapseKey = `css_favs_collapsed_${app || ''}_${user?.username || ''}`
   const [favsOpen, setFavsOpen] = useState<boolean>(() => {
@@ -1702,12 +2276,18 @@ export default function Home() {
     walk(items)
     return out
   }, [])
-  const favItems = (() => {
-    const leaves = flattenLeaves(menu)
-    return favs
-      .map(k => leaves.find(l => favKey(l) === k))
-      .filter((x): x is MenuItem => !!x)
-  })()
+  const menuLeaves = useMemo(() => flattenLeaves(menu), [menu, flattenLeaves])
+  const favItems = favs
+    .map(k => menuLeaves.find(l => favKey(l) === k))
+    .filter((x): x is MenuItem => !!x)
+  const recentItems = recents
+    .map(k => menuLeaves.find(l => favKey(l) === k))
+    .filter((x): x is MenuItem => !!x)
+  // Top 8 by open count; only screens still in this user's menu
+  const mostUsedItems = menuLeaves
+    .filter(l => (usage[favKey(l)] || 0) > 0)
+    .sort((a, b) => (usage[favKey(b)] || 0) - (usage[favKey(a)] || 0))
+    .slice(0, 8)
 
 
   useEffect(() => {
@@ -1717,6 +2297,8 @@ export default function Home() {
   }, [])
   const [appTitle, setAppTitle] = useState(app || '')
   const [paramOpen, setParamOpen] = useState(false)
+  // reopened from the sidebar gear (not the login flow) → the window offers Cancel / Esc
+  const [paramCancelable, setParamCancelable] = useState(false)
   const [paramAuto, setParamAuto] = useState(false)
   const [parameters, setParameters] = useState<any[]>([])
   const [searchText, setSearchText] = useState('')
@@ -1876,6 +2458,21 @@ export default function Home() {
   const [changePwdOpen,   setChangePwdOpen]   = useState(false)
   const [pwdForced,       setPwdForced]       = useState(false)
   const [notifications,   setNotifications]   = useState<any[]>([])
+  // badge = all pending on the server (the list itself is capped at maxNotifications)
+  const [notifTotal, setNotifTotal] = useState(0)
+  const notifCount = Math.max(notifTotal, notifications.length)
+  /** remove one card by its id (not its list position — a poll may have reordered the list) */
+  const dropNotif = (n: any) => {
+    const id = String(n?.id ?? n?.notification_id)
+    setNotifications(prev => prev.filter(x => String(x.id ?? x.notification_id) !== id))
+    setNotifTotal(t => Math.max(0, t - 1))
+  }
+  // the scheduler's WebSocket push (notification_refresh) → re-poll now instead of in 30 s
+  useEffect(() => {
+    const onPush = () => svc.refreshNotifications()
+    window.addEventListener('css:notification_refresh', onPush)
+    return () => window.removeEventListener('css:notification_refresh', onPush)
+  }, [svc])
   const [notifOpen,       setNotifOpen]       = useState(false)
   const avatarRef = useRef<HTMLDivElement>(null)
 
@@ -1902,7 +2499,8 @@ export default function Home() {
   else document.documentElement.classList.remove('css-custom-theme')
 
   // Active page name = active tab's pageName (for menu highlight)
-  const activePageName = tabs.find(t => t.id === activeTabId)?.pageName ?? null
+  // (a page tab's key is "composite:<name>" — the menu item matches on its name)
+  const activePageName = tabs.find(t => t.id === activeTabId)?.pageName?.replace(/^composite:/, '') ?? null
   // Session locked: session_logout === '1' → show the "Session Closed" screen
   // (the menu is also emptied by loadMenu's 'Lock' branch).
   const locked = String((svc.variables as any)?.session_logout ?? '') === '1'
@@ -1917,6 +2515,7 @@ export default function Home() {
       // (the safe default — never silently skip the window for a 'T' user).
       const appFlag = String((user as any)?.application ?? '').trim().toUpperCase()
       setParamAuto(appFlag === 'F')
+      setParamCancelable(false)
       setParamOpen(true)
     } else {
       setMenuLoading(true)
@@ -1984,6 +2583,11 @@ export default function Home() {
     const title = raw.replace(/\{([a-zA-Z_][a-zA-Z0-9_.]*)\}/g, (_: string, k: string) => {
       const v = vars[k]; return v != null ? String(v) : ''
     })
+      // Before the parameters are chosen the {company}/{branch} tokens are empty, which
+      // left "Accounts:-" — drop separators left dangling at the end and double spaces.
+      .replace(/\s{2,}/g, ' ')
+      .replace(/[\s:;,|/\\\-–—]+$/, '')
+      .trim()
     setAppTitle(title || app || '')
   }, [svc.appProperties, app, varTick])
 
@@ -2139,8 +2743,38 @@ export default function Home() {
     return () => { svc.onOpenPage = undefined }
   }, [svc, openPageTab])
 
+  // Module dashboard tab (first-level accordion expanded) and its page cards
+  useEffect(() => {
+    const onModule = (e: Event) => {
+      const it = (e as CustomEvent).detail as MenuItem
+      if (!it?.name) return
+      const id = `mod_${it.name}`
+      setTabs(prev => prev.some(t => t.id === id) ? prev : [...prev, {
+        id, pageName: `__module__${it.name}`, caption: it.caption || it.name, pagetype: 'Module',
+        page: { _module: it, caption: it.caption || it.name }, loading: false,
+      }])
+      setActiveTabId(id)
+    }
+    window.addEventListener('css:openModuleDash', onModule)
+    // full Notifications view (main dashboard card → item / View all)
+    const onNotifView = (e: Event) => {
+      const focusId = (e as CustomEvent).detail?.focusId as string | undefined
+      const id = 'notif_view'
+      setTabs(prev => prev.some(t => t.id === id)
+        ? prev.map(t => t.id === id ? { ...t, page: { ...t.page, focusId }, loadKey: `nv_${Date.now()}` } : t)
+        : [...prev, { id, pageName: '__notifications__', caption: 'Notifications', pagetype: 'Notifications',
+            page: { _notifView: true, focusId, caption: 'Notifications' }, loading: false, loadKey: `nv_${Date.now()}` }])
+      setActiveTabId(id)
+    }
+    window.addEventListener('css:openNotifView', onNotifView)
+    return () => {
+      window.removeEventListener('css:openModuleDash', onModule)
+      window.removeEventListener('css:openNotifView', onNotifView)
+    }
+  }, [])
   const handleSelectMenu = useCallback(async (item: MenuItem) => {
     if ((item.children?.length ?? 0) > 0) return
+    recordRecentRef.current(favKey(item))
     if (item.pagetype === 'external') {
       window.open(item.url, '_blank', 'noopener,noreferrer'); return
     }
@@ -2178,13 +2812,21 @@ export default function Home() {
     }
 
     if (item.pagetype === 'Composite') {
-      const pageName = item.pagecat || item.name
-      const existing = tabs.find(t => t.pageName === pageName)
-      if (existing) { setActiveTabId(existing.id); return }
+      // own key: pagecat of a page = its name, which a SCREEN tab can also have — opening
+      // page "customer" just focused the open "customer" screen (and the other way round)
+      const pageName = `composite:${item.name || item.pagecat}`
       let cfg: any = {}
       try { cfg = item.pagedata ? JSON.parse(item.pagedata) : {} } catch { cfg = {} }
+      const existing = tabs.find(t => t.pageName === pageName)
+      if (existing) {
+        // the page was changed in the designer (a newer menu) → the open tab shows the new layout
+        const oldCfg = (existing as any).page?._composite
+        if (JSON.stringify(oldCfg ?? {}) !== JSON.stringify(cfg))
+          setTabs(prev => prev.map(t => t.id === existing.id ? { ...t, page: { ...(t as any).page, _composite: cfg } } : t))
+        setActiveTabId(existing.id); return
+      }
       const tabId = `tab_${Date.now()}`
-      const compositeCaption = item.caption || pageName
+      const compositeCaption = item.caption || item.name || item.pagecat
       setTabs(prev => [...prev, {
         id: tabId, pageName, caption: compositeCaption, pagetype: 'Composite',
         page: { _composite: cfg, caption: compositeCaption }, loading: false,
@@ -2266,6 +2908,41 @@ export default function Home() {
       setActiveTabId(prev => prev === tabId ? null : prev)
     }
   }, [svc, tabs])
+  // "Open" on a module dashboard's notification — same handling as the bell's link button
+  useEffect(() => {
+    const onOpenNotif = (e: Event) => {
+      const n = (e as CustomEvent).detail as any
+      if (!n) return
+      const lt = String(n.linktype || '').toLowerCase()
+      if (lt === 'report' && n.link) {
+        const params = n.linkvalue ? { _notifParam: n.linkvalue } : {}
+        const existing = tabs.find(t => t.pageName === n.link)
+        if (existing) {
+          setTabs(prev => prev.map(t => t.id === existing.id ? { ...t, linkParams: params, loadKey: `notif_${Date.now()}` } : t))
+          setActiveTabId(existing.id)
+        } else openPageTab('report', n.link, params, false, false)
+      } else if ((lt === 'screen' || lt === 'form' || lt === 'page') && n.link) {
+        let params: Record<string, any> = {}; let lcate: string | undefined
+        if (n.linkvalue) {
+          try {
+            const p = JSON.parse(n.linkvalue)
+            if (p && typeof p === 'object' && p.recid) { params = { _recid: p.recid }; lcate = 'load' }
+            else if (p && typeof p === 'object') { params = p; lcate = 'open' }
+            else if (p !== null && p !== '') { params = { _recid: p }; lcate = 'load' }
+          } catch { params = {} }
+        }
+        openPageTab('screen', n.link, params, false, false, lcate)
+      } else if (n.url || n.link) window.open(n.url || n.link, '_blank', 'noopener,noreferrer')
+    }
+    window.addEventListener('css:openNotification', onOpenNotif)
+    return () => window.removeEventListener('css:openNotification', onOpenNotif)
+  }, [tabs, openPageTab])
+  // a page card on a module dashboard opens like a menu click
+  useEffect(() => {
+    const onOpenItem = (e: Event) => { const it = (e as CustomEvent).detail as MenuItem; if (it?.name) handleSelectMenu(it) }
+    window.addEventListener('css:openMenuItem', onOpenItem)
+    return () => window.removeEventListener('css:openMenuItem', onOpenItem)
+  }, [handleSelectMenu])
 
   // ── Close tab ─────────────────────────────────────────────────────────────
   const doCloseTab = useCallback((id: string) => {
@@ -2286,6 +2963,26 @@ export default function Home() {
       return next
     })
   }, [svc])
+
+  // first-level module collapsed in the side menu → its module dashboard tab closes too
+  useEffect(() => {
+    const onClose = (e: Event) => {
+      const name = ((e as CustomEvent).detail as MenuItem | undefined)?.name
+      if (name) doCloseTab(`mod_${name}`)
+    }
+    window.addEventListener('css:closeModuleDash', onClose)
+    // module tab → "Back to Home": that tab closes and Home shows; other open tabs stay (tab bar)
+    const onHome = (e: Event) => {
+      const closeId = (e as CustomEvent).detail?.closeId as string | undefined
+      if (closeId) setTabs(prev => prev.filter(t => t.id !== closeId))
+      setActiveTabId(null)
+    }
+    window.addEventListener('css:goHome', onHome)
+    return () => {
+      window.removeEventListener('css:closeModuleDash', onClose)
+      window.removeEventListener('css:goHome', onHome)
+    }
+  }, [doCloseTab])
 
   const handleCloseTab = useCallback((id: string) => {
     // Only show guard when closing the active tab with unsaved changes
@@ -2752,7 +3449,9 @@ export default function Home() {
                 setSearchText(''); setSearchOpen(false)
                 handleSelectMenu(item as MenuItem)
               } else if (e.key === 'Escape') {
-                setSearchOpen(false)
+                // first Escape closes the list and clears the box; the old text is never useful afterwards
+                setSearchOpen(false); setSearchText(''); setSearchResults([])
+                ;(e.currentTarget as HTMLInputElement).blur()
               }
             }}
             style={{
@@ -2885,11 +3584,11 @@ export default function Home() {
               <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round">
                 <path d="M18 8A6 6 0 0 0 6 8c0 7-3 9-3 9h18s-3-2-3-9"/><path d="M13.73 21a2 2 0 0 1-3.46 0"/>
               </svg>
-              {notifications.length > 0 && (
+              {notifCount > 0 && (
                 <span style={{ position: 'absolute', top: 8, right: 6, minWidth: 16, height: 16,
                   borderRadius: 8, background: '#ef4444', color: '#fff', padding: '0 4px',
                   fontSize: 10, fontWeight: 700, display: 'flex', alignItems: 'center', justifyContent: 'center' }}>
-                  {notifications.length > 9 ? '9+' : notifications.length}
+                  {notifCount > 9 ? '9+' : notifCount}
                 </span>
               )}
             </button>
@@ -2915,10 +3614,10 @@ export default function Home() {
                       <path d="M18 8A6 6 0 0 0 6 8c0 7-3 9-3 9h18s-3-2-3-9"/><path d="M13.73 21a2 2 0 0 1-3.46 0"/>
                     </svg>
                     <span style={{ fontWeight: 700, fontSize: 14, color: '#111' }}>Notifications</span>
-                    {notifications.length > 0 && (
+                    {notifCount > 0 && (
                       <span style={{ background: primary, color: '#fff', borderRadius: 10,
                         padding: '1px 7px', fontSize: 11, fontWeight: 700 }}>
-                        {notifications.length}
+                        {notifCount}
                       </span>
                     )}
                   </div>
@@ -2929,8 +3628,8 @@ export default function Home() {
                 {notifications.length > 0 && (
                   <div style={{ padding: '6px 12px 2px', display: 'flex', justifyContent: 'flex-end' }}>
                     <button onClick={async () => {
-                      await Promise.all(notifications.map(n => svc.markNotificationRead(n.id || n.notification_id)))
-                      setNotifications([])
+                      // every pending one on the server, not just the capped list shown here
+                      if (await svc.markAllNotificationsRead()) { setNotifications([]); setNotifTotal(0) }
                     }} style={{ fontSize: 11, fontWeight: 600, color: primary,
                       background: 'none', border: 'none', cursor: 'pointer', textDecoration: 'underline' }}>
                       ✓ Mark all as read
@@ -2995,8 +3694,7 @@ export default function Home() {
                                 if (lt === 'chat') {
                                   setChatOpen(true); setChatUnread(0)
                                   // Mark read
-                                  await svc.markNotificationRead(n.id || n.notification_id)
-                                  setNotifications(prev => prev.filter((_, idx) => idx !== i))
+                                  if (await svc.markNotificationRead(n.id || n.notification_id)) dropNotif(n)
                                 } else if (lt === 'report') {
                                   const params = n.linkvalue ? { _notifParam: n.linkvalue } : {}
                                   // Force reload even if tab already open
@@ -3017,18 +3715,22 @@ export default function Home() {
                                   if (n.linkvalue) {
                                     try {
                                       const parsed = JSON.parse(n.linkvalue)
-                                      if (parsed?.recid) {
+                                      if (parsed && typeof parsed === 'object' && parsed.recid) {
                                         params = { _recid: parsed.recid }
                                         lcate  = 'load'
-                                      } else {
+                                      } else if (parsed && typeof parsed === 'object') {
                                         params = parsed
                                         lcate  = 'open'
+                                      } else if (parsed !== null && parsed !== '') {
+                                        // a bare id ("123") is the record to load
+                                        params = { _recid: parsed }
+                                        lcate  = 'load'
                                       }
                                     } catch {
                                       params = {}
                                     }
                                   }
-                                  openPageTab('screen', n.link || n.linkvalue, params, false, false, lcate)
+                                  if (n.link) openPageTab('screen', n.link, params, false, false, lcate)   // no page name → nothing to open
                                 } else if (n.url || n.link) {
                                   window.open(n.url || n.link, '_blank', 'noopener,noreferrer')
                                 }
@@ -3052,8 +3754,7 @@ export default function Home() {
                             ) : <div />}
                             <button
                               onClick={async () => {
-                                await svc.markNotificationRead(n.id || n.notification_id)
-                                setNotifications(prev => prev.filter((_, idx) => idx !== i))
+                                if (await svc.markNotificationRead(n.id || n.notification_id)) dropNotif(n)
                               }}
                               style={{ fontSize: 11, fontWeight: 600, color: typeColor,
                                 background: typeBg, border: `1px solid ${typeColor}40`,
@@ -3181,6 +3882,37 @@ export default function Home() {
           />
         )}
 
+        {/* ── Collapsed rail (desktop): the top-level icons stay one click away ── */}
+        {!menuTop && !sidebarOpen && !isMobile && menu.length > 0 && (
+          <div className="css-menu-rail" style={{
+            width: 52, flexShrink: 0, overflowY: 'auto', overflowX: 'hidden',
+            background: customTheme ? '#f8fafc' : '#fff',
+            borderRight: menuSide === 'right' ? 'none' : '1px solid #eef0f3',
+            borderLeft: menuSide === 'right' ? '1px solid #eef0f3' : 'none',
+            display: 'flex', flexDirection: 'column', alignItems: 'center', padding: '6px 0', gap: 2,
+          }}>
+            {menu.map(it => {
+              const group = (it.children?.length ?? 0) > 0
+              const active = !group && (it.pagecat === activePageName || it.name === activePageName)
+              return (
+                <button key={it.name} type="button" title={it.caption || it.name}
+                  onClick={() => group ? setSidebarOpen(true) : handleSelectMenu(it)}
+                  style={{
+                    width: 40, height: 36, border: 'none', borderRadius: 8, cursor: 'pointer', flexShrink: 0,
+                    background: active ? primary + '18' : 'transparent', color: primary,
+                    display: 'inline-flex', alignItems: 'center', justifyContent: 'center',
+                  }}
+                  onMouseEnter={e => { if (!active) e.currentTarget.style.background = '#f3f4f6' }}
+                  onMouseLeave={e => { if (!active) e.currentTarget.style.background = 'transparent' }}>
+                  {group || it.icon
+                    ? <FolderIcon icon={it.icon} size={15} color={primary} />
+                    : <span style={{ color: primary }}><PageIcon pagetype={it.pagetype} /></span>}
+                </button>
+              )
+            })}
+          </div>
+        )}
+
         {/* ── Sidebar ── */}
         {!menuTop && (
         <div className={`css-sidebar${sidebarOpen ? '' : ' css-sidebar-closed'}${menuSide === 'right' ? ' css-sidebar-right' : ''}`} style={{
@@ -3272,16 +4004,16 @@ export default function Home() {
             {/* Sidebar footer */}
             <div style={{
               padding: '8px 14px', borderTop: '1px solid #f0f0f0',
-              fontSize: 10, color: '#9ca3af',
+              fontSize: 12, color: '#6b7280',
               display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 8,
             }}>
               <button onClick={() => setPrivacyOpen(true)}
                 style={{ background: 'none', border: 'none', cursor: 'pointer',
-                  fontSize: 10, color: '#9ca3af', padding: 0, textDecoration: 'underline' }}
+                  fontSize: 12, color: '#6b7280', padding: 0, textDecoration: 'underline' }}
                 title="Privacy Notice — DPDP Act 2023">
                 🔏 Privacy
               </button>
-              <span style={{ color: secondary, flex: 1, textAlign: 'right' }}>
+              <span style={{ color: secondary, flex: 1, textAlign: 'right', whiteSpace: 'nowrap', overflow: 'hidden', textOverflow: 'ellipsis' }}>
                 Champion Soft Solutions
               </span>
               {/* Change app parameters — only visible when the app actually has any */}
@@ -3350,9 +4082,27 @@ export default function Home() {
 
           {/* Tab content — render ALL tabs, show only active (preserves state) */}
           <div style={{ flex: 1, overflow: 'hidden', position: 'relative', display: 'flex', flexDirection: 'column', minHeight: 0, height: 0 }}>
-            {tabs.length === 0 ? (
-              <EmptyState />
-            ) : tabs.map(tab => (
+            {/* Home: no tab open, or none active (module tab → Back to Home; the other tabs stay
+                open, hidden, and come back from the tab bar) */}
+            {!tabs.some(t => t.id === activeTabId) && (
+              <HomeDashboard
+                username={user?.username || ''} appTitle={appTitle}
+                menu={menu} leaves={menuLeaves} mostUsedItems={mostUsedItems} usage={usage} recentItems={recentItems}
+                notifications={notifications} notifTotal={notifTotal} primary={primary}
+                showNotifications={!isQRLogin && (svc.appProperties as any)?.others?.notifications !== false}
+                onOpen={handleSelectMenu}
+                onOpenMenu={(groupName?: string) => {
+                  setSidebarOpen(true)
+                  // Module card → open that group in the menu (same event the menu search uses:
+                  // expands an accordion group / opens a flyout group and highlights it)
+                  if (groupName) setTimeout(() => window.dispatchEvent(
+                    new CustomEvent('css:highlightMenu', { detail: { name: groupName, path: [groupName] } })), 150)
+                }}
+                onOpenNotifications={() => setNotifOpen(true)}
+                chatUnread={chatUnread}
+                onOpenChat={chatEnabled ? () => { setChatOpen(true); setChatUnread(0) } : undefined} />
+            )}
+            {tabs.map(tab => (
               <div key={tab.id} style={{
                 position: tab.id === activeTabId ? 'relative' : 'absolute',
                 inset: tab.id === activeTabId ? undefined : 0,
@@ -3387,6 +4137,7 @@ export default function Home() {
         autoConfirm={paramAuto}
         onOk={handleParamOk}
         onLogout={handleLogout}
+        onCancel={paramCancelable ? () => setParamOpen(false) : undefined}
       />
 
       {/* ── Built-in calculator (Alt+Shift+C; Alt+C where there is no Windows Calculator) ── */}
@@ -3488,7 +4239,7 @@ export default function Home() {
         anchor={avatarRef.current}
         username={user?.username}
         userrole={(user as any)?.userrole}
-        version={(svc.appProperties as any)?.version || '3.1'}
+        version={APP_VERSION_SHORT}
         primary={primary}
         showLogoutSession={(() => {
           const u = String((svc.variables as any)?.usersessionlogin ?? '').trim().toLowerCase()
@@ -3546,6 +4297,7 @@ export default function Home() {
           // real window (the user explicitly chose to change parameters).
           setParameters(svc.appProperties?.parameters ?? [])
           setParamAuto(false)
+          setParamCancelable(true)
           setParamOpen(true)
         }}
         onCancel={() => setParamConfirm(false)}
@@ -3731,11 +4483,12 @@ export default function Home() {
                       if (notifPopup.linkvalue) {
                         try {
                           const p = JSON.parse(notifPopup.linkvalue)
-                          if (p?.recid) { params = { _recid: p.recid }; lcate = 'load' }
-                          else { params = p; lcate = 'open' }
+                          if (p && typeof p === 'object' && p.recid) { params = { _recid: p.recid }; lcate = 'load' }
+                          else if (p && typeof p === 'object') { params = p; lcate = 'open' }
+                          else if (p !== null && p !== '') { params = { _recid: p }; lcate = 'load' }
                         } catch { params = {} }
                       }
-                      openPageTab('screen', notifPopup.link || notifPopup.linkvalue, params, false, false, lcate)
+                      if (notifPopup.link) openPageTab('screen', notifPopup.link, params, false, false, lcate)
                     } else if (notifPopup.url || notifPopup.link) {
                       window.open(notifPopup.url || notifPopup.link, '_blank')
                     }

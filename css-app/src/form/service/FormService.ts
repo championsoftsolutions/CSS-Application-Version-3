@@ -32,6 +32,7 @@ export interface IField {
   isCalculated?: boolean   // true (default): readonly, always = expr. false: expr is initial default only; user can override
   recalcOnLoad?: boolean   // true: always recalculate on record open, ignore stored DB value
   dateMode?: 'date' | 'time' | 'datetime'; dateFormat?: string
+  timeFormat?: 'HH:MM' | 'HH:MM:SS'   // Date Mode = Time (default HH:MM)
   colWith?: number; colspan?: number; row?: number
   mColWith?: number; tColWith?: number
   group?: string; color?: string
@@ -79,6 +80,11 @@ export interface IDocument {
   fields: IField[]; groups: any[]; noofCol: number
   readonly: boolean; hidden: boolean; height: number
   showTitle: boolean; showTotal: boolean; tableWidth?: number
+  /** Grid row entry: 'grid' (inline, default) · 'popup' (Add / Edit in a form popup, grid is display only)
+   *  · 'both' (inline editing, and Add / Edit can use the popup) */
+  rowEntry?: 'grid' | 'popup' | 'both'
+  rowEntryCols?: number    // popup form columns (1-4, default 2)
+  rowEntryWidth?: number   // popup width in px (default 720)
   rowControl?: string; deleteControl?: string
   allowNewRow: boolean; allowDelRow: boolean; allowEmpty: boolean
   allowChanges: boolean; events?: Record<string, string>
@@ -320,7 +326,7 @@ async function getAutoGenerateValue(
     if (!srcSQL) return null
 
     const extractParams = (sql: string) =>
-      [...sql.matchAll(/:([a-zA-Z_][a-zA-Z0-9_]*)/g)].map(m => m[1])
+      [...sql.matchAll(/(?<!:):([a-zA-Z_][a-zA-Z0-9_]*)/g)].map(m => m[1])
 
     const buildBinds = (params: string[]) => {
       const binds: Record<string, any> = {}
@@ -481,7 +487,7 @@ export function optLabelCol(field: any, cols: string[], valueCol: string): strin
 }
 
 export function optionalSqlParams(sql?: string): Set<string> {
-  return new Set([...String(sql ?? '').matchAll(/:([a-zA-Z_][a-zA-Z0-9_]*)\*/g)].map(m => m[1].toLowerCase()))
+  return new Set([...String(sql ?? '').matchAll(/(?<!:):([a-zA-Z_][a-zA-Z0-9_]*)\*/g)].map(m => m[1].toLowerCase()))
 }
 const _isOptP = (sql: string | undefined, p: string) => optionalSqlParams(sql).has(String(p).toLowerCase())
 
@@ -2837,7 +2843,7 @@ export class FormService {
       const gridNames = new Set<string>((doc.fields ?? []).map((f: any) => String(f.name).toLowerCase()))
       const sqlFs = (doc.fields as any[]).filter(f => {
         if (!(f.exprMode === 'sql' && f.sql?.sql?.trim())) return false
-        const ps = (String(f.sql.sql).match(/:([a-zA-Z_][a-zA-Z0-9_]*)/g) ?? []).map(x => x.slice(1).toLowerCase())
+        const ps = (String(f.sql.sql).match(/(?<!:):([a-zA-Z_][a-zA-Z0-9_]*)/g) ?? []).map(x => x.slice(1).toLowerCase())
         return ps.some(p => changed.includes(p) && !gridNames.has(p))
       })
       const rows: any[] = (this.values[doc.tableName] as any[]) ?? []
@@ -2846,7 +2852,7 @@ export class FormService {
       await Promise.all(rows.map(async (row, ri) => {
         for (const f of sqlFs) {
           if (!f.readonly && f.isCalculated === false && this.userModifiedFields?.has(`${doc.tableName}.${ri}.${f.name}`)) continue
-          const names = [...new Set((String(f.sql.sql).match(/:([a-zA-Z_][a-zA-Z0-9_]*)/g) ?? []).map(x => x.slice(1)))]
+          const names = [...new Set((String(f.sql.sql).match(/(?<!:):([a-zA-Z_][a-zA-Z0-9_]*)/g) ?? []).map(x => x.slice(1)))]
           const opt = optionalSqlParams(f.sql.sql)
           const params: Record<string, any> = {}
           let missing = false
@@ -3243,6 +3249,35 @@ export class FormService {
    * it was deleted, and the row moving into its slot inherited its user-modified flags.
    * Call BEFORE setGridRows so the recalculation sees the shifted flags.
    */
+  /** A row inserted at `idx` (grid right-click → Insert Row): per-row state of the rows from
+   *  `idx` down moves one place down with them — the mirror of _shiftRowStateOnDelete. */
+  _shiftRowStateOnInsert(docName: string, tblName: string, idx: number) {
+    const ov = this.rowOverrides[docName]
+    if (ov) {
+      const next: typeof ov = {}
+      for (const [k, v] of Object.entries(ov)) {
+        const i = Number(k)
+        next[i < idx ? i : i + 1] = v
+      }
+      this.rowOverrides = { ...this.rowOverrides, [docName]: next }
+    }
+    if (this.userModifiedFields?.size) {
+      const pre = `${tblName}.`
+      const next = new Set<string>()
+      for (const key of this.userModifiedFields) {
+        if (!key.startsWith(pre)) { next.add(key); continue }
+        const rest = key.slice(pre.length)
+        const dot = rest.indexOf('.')
+        const i = Number(rest.slice(0, dot))
+        if (dot < 0 || isNaN(i)) { next.add(key); continue }
+        next.add(i < idx ? key : `${pre}${i + 1}${rest.slice(dot)}`)
+      }
+      this.userModifiedFields = next
+    }
+    const a = this.activeRowIndex[docName]
+    if (a !== undefined && a !== null && a >= idx) this.setActiveRowIndex(docName, a + 1)
+  }
+
   _shiftRowStateOnDelete(docName: string, tblName: string, idx: number) {
     const ov = this.rowOverrides[docName]
     if (ov) {
@@ -3464,7 +3499,11 @@ export class FormService {
                 const keys = Object.keys(scope).filter(k => /^[a-zA-Z_$][a-zA-Z0-9_$]*$/.test(k))
                 const vals = keys.map(k => scope[k])
                 // eslint-disable-next-line no-new-func
-                const result = new Function(...keys, `"use strict"; try { return (${f.expression}) } catch(e) { return undefined }`)(...vals)
+                let result = new Function(...keys, `"use strict"; try { return (${f.expression}) } catch(e) { return undefined }`)(...vals)
+                // a numeric field holds its own decimals (346.5 + 8.66 + 8.66 + 0.18 is 363.99999999999994
+                // in JS) — same rounding as every other expression path, or "amount === totamt" fails
+                if (f.fieldType === 'numeric' && typeof result === 'number' && Number.isFinite(result))
+                  result = roundHalf(result, f.fieldDecimal ?? 2)
                 if (result !== undefined && result !== null) {
                   updates[f.name] = result
                   labelScope[f.name] = result
@@ -3498,7 +3537,7 @@ export class FormService {
       // Check sql.params explicitly, OR auto-detect :tokens from SQL, OR SVR relations
       const storedP: string[] = Array.isArray(f.sql?.params) ? f.sql.params.filter((p: any) => typeof p === 'string' && p.trim()) : []
       const tokenP: string[] = storedP.length === 0
-        ? (f.sql.sql.match(/:([a-zA-Z_][a-zA-Z0-9_]*)/g) ?? []).map((m: string) => m.slice(1))
+        ? (f.sql.sql.match(/(?<!:):([a-zA-Z_][a-zA-Z0-9_]*)/g) ?? []).map((m: string) => m.slice(1))
         : []
       const effectiveParams = storedP.length > 0 ? storedP : tokenP
       // Also check SVR-type relations (field depends on resolvedField as a filter param)
@@ -3551,7 +3590,7 @@ export class FormService {
         const storedEffP: string[] = Array.isArray(f.sql?.params) ? f.sql.params.filter((p: any) => typeof p === 'string' && p.trim()) : []
         // every :param of the SQL (the stored list can miss some, e.g. :username) — same params as the
         // field's own options load, so both are one (deduplicated) request
-        const tokenEffP: string[] = (f.sql.sql.match(/:([a-zA-Z_][a-zA-Z0-9_]*)/g) ?? []).map((m: string) => m.slice(1))
+        const tokenEffP: string[] = (f.sql.sql.match(/(?<!:):([a-zA-Z_][a-zA-Z0-9_]*)/g) ?? []).map((m: string) => m.slice(1))
         const effectiveP: string[] = Array.from(new Set([...tokenEffP, ...storedEffP]))
         // application variables (username, login_company …) for params with no form value
         for (const p of effectiveP) {
@@ -5101,7 +5140,7 @@ export class FormService {
         // bloats the request, and can cause type-mismatch errors when unrelated fields
         // (e.g. array values, numeric FKs) collide with SQL column names.
         const sqlParamNames = new Set(
-          (fs.sql.sql.match(/:([a-zA-Z_][a-zA-Z0-9_]*)/g) ?? []).map((p: string) => p.slice(1).toLowerCase())
+          (fs.sql.sql.match(/(?<!:):([a-zA-Z_][a-zA-Z0-9_]*)/g) ?? []).map((p: string) => p.slice(1).toLowerCase())
         )
         // Also include appVars params that the SQL uses (e.g. :username, :login_company)
         const snap: Record<string, any> = {}
@@ -5192,7 +5231,7 @@ export class FormService {
         })
         // Build the same stableSnapshot key that useFieldOptions uses so preloadIsValid
         // matches and SmartField skips its duplicate fetch after loadDatasource() runs.
-        const sqlParamList = [...(fs.sql.sql.match(/:([a-zA-Z_][a-zA-Z0-9_]*)/g) ?? [])]
+        const sqlParamList = [...(fs.sql.sql.match(/(?<!:):([a-zA-Z_][a-zA-Z0-9_]*)/g) ?? [])]
           .map((p: string) => p.slice(1).toLowerCase())
           .filter((v, i, a) => a.indexOf(v) === i)  // deduplicate
         const snapshotKey = sqlParamList.length === 0
@@ -5379,7 +5418,7 @@ export class FormService {
                 try {
                   const sql: string = f.sql.sql
                   const paramNames: string[] = [...new Set<string>(
-                    (sql.match(/:([a-zA-Z_][a-zA-Z0-9_]*)/g) ?? []).map((m: string) => m.slice(1))
+                    (sql.match(/(?<!:):([a-zA-Z_][a-zA-Z0-9_]*)/g) ?? []).map((m: string) => m.slice(1))
                   )]
                   const buildParams = (preferLabel: boolean) => {
                     const params: Record<string, any> = {}
@@ -6075,7 +6114,7 @@ export class FormService {
             const passResolved: Record<string, any> = {}
             for (const sf of sqlExprFieldsAR) {
               if (!pendingAR.has(sf.name)) continue
-              const sqlParams = (sf.sql.sql.match(/:([a-zA-Z_][a-zA-Z0-9_]*)/g) ?? [])
+              const sqlParams = (sf.sql.sql.match(/(?<!:):([a-zA-Z_][a-zA-Z0-9_]*)/g) ?? [])
                 .map((p: string) => p.slice(1).toLowerCase())
               const rowSnap = currentRowAR()
               const bindParams: Record<string, any> = {}
@@ -7331,7 +7370,10 @@ export class FormService {
     const headerScope: Record<string, any> = { ...baseNull, ...this.values }
     for (let pass = 0; pass < 2; pass++) {
       for (const f of calcFields) {
-        const v = evalExpr(f.expression as string, headerScope)
+        let v = evalExpr(f.expression as string, headerScope)
+        // numeric → its own decimals, as everywhere else: unrounded, 346.5 + 8.66 + 8.66 + 0.18 is
+        // 363.99999999999994 and a rule like amount === totamt fails although both show 364.00
+        if (f.fieldType === 'numeric' && typeof v === 'number' && Number.isFinite(v)) v = roundHalf(v, f.fieldDecimal ?? 2)
         if (v !== undefined && v !== null) headerScope[f.name] = v
       }
     }
@@ -7362,7 +7404,8 @@ export class FormService {
         const rowScope: Record<string, any> = { ...headerScope, ...row }
         for (let pass = 0; pass < 2; pass++) {
           for (const f of rowCalc) {
-            const v = evalExpr(f.expression as string, rowScope)
+            let v = evalExpr(f.expression as string, rowScope)
+            if (f.fieldType === 'numeric' && typeof v === 'number' && Number.isFinite(v)) v = roundHalf(v, f.fieldDecimal ?? 2)
             if (v !== undefined && v !== null) rowScope[f.name] = v
           }
         }
@@ -7763,8 +7806,8 @@ export class FormService {
         const exprSeqFields = [(f.agSeqExpr || '').trim()].filter(Boolean)
         // SQL mode: extract :param names from agSourceSQL + agSeqSQL
         const sqlParamFields = f.agSourceType === 'SQL'
-          ? [...(f.agSourceSQL || '').matchAll(/:([a-zA-Z_][a-zA-Z0-9_]*)/g),
-             ...(f.agSeqSQL   || '').matchAll(/:([a-zA-Z_][a-zA-Z0-9_]*)/g)]
+          ? [...(f.agSourceSQL || '').matchAll(/(?<!:):([a-zA-Z_][a-zA-Z0-9_]*)/g),
+             ...(f.agSeqSQL   || '').matchAll(/(?<!:):([a-zA-Z_][a-zA-Z0-9_]*)/g)]
               .map(m => m[1])
           : []
         const isDirect = changedFields.some(cf =>
@@ -7916,7 +7959,7 @@ export class FormService {
         ? f.sql.params.filter((p: any) => typeof p === 'string' && p.trim())
         : []
       // every :param of the SQL (the stored list can miss some, e.g. :username)
-      const effectiveP: string[] = Array.from(new Set([...(f.sql.sql.match(/:([a-zA-Z_][a-zA-Z0-9_]*)/g) ?? []).map((m: string) => m.slice(1)), ...storedP]))
+      const effectiveP: string[] = Array.from(new Set([...(f.sql.sql.match(/(?<!:):([a-zA-Z_][a-zA-Z0-9_]*)/g) ?? []).map((m: string) => m.slice(1)), ...storedP]))
       // the SQL does not use the changed field → same options as before: no reload
       if (!effectiveP.some(p => p.toLowerCase() === changedField || p.toLowerCase() === '_' + changedField)) continue
 
@@ -7998,7 +8041,7 @@ export class FormService {
         // empty. These fields are resolved per-row by GridDocumentView instead.
         const isGridField = allGridFieldNames.has(f.name?.toLowerCase())
         if (isGridField && f.sql?.sql) {
-          const sqlParamNames = (f.sql.sql.match(/:([a-zA-Z_][a-zA-Z0-9_]*)/g) ?? [])
+          const sqlParamNames = (f.sql.sql.match(/(?<!:):([a-zA-Z_][a-zA-Z0-9_]*)/g) ?? [])
             .map((p: string) => p.slice(1).toLowerCase())
           const hasGridParam   = sqlParamNames.some((p: string) => allGridFieldNames.has(p))
           const hasHeaderParam = sqlParamNames.some((p: string) => !allGridFieldNames.has(p))
@@ -8138,7 +8181,7 @@ export class FormService {
           ? f.sql.params.filter((p: any) => typeof p === 'string' && p.trim())
           : []
         const autoParams: string[] = storedParams.length === 0 && f.sql?.sql
-          ? (f.sql.sql.match(/:([a-zA-Z_][a-zA-Z0-9_]*)/g) ?? []).map((m: string) => m.slice(1))
+          ? (f.sql.sql.match(/(?<!:):([a-zA-Z_][a-zA-Z0-9_]*)/g) ?? []).map((m: string) => m.slice(1))
           : []
         const rawParams: string[] = storedParams.length > 0 ? storedParams : autoParams
         // Filter out SQL type keyword literals that sometimes appear in params arrays
@@ -8558,7 +8601,7 @@ export class FormService {
         if (typeof cur === 'object' && 'value' in cur) continue   // already an option
 
         // The cell's own row answers the SQL's :params first, then the header.
-        const sqlParamNames = (f.sql.sql.match(/:([a-zA-Z_][a-zA-Z0-9_]*)/g) ?? []).map((m: string) => m.slice(1))
+        const sqlParamNames = (f.sql.sql.match(/(?<!:):([a-zA-Z_][a-zA-Z0-9_]*)/g) ?? []).map((m: string) => m.slice(1))
         const unwrap = (v: any) => (v && typeof v === 'object' && 'value' in v) ? (v.label ?? v.value) : v
         const boundParams: Record<string, any> = {}
         const boundTypes: Record<string, string> = {}
@@ -8684,11 +8727,19 @@ export class FormService {
         const names = [...new Set<string>(
           ((srcSchema.sql.params ?? []).length
             ? srcSchema.sql.params
-            : (srcSchema.sql.sql.match(/:([a-zA-Z_][a-zA-Z0-9_]*)/g) ?? []).map((x: string) => x.slice(1))) as string[]
+            : (srcSchema.sql.sql.match(/(?<!:):([a-zA-Z_][a-zA-Z0-9_]*)/g) ?? []).map((x: string) => x.slice(1))) as string[]
         )]
         const bind: Record<string, any> = {}
+        // Pop-grid row (dc4 opened from a dc2 row): a param may live in that parent row —
+        // e.g. subpart's `cast(:mp as boolean)` reads dc2.mp. Without it the lookup got
+        // null, no option came back, and Main Part (smp ← subpart.MPS) stayed empty.
+        const parentDoc: any = this.schema.documents.find((d: any) => (d.fields ?? []).some((f: any) => f.popDCName === docName))
+        const parentRow: any = parentDoc
+          ? (((this.values as any)[parentDoc.tableName] as any[]) ?? []).find((r: any) =>
+              r?.[`subkey${parentDoc.name}`] != null && r[`subkey${parentDoc.name}`] === row[`subno${docName}`]) ?? {}
+          : {}
         for (const pn of names) {
-          const raw = row[pn] ?? (this.values as any)[pn] ?? (this as any).appVars?.[pn] ?? null
+          const raw = row[pn] ?? parentRow[pn] ?? (this.values as any)[pn] ?? (this as any).appVars?.[pn] ?? null
           bind[pn] = raw && typeof raw === 'object' && 'value' in raw ? (raw.label ?? raw.value ?? null)
             : (raw === true ? 'Yes' : raw === false ? 'No' : raw)
         }
@@ -8720,8 +8771,16 @@ export class FormService {
     if (!Object.keys(patch).length) return
     const rows = [...((this.values[tblName] as any[]) ?? [])]
     rows[rowIdx] = { ...rows[rowIdx], ...patch }
-    this.values = { ...this.values, [tblName]: rows }
-    this.notify?.()
+    // Through setGridRows (with the filled field as the change) so the row's expressions that
+    // read the filled cell are evaluated too — e.g. mpcnt = smp === true ? 1 : 0 stayed 0 after
+    // Main Part filled, and the pop grid's OK check (cons === 100 && mpcnt) then failed.
+    // The filled cells now hold values, so the nested Fill pass skips them (no loop).
+    if (this.schema.documents.some((d: any) => (d.asGrid || d.asPopGrid) && d.tableName === tblName)) {
+      this.setGridRows(tblName, rows, Object.keys(patch)[0], rowIdx)
+    } else {
+      this.values = { ...this.values, [tblName]: rows }
+      this.notify?.()
+    }
   }
 
   // ── _resolveHiddenGridSelectsForRow ────────────────────────────────────────
@@ -8750,7 +8809,7 @@ export class FormService {
       if (cur && typeof cur === 'object' && 'value' in cur) continue
       if (cur !== null && cur !== undefined && cur !== '') continue
 
-      const sqlParamNames = (f.sql.sql.match(/:([a-zA-Z_][a-zA-Z0-9_]*)/g) ?? [])
+      const sqlParamNames = (f.sql.sql.match(/(?<!:):([a-zA-Z_][a-zA-Z0-9_]*)/g) ?? [])
         .map((m: string) => m.slice(1))
 
       const merged = { ...this.values, ...row }
@@ -8866,7 +8925,7 @@ export class FormService {
           }
         }
         // No cache hit — try to resolve by querying the field's SQL with its own params
-        const hSqlParams: string[] = (hf.sql.sql.match(/:([a-zA-Z_][a-zA-Z0-9_]*)/g) ?? [])
+        const hSqlParams: string[] = (hf.sql.sql.match(/(?<!:):([a-zA-Z_][a-zA-Z0-9_]*)/g) ?? [])
           .map((m: string) => m.slice(1))
         const hParams: Record<string, any> = {}
         let paramsOk = true
@@ -8979,7 +9038,7 @@ export class FormService {
       )
 
       for (const field of selFields) {
-        const sqlParams: string[] = (field.sql.sql.match(/:([a-zA-Z_][a-zA-Z0-9_]*)/g) ?? [])
+        const sqlParams: string[] = (field.sql.sql.match(/(?<!:):([a-zA-Z_][a-zA-Z0-9_]*)/g) ?? [])
           .map((m: string) => m.slice(1))
 
         // Group rows by their unique param combination
@@ -9311,7 +9370,7 @@ export class FormService {
         if (hasVal && !needsResolution) continue
 
         // Extract param names from this field's SQL
-        const sqlParamNames = (f.sql.sql.match(/:([a-zA-Z_][a-zA-Z0-9_]*)/g) ?? []).map((m: string) => m.slice(1))
+        const sqlParamNames = (f.sql.sql.match(/(?<!:):([a-zA-Z_][a-zA-Z0-9_]*)/g) ?? []).map((m: string) => m.slice(1))
         // If any required param is missing in snapshot, defer to next pass
         const missingParam = sqlParamNames.some((p: string) => {
           if (_isOptP(f.sql.sql, p)) return false             // :param* — empty allowed
@@ -9485,7 +9544,10 @@ export class FormService {
             const keys = Object.keys(scope).filter(k => /^[a-zA-Z_$][a-zA-Z0-9_$]*$/.test(k))
             const vals = keys.map(k => scope[k])
             // eslint-disable-next-line no-new-func
-            const result = new Function(...keys, `"use strict"; try { return (${f.expression}) } catch(e) { return undefined }`)(...vals)
+            let result = new Function(...keys, `"use strict"; try { return (${f.expression}) } catch(e) { return undefined }`)(...vals)
+            // numeric field → its own decimals, like every other expression path (float sums: 363.99999999999994)
+            if (f.fieldType === 'numeric' && typeof result === 'number' && Number.isFinite(result))
+              result = roundHalf(result, f.fieldDecimal ?? 2)
             if (result !== undefined && result !== null) {
               exprUpdates[f.name] = result
               exprScope[f.name]   = result
@@ -9528,7 +9590,7 @@ export class FormService {
           if (cur !== null && cur !== undefined && cur !== '') continue  // already has value
 
           // Build params from the row + header values
-          const sqlParamNames = (f.sql.sql.match(/:([a-zA-Z_][a-zA-Z0-9_]*)/g) ?? []).map((m: string) => m.slice(1))
+          const sqlParamNames = (f.sql.sql.match(/(?<!:):([a-zA-Z_][a-zA-Z0-9_]*)/g) ?? []).map((m: string) => m.slice(1))
           const merged = { ...this.values, ...row }
           const boundParams: Record<string, any> = {}
           const boundParamTypes: Record<string, string> = {}
@@ -9591,7 +9653,7 @@ export class FormService {
     const ready = candidates.some(f => {
       const cur = this.values[f.name]
       if (cur && typeof cur === 'object' && 'value' in cur) return false  // already resolved
-      const params = (f.sql.sql.match(/:([a-zA-Z_][a-zA-Z0-9_]*)/g) ?? []).map((m: string) => m.slice(1))
+      const params = (f.sql.sql.match(/(?<!:):([a-zA-Z_][a-zA-Z0-9_]*)/g) ?? []).map((m: string) => m.slice(1))
       if (!params.length) return false   // no-param fields handled at init
       return params.every((p: string) => {
         const v = this.values[p]
@@ -10847,8 +10909,10 @@ export class FormService {
         const safeKeys = Object.keys(scope).filter(k => /^[a-zA-Z_$][a-zA-Z0-9_$]*$/.test(k) && !GRID_RESERVED.has(k))
         const vals = safeKeys.map(k => scope[k])
         // eslint-disable-next-line no-new-func
-        const result = new Function(...safeKeys, `"use strict"; try { return (${f.expression}) } catch(e) { return undefined }`)(...vals)
+        let result = new Function(...safeKeys, `"use strict"; try { return (${f.expression}) } catch(e) { return undefined }`)(...vals)
         if (result === undefined || result === null) return r
+        // a division by an empty / 0 cell (qty/cutpcs before Cut Pcs is entered) gives 0, not NaN
+        if (f.fieldType === 'numeric' && typeof result === 'number' && !Number.isFinite(result)) result = 0
         let coerced: any = result
         // If result is a {value, label} object (ref field returned directly), unwrap to label
         if (coerced && typeof coerced === 'object' && !Array.isArray(coerced) && 'label' in coerced) {
@@ -10867,6 +10931,22 @@ export class FormService {
             String(o.value ?? '') === String(coerced)
           )
           coerced = _match ? _match : { value: coerced, label: coerced }
+        }
+        // A Select field whose expression yields only a LABEL (stkdesc = stdesc → 'SHORT'): keep /
+        // take a real option with that label — the cell's own option, a loaded option, or the
+        // source field's option (parent row / row / header) — so its id is saved, not 'SHORT'
+        // (bigint column → null → "null value in column stkdesc violates not-null constraint").
+        // (a reference field already got a synthetic {value: 'SHORT', label: 'SHORT'} just above)
+        const _lblOnly: string | null = typeof coerced === 'string' ? coerced
+          : (coerced && typeof coerced === 'object' && !Array.isArray(coerced) && 'value' in coerced &&
+             String((coerced as any).value ?? '') === String((coerced as any).label ?? '')) ? String((coerced as any).label ?? '') : null
+        if (_lblOnly && (f.modeOfEntry === 'Select' || f.selectMode === 'sql')) {
+          const _sameLbl = (o: any) => o && typeof o === 'object' && !Array.isArray(o) && 'value' in o &&
+            String(o.label ?? '') === _lblOnly && String(o.value ?? '') !== _lblOnly
+          const _bare = /^\s*[A-Za-z_]\w*\s*$/.test(String(f.expression ?? '')) ? String(f.expression).trim() : ''
+          const _opt = [r?.[f.name], ...((this.fieldOptions[f.name] ?? []) as any[]),
+            ...(_bare ? [r?.[_bare], _parentSrc?.[_bare], (this.values as any)[_bare]] : [])].find(_sameLbl)
+          if (_opt) coerced = _opt
         }
         if (f.fieldType === 'numeric' && typeof result === 'number')
           coerced = roundHalf(result, f.fieldDecimal ?? 2)
@@ -11232,8 +11312,10 @@ export class FormService {
         const safeKeys = Object.keys(scope).filter(k => /^[a-zA-Z_$][a-zA-Z0-9_$]*$/.test(k) && !CROSS_RESERVED.has(k))
         const vals = safeKeys.map(k => scope[k])
         // eslint-disable-next-line no-new-func
-        const result = new Function(...safeKeys, `"use strict"; try { return (${f.expression}) } catch(e) { return undefined }`)(...vals)
+        let result = new Function(...safeKeys, `"use strict"; try { return (${f.expression}) } catch(e) { return undefined }`)(...vals)
         if (result === undefined || result === null) return r
+        // a division by an empty / 0 cell (qty/cutpcs before Cut Pcs is entered) gives 0, not NaN
+        if (f.fieldType === 'numeric' && typeof result === 'number' && !Number.isFinite(result)) result = 0
         let coerced: any = result
         if (f.fieldType === 'numeric' && typeof result === 'number')
           coerced = roundHalf(result, f.fieldDecimal ?? 2)

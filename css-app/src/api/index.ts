@@ -165,8 +165,9 @@ export const checkRecordLock = (app: string, form: string, recId: number | strin
   apiInstance.get(`/api/app-users/${app}/form/${form}/${recId}/lock`)
 
 // ── Select param — runs SELECT with named params, returns rows + meta ─────────
-export const selectparam = (app: string, sql: string, params?: Record<string, any>) =>
-  apiInstance.post(`/api/app-users/${app}/selectparam`, { sql, params: params ?? {} })
+/** limit: max rows (server default 500 — dropdown lists); report sub reports pass more */
+export const selectparam = (app: string, sql: string, params?: Record<string, any>, limit?: number) =>
+  apiInstance.post(`/api/app-users/${app}/selectparam`, { sql, params: params ?? {}, ...(limit ? { limit } : {}) })
 // ── Dashboard Builder API ─────────────────────────────────────────────────────
 // ── Dashboard inmemory cache — one JSON file per dashboard ───────────────────
 const safeName = (s: string) => s.replace(/[^a-zA-Z0-9_-]/g, '_').slice(0, 80)

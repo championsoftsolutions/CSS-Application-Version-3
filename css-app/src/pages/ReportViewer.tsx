@@ -12,6 +12,7 @@ import { htmlToPdf } from '../form/print/printPdf'
 import toast from 'react-hot-toast'
 import { queryData, selectparam, executeSQL, apiInstance, getFormData } from '../api'
 import { ResizableTooltip } from '../form/components/ResizableTooltip'
+import ColumnFilterPopup, { type ColFilter, makeEmptyFilter, FunnelIcon, isFilterActive, applyColFilter as applyModeFilter, compareFormatted } from '../form/components/ColumnFilterPopup'
 import { EXPR_BUILTINS, rewriteIfExpr } from '../form/service/FormService'
 
 // ── Types ─────────────────────────────────────────────────────────────────────
@@ -20,15 +21,21 @@ interface CondFmtRule {
   id?: string; condition: string
   foreColor: string; backColor: string
   fontSize: number; bold: boolean; italic: boolean; underline: boolean; indent: number
+  fontFamily?: string; textCase?: 'upper' | 'lower' | 'capitalize'
 }
 
 interface ColDef {
   cname: string; caption: string
   dataType?: 'numeric' | 'date' | 'image' | 'string' | 'character' | 'attachment'
+  imageShape?: 'fit' | 'square' | 'round'   // image column look (default fit)
+  tag?: boolean; tagColor?: string; tagColors?: Record<string, string>   // value shown as a coloured pill
   colDecimal?: number; colWith?: number
   alignment?: 'left' | 'center' | 'right'
   applyComma?: boolean   // thousands separator for numbers (default true)
   hidden?: boolean; colGroup?: string; colorPick?: string; fontPick?: string | null
+  /** css-dev cell text style: Font Size (px) / Font Family / Background / Text Case / Decoration */
+  colFontSize?: number; colFontFamily?: string; colBgColor?: string
+  colTextCase?: 'upper' | 'lower' | 'capitalize'; colTextDeco?: 'underline' | 'line-through'
   stackCols?: string[]   // other columns shown below this column's value (smaller, grey)
   stackCaption?: boolean // CARD view, Next line: stacked values show their column caption ("Voucher Date: 04-10-2026")
   stackInline?: boolean  // stacked values on the same line as the value (default: next line)
@@ -38,6 +45,7 @@ interface ColDef {
   isManual?: boolean; colexpression?: string
   freeze?: boolean        // freeze this column (and all to its left) when report opens
   // interaction flags (new)
+  searchBox?: boolean   // false: no search box for this column
   allowSort?: boolean; allowFilter?: boolean; allowResize?: boolean; colAction?: string; noRepeat?: boolean; zeroOff?: boolean
   toolTip?: boolean; tooltipValue?: string; tooltipSql?: string
   // Tooltip stored by designer: expression=null→disabled, expression=string→enabled+value, colConditional=sql
@@ -140,12 +148,16 @@ function subLinkMatch(mv: any, sv: any, op: SubLinkOp): boolean {
 const isFeedPair = (p: { sub?: string }) => p?.sub?.[0] === ':'
 
 /** Does this sub report fetch per opened row rather than once for the page? */
+// A sub report chip on a number cell is only worth showing when the cell holds something to break down
+const subChipWorthy = (v: any) => !(v === null || v === undefined || String(v).trim() === '' || parseNum(v) === 0)
 const isLazySub = (d: { loadOnClick?: boolean; sourceReport?: string }) =>
   !!d.loadOnClick || !!d.sourceReport?.trim()
 
 interface SubReportDef {
   /** Identifies this sub report; a column points at it by this name. */
   name?: string
+  /** Child sub reports opened from a row of this one (level 2, 3 …) — always load on click. */
+  children?: SubReportDef[]
   enabled?: boolean
   sqlData?: string
   column?: ColDef[]
@@ -213,13 +225,78 @@ interface SubReportDef {
 }
 
 // ── Sub Report table — the indented detail grid under a master row ───────────
-function SubTable({ cols, rows, themeColor, def, onClose, indent = 22 }: {
+function SubTable({ cols, rows, themeColor, def, onClose, indent = 22, ctx, level = 1 }: {
   cols: ColDef[]; rows: any[]; themeColor: string; def: SubReportDef
   /** Set for a click-to-open sub report, so it can be shut again. */
   onClose?: () => void
   /** Left offset in px — lines the table up with the column that opens it. */
   indent?: number
+  /** What child sub reports need to run their query: the app, the report parameters, app variables. */
+  ctx?: { app: string; params: Record<string, any>; vars?: Record<string, any> }
+  /** Nesting depth of this table (1 = under a main row). */
+  level?: number
 }) {
+  // ── Child sub reports (multi-level) ─────────────────────────────────────────
+  // A child opens under one row of THIS table, from the column that carries it (its
+  // subReport) or a chip in the first cell. Always fetched for that row (load on click):
+  // the row's link values go out as parameters named after both the master and the sub column.
+  const kidDefs = (def.children ?? []).filter(k => k.enabled !== false && k.sqlData?.trim() && (k.links?.length ?? 0) > 0)
+  const [kidOpen, setKidOpen] = useState<Set<string>>(new Set())
+  const [kidData, setKidData] = useState<Record<string, { rows: any[]; cols: ColDef[]; busy: boolean; error: string }>>({})
+  const kidMasterVal = (row: any, master: string) =>
+    master?.[0] === ':' ? (ctx?.params?.[master.slice(1)] ?? ctx?.vars?.[master.slice(1)]) : row?.[master]
+  const kidKey = (ri: number, k: SubReportDef) => `${ri}\u0001${k.name}`
+  const toggleKid = (ri: number, k: SubReportDef, row: any) => {
+    const key = kidKey(ri, k)
+    setKidOpen(prev => {
+      const n = new Set(prev)
+      if (n.has(key)) { n.delete(key); return n }
+      if (k.accordion) for (const e of prev) if (e.endsWith('\u0001' + k.name)) n.delete(e)
+      n.add(key); return n
+    })
+    if (kidData[key] || !ctx?.app) return
+    setKidData(p => ({ ...p, [key]: { rows: [], cols: [], busy: true, error: '' } }))
+    const linkParams: Record<string, any> = {}
+    for (const l of k.links ?? []) {
+      const v = paramForSql(kidMasterVal(row, l.master))
+      if (l.master?.[0] !== ':') linkParams[l.master] = v
+      linkParams[isFeedPair(l) ? l.sub.slice(1) : l.sub] = v
+    }
+    selectparam(ctx.app, k.sqlData!, isoDateParams({ ...ctx.params, ...linkParams }), SUB_ROW_LIMIT)
+      .then(res => {
+        const body: any = res?.data ?? res
+        if (body?.status === false) { setKidData(p => ({ ...p, [key]: { rows: [], cols: [], busy: false, error: body?.message || 'Sub report query failed' } })); return }
+        let rws: any[] = body?.Data?.[0] ?? body?.rows ?? []
+        const meta: any[] = body?.Data?.[1] ?? []
+        // safety net: the link pairs whose sub column is in the result narrow it to this row
+        if (rws.length) {
+          const usable = (k.links ?? []).filter(l => !isFeedPair(l) && Object.prototype.hasOwnProperty.call(rws[0], l.sub))
+          if (usable.length) rws = rws.filter(r => usable.every(l => subLinkMatch(kidMasterVal(row, l.master), r?.[l.sub], l.op ?? '=')))
+        }
+        const defined = (k.column ?? []).filter(c => !c.hidden)
+        const kc: ColDef[] = defined.length ? defined
+          : (meta.length ? meta.map((m: any) => ({ cname: String(m.name), caption: String(m.name) }))
+            : Object.keys(rws[0] ?? {}).map(kk => ({ cname: kk, caption: kk })))
+        setKidData(p => ({ ...p, [key]: { rows: rws, cols: kc, busy: false, error: '' } }))
+      })
+      .catch((e: any) => setKidData(p => ({ ...p, [key]: { rows: [], cols: [], busy: false, error: e?.response?.data?.message || e?.message || 'Sub report failed' } })))
+  }
+  // children no column opens get their chips in the first cell
+  const orphanKids = kidDefs.filter(k => !cols.some(c => c.subReport === k.name))
+  const KidChip = ({ ri, k, row }: { ri: number; k: SubReportDef; row: any }) => {
+    const open = kidOpen.has(kidKey(ri, k))
+    const st = kidData[kidKey(ri, k)]
+    const n = st && !st.busy ? st.rows.length : -1
+    return (
+      <span onClick={e => { e.stopPropagation(); toggleKid(ri, k, row) }}
+        title={open ? `Hide ${k.caption || 'detail'}` : `Show ${k.caption || 'detail'}`}
+        style={{ display: 'inline-flex', alignItems: 'center', gap: 3, marginRight: 6, padding: '0 6px', height: 17,
+          borderRadius: 9, border: `1px solid ${themeColor}55`, background: open ? themeColor + '1a' : '#fff',
+          color: themeColor, fontSize: 10.5, fontWeight: 700, cursor: 'pointer', userSelect: 'none', verticalAlign: 'middle' }}>
+        {open ? '▾' : '▸'}{n > 0 ? n : ''}
+      </span>
+    )
+  }
   const totals: Record<string, number> = {}
   if (def.showTotals) {
     for (const c of cols) {
@@ -250,9 +327,11 @@ function SubTable({ cols, rows, themeColor, def, onClose, indent = 22 }: {
       {/* Height (Sub Report → Height): past it the detail scrolls inside itself
           instead of pushing the master rows apart. The caption bar stays above
           the scroller, and the header / total rows stick inside it. */}
+      {/* Always scrolls sideways: a detail wider than the room it gets (a card, a narrow
+          main table, a phone) would otherwise have its right-hand columns cut off. */}
       <div style={capH > 0
         ? { maxHeight: capH, overflowY: 'auto', overflowX: 'auto', overscrollBehavior: 'contain' }
-        : undefined}>
+        : { overflowX: 'auto' }}>
       {/* Widths come from the Sub Report Columns grid. The table hugs its
           content instead of stretching across the whole report, so a two-column
           detail does not end up with one column metres wide. */}
@@ -274,8 +353,9 @@ function SubTable({ cols, rows, themeColor, def, onClose, indent = 22 }: {
         )}
         <tbody>
           {rows.map((r, i) => (
-            <tr key={i} style={{ background: i % 2 ? '#fafbfd' : '#fff' }}>
-              {cols.map(c => {
+            <React.Fragment key={i}>
+            <tr style={{ background: i % 2 ? '#fafbfd' : '#fff' }}>
+              {cols.map((c, ci) => {
                 const raw = cellExprVal(c, { ...r, rowNo: i })
                 const txt = formatValue(raw, c)
                 const num = c.dataType === 'numeric'
@@ -285,19 +365,54 @@ function SubTable({ cols, rows, themeColor, def, onClose, indent = 22 }: {
                     textAlign: c.alignment ?? (num ? 'right' : 'left'),
                     color: c.colorPick && c.colorPick !== '#000000' ? c.colorPick : '#1f2937',
                     fontVariantNumeric: 'tabular-nums' }}>
+                    {ci === 0 && orphanKids.map(k => <KidChip key={k.name} ri={i} k={k} row={r} />)}
+                    {(() => { const k = kidDefs.find(x => x.name === c.subReport); return k ? <KidChip ri={i} k={k} row={r} /> : null })()}
                     {c.dataType === 'image' && imgList(raw).length
                       ? <span style={{ display: 'inline-flex', gap: 3 }}>
                           {imgList(raw).map((sv, si) => (
-                            <img key={si} src={sv} alt="" style={{ height: 28, maxWidth: 48, objectFit: 'contain', borderRadius: 4, cursor: 'zoom-in' }}
+                            <img key={si} src={sv} alt="" style={c.imageShape === 'square' || c.imageShape === 'round'
+                              ? { width: 28, height: 28, objectFit: 'cover', borderRadius: c.imageShape === 'round' ? '50%' : 5, border: '1px solid #e5e7eb', cursor: 'zoom-in' }
+                              : { height: 28, maxWidth: 48, objectFit: 'contain', borderRadius: 4, cursor: 'zoom-in' }}
                               onClick={e => { e.stopPropagation(); showImagePopup(sv, imgList(raw)) }}
                               onError={e => { (e.currentTarget as HTMLImageElement).style.display = 'none' }} />
                           ))}
                         </span>
-                      : <span title={txt.length > 28 ? txt : undefined}>{txt}</span>}
+                      : c.tag && String(raw ?? '').trim() !== ''
+                        ? <TagPill color={tagColorOf(c, raw)}>{txt}</TagPill>
+                        : <span title={txt.length > 28 ? txt : undefined}>{txt}</span>}
                   </td>
                 )
               })}
             </tr>
+            {(() => {
+              // the open child sub reports of this row sit SIDE BY SIDE when they fit (Size
+              // Details next to Combo), and wrap to the next line when they do not — each one
+              // used to take a full row of its own, stacked under each other
+              const open = kidDefs.filter(k => kidOpen.has(kidKey(i, k)))
+              if (!open.length) return null
+              return (
+                <tr key="kids">
+                  <td colSpan={cols.length} style={{ padding: '4px 8px 8px', background: '#f7f9fc', borderBottom: '1px solid #e5e8f0' }}>
+                    <div style={{ display: 'flex', flexWrap: 'wrap', alignItems: 'flex-start', gap: '8px 0' }}>
+                      {open.map(k => {
+                        const st = kidData[kidKey(i, k)]
+                        return (
+                          <div key={'k_' + k.name} style={{ minWidth: 0, maxWidth: '100%' }}>
+                            {!st || st.busy
+                              ? <span style={{ fontSize: 12, color: '#9ca3af', marginLeft: 14 }}>Loading {k.caption || 'detail'}…</span>
+                              : st.error
+                                ? <span style={{ fontSize: 12, color: '#b91c1c', marginLeft: 14 }}>{st.error}</span>
+                                : <SubTable cols={st.cols} rows={st.rows} themeColor={themeColor} def={{ ...k, collapsed: true }}
+                                    indent={14} ctx={ctx} level={level + 1} onClose={() => toggleKid(i, k, r)} />}
+                          </div>
+                        )
+                      })}
+                    </div>
+                  </td>
+                </tr>
+              )
+            })()}
+            </React.Fragment>
           ))}
           {!rows.length && (
             <tr><td colSpan={cols.length} style={{ padding: '8px 10px', color: '#9ca3af', fontStyle: 'italic' }}>No detail rows</td></tr>
@@ -333,6 +448,8 @@ interface ParamDef {
   paramButtonBg?: string
   paramButtonRules?: { condition: string; bg?: string; color?: string }[]   // first true rule sets the button colours
   paramButtonColor?: string
+  /** shown in the ⚙ Configure screen (Tally F12) instead of the Filter popup / header */
+  paramConfig?: boolean
 }
 interface ExtraFooterItem { id: string; column: string; formula: string }
 interface ExtraFooterRow  { id: string; caption: string; captionCol: string; items: ExtraFooterItem[] }
@@ -511,6 +628,33 @@ function cellExprVal(c: ColDef, r: any, extra?: Record<string, any>): any {
   return c.dataType === 'numeric' ? evalColVal(c, r, extra) : colRawVal(c, r, extra)
 }
 
+/** a font this PC does not have must not fall to the browser's serif default: add a generic family */
+function cssFontFamily(fam: string): string {
+  const f = fam.trim()
+  return /,|\b(serif|sans-serif|monospace|cursive|system-ui)\s*$/i.test(f) ? f
+    : `${/\s/.test(f) && !/^['"]/.test(f) ? `'${f}'` : f}, ${/mono|courier|consol/i.test(f) ? 'monospace' : /times|georgia|serif|garamond/i.test(f) ? 'serif' : 'sans-serif'}`
+}
+const cssTextCase = (t: string): React.CSSProperties['textTransform'] =>
+  t === 'upper' ? 'uppercase' : t === 'lower' ? 'lowercase' : t === 'capitalize' ? 'capitalize' : undefined
+/** css-dev column text style (Font Size / Font Family / Text Case / Decoration) as React CSS; the
+ *  background is separate (colBgColor) since each view layers it under conditional formatting */
+function colTextStyle(c: ColDef | undefined | null): React.CSSProperties {
+  if (!c) return {}
+  const s: React.CSSProperties = {}
+  if (c.colFontSize && c.colFontSize > 0) s.fontSize = c.colFontSize
+  if (c.colFontFamily?.trim()) s.fontFamily = cssFontFamily(c.colFontFamily)
+  if (c.colTextCase) s.textTransform = cssTextCase(c.colTextCase)
+  if (c.colTextDeco) s.textDecoration = c.colTextDeco
+  return s
+}
+/** the same as inline CSS text, for the print / HTML export */
+function colTextCss(c: ColDef | undefined | null): string {
+  const s = colTextStyle(c)
+  return [s.fontSize ? `font-size:${s.fontSize}px` : '', s.fontFamily ? `font-family:${String(s.fontFamily).replace(/"/g, "'")}` : '',
+    s.textTransform ? `text-transform:${s.textTransform}` : '', s.textDecoration ? `text-decoration:${s.textDecoration}` : '',
+    c?.colBgColor ? `background:${c.colBgColor}` : ''].filter(Boolean).join(';')
+}
+
 // Normalise a condFormat rule — handles both old format (fontBold/fontItalic/fontUnderline/colorPick)
 // and new format (bold/italic/underline/foreColor/backColor) from designer
 function normCondFmt(r: any): CondFmtRule {
@@ -524,7 +668,50 @@ function normCondFmt(r: any): CondFmtRule {
     italic:    r.italic    ?? r.fontItalic    ?? false,
     underline: r.underline ?? r.fontUnderline ?? false,
     indent:    r.indent    ?? 0,
+    fontFamily: r.fontFamily || undefined,
+    textCase:   r.textCase   || undefined,
   }
+}
+
+// ── Conditional Format condition → one shared, cached evaluator ───────────────
+// Used by the screen, print and Excel so the three always agree. Accepts both JS and
+// SQL-ish writing:  status = 'PAID'  ·  qty <> 0  ·  amt > 1000 AND type == 'X'  ·  NOT paid
+// Column names are matched ignoring case (LVL finds lvl on Postgres, AMOUNT on Oracle);
+// report parameters resolve too. A method / property after a dot (name.includes('A'))
+// and Math / Number / Date … are left alone.
+const COND_KEEP = new Set(['true', 'false', 'null', 'undefined', 'NaN', 'Infinity', 'typeof', 'instanceof',
+  'in', 'new', 'Math', 'Number', 'String', 'Date', 'Boolean', 'JSON', 'parseFloat', 'parseInt', 'isNaN', 'isFinite'])
+const condCache = new Map<string, ((v: (n: string) => any) => boolean) | null>()
+function compileCond(cond: string): ((v: (n: string) => any) => boolean) | null {
+  if (condCache.has(cond)) return condCache.get(cond)!
+  let fn: ((v: (n: string) => any) => boolean) | null = null
+  try {
+    const parts = cond.split(/('(?:[^'\\]|\\.)*'|"(?:[^"\\]|\\.)*")/)
+    const js = parts.map((part, i) => i % 2 ? part : part
+      .replace(/<>/g, '!=')
+      .replace(/(^|[^=!<>])=(?![=>])/g, '$1==')                 // single = (SQL) → ==
+      .replace(/\bAND\b/gi, '&&').replace(/\bOR\b/gi, '||').replace(/\bNOT\b/gi, '!')
+      .replace(/(\.\s*)?\b([A-Za-z_$][A-Za-z0-9_$]*)\b/g, (m: string, dot: string | undefined, id: string) =>
+        dot ? m : COND_KEEP.has(id) ? id : `__v(${JSON.stringify(id)})`)
+    ).join('')
+    // eslint-disable-next-line no-new-func
+    fn = new Function('__v', `"use strict"; try { return !!(${js}) } catch (e) { return false }`) as any
+  } catch { fn = null }
+  if (condCache.size > 500) condCache.clear()
+  condCache.set(cond, fn)
+  return fn
+}
+function condMatch(cond: string | undefined, row: any): boolean {
+  if (!cond?.trim()) return false
+  const fn = compileCond(cond.trim())
+  if (!fn) return false
+  const sc = exprRowScope(row ?? {})
+  return fn((name: string) => {
+    if (name in sc) return sc[name]
+    const lk = name.toLowerCase()
+    for (const k in sc) if (k.toLowerCase() === lk) return sc[k]
+    return undefined
+  })
 }
 
 function evalCondFmt(col: ColDef, row: any): React.CSSProperties {
@@ -532,23 +719,8 @@ function evalCondFmt(col: ColDef, row: any): React.CSSProperties {
   for (const rawRule of col.condFormat) {
     try {
       const rule = normCondFmt(rawRule)
-
-      // Single-pass regex: match string literals OR bare identifiers.
-      // String literals are matched first (left-to-right alternation) → kept as-is.
-      // Bare identifiers are replaced with row["name"].
-      // This avoids any placeholder approach that could corrupt the identifiers inside placeholders.
-      const SKIP = ['true','false','null','undefined','NaN','Infinity','row']
-      const expr = rule.condition.replace(
-        /'[^']*'|"[^"]*"|\b([A-Za-z_][A-Za-z0-9_]*)\b/g,
-        (match: string, ident: string | undefined) => {
-          if (ident === undefined) return match   // string literal — leave untouched
-          return SKIP.includes(ident) ? ident : `row["${ident}"]`
-        }
-      )
-
-      // Scope includes the report parameters underneath the row, so a rule may
-      // test a parameter the same way a column Expression can.
-      const ok = new Function('row', `"use strict"; try { return !!(${expr}) } catch(e){ return false }`)(exprRowScope(row))
+      // shared evaluator (screen = print = Excel); report parameters resolve as well
+      const ok = condMatch(rule.condition, row)
 
       if (ok) return {
         color:           rule.foreColor && rule.foreColor !== '#000000' ? rule.foreColor : undefined,
@@ -558,6 +730,8 @@ function evalCondFmt(col: ColDef, row: any): React.CSSProperties {
         textDecoration:  rule.underline ? 'underline' : undefined,
         fontSize:        rule.fontSize  ? rule.fontSize + 'px' : undefined,
         paddingLeft:     rule.indent    ? rule.indent * 12 + 'px' : undefined,
+        fontFamily:      rule.fontFamily?.trim() ? cssFontFamily(rule.fontFamily) : undefined,
+        textTransform:   rule.textCase ? cssTextCase(rule.textCase) : undefined,
       }
     } catch { /* ignore bad expressions */ }
   }
@@ -704,9 +878,19 @@ function buildGroupRows(sorted: any[], groups: GroupDef[], collapsed: Set<string
     const gcol = groups[level].groupName
     const dcol = groups[level].displayCol  // Show In Group column
     const map = new Map<string, any[]>()
-    rows.forEach(r => { const k = r[gcol] ?? 'EMPTY'; if (!map.has(k)) map.set(k, []); map.get(k)!.push(r) })
+    // a row whose group value is NULL belongs to no group: it is shown as a plain row (no header / subtotal) at
+    // its own place — e.g. Trial Balance "Difference in Opening Balance" under the groups (Tally)
+    const order: ({ k: string } | { r: any })[] = []
+    rows.forEach(r => {
+      const v = r[gcol]
+      if (v === null || v === undefined) { order.push({ r }); return }
+      if (!map.has(v)) { map.set(v, []); order.push({ k: v }) }
+      map.get(v)!.push(r)
+    })
     const result: any[] = []
-    map.forEach((grows, gvalue) => {
+    order.forEach(o => {
+      if ('r' in o) { result.push({ ...o.r, __isDataRow: true, __originalIndex: idx.get(o.r) ?? -1 }); return }
+      const gvalue = o.k, grows = map.get(gvalue)!
       const gKey = `${pKey}|${gcol}:${gvalue}`
       // labelCol = column POSITION where the header label is rendered.
       // Text is always groupValue — displayCol only controls WHERE it appears.
@@ -1034,7 +1218,7 @@ function printReport(
   // Grand Total, because the row was built from the columns' Display Total alone.
   const wantGrand = !!report?.grandTotal
   const grandTotals: Record<string, number> = {}
-  if (wantGrand) cols.forEach(c => { if (c.displayToatl && c.dataType === 'numeric') grandTotals[c.cname] = colSum(c, data) })
+  if (wantGrand) cols.forEach(c => { if (isTotalCol(c)) grandTotals[c.cname] = colSum(c, data) })
   const grandTotalHtml = !wantGrand ? '' : (() => {
     let lblDone = false
     return '<tr>' + cols.map(c => {
@@ -1067,7 +1251,9 @@ function printReport(
         // a cell may hold several paths — print them side by side
         const tags = imgList(row[c.cname]).map(pth => {
           const full = pth.startsWith('http') || pth.startsWith('data:') ? pth : `${window.location.origin}${pth}`
-          return `<img src="${full}" style="max-height:60px;max-width:80px;object-fit:contain" onerror="this.style.display='none'" />`
+          return c.imageShape === 'square' || c.imageShape === 'round'
+            ? `<img src="${full}" style="width:44px;height:44px;object-fit:cover;border-radius:${c.imageShape === 'round' ? '50%' : '6px'}" onerror="this.style.display='none'" />`
+            : `<img src="${full}" style="max-height:60px;max-width:80px;object-fit:contain" onerror="this.style.display='none'" />`
         }).join('')
         html += `<td${rsAttr} style="text-align:center;padding:2px;vertical-align:top;white-space:nowrap">${tags}</td>`
         return
@@ -1090,8 +1276,7 @@ function printReport(
         for (const cf of c.condFormat) {
           if (!cf.condition?.trim()) continue
           try {
-            const ks=Object.keys(row).filter(k=>/^[A-Za-z_$][A-Za-z0-9_$]*$/.test(k))
-            if (new Function(...ks,`"use strict";return !!(${cf.condition})`)(...ks.map(k=>row[k]))) {
+            if (condMatch(cf.condition, row)) {
               const rule = normCondFmt(cf)
               if (rule.backColor && rule.backColor !== '#ffffff') bg=`background:${rule.backColor};`
               if (rule.foreColor && rule.foreColor !== '#000000') fg=`color:${rule.foreColor};`
@@ -1100,6 +1285,8 @@ function printReport(
               if (rule.underline) uln='text-decoration:underline;'
               if (rule.fontSize)  fsz=`font-size:${rule.fontSize}px;`
               if (rule.indent)    ind=`padding-left:${rule.indent * 12}px;`
+              if (rule.fontFamily?.trim()) ind += `font-family:${cssFontFamily(rule.fontFamily).replace(/"/g, "'")};`
+              if (rule.textCase)  ind += `text-transform:${cssTextCase(rule.textCase)};`
               break
             }
           } catch {}
@@ -1107,7 +1294,9 @@ function printReport(
       }
       // Column colorPick (only if no condFormat override)
       if (!fg && c.colorPick && c.colorPick !== '#000000') fg=`color:${c.colorPick};`
-      const style = bg||fg||bld||itl||uln||fsz||ind ? ` style="${bg}${fg}${bld}${itl}${uln}${fsz}${ind}"` : ''
+      // css-dev Font Size / Family / Background / Case / Decoration first — conditional formatting after it wins
+      const colCss = colTextCss(c); const colPre = colCss ? colCss + ';' : ''
+      const style = colPre||bg||fg||bld||itl||uln||fsz||ind ? ` style="${colPre}${bg}${fg}${bld}${itl}${uln}${fsz}${ind}"` : ''
       // Stacked values below the main value — each formatted and styled like its own column
       // (Color, Font Style, conditional formatting), as on screen
       let stackHtml = ''
@@ -1197,7 +1386,7 @@ function printReport(
         const ti = row.totalIn ?? 'header'
         const numTotals: Record<string,number> = {}
         if (ti === 'header' || ti === 'both') {
-          cols.forEach(c => { if(c.displayToatl&&c.dataType==='numeric') numTotals[c.cname]=c.noRepeat?(srcRows.length?evalColVal(c,srcRows[0])||0:0):colSum(c, srcRows) })
+          cols.forEach(c => { if(isTotalCol(c)) numTotals[c.cname]=c.noRepeat?(srcRows.length?evalColVal(c,srcRows[0])||0:0):colSum(c, srcRows) })
         }
         const caption = row.groupCaption ?? (row.groupColumn||'').toUpperCase()
         const gLabel = `${caption}: ${row.groupValue??''} (${cnt})`
@@ -1228,7 +1417,7 @@ function printReport(
         const ti2 = row.totalIn ?? 'header'
         if (ti2 !== 'header' && ti2 !== 'none') {
           const subs: Record<string,number> = {}
-          cols.forEach(c => { if(c.displayToatl&&c.dataType==='numeric') subs[c.cname]=c.noRepeat?(srcRows2.length?evalColVal(c,srcRows2[0])||0:0):colSum(c, srcRows2) })
+          cols.forEach(c => { if(isTotalCol(c)) subs[c.cname]=c.noRepeat?(srcRows2.length?evalColVal(c,srcRows2[0])||0:0):colSum(c, srcRows2) })
           // label column: Footer Column (if set), else the first column; if that column holds a subtotal → first free column
           let lblIdx = row.footerCol ? cols.findIndex(c => c.cname === row.footerCol) : 0
           if (lblIdx < 0) lblIdx = 0
@@ -1247,7 +1436,7 @@ function printReport(
         const efRows: any[] = row.extraFooter ? (row.extraFooterRows ?? row.__extraFooterRows ?? []) : []
         if (efRows.length) {
           const colSums: Record<string,number> = {}
-          cols.forEach(c => { if(c.displayToatl&&c.dataType==='numeric') colSums[c.cname]=c.noRepeat?(srcRows2.length?evalColVal(c,srcRows2[0])||0:0):colSum(c, srcRows2) })
+          cols.forEach(c => { if(isTotalCol(c)) colSums[c.cname]=c.noRepeat?(srcRows2.length?evalColVal(c,srcRows2[0])||0:0):colSum(c, srcRows2) })
           // Include hidden numeric cols so formulas like totrecval work even when col is hidden
           hiddenCols.forEach(c => { colSums[c.cname]=c.noRepeat?(srcRows2.length?srcRows2[0][c.cname]||0:0):srcRows2.reduce((s:number,r:any)=>s+(parseNum(r[c.cname])||0),0) })
           const prevResults: Record<string,number>[] = []
@@ -1330,6 +1519,37 @@ function cardMergeKeyFn(report: any, scope: Record<string, any>): ((row: any, ro
     return v === true ? '\u0001' : 'v:' + String(v)
   }
 }
+// Table Row Condition: true → the record is shown as a normal table row inside the Card view
+// (consecutive ones share one table). null when the report has no condition.
+function cardTableRowFn(report: any, scope: Record<string, any>): ((row: any, rowNo: number) => boolean) | null {
+  const expr = String(report?.cardTableRowExpr ?? '').trim()
+  if (!expr) return null
+  return (row: any, rowNo: number) => {
+    const r: Record<string, any> = {}
+    for (const k of Object.keys(row ?? {})) if (!k.startsWith('__')) r[k] = row[k]
+    return !!cardEval(expr, { ...scope, ...r, row: r, rowNo })
+  }
+}
+// Table Row Captions: "type=Item, column1=Qty, column6=" → header text per column for the Table Row
+// Condition tables only (the cards keep the column captions). An empty caption hides that column there.
+function cardTableCapsOf(report: any): Map<string, string> {
+  const m = new Map<string, string>()
+  for (const part of String(report?.cardTableCaptions ?? '').split(/[,\n;]/)) {
+    const i = part.search(/[=:]/)
+    if (i <= 0) continue
+    const k = part.slice(0, i).trim()
+    if (k) m.set(k, part.slice(i + 1).trim())
+  }
+  return m
+}
+// The Table Row Condition table's columns in the order the Table Row Captions list them; columns
+// not listed follow in their report order.
+function cardTableOrder<T extends { cname: string }>(cols: T[], caps: Map<string, string>): T[] {
+  if (!caps.size) return cols
+  const pos = new Map([...caps.keys()].map((k, i) => [k, i]))
+  return cols.map((c, i) => ({ c, i })).sort((a, b) =>
+    ((pos.get(a.c.cname) ?? caps.size + a.i) - (pos.get(b.c.cname) ?? caps.size + b.i))).map(x => x.c)
+}
 function cardLcm(ks: number[]): number {
   const g = (a: number, b: number): number => b ? g(b, a % b) : a
   return Math.min(60, ks.reduce((l, k) => k > 0 ? l * k / g(l, k) : l, 1))
@@ -1352,8 +1572,9 @@ function printCards(
     const color = cf.color ?? (c.colorPick && c.colorPick !== '#000000' ? c.colorPick : '')
     const bold = cf.fontWeight ?? (c.fontPick?.includes('bold') ? 'bold' : '')
     const ital = cf.fontStyle ?? (c.fontPick?.includes('italic') ? 'italic' : '')
-    return [color ? `color:${color}` : '', bold ? `font-weight:${bold}` : '', ital ? `font-style:${ital}` : '', cf.backgroundColor ? `background:${cf.backgroundColor}` : '',
-      cf.textDecoration ? `text-decoration:${cf.textDecoration}` : '', cf.fontSize ? `font-size:${cf.fontSize}` : ''].filter(Boolean).join(';')
+    return [colTextCss(c), color ? `color:${color}` : '', bold ? `font-weight:${bold}` : '', ital ? `font-style:${ital}` : '', cf.backgroundColor ? `background:${cf.backgroundColor}` : '',
+      cf.textDecoration ? `text-decoration:${cf.textDecoration}` : '', cf.fontSize ? `font-size:${cf.fontSize}` : '',
+      cf.fontFamily ? `font-family:${String(cf.fontFamily).replace(/"/g, "'")}` : '', cf.textTransform ? `text-transform:${cf.textTransform}` : ''].filter(Boolean).join(';')
   }
   const titles: string[] = [
     report?.rcaption ?? report?.rname ?? '',
@@ -1365,8 +1586,28 @@ function printCards(
   // Card Merge Rows: consecutive records with the same merge key → one card (pend = the card being collected)
   const mergeKey: ((row: any, rowNo: number) => string | null) | null = typeof report?.__cardMerge === 'function' ? report.__cardMerge : null
   let pend: { rows: any[]; n: number; key: string | null } | null = null
-  const runPush = (into: string[], sp: () => number) => { if (pend) { into.push(cardHtml(pend.rows[0], pend.n, sp(), pend.rows.slice(1))); pend = null } }
+  // Table Row Condition: consecutive "true" records print as one table across the full width, like the screen
+  const tableRow: ((row: any, rowNo: number) => boolean) | null = typeof report?.__cardTable === 'function' ? report.__cardTable : null
+  const tCaps = cardTableCapsOf(report)
+  let tpend: any[] = []
+  const tableHtml = (rows: any[]) => {
+    const tcols = cardTableOrder(cols, tCaps).filter(c => {
+      if (tCaps.has(c.cname) && tCaps.get(c.cname) === '') return false
+      return !hideEmpty || rows.some(r => !isBlank(cellExprVal(c, r)))
+    })
+    const numLike = (c: ColDef) => c.dataType === 'numeric' || rows.every(r => { const v = cellExprVal(c, r); return isBlank(v) || /^-?[\d,]*\.?\d+$/.test(String(v).trim()) })
+    const al = (c: ColDef) => numLike(c) && (!c.alignment || (c.alignment === 'left' && c.dataType !== 'numeric')) ? 'right' : (c.alignment || 'left')
+    const head = (c: ColDef) => tCaps.get(c.cname) ?? String(c.caption ?? '').trim()
+    const showHead = tcols.some(c => head(c) !== '')
+    return `<div class="ctbl"><table class="ctb">${showHead ? `<tr>${tcols.map(c => `<th style="text-align:${al(c)}">${esc(head(c))}</th>`).join('')}</tr>` : ''}${
+      rows.map(r => `<tr>${tcols.map(c => `<td style="text-align:${al(c)};${colStyle(c, r)}">${esc(formatValue(cellExprVal(c, r), c))}</td>`).join('')}</tr>`).join('')}</table></div>`
+  }
+  const tFlush = (into: string[]) => { if (tpend.length) { into.push(tableHtml(tpend)); tpend = [] } }
+  const cardPush = (into: string[], sp: () => number) => { if (pend) { into.push(cardHtml(pend.rows[0], pend.n, sp(), pend.rows.slice(1))); pend = null } }
+  const runPush = (into: string[], sp: () => number) => { cardPush(into, sp); tFlush(into) }
   const addRow = (row: any, rowNo: number, into: string[], sp: () => number) => {
+    if (tableRow?.(row, rowNo)) { cardPush(into, sp); tpend.push(row); return }
+    tFlush(into)
     const key = mergeKey ? mergeKey(row, rowNo) : null
     if (key !== null && pend && pend.key === key) { pend.rows.push(row); return }
     runPush(into, sp); pend = { rows: [row], n: rowNo, key }
@@ -1388,7 +1629,7 @@ function printCards(
       let main: string
       if (c.dataType === 'image') {
         const img = empty ? '' : imgList(rawVal)
-          .map(sv => `<img src="${esc(sv)}" style="width:60px;height:60px;object-fit:cover;border-radius:6px;border:1px solid #e5e7eb;flex-shrink:0">`)
+          .map(sv => `<img src="${esc(sv)}" style="width:60px;height:60px;object-fit:cover;border-radius:${c.imageShape === 'round' ? '50%' : '6px'};border:1px solid #e5e7eb;flex-shrink:0">`)
           .join('')
         // photo with stacked values: photo on the left, the values beside it
         if (stacked.length) {
@@ -1402,7 +1643,8 @@ function printCards(
       }
       else {
         const sp = c.stackSep && !empty && String(val).includes(c.stackSep) ? String(val).split(c.stackSep).map(t => t.trim()) : null
-        main = `<span style="${colStyle(c, row)}">${esc(sp ? sp[0] : val)}</span>` +
+        const mainTxt = String(sp ? sp[0] : val)
+        main = `<span style="${colStyle(c, row)}${cardNumTabHtml(mainTxt, esc) ? ';display:block' : ''}">${cardNumTabHtml(mainTxt, esc) ?? esc(mainTxt)}</span>` +
           (sp ? sp.slice(1).filter(t => t).map(t => `<span class="stk${c.stackInline ? ' stki' : ' sps'}">${esc(t)}</span>`).join('') : '')
       }
       const capOwn = ci !== 0 && c.stackCaption && !c.stackInline                 // captioned stacked values → own rows
@@ -1426,7 +1668,7 @@ function printCards(
     return `<div class="card${alt ? ' alt' : ''}"${st ? ` style="${st}"` : ''}>${report?.cardRowNo === true ? `<span class="cn">${n}</span>` : ''}${inner}</div>`
   }
   // grand total card (numeric columns with Display Total)
-  const totCols = cols.filter(c => c.displayToatl && c.dataType === 'numeric')
+  const totCols = cols.filter(c => isTotalCol(c))
   const totals = report?.grandTotal && totCols.length
     ? `<div class="card tot"><div class="ct" style="color:${tc}">Total</div>${totCols.map(c => {
         const sum = data.reduce((t: number, r: any) => t + (evalColVal(c, r) || 0), 0)
@@ -1453,7 +1695,7 @@ function printCards(
         runPush(buf, () => ++gp); flush()
         const grows: any[] = row.rows ?? []
         const showTot = row.totalIn !== 'header'
-        const tcs = cols.filter(c => c.displayToatl && c.dataType === 'numeric')
+        const tcs = cols.filter(c => isTotalCol(c))
         const sum = (c: ColDef) => c.noRepeat ? (grows.length ? evalColVal(c, grows[0]) || 0 : 0) : grows.reduce((t: number, r: any) => t + (evalColVal(c, r) || 0), 0)
         let f = `<div class="gf l${Math.min(row.level ?? 0, 2)}"><div class="gfr"><span class="gft">${esc(groupFooterLabel(row))}</span>${showTot ? tcs.map(c => chip(c.caption || c.cname, fmtTot(sum(c), c))).join('') : ''}</div>`
         for (const { efr, vals } of groupExtraFooter(row, cols, allReportCols ?? cols)) {
@@ -1492,6 +1734,11 @@ function printCards(
   .cmc{display:grid;grid-template-columns:max-content auto minmax(0,1fr);column-gap:5px;row-gap:3px;align-content:start;min-width:0}
   .cmc+.cmc{border-left:1px dashed #d1d5db;padding-left:8px}
   .card.tot{grid-column:1 / -1;border-color:${tc}88;background:#f8fafc}
+  .ctbl{grid-column:1 / -1;border:1px solid #d1d5db;border-radius:8px;overflow:hidden;background:#fff}
+  .ctb{width:100%;border-collapse:collapse;font-size:12px}
+  .ctb th{background:${tc};color:#fff;font-weight:700;padding:4px 8px;white-space:nowrap}
+  .ctb td{padding:4px 8px;border-top:1px solid #eef0f4;font-variant-numeric:tabular-nums}
+  .ctb tr{break-inside:avoid;page-break-inside:avoid}
   .cn{position:absolute;top:6px;right:8px;font-size:9px;color:#9ca3af}
   .ct{font-size:14px;font-weight:700;margin-bottom:4px;padding-right:20px;white-space:pre-wrap;tab-size:13em}
   .card{display:grid;grid-template-columns:max-content auto minmax(0,1fr);column-gap:5px;row-gap:3px;align-content:start}
@@ -1676,8 +1923,7 @@ async function exportExcel(data: any[], allCols: ColDef[], title: string, themeC
           for (const cf of c.condFormat) {
             if (!cf.condition?.trim()) continue
             try {
-              const ks = Object.keys(row).filter(k => /^[A-Za-z_$][A-Za-z0-9_$]*$/.test(k))
-              if (new Function(...ks, `"use strict"; return !!(${cf.condition})`)(...ks.map(k => row[k]))) {
+              if (condMatch(cf.condition, row)) {
                 const rule = normCondFmt(cf)
                 cs = {
                   ...cs,
@@ -1769,7 +2015,7 @@ async function exportExcel(data: any[], allCols: ColDef[], title: string, themeC
           const numTotals: Record<string,number> = {}
           if ((ti === 'header' || ti === 'both') && srcRows.length) {
             cols.forEach(c => {
-              if (c.displayToatl && c.dataType==='numeric')
+              if (isTotalCol(c))
                 numTotals[c.cname] = c.noRepeat ? (srcRows.length ? evalColVal(c,srcRows[0])||0 : 0) : srcRows.reduce((s:number,r:any)=>s+(evalColVal(c,r)||0), 0)
             })
           }
@@ -1811,7 +2057,7 @@ async function exportExcel(data: any[], allCols: ColDef[], title: string, themeC
           const rv: any[] = [], rs: any[] = []
           const subtotals: Record<string,number> = {}
           cols.forEach(c => {
-            if (c.displayToatl && c.dataType==='numeric') {
+            if (isTotalCol(c)) {
               subtotals[c.cname] = row.__sums?.[c.cname]
                 ?? (c.noRepeat ? (srcRows2.length ? evalColVal(c,srcRows2[0])||0 : 0) : srcRows2.reduce((s:number,r:any)=>s+(evalColVal(c,r)||0), 0))
             }
@@ -1838,7 +2084,7 @@ async function exportExcel(data: any[], allCols: ColDef[], title: string, themeC
           if (extraFooterRows2.length) {
             // Compute col sums for et-chaining
             const colSums2: Record<string,number> = {}
-            cols.forEach(c => { if(c.displayToatl && c.dataType==='numeric') colSums2[c.cname]=c.noRepeat?(srcRows2.length?evalColVal(c,srcRows2[0])||0:0):srcRows2.reduce((s:number,r:any)=>s+(evalColVal(c,r)||0),0) })
+            cols.forEach(c => { if(isTotalCol(c)) colSums2[c.cname]=c.noRepeat?(srcRows2.length?evalColVal(c,srcRows2[0])||0:0):srcRows2.reduce((s:number,r:any)=>s+(evalColVal(c,r)||0),0) })
             // Include hidden numeric cols so formulas like totrecval work even when col is hidden
             hiddenCols.forEach(c => { colSums2[c.cname]=c.noRepeat?(srcRows2.length?srcRows2[0][c.cname]||0:0):srcRows2.reduce((s:number,r:any)=>s+(parseNum(r[c.cname])||0),0) })
             const colSums: Record<string,number> = { ...colSums2 }
@@ -1879,7 +2125,7 @@ async function exportExcel(data: any[], allCols: ColDef[], title: string, themeC
     if (grandTotal) {
       const grandTotals: Record<string,number> = {}
       cols.forEach(c => {
-        if (c.displayToatl && c.dataType==='numeric')
+        if (isTotalCol(c))
           grandTotals[c.cname] = data.reduce((s:number,r:any)=>s+(evalColVal(c,r)||0), 0)
       })
       const gv: any[] = [], gs: any[] = []
@@ -2015,6 +2261,39 @@ function safeStringify(obj: any): string {
 // In-flight parameter-list loads (selectparam). Param-In-Header auto-run waits until this is 0,
 // so a cascade (Group → Company list → Branch list) runs the report once, not once per step.
 const paramListLoads = { n: 0 }
+// Sub reports load every detail row at once (eager: one query for the whole report) — the
+// server's default 500-row cap meant later masters showed no details
+// Columns that get a total — the screen grand total takes Display Total columns of numeric OR
+// character type (Oracle / text SQL often types amounts as character); Excel, print and card
+// export took numeric only, so those amounts had a total on screen and a blank in the export.
+/** Tag (pill) colour of a value: its own colour, else the column's default, else the theme. */
+function tagColorOf(c: { tagColor?: string; tagColors?: Record<string, string> }, raw: any, _theme?: string): string {
+  // match ignoring case and surrounding spaces / tabs on BOTH sides — a value pasted into the
+  // designer was saved as "\tARAVIND" and never matched the cell's "ARAVIND"
+  const v = String(raw ?? '').trim().toLowerCase()
+  for (const [k, col] of Object.entries(c.tagColors || {})) if (col && k.trim().toLowerCase() === v) return col
+  // same default the designer shows (its Default swatch is #0747bd when nothing was picked)
+  return c.tagColor || '#0747bd'
+}
+function TagPill({ color, children }: { color: string; children: React.ReactNode }) {
+  return <span style={{ display: 'inline-block', maxWidth: '100%', overflow: 'hidden', textOverflow: 'ellipsis', verticalAlign: 'middle',
+    padding: '1px 10px', borderRadius: 999, fontSize: '0.88em', fontWeight: 600, lineHeight: 1.6,
+    color, background: color + '1f', border: `1px solid ${color}55`, whiteSpace: 'nowrap' }}>{children}</span>
+}
+function isTotalCol(c: { displayToatl?: boolean; dataType?: string }): boolean {
+  return !!c.displayToatl && (c.dataType === 'numeric' || c.dataType === 'character')
+}
+const SUB_ROW_LIMIT = 100000
+// runReport sends dates as YYYY-MM-DD; sub reports and tooltips passed the raw DD/MM/YYYY
+// parameter values, which Postgres (month-first) read as 05/03 → 3 May, 25/03 → error.
+const isoDateParams = (p: Record<string, any>): Record<string, any> => {
+  const out: Record<string, any> = {}
+  for (const [k, v] of Object.entries(p || {})) {
+    if (typeof v === 'string' && /^\d{2}\/\d{2}\/\d{4}$/.test(v)) { const [d, m, y] = v.split('/'); out[k] = `${y}-${m}-${d}` }
+    else out[k] = v
+  }
+  return out
+}
 const trackedSelectparam: typeof selectparam = (app, sql, params) => {
   paramListLoads.n++
   return selectparam(app, sql, params).finally(() => { paramListLoads.n = Math.max(0, paramListLoads.n - 1) })
@@ -2081,6 +2360,23 @@ function cardTabLine(text: any): React.ReactNode {
     <span style={{ whiteSpace:'pre', textAlign:'right', fontVariantNumeric:'tabular-nums' }}>{right}</span>
   </span>
 }
+// Card field value "📦 Total Quantity<TAB>: 16.000" (label, tab, optional colon, a number) → the label and
+// colon stay on the tab stop and the number is pinned to the card's right edge, so amounts line up at any
+// card width without LPAD padding. Text values ("🏢 Company<TAB>: BEST SOFT") are left as they are.
+const CARD_NUM_TAB = /^([^\t]*)\t[\s ]*(:)?[\s ]*(-?[\d,]*\.?\d+(?:\s*(?:Dr|Cr|%))?)[\s ]*$/
+function cardNumTab(text: any): React.ReactNode | null {
+  const m = typeof text === 'string' ? CARD_NUM_TAB.exec(text) : null
+  if (!m) return null
+  return <span style={{ display:'flex', alignItems:'baseline', gap:8 }}>
+    <span style={{ whiteSpace:'pre', tabSize:'13em' as any, minWidth:0 }}>{m[1]}{m[2] ? '\t:' : ''}</span>
+    <span style={{ flex:1, textAlign:'right', whiteSpace:'pre', fontVariantNumeric:'tabular-nums' }}>{m[3]}</span>
+  </span>
+}
+function cardNumTabHtml(text: string, esc: (x: any) => string): string | null {
+  const m = CARD_NUM_TAB.exec(text)
+  if (!m) return null
+  return `<span style="display:flex;align-items:baseline;gap:8px"><span style="white-space:pre;tab-size:13em">${esc(m[1])}${m[2] ? '\t:' : ''}</span><span style="flex:1;text-align:right;white-space:pre;font-variant-numeric:tabular-nums">${esc(m[3])}</span></span>`
+}
 function liveCaption(cap: any, values?: Record<string, any>, vars?: Record<string, any>): string {
   const text = String(cap ?? '')
   if (!text.includes('{')) return text
@@ -2099,6 +2395,127 @@ function liveCaption(cap: any, values?: Record<string, any>, vars?: Record<strin
     } catch { return m }
   })
 }
+
+/**
+ * Date parameter with its own calendar popup — Clear · Today · Apply. Picking a day only marks it;
+ * the value is set (and, for header params, the report runs) when Apply is pressed (or a day is
+ * double-clicked). The browser's own picker has no Apply, so every click ran the report. A date
+ * typed into the box is set on Enter or when the box is left — not on each digit.
+ */
+function ParamDateInput({ iso, baseStyle, onCommit }: {
+  iso: string                      // YYYY-MM-DD or ''
+  baseStyle: React.CSSProperties
+  onCommit: (iso: string) => void  // '' = cleared
+}) {
+  const primary = 'var(--css-primary, #0d5eaa)'
+  const [typed, setTyped] = useState(iso)
+  useEffect(() => { setTyped(iso) }, [iso])
+  const [open, setOpen] = useState(false)
+  const [pending, setPending] = useState(iso)
+  const [view, setView] = useState(() => { const d = iso ? new Date(iso + 'T00:00:00') : new Date(); return { y: d.getFullYear(), m: d.getMonth() } })
+  const wrapRef = useRef<HTMLDivElement>(null)
+  const popRef = useRef<HTMLDivElement>(null)
+  const [pos, setPos] = useState<{ left: number; top: number } | null>(null)
+  const pad = (n: number) => String(n).padStart(2, '0')
+  const toIso = (y: number, m: number, d: number) => `${y}-${pad(m + 1)}-${pad(d)}`
+  const todayIso = (() => { const t = new Date(); return toIso(t.getFullYear(), t.getMonth(), t.getDate()) })()
+  const validIso = (v: string) => /^\d{4}-\d{2}-\d{2}$/.test(v) && Number(v.slice(0, 4)) >= 1900
+  const commitTyped = () => {
+    if (typed === iso) return
+    if (!typed) { onCommit(''); return }
+    if (validIso(typed)) onCommit(typed); else setTyped(iso)
+  }
+  const openPicker = () => {
+    const base = validIso(typed) ? typed : iso
+    setPending(base)
+    const d = base ? new Date(base + 'T00:00:00') : new Date()
+    setView({ y: d.getFullYear(), m: d.getMonth() })
+    const r = wrapRef.current?.getBoundingClientRect()
+    if (r) {
+      const W = 264, H = 330
+      setPos({ left: Math.max(8, Math.min(r.left, window.innerWidth - W - 8)), top: r.bottom + 4 + H > window.innerHeight ? Math.max(8, r.top - H - 4) : r.bottom + 4 })
+    }
+    setOpen(true)
+  }
+  const apply = (v = pending) => { setOpen(false); if (v !== iso) onCommit(v) }
+  useEffect(() => {
+    if (!open) return
+    const onDown = (e: MouseEvent) => {
+      if (popRef.current?.contains(e.target as Node) || wrapRef.current?.contains(e.target as Node)) return
+      setOpen(false)                       // outside click: close without applying
+    }
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') { e.stopPropagation(); setOpen(false) }
+      else if (e.key === 'Enter') { e.preventDefault(); e.stopPropagation(); apply() }
+    }
+    window.addEventListener('mousedown', onDown)
+    window.addEventListener('keydown', onKey, true)
+    return () => { window.removeEventListener('mousedown', onDown); window.removeEventListener('keydown', onKey, true) }
+  }, [open, pending])   // eslint-disable-line react-hooks/exhaustive-deps
+
+  // the month grid: 6 weeks from the Sunday on / before the 1st
+  const first = new Date(view.y, view.m, 1)
+  const start = new Date(view.y, view.m, 1 - first.getDay())
+  const days = Array.from({ length: 42 }, (_, i) => new Date(start.getFullYear(), start.getMonth(), start.getDate() + i))
+  const monthName = first.toLocaleString(undefined, { month: 'long', year: 'numeric' })
+  const navBtn: React.CSSProperties = { border: 'none', background: 'transparent', cursor: 'pointer', fontSize: 16, color: '#374151', padding: '2px 8px', borderRadius: 4 }
+
+  return (
+    <div ref={wrapRef} style={{ position: 'relative' }}>
+      <style>{`.css-pdate::-webkit-calendar-picker-indicator{display:none}`}</style>
+      <input type="date" className="css-pdate" value={typed}
+        onChange={e => setTyped(e.target.value)}
+        onKeyDown={e => {
+          if (e.key === 'Enter') { e.preventDefault(); commitTyped() }
+          else if ((e.key === 'ArrowDown' && e.altKey) || e.key === 'F4') { e.preventDefault(); openPicker() }
+        }}
+        style={{ ...baseStyle, paddingRight: 36 }}
+        onFocus={e => e.currentTarget.style.borderColor = '#0747bd'}
+        onBlur={e => { e.currentTarget.style.borderColor = '#d1d5db'; commitTyped() }} />
+      <button type="button" aria-label="Open calendar" title="Calendar (Alt+↓)"
+        onMouseDown={e => e.preventDefault()}
+        onClick={() => (open ? setOpen(false) : openPicker())}
+        style={{ position: 'absolute', right: 6, top: '50%', transform: 'translateY(-50%)', border: 'none', background: 'transparent', cursor: 'pointer', padding: 4, lineHeight: 0 }}>
+        <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke={open ? '#0747bd' : '#6b7280'} strokeWidth="2" strokeLinecap="round" strokeLinejoin="round"><rect x="3" y="4" width="18" height="18" rx="2"/><line x1="16" y1="2" x2="16" y2="6"/><line x1="8" y1="2" x2="8" y2="6"/><line x1="3" y1="10" x2="21" y2="10"/></svg>
+      </button>
+      {open && pos && createPortal(
+        <div ref={popRef} role="dialog" aria-label="Choose date"
+          style={{ position: 'fixed', left: pos.left, top: pos.top, width: 264, zIndex: 10000, background: '#fff', border: '1px solid #e2e8f0',
+            borderRadius: 8, boxShadow: '0 10px 28px rgba(15,23,42,.18)', padding: 10, fontFamily: "'Outfit',sans-serif", userSelect: 'none' }}>
+          <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', marginBottom: 6 }}>
+            <button type="button" style={navBtn} aria-label="Previous month" onClick={() => setView(v => v.m === 0 ? { y: v.y - 1, m: 11 } : { y: v.y, m: v.m - 1 })}>‹</button>
+            <span style={{ fontSize: 13, fontWeight: 700, color: '#111827' }}>{monthName}</span>
+            <button type="button" style={navBtn} aria-label="Next month" onClick={() => setView(v => v.m === 11 ? { y: v.y + 1, m: 0 } : { y: v.y, m: v.m + 1 })}>›</button>
+          </div>
+          <div style={{ display: 'grid', gridTemplateColumns: 'repeat(7, 1fr)', gap: 2, textAlign: 'center' }}>
+            {['Su', 'Mo', 'Tu', 'We', 'Th', 'Fr', 'Sa'].map(d => <div key={d} style={{ fontSize: 11, fontWeight: 600, color: '#6b7280', padding: '4px 0' }}>{d}</div>)}
+            {days.map(d => {
+              const di = toIso(d.getFullYear(), d.getMonth(), d.getDate())
+              const inMonth = d.getMonth() === view.m
+              const sel = di === pending, today = di === todayIso
+              return (
+                <button key={di} type="button" aria-label={di} aria-pressed={sel}
+                  onClick={() => setPending(di)} onDoubleClick={() => apply(di)}
+                  style={{ border: today && !sel ? `1px solid ${primary}` : '1px solid transparent', borderRadius: 4, padding: '5px 0', fontSize: 12, cursor: 'pointer',
+                    background: sel ? primary : 'transparent', color: sel ? '#fff' : inMonth ? '#111827' : '#9ca3af', fontWeight: sel ? 700 : 400 }}>
+                  {d.getDate()}
+                </button>
+              )
+            })}
+          </div>
+          <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 6, marginTop: 8, borderTop: '1px solid #f1f5f9', paddingTop: 8 }}>
+            <button type="button" onClick={() => setPending('')}
+              style={{ border: 'none', background: 'transparent', color: '#6b7280', fontSize: 12, cursor: 'pointer', padding: '4px 6px' }}>Clear</button>
+            <button type="button" onClick={() => { setPending(todayIso); const t = new Date(); setView({ y: t.getFullYear(), m: t.getMonth() }) }}
+              style={{ border: 'none', background: 'transparent', color: primary, fontSize: 12, fontWeight: 600, cursor: 'pointer', padding: '4px 6px' }}>Today</button>
+            <button type="button" onClick={() => apply()}
+              style={{ border: 'none', background: primary, color: '#fff', fontSize: 12, fontWeight: 600, cursor: 'pointer', padding: '5px 16px', borderRadius: 5 }}>Apply</button>
+          </div>
+        </div>, document.body)}
+    </div>
+  )
+}
+
 function ParamField({ p, value, onChange, app, allValues, appVars, onParamChange, onApplyParams, fed }: {
   p: ParamDef; value: any; onChange: (v: any) => void; app: string
   fed?: boolean   // value passed in by a link / report action (feedParams) — keep it when the list has it
@@ -2128,7 +2545,7 @@ function ParamField({ p, value, onChange, app, allValues, appVars, onParamChange
   // ANY param changes — this limits re-queries to only the relevant dependencies.
   const sqlParamKeys: string[] = useMemo(() => {
     if (!p.paramSql?.trim()) return []
-    const matches = p.paramSql.match(/:([a-zA-Z_][a-zA-Z0-9_]*)/g) ?? []
+    const matches = p.paramSql.match(/(?<!:):([a-zA-Z_][a-zA-Z0-9_]*)/g) ?? []
     return [...new Set(matches.map(m => m.slice(1)))]
   }, [p.paramSql])
 
@@ -2292,7 +2709,7 @@ function ParamField({ p, value, onChange, app, allValues, appVars, onParamChange
       if (!term.trim()) {
         // Reset to first 100 from initial SQL on empty search
         const sqlTokens2 = new Set(
-          (p.paramSql.match(/:([a-zA-Z_][a-zA-Z0-9_]*)/g) ?? []).map((m: string) => m.slice(1).toLowerCase())
+          (p.paramSql.match(/(?<!:):([a-zA-Z_][a-zA-Z0-9_]*)/g) ?? []).map((m: string) => m.slice(1).toLowerCase())
         )
         const params2: Record<string, any> = {}
         Object.entries(appVars ?? {}).forEach(([k, v]) => {
@@ -2313,7 +2730,7 @@ function ParamField({ p, value, onChange, app, allValues, appVars, onParamChange
       }
       liveSearchTimer.current = setTimeout(() => {
         const sqlTokens3 = new Set(
-          (p.paramSql.match(/:([a-zA-Z_][a-zA-Z0-9_]*)/g) ?? []).map((m: string) => m.slice(1).toLowerCase())
+          (p.paramSql.match(/(?<!:):([a-zA-Z_][a-zA-Z0-9_]*)/g) ?? []).map((m: string) => m.slice(1).toLowerCase())
         )
         const params3: Record<string, any> = {}
         Object.entries(appVars ?? {}).forEach(([k, v]) => {
@@ -2326,7 +2743,18 @@ function ParamField({ p, value, onChange, app, allValues, appVars, onParamChange
         // Strip ORDER BY from the inner query first — Oracle disallows ORDER BY
         // inside a subquery (e.g. 'select ... union ... order by 1' wrapped in
         // 'select * from (...) where ...' causes ORA-00907 / invalid query).
-        const innerSql = p.paramSql.replace(/\s+order\s+by\s+\S+(\s+(?:asc|desc))?/gi, '')
+        // Only the query's own (last, top-level) ORDER BY goes, all of it — 'order by o, mname'
+        // used to lose just its first key, leaving '... t mname' and a broken query.
+        const innerSql = (() => {
+          const sql = p.paramSql.trim().replace(/;+\s*$/, '')
+          const all = [...sql.matchAll(/\border\s+by\b/gi)]
+          const last = all[all.length - 1]
+          if (!last || last.index === undefined) return sql
+          const tail = sql.slice(last.index)
+          let depth = 0
+          for (const ch of tail) { if (ch === '(') depth++; else if (ch === ')' && --depth < 0) return sql }   // inside a sub-query
+          return depth === 0 ? sql.slice(0, last.index).trimEnd() : sql
+        })()
         const labelCol = labelColRef.current
         const searchSql = `select * from (${innerSql}) __t where upper(__t.${labelCol}) like upper(:__search) order by 1`
         const searchParams = { ...params3, __search: `%${term}%` }
@@ -2529,16 +2957,8 @@ function ParamField({ p, value, onChange, app, allValues, appVars, onParamChange
 
   if (p.paramDataType === 'date') {
     const iso = value ? (() => { const parts = String(value).split('/'); return parts.length === 3 ? `${parts[2]}-${parts[1].padStart(2,'0')}-${parts[0].padStart(2,'0')}` : value })() : ''
-    return (
-      <div style={{ position: 'relative' }}>
-        <input type="date" value={iso}
-          onChange={e => { const iso = e.target.value; if (!iso) { onChange(''); return }; const [y,m,d] = iso.split('-'); onChange(`${d}/${m}/${y}`) }}
-          style={{ ...s, paddingRight: 36 }}
-          onFocus={e => e.currentTarget.style.borderColor='#0747bd'}
-          onBlur={e => e.currentTarget.style.borderColor='#d1d5db'} />
-        <svg style={{ position:'absolute', right:10, top:'50%', transform:'translateY(-50%)', pointerEvents:'none' }} width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="#9ca3af" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round"><rect x="3" y="4" width="18" height="18" rx="2"/><line x1="16" y1="2" x2="16" y2="6"/><line x1="8" y1="2" x2="8" y2="6"/><line x1="3" y1="10" x2="21" y2="10"/></svg>
-      </div>
-    )
+    return <ParamDateInput iso={String(iso)} baseStyle={s}
+      onCommit={v => { if (!v) { onChange(''); return }; const [y, m, d] = v.split('-'); onChange(`${d}/${m}/${y}`) }} />
   }
   if (p.paramModeOfEntry?.toLowerCase() === 'button') {
     const label = liveCaption(p.paramCaption, allValues, appVars) || p.paramName || 'Apply'
@@ -2597,6 +3017,101 @@ function ParamField({ p, value, onChange, app, allValues, appVars, onParamChange
   )
 }
 
+/**
+ * ⚙ Configure (Tally F12): the parameters marked "Config Screen". A Yes/No list is a switch, a short
+ * list (≤ 4 options) is a row of option buttons, anything else the usual parameter field. Apply re-runs
+ * the report with the new values (OnParameterDone fires, so an action can show / hide columns).
+ */
+function ConfigModal({ params, values, onApply, onCancel, app, appVars }: {
+  params: ParamDef[]; values: Record<string, any>
+  onApply: (vals: Record<string, any>) => void; onCancel: () => void
+  app: string; appVars?: Record<string, any>
+}) {
+  const [vals, setVals] = useState<Record<string, any>>(() => {
+    const o: Record<string, any> = {}
+    params.forEach(p => { o[p.paramName] = values[p.paramName] ?? '' })
+    return o
+  })
+  const set = (k: string, v: any) => setVals(prev => ({ ...prev, [k]: v }))
+  const optsOf = (p: ParamDef) => p.listType === 'list' && p.paramList
+    ? String(p.paramList).split(',').map(x => x.trim()).filter(Boolean) : []
+  const isYesNo = (o: string[]) => o.length === 2 && o.every(x => /^(yes|no)$/i.test(x))
+  useEffect(() => {
+    const k = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') { e.preventDefault(); onCancel() }
+      else if (e.key === 'Enter' && !(e.target instanceof HTMLTextAreaElement)) { e.preventDefault(); onApply(vals) }
+    }
+    window.addEventListener('keydown', k)
+    return () => window.removeEventListener('keydown', k)
+  }, [vals, onApply, onCancel])
+  const primary = 'var(--css-primary, #0d5eaa)'
+  return (
+    <div role="dialog" aria-modal="true" aria-label="Configure"
+      style={{ position:'fixed', inset:0, zIndex:1000, background:'rgba(15,23,42,.35)', display:'flex', alignItems:'center', justifyContent:'center', padding:16, fontFamily:"'Outfit',sans-serif" }}
+      onMouseDown={e => { if (e.target === e.currentTarget) onCancel() }}>
+      <div style={{ width:'min(440px, 100%)', maxHeight:'85vh', background:'#fff', borderRadius:10, boxShadow:'0 20px 60px rgba(0,0,0,.25)', display:'flex', flexDirection:'column', overflow:'hidden' }}>
+        <div style={{ padding:'12px 16px', borderBottom:'1px solid #f3f4f6', display:'flex', alignItems:'center', justifyContent:'space-between' }}>
+          <span style={{ fontSize:15, fontWeight:700, color:'#111827' }}>⚙ Configure</span>
+          <button onClick={onCancel} aria-label="Close" title="Close (Esc)"
+            style={{ background:'none', border:'none', cursor:'pointer', color:'#9ca3af', fontSize:16, lineHeight:1 }}>✕</button>
+        </div>
+        <div style={{ padding:'4px 16px', overflowY:'auto', flex:1 }}>
+          {params.map(p => {
+            const o = optsOf(p)
+            const v = String(vals[p.paramName] ?? '')
+            const label = liveCaption(p.paramCaption, { ...values, ...vals }, appVars) || p.paramName
+            let ctl: React.ReactNode
+            if (isYesNo(o)) {
+              const on = /^yes$/i.test(v)
+              const yes = o.find(x => /^yes$/i.test(x))!, no = o.find(x => /^no$/i.test(x))!
+              ctl = (
+                <button role="switch" aria-checked={on} aria-label={label} onClick={() => set(p.paramName, on ? no : yes)}
+                  style={{ width:42, height:24, borderRadius:12, border:'none', cursor:'pointer', position:'relative', flexShrink:0,
+                    background: on ? primary : '#d1d5db', transition:'background .15s' }}>
+                  <span style={{ position:'absolute', top:3, left: on ? 21 : 3, width:18, height:18, borderRadius:'50%', background:'#fff',
+                    boxShadow:'0 1px 3px rgba(0,0,0,.3)', transition:'left .15s' }} />
+                </button>
+              )
+            } else if (o.length > 1 && o.length <= 4) {
+              ctl = (
+                <div role="radiogroup" aria-label={label} style={{ display:'inline-flex', border:'1px solid #d1d5db', borderRadius:6, overflow:'hidden', flexShrink:0 }}>
+                  {o.map((x, i) => {
+                    const act = x === v
+                    return (
+                      <button key={x} role="radio" aria-checked={act} onClick={() => set(p.paramName, x)}
+                        style={{ padding:'5px 12px', fontSize:13, fontWeight: act ? 600 : 500, cursor:'pointer', border:'none',
+                          borderLeft: i ? '1px solid #d1d5db' : 'none', background: act ? primary : '#fff', color: act ? '#fff' : '#374151' }}>{x}</button>
+                    )
+                  })}
+                </div>
+              )
+            } else {
+              ctl = (
+                <div style={{ width:180, flexShrink:0 }}>
+                  <ParamField p={p} value={vals[p.paramName] ?? ''} onChange={x => set(p.paramName, x)} app={app}
+                    allValues={{ ...values, ...vals }} appVars={appVars} onParamChange={set} />
+                </div>
+              )
+            }
+            return (
+              <div key={p.paramName} style={{ display:'flex', alignItems:'center', justifyContent:'space-between', gap:16, padding:'11px 0', borderBottom:'1px solid #f3f4f6' }}>
+                <span style={{ fontSize:13, fontWeight:500, color:'#374151' }}>{label}</span>
+                {ctl}
+              </div>
+            )
+          })}
+        </div>
+        <div style={{ padding:'10px 16px', borderTop:'1px solid #f3f4f6', display:'flex', justifyContent:'flex-end', gap:8 }}>
+          <button onClick={onCancel}
+            style={{ padding:'7px 16px', background:'#fff', color:'#374151', border:'1px solid #d1d5db', borderRadius:6, fontSize:13, fontWeight:500, cursor:'pointer' }}>Cancel</button>
+          <button onClick={() => onApply(vals)}
+            style={{ padding:'7px 18px', background:primary, color:'#fff', border:'none', borderRadius:6, fontSize:13, fontWeight:600, cursor:'pointer' }}>Apply</button>
+        </div>
+      </div>
+    </div>
+  )
+}
+
 function ParamModal({ params, values, onChange, onApply, onCancel, cols = 1, appVars, fedNames }: {
   fedNames?: Set<string>
   params: ParamDef[]; values: Record<string,any>
@@ -2605,7 +3120,7 @@ function ParamModal({ params, values, onChange, onApply, onCancel, cols = 1, app
   appVars?: Record<string, any>
 }) {
   const { app } = useAuthStore()
-  const visible = params.filter(p => !p.paramHidden && p.paramModeOfEntry !== 'Button')
+  const visible = params.filter(p => !p.paramHidden && !p.paramConfig && p.paramModeOfEntry !== 'Button')
   const MIN_W = 320; const MIN_H = 260
   const [pos, setPos] = useState(() => {
     const w = Math.min(cols === 1 ? 480 : cols === 2 ? 760 : cols === 3 ? 1020 : 1200, window.innerWidth * 0.95)
@@ -2914,7 +3429,7 @@ function addCellOptions(row: any, opts?: Record<string, CellOption>) {
 type CellOption = { value: string; label: string; [col: string]: any }
 
 function loadCellOptions(app: string, sql: string, values: Record<string, any>) {
-  const names = Array.from(new Set((sql.match(/:([a-zA-Z_][a-zA-Z0-9_]*)/g) ?? []).map(m => m.slice(1).toLowerCase())))
+  const names = Array.from(new Set((sql.match(/(?<!:):([a-zA-Z_][a-zA-Z0-9_]*)/g) ?? []).map(m => m.slice(1).toLowerCase())))
   const lower: Record<string, any> = {}
   Object.entries(values).forEach(([k, v]) => { lower[k.toLowerCase()] = Array.isArray(v) ? v.join(',') : (v && typeof v === 'object' && 'value' in v ? v.value : v) ?? '' })
   const used: Record<string, any> = {}
@@ -3094,9 +3609,13 @@ function SelectCell({ initialValue, onEnter, themeColor, alignment, listType, sq
   )
 }
 
-function EditableCell({ initialValue, onEnter, themeColor, dataType, alignment, decimal }: {
+function EditableCell({ initialValue, onEnter, onSave, themeColor, dataType, alignment, decimal }: {
   initialValue: string
   onEnter: (val: any, label?: string) => void
+  /** Leaving the cell keeps what was typed (no Enter action). Without it a value typed and then
+   *  left by clicking a row / an action button was lost — Yarn GRN Pending's Party Dc No never
+   *  reached the Yarn GRN screen. */
+  onSave?: (val: any) => void
   themeColor: string
   dataType?: string
   alignment?: string
@@ -3166,6 +3685,21 @@ function EditableCell({ initialValue, onEnter, themeColor, dataType, alignment, 
     lastValue.current = val
     onEnter(val)
   }
+  // blur: keep the typed value in the row (Enter still runs the Enter action — lastValue is untouched)
+  const lastSaved = useRef<string>(isNum ? normNum(start) : start)
+  const saveOnly = (v: string) => {
+    if (!onSave || isDate) return
+    if (isNum) {
+      if (v !== '' && (v === '-' || v === '.' || !Number.isFinite(Number(v)))) return
+      const key = normNum(v)
+      if (key === lastSaved.current || key === lastValue.current) return
+      lastSaved.current = key
+      return onSave(key === '' ? '' : Number(key))
+    }
+    if (v === lastSaved.current || v === lastValue.current) return
+    lastSaved.current = v
+    onSave(v)
+  }
   return (
     <input
       ref={inputRef}
@@ -3202,6 +3736,7 @@ function EditableCell({ initialValue, onEnter, themeColor, dataType, alignment, 
         if (e.currentTarget.parentElement) e.currentTarget.parentElement.style.outline = 'none'
         if (cancelled.current) { cancelled.current = false; return }
         if (isDate) commitDate(e.currentTarget.value)
+        else saveOnly(e.currentTarget.value)
       }}
     />
   )
@@ -3485,6 +4020,13 @@ function ReportViewerInner({ report = {} as ReportData, onLinkClick, refreshSign
   const [numFilters,  setNumFilters]  = useState<Map<number, { min?: number; max?: number }>>(new Map())
   const [dateFilters, setDateFilters] = useState<Map<number, { from?: Date; to?: Date }>>(new Map())
   const [colSearchVals, setColSearchVals] = useState<Map<number, string>>(new Map())
+  // column filter popup (same as the form list view): mode + value + picked values, by column name
+  const [modeFilters, setModeFilters] = useState<Record<string, ColFilter>>({})
+  // the row the user clicked last — highlighted so it is easy to keep your place
+  const [curRowRid, setCurRowRid] = useState<any>(null)
+  const selAnchorRef = useRef<{ r: number; c: number } | null>(null)   // last plain-clicked cell (Shift+click range start)
+  const [openModeFilter, setOpenModeFilter] = useState<string | null>(null)
+  const modeFilterAnchors = useRef<Record<string, HTMLElement | null>>({})
   const [filterPopup, setFilterPopup] = useState<{ colIdx: number; pos: { top: number; left: number } }|null>(null)
   const [globalSearch, setGlobalSearch] = useState('')
   // Card view (like the form List View): always on phones / narrow screens; elsewhere the report's
@@ -3571,8 +4113,10 @@ function ReportViewerInner({ report = {} as ReportData, onLinkClick, refreshSign
     setDateFilters(p => { const m = new Map(p); (from||to) ? m.set(i,{from,to}) : m.delete(i); return m })
     setFilterPopup(null)
   }
-  const clearAllFilters = () => { setColFilters(new Map()); setNumFilters(new Map()); setDateFilters(new Map()) }
-  const hasFilters = colFilters.size > 0 || numFilters.size > 0 || dateFilters.size > 0 || !!globalSearch
+  const clearAllFilters = () => { setColFilters(new Map()); setNumFilters(new Map()); setDateFilters(new Map()); setModeFilters({}) }
+  const hasFilters = colFilters.size > 0 || numFilters.size > 0 || dateFilters.size > 0 || !!globalSearch || Object.values(modeFilters).some(isFilterActive)
+  /** Report Properties → Grid Line (default on). Off: data rows have no border lines. */
+  const gridOn = (report as any)?.gridLine !== false
 
   // ── Frozen columns ──
   const [frozen, setFrozen] = useState(0)
@@ -3626,11 +4170,33 @@ function ReportViewerInner({ report = {} as ReportData, onLinkClick, refreshSign
     if (from < to)  return (i > from && i <= to) ? i - 1 : i
     return (i >= to && i < from) ? i + 1 : i
   }, [])
+  // Column filters / search / width / sort are kept by visible-column position. Hiding or
+  // showing a column (column menu, setColumnHidden action) shifts those positions, so the
+  // filter on "Party" ended up on the next column. Re-key everything by column name whenever
+  // the visible columns change; moveCol re-keys itself and marks the new order as done.
+  const prevVisNamesRef = useRef<string[] | null>(null)
+  useEffect(() => {
+    const now = visCols.map(c => c.cname)
+    const prev = prevVisNamesRef.current
+    prevVisNamesRef.current = now
+    if (!prev || (prev.length === now.length && prev.every((n, i) => n === now[i]))) return
+    const newIdx = new Map(now.map((n, i) => [n, i] as [string, number]))
+    const remap = <T,>(p: Map<number, T>) => {
+      if (!p.size) return p
+      const o = new Map<number, T>()
+      p.forEach((v, k) => { const ni = prev[k] !== undefined ? newIdx.get(prev[k]) : undefined; if (ni !== undefined) o.set(ni, v) })
+      return o
+    }
+    setColWidths(remap); setColFilters(remap); setNumFilters(remap); setDateFilters(remap); setColSearchVals(remap)
+    setSortCol(sc => { if (sc === null) return sc; const ni = newIdx.get(prev[sc]); return ni === undefined ? null : ni })
+    setSelectedCells(new Set())
+  }, [visCols])
   const moveCol = useCallback((from: number, to: number) => {
     if (from === to || from < 0 || to < 0) return
     const names = visCols.map(c => c.cname)
     if (from >= names.length || to >= names.length) return
     const [m] = names.splice(from, 1); names.splice(to, 0, m)
+    prevVisNamesRef.current = names   // re-keyed below — the effect above must not do it again
     setColOrder(names)
     const remap = <T,>(p: Map<number, T>) => { const o = new Map<number, T>(); p.forEach((v, k) => o.set(mapIdx(k, from, to), v)); return o }
     setColWidths(remap); setColFilters(remap); setNumFilters(remap); setDateFilters(remap); setColSearchVals(remap)
@@ -3652,6 +4218,9 @@ function ReportViewerInner({ report = {} as ReportData, onLinkClick, refreshSign
       const moved = Math.sqrt(dx*dx + dy*dy) > 8
       if (!isDragging && !moved) return
       if (!isDragging && moved) setIsDragging(true)
+      // a cell drag selects cells, not text: without this the browser also highlighted the row
+      // text (grey) across every row the mouse passed over
+      if (moved) { window.getSelection()?.removeAllRanges(); document.body.style.userSelect = 'none' }
 
       const el = document.elementFromPoint(e.clientX, e.clientY)
       const td = el?.closest('[data-cell-r]') as HTMLElement | null
@@ -3674,6 +4243,7 @@ function ReportViewerInner({ report = {} as ReportData, onLinkClick, refreshSign
       dragOrigin.current = null; selStartRef.current = null
       cancelAnimationFrame(dragRafRef.current)
       setIsDragging(false)
+      document.body.style.userSelect = ''
     }
     window.addEventListener('mousemove', onMove)
     window.addEventListener('mouseup', cancel)
@@ -3898,8 +4468,11 @@ function ReportViewerInner({ report = {} as ReportData, onLinkClick, refreshSign
     addCellOptions(out, cellOptionsRef.current.get(idx))
     return out
   }
+  const runSeqRef = useRef(0)   // latest runReport call — an older, slower response must not overwrite it
+  const pagedSortRef = useRef<{ cname: string; dir: 'asc' | 'desc' } | null>(null)   // server ORDER BY (paged mode)
   const runReport = useCallback(async (params: Record<string,any>, page = 1) => {
     if (!app || !report.sqlData?.trim()) return
+    const runSeq = ++runSeqRef.current
     setRunning(true); setError(null)
     try {
       const p: Record<string,any> = {}
@@ -3931,10 +4504,20 @@ function ReportViewerInner({ report = {} as ReportData, onLinkClick, refreshSign
       // the wrapper handles it. The inner query keeps its ORDER BY; PostgreSQL
       // honours ordering from derived tables when LIMIT/OFFSET is on the outer query.
       const baseSql = report.sqlData.replace(/;\s*$/, '').trim()
+      // Server paging + a column sort: order the whole result on the server, not just this page
+      const ps0 = pagedSortRef.current
+      const orderBy = isPaged && ps0 && /^[A-Za-z_][A-Za-z0-9_]*$/.test(ps0.cname) ? ` ORDER BY ${ps0.cname} ${ps0.dir === 'desc' ? 'DESC' : 'ASC'}` : ''
       const sql = isPaged
-        ? `SELECT * FROM (\n${baseSql}\n) __paged__ LIMIT :limit OFFSET :offset`
+        ? `SELECT * FROM (\n${baseSql}\n) paged_q${orderBy} LIMIT :limit OFFSET :offset`   /* no leading _: Oracle rejects __paged__ (ORA-00911) */
         : baseSql
-      const res = await queryData(app, sql, p)
+      const pTypes: Record<string, string> = {}
+      for (const pd of (report.paramData || [])) {
+        const t = String((pd as any).paramDataType || '').toLowerCase()
+        // only for a real YYYY-MM-DD value: an empty date typed as date would be ''::date on Postgres
+        if (pd.paramName && (t === 'date' || t === 'datetime') && /^\d{4}-\d{2}-\d{2}/.test(String(p[pd.paramName] ?? ''))) pTypes[pd.paramName] = t
+      }
+      const res = await queryData(app, sql, p, Object.keys(pTypes).length ? pTypes : undefined)
+      if (runSeq !== runSeqRef.current) return   // Apply / page clicked again meanwhile — that run wins
       if (res.data?.status===false) { setError(res.data?.message||'Query failed'); return }
       let fetched: any[] = res.data?.rows ?? res.data?.Data?.[0] ?? []
       if (isPaged) {
@@ -3961,11 +4544,13 @@ function ReportViewerInner({ report = {} as ReportData, onLinkClick, refreshSign
       }
       // Auto-fit columns on first run if autoFitColumn is true (default)
       if (report?.autoFitColumn !== false) {
-        setTimeout(() => autoFitAll(), 50)
+        // through the ref: runReport's closure holds an older autoFitAll that still sees the
+        // previous rows (empty on the first run), so it fitted the headers only
+        setTimeout(() => autoFitAllRef.current?.(), 80)
       }
     } catch (e: any) {
-      setError(e.response?.data?.message||e.message||'Failed to run report')
-    } finally { setRunning(false) }
+      if (runSeq === runSeqRef.current) setError(e.response?.data?.message||e.message||'Failed to run report')
+    } finally { if (runSeq === runSeqRef.current) setRunning(false) }
   }, [app, report.sqlData, report.pagination, report.eachPageCall, pageSize])
 
   // ── Action executor ──────────────────────────────────────────────────────────
@@ -4771,7 +5356,7 @@ function ReportViewerInner({ report = {} as ReportData, onLinkClick, refreshSign
                     data[f.name] = isRefResolveCacheBulk[cacheKey]; continue
                   }
                   try {
-                    const sqlParams: string[] = (f.sql.sql.match(/:([a-zA-Z_][a-zA-Z0-9_]*)/g) ?? []).map((m: string) => m.slice(1))
+                    const sqlParams: string[] = (f.sql.sql.match(/(?<!:):([a-zA-Z_][a-zA-Z0-9_]*)/g) ?? []).map((m: string) => m.slice(1))
                     const params: Record<string, any> = {}
                     sqlParams.forEach((p: string) => { params[p] = liveParams[p] ?? appliedParams[p] ?? (svc?.variables as any)?.[p] ?? null })
                     const res = await queryData(app!, f.sql.sql, params)
@@ -4817,7 +5402,7 @@ function ReportViewerInner({ report = {} as ReportData, onLinkClick, refreshSign
                   }
                   try {
                     const params: Record<string, any> = {}
-                    const sqlParamNames = (f.sql.sql.match(/:([a-zA-Z_][a-zA-Z0-9_]*)/g) ?? []).map((m: string) => m.slice(1))
+                    const sqlParamNames = (f.sql.sql.match(/(?<!:):([a-zA-Z_][a-zA-Z0-9_]*)/g) ?? []).map((m: string) => m.slice(1))
                     sqlParamNames.forEach((p: string) => { params[p] = exprVars[p] ?? data[p] ?? null })
                     const res = await queryData(app!, f.sql.sql, params)
                     const rows: any[] = res.data?.rows ?? res.data?.data ?? []
@@ -4931,7 +5516,7 @@ function ReportViewerInner({ report = {} as ReportData, onLinkClick, refreshSign
                 const cacheKey = `${f.name}:${currentVal}`
                 if (optCache[cacheKey]) return optCache[cacheKey]
                 try {
-                  const sqlParamNames: string[] = (f.sql.sql.match(/:([a-zA-Z_][a-zA-Z0-9_]*)/g) ?? []).map((m: string) => m.slice(1))
+                  const sqlParamNames: string[] = (f.sql.sql.match(/(?<!:):([a-zA-Z_][a-zA-Z0-9_]*)/g) ?? []).map((m: string) => m.slice(1))
                   const params: Record<string, any> = {}
                   sqlParamNames.forEach((p: string) => {
                     // For params that are isReference fields: use the LABEL (display string),
@@ -5109,7 +5694,7 @@ function ReportViewerInner({ report = {} as ReportData, onLinkClick, refreshSign
                   data[f.name] = (autoGenCounters as any)[cacheKey]; continue
                 }
                 try {
-                  const sqlParamNames = (f.sql.sql.match(/:([a-zA-Z_][a-zA-Z0-9_]*)/g) ?? []).map((m: string) => m.slice(1))
+                  const sqlParamNames = (f.sql.sql.match(/(?<!:):([a-zA-Z_][a-zA-Z0-9_]*)/g) ?? []).map((m: string) => m.slice(1))
                   const params: Record<string, any> = {}
                   sqlParamNames.forEach((p: string) => { params[p] = scope[p] ?? data[p] ?? null })
                   const res = await queryData(app!, f.sql.sql, params)
@@ -5412,6 +5997,44 @@ function ReportViewerInner({ report = {} as ReportData, onLinkClick, refreshSign
     return out
   }, [report?.paramData, app, svc?.variables, feedParams])
 
+  /**
+   * A visible Select parameter left empty takes its FIRST option — that is what its dropdown
+   * does once it is on screen. With the parameter bar collapsed (the default when a report is
+   * opened from a notification / link) the dropdown is never rendered, so the report ran with
+   * the select empty: vocapp's Voucher Type '' matched nothing and showed 0 rows. Values passed
+   * in (feedParams) and values already set are left alone.
+   */
+  const resolveSelectDefaults = useCallback(async (base: Record<string, any>) => {
+    const sel = (report?.paramData ?? []).filter((p: ParamDef) => (!p.paramHidden || p.paramConfig) && p.paramModeOfEntry === 'Select')
+    if (!sel.length || !app) return base
+    const appName: string = app
+    const fed = new Set(Object.keys(feedParams ?? {}).map(k => k.toLowerCase()))
+    const out = { ...base }
+    const empty = (v: any) => v === undefined || v === null || v === '' || (Array.isArray(v) && !v.length)
+    for (const p of sel) {
+      if (fed.has(String(p.paramName).toLowerCase()) || !empty(out[p.paramName])) continue
+      try {
+        if ((p as any).listType === 'list' && (p as any).paramList) {
+          const first = String((p as any).paramList).split(',').map((x: string) => x.trim()).find(Boolean)
+          if (first) out[p.paramName] = first
+        } else if (String(p.paramSql ?? '').trim()) {
+          const sqlParams: Record<string, any> = {}
+          Object.entries(svc?.variables ?? {}).forEach(([k, v]) => { sqlParams[k] = paramForSql(v) })
+          Object.entries(out).forEach(([k, v]) => { sqlParams[k] = paramForSql(v) })
+          const res = await trackedSelectparam(appName, p.paramSql!, sqlParams)
+          const rows: any[] = res.data?.Data?.[0] ?? []
+          const meta: any[] = res.data?.Data?.[1] ?? []
+          const k1 = meta[0]?.name ?? Object.keys(rows[0] ?? {})[0]
+          const raw = rows[0]?.[k1]
+          if (raw !== undefined && raw !== null) out[p.paramName] = String(raw)
+        }
+      } catch (e: any) {
+        console.warn(`[param] default for "${p.paramName}" failed:`, e?.message ?? e)
+      }
+    }
+    return out
+  }, [report?.paramData, app, svc?.variables, feedParams])
+
   const handleApply = async (extraOverrides?: Record<string, any>) => {
     // Guard: if called directly as onClick handler, extraOverrides = SyntheticEvent — ignore it
     const overrides = (extraOverrides && typeof extraOverrides === 'object' && !('nativeEvent' in extraOverrides) && !('bubbles' in extraOverrides))
@@ -5502,8 +6125,11 @@ function ReportViewerInner({ report = {} as ReportData, onLinkClick, refreshSign
   useEffect(() => () => cancelAutoRun(), [])
 
   const visibleParams = (report?.paramData ?? []).filter(p =>
-    !p.paramHidden && (report?.paraminheader || p.paramModeOfEntry !== 'Button')
+    !p.paramHidden && !p.paramConfig && (report?.paraminheader || p.paramModeOfEntry !== 'Button')
   )
+  // ⚙ Configure screen (Tally F12): the parameters marked Config Screen
+  const configParams = (report?.paramData ?? []).filter(p => p.paramConfig && p.paramModeOfEntry?.toLowerCase() !== 'button')
+  const [configOpen, setConfigOpen] = useState(false)
 
   /**
    * The toolbar's Filters button, which reopens the parameter dialog. There has
@@ -5539,6 +6165,7 @@ function ReportViewerInner({ report = {} as ReportData, onLinkClick, refreshSign
           })
         }
         base = await resolveHiddenSqlParams(base)
+        base = await resolveSelectDefaults(base)   // collapsed bar: selects never auto-picked their first option
         if (dead) return
         safeSetParamValues(base)   // the param bar shows the passed values
         startWithParams(base)
@@ -5548,7 +6175,7 @@ function ReportViewerInner({ report = {} as ReportData, onLinkClick, refreshSign
         if (report?.paraminheader) {
           // paraminheader mode — show inline params; run once when their lists have loaded and
           // auto-selected (a run with half-filled defaults would be thrown away a moment later)
-          const p = await resolveHiddenSqlParams(initParams())
+          const p = await resolveSelectDefaults(await resolveHiddenSqlParams(initParams()))
           if (dead) return
           safeSetParamValues(p)
           scheduleAutoRun()
@@ -5576,7 +6203,7 @@ function ReportViewerInner({ report = {} as ReportData, onLinkClick, refreshSign
     if (!feedSignal) return
     let dead = false
     ;(async () => {
-      const p = await resolveHiddenSqlParams({ ...initParams(true), ...(feedParams || {}) })
+      const p = await resolveSelectDefaults(await resolveHiddenSqlParams({ ...initParams(true), ...(feedParams || {}) }))
       if (dead) return
       safeSetParamValues(p)
       startWithParams(p)
@@ -5602,11 +6229,23 @@ function ReportViewerInner({ report = {} as ReportData, onLinkClick, refreshSign
       if (globalSearch.trim()) { const q = globalSearch.toLowerCase(); if (!visCols.some((c) => searchText(c, row).includes(q))) return false }
       for (const [ci, allowed] of colFilters) { const col=visCols[ci]; if (col && !allowed.has(String(row[col.cname]??''))) return false }
       for (const [ci, q] of colSearchVals) { if (!q) continue; const col=visCols[ci]; if (!col) continue; if (!searchText(col, row).includes(q.toLowerCase())) return false }
+      for (const [cn, f] of Object.entries(modeFilters)) { if (!isFilterActive(f)) continue; const col = byName.get(cn) ?? visCols.find(c => c.cname === cn); if (!col) continue
+        let shown = ''; try { shown = String(formatValue(row[cn], col) ?? '') } catch { shown = String(row[cn] ?? '') }
+        if (!applyModeFilter(shown, f, { isNum: col.dataType === 'numeric', isDate: col.dataType === 'date' })) return false }
       for (const [ci, f] of numFilters) { const col=visCols[ci]; if (col) { const n=parseNum(row[col.cname]); if (f.min!==undefined&&n<f.min) return false; if (f.max!==undefined&&n>f.max) return false } }
-      for (const [ci, f] of dateFilters) { const col=visCols[ci]; if (col) { const d=new Date(row[col.cname]); if (!isNaN(d.getTime())) { if (f.from&&d<f.from) return false; if (f.to&&d>f.to) return false } } }
+      // compare calendar days, not instants: a DATE arrives as '2026-03-31T18:30:00.000Z' (IST midnight)
+      // while From/To come from <input type=date> as UTC midnight — From 01/04 dropped 1 April rows and
+      // To cut off later times on the To day. A row with no date fails an active date filter.
+      for (const [ci, f] of dateFilters) { const col=visCols[ci]; if (col) {
+        const rv = row[col.cname]; const d = new Date(rv)
+        if (rv == null || rv === '' || isNaN(d.getTime())) return false
+        const dk = `${d.getFullYear()}-${String(d.getMonth()+1).padStart(2,'0')}-${String(d.getDate()).padStart(2,'0')}`
+        if (f.from && dk < f.from.toISOString().slice(0,10)) return false
+        if (f.to   && dk > f.to.toISOString().slice(0,10))   return false
+      } }
       return true
     })
-  }, [rows, globalSearch, colFilters, numFilters, dateFilters, colSearchVals, visCols, report])
+  }, [rows, globalSearch, colFilters, numFilters, dateFilters, colSearchVals, modeFilters, visCols, report])
 
   // ── Sub Reports ──────────────────────────────────────────────────────────
   // Detail queries shown under a master row. Each runs ONCE for the whole page
@@ -5641,11 +6280,17 @@ function ReportViewerInner({ report = {} as ReportData, onLinkClick, refreshSign
   const [subOpenAll, setSubOpenAll] = useState<Set<string>>(new Set())
   /** Rows closed by hand while their sub report is open for all rows. */
   const [subClosed, setSubClosed] = useState<Set<string>>(new Set())
-  /** The sub report name an open-key belongs to — keys are `<rowIndex>:<name>`. */
+  /** The sub report name an open-key belongs to — keys are `<rowId>:<name>`. */
   const subKeyName = (k: string) => k.slice(k.indexOf(':') + 1)
+  // Callers pass the sortedData index; the key uses that row's __rid so an opened detail stays
+  // with its record after a sort / filter / search (it used to jump to whatever row moved into
+  // that position). A ref, because sortedData is computed further down.
+  const sortedRowsRef = useRef<any[]>([])
+  const subOpenKey = (origIdx: number, d: SubReportDef) =>
+    `${sortedRowsRef.current[origIdx]?.__rid ?? `i${origIdx}`}:${d.name}`
   /** Is this row's sub report showing? All Rows wins unless the row was closed by hand. */
   const subIsOpen = useCallback((origIdx: number, d: SubReportDef) => {
-    const k = `${origIdx}:${d.name}`
+    const k = subOpenKey(origIdx, d)
     return subOpenAll.has(d.name!) ? !subClosed.has(k) : subOpen.has(k)
   }, [subOpen, subOpenAll, subClosed])
   /**
@@ -5654,7 +6299,7 @@ function ReportViewerInner({ report = {} as ReportData, onLinkClick, refreshSign
    * it was open, so only one row shows its detail at a time.
    */
   const setSubRowOpen = useCallback((origIdx: number, d: SubReportDef, want: boolean | 'toggle') => {
-    const k = `${origIdx}:${d.name}`
+    const k = subOpenKey(origIdx, d)
     // While All Rows is on, a click records an exception for this row instead
     // of adding to the per-row set, so the rest stay open.
     if (subOpenAll.has(d.name!)) {
@@ -5670,11 +6315,16 @@ function ReportViewerInner({ report = {} as ReportData, onLinkClick, refreshSign
       const open = want === 'toggle' ? !prev.has(k) : want
       const next = new Set(prev)
       if (!open) { next.delete(k); return next }
-      if (d.accordion) for (const e of prev) if (subKeyName(e) === d.name) next.delete(e)
+      // Accordion: one detail open at a time — opening it closes every other Accordion sub report, under any
+      // row and on any column (Payable Ageing: 91-180 then 61-90 of the same party → only 61-90 stays open)
+      if (d.accordion) {
+        const acc = new Set(subDefs.filter(x => x.accordion).map(x => x.name))
+        for (const e of prev) if (acc.has(subKeyName(e))) next.delete(e)
+      }
       next.add(k)
       return next
     })
-  }, [subOpenAll])
+  }, [subOpenAll, subDefs])
   /**
    * The master side of a link pair. A name written `:like_this` is a report
    * parameter (falling back to an app variable), so a sub report can be tied
@@ -5787,7 +6437,7 @@ function ReportViewerInner({ report = {} as ReportData, onLinkClick, refreshSign
       return next
     })
     for (const d of eager) {
-      selectparam(app, d.sqlData!, appliedParams)
+      selectparam(app, d.sqlData!, isoDateParams(appliedParams), SUB_ROW_LIMIT)   // all detail rows, not the 500 list cap
         .then(res => {
           if (dead) return
           const body: any = res?.data ?? res
@@ -5844,12 +6494,47 @@ function ReportViewerInner({ report = {} as ReportData, onLinkClick, refreshSign
   const sortedData = useMemo(() => {
     if (sortCol===null||!sortDir) return filteredData
     const col = visCols[sortCol]; if (!col) return filteredData
-    return [...filteredData].sort((a,b) => {
+    const cmp = (a: any, b: any) => {
       const v1=a[col.cname], v2=b[col.cname]
       if (col.dataType==='numeric') return sortDir==='asc' ? parseNum(v1)-parseNum(v2) : parseNum(v2)-parseNum(v1)
       return sortDir==='asc' ? String(v1??'').localeCompare(String(v2??'')) : String(v2??'').localeCompare(String(v1??''))
-    })
-  }, [filteredData, sortCol, sortDir, visCols])
+    }
+    // Tree View (Tree Level Column): a top-level row and the deeper rows under it move as one block, sorted by
+    // the top row's value — the Ledger's Detailed lines (ledgers, narration) stay under their voucher
+    const tlc = String((report as any)?.treeLevelCol ?? '').trim()
+    let sorted: any[]
+    if (tlc && filteredData.some((r: any) => tlc in (r ?? {}))) {
+      const lvOf = (r: any) => Math.max(0, Math.round(Number(r?.[tlc]) || 0))
+      const top = Math.min(...filteredData.map(lvOf))
+      const blocks: any[][] = []
+      filteredData.forEach((r: any) => { if (lvOf(r) <= top || !blocks.length) blocks.push([r]); else blocks[blocks.length - 1].push(r) })
+      sorted = blocks.map((b, i) => ({ b, i })).sort((x, y) => cmp(x.b[0], y.b[0]) || x.i - y.i).flatMap(x => x.b)
+    } else {
+      sorted = [...filteredData].sort(cmp)
+    }
+    // Row Freeze Condition rows (Ledger Opening Balance) are never sorted in among the others: they stay first,
+    // in their own order — so running totals (a Balance column) still start from them
+    const fExpr = String((report as any)?.freezeRowExpr ?? '').trim()
+    if (!fExpr) return sorted
+    const pinned = new Set(filteredData.filter((r: any, i: number) => {
+      const rec: Record<string, any> = {}
+      for (const k of Object.keys(r ?? {})) if (!k.startsWith('__')) rec[k] = r[k]
+      return !!cardEval(fExpr, { ...EXPR_BUILTINS, ...(svc?.variables ?? {}), ...(paramValues ?? {}), ...rec, row: rec, rowNo: i + 1 })
+    }))
+    return pinned.size ? [...filteredData.filter(r => pinned.has(r)), ...sorted.filter(r => !pinned.has(r))] : sorted
+  }, [filteredData, sortCol, sortDir, visCols, report, svc?.variables, paramValues])
+  sortedRowsRef.current = sortedData   // sub report open-keys read the row ids through this
+  // Server paging: a sort is sent to the server (ORDER BY over the whole result) and page 1 reloads
+  useEffect(() => {
+    if (!(usePagination && eachPageCall) || !executed) return
+    const c = sortCol !== null ? visCols[sortCol] : undefined
+    const next = c && sortDir ? { cname: c.cname, dir: sortDir } : null
+    const cur = pagedSortRef.current
+    if ((cur?.cname ?? '') === (next?.cname ?? '') && (cur?.dir ?? '') === (next?.dir ?? '')) return
+    pagedSortRef.current = next
+    runReport(appliedParams, 1)
+  // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [sortCol, sortDir])
 
   // Fetch the sub reports that load on click. Watching the open set covers
   // every way a row can be opened — the chip, the action command, Expand All —
@@ -5898,7 +6583,7 @@ function ReportViewerInner({ report = {} as ReportData, onLinkClick, refreshSign
         linkParams[isFeedPair(l) ? l.sub.slice(1) : l.sub] = v
       }
       const src = subSource(d)
-      selectparam(app, src.sql, { ...appliedParams, ...linkParams })
+      selectparam(app, src.sql, isoDateParams({ ...appliedParams, ...linkParams }), SUB_ROW_LIMIT)
         .then(res => {
           if (gen !== subGenRef.current) return   // a newer run replaced this one
           const body: any = res?.data ?? res
@@ -5993,6 +6678,7 @@ function ReportViewerInner({ report = {} as ReportData, onLinkClick, refreshSign
   }), [sortedData, paramValues, svc?.variables, narrow])   // eslint-disable-line react-hooks/exhaustive-deps
   const cardPerRow = useMemo(() => cardPerRowFn(report, cardScope), [report, cardScope])
   const cardMergeKey = useMemo(() => cardMergeKeyFn(report, cardScope), [report, cardScope])
+  const cardTableRow = useMemo(() => cardTableRowFn(report, cardScope), [report, cardScope])
 
   // Default Collapse (report property) — collapse all top-level groups once when
   // data first loads. Re-arms when a new run clears the data, so a refresh
@@ -6056,7 +6742,7 @@ function ReportViewerInner({ report = {} as ReportData, onLinkClick, refreshSign
         .replace(/[ \t]*\n[ \t]*/g, '\n')                  // tidy spaces around each break
     try {
       if (tooltipSql) {
-        const params: Record<string,any> = { ...appliedParams, ...ctx }
+        const params: Record<string,any> = isoDateParams({ ...appliedParams, ...ctx })
         const result = await queryData(app ?? '', tooltipSql, params)
         // API shape: { status, rows, rowCount } inside the axios `data` envelope — same as every other queryData call
         const body: any = result?.data ?? result
@@ -6468,12 +7154,27 @@ function ReportViewerInner({ report = {} as ReportData, onLinkClick, refreshSign
     let m = 0, lead = -1, leadKey: string | null = null
     pagedGroupedRows.slice(0, cardLimit).forEach((r: any, i: number) => {
       if (r.__group || r.__groupTotal) { lead = -1; leadKey = null; return }
-      const key = cardMergeKey(r, ++m)
+      ++m
+      if (cardTableRow?.(r, m)) { lead = -1; leadKey = null; return }   // a table row (Table Row Condition) is never merged
+      const key = cardMergeKey(r, m)
       if (key !== null && lead >= 0 && key === leadKey) { runs.get(lead)!.push(r); skip.add(i) }
       else { lead = i; leadKey = key; runs.set(i, [r]) }
     })
     return { runs, skip }
-  }, [cardMergeKey, pagedGroupedRows, cardLimit])
+  }, [cardMergeKey, cardTableRow, pagedGroupedRows, cardLimit])
+  // Table Row Condition: runs of consecutive "true" records (rowNo = 1, 2, 3 … in screen order) shown as one
+  // normal table. runs: leader index → indices of its records · skip: the records after the leader
+  const cardTableRuns = useMemo(() => {
+    if (!cardTableRow) return null
+    const runs = new Map<number, number[]>(), skip = new Set<number>()
+    let m = 0, lead = -1
+    pagedGroupedRows.slice(0, cardLimit).forEach((r: any, i: number) => {
+      if (r.__group || r.__groupTotal) { lead = -1; return }
+      if (!cardTableRow(r, ++m)) { lead = -1; return }
+      if (lead >= 0) { runs.get(lead)!.push(i); skip.add(i) } else { lead = i; runs.set(i, [i]) }
+    })
+    return runs.size ? { runs, skip } : null
+  }, [cardTableRow, pagedGroupedRows, cardLimit])
   // Card view: cards per row of every shown card (rowNo = 1, 2, 3 … in screen order) → grid tracks = LCM of the counts
   const cardSpans = useMemo(() => {
     if (narrow || !cardPerRow) return null
@@ -6511,6 +7212,35 @@ function ReportViewerInner({ report = {} as ReportData, onLinkClick, refreshSign
     return () => { el.removeEventListener('scroll', onScroll); window.removeEventListener('resize', onResize) }
   // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [])
+  // Card view: height of the scrolling area. The frozen cards (top) and the Total / Summary (bottom) are only held
+  // in place when there is room left between them for the other cards to scroll (a short window / phone: no).
+  const [cardVpH, setCardVpH] = useState(0)
+  useEffect(() => {
+    const el = scrollContainerRef.current
+    if (!el || typeof ResizeObserver === 'undefined') return
+    const ro = new ResizeObserver(() => setCardVpH(el.clientHeight))
+    ro.observe(el); setCardVpH(el.clientHeight)
+    return () => ro.disconnect()
+  // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [cardView, executed])
+  const cardStickyOk = cardVpH >= 420
+
+  // Row Freeze Condition (Report Property): records for which it is true stay fixed under the column header while
+  // the rows scroll (e.g. Ledger "ord == 0" → the Opening Balance). Index set into pagedGroupedRows (rowNo = 1, 2, 3 …)
+  const frozenRowIdx = useMemo(() => {
+    const expr = String((report as any)?.freezeRowExpr ?? '').trim()
+    const out: number[] = []
+    if (!expr) return out
+    let m = 0
+    pagedGroupedRows.forEach((r: any, i: number) => {
+      if (r.__group || r.__groupTotal) return
+      const rec: Record<string, any> = {}
+      for (const k of Object.keys(r)) if (!k.startsWith('__')) rec[k] = r[k]
+      if (cardEval(expr, { ...cardScope, ...rec, row: rec, rowNo: ++m })) out.push(i)
+    })
+    return out
+  }, [report, cardScope, pagedGroupedRows])
+  const frozenRowSet = useMemo(() => new Set(frozenRowIdx), [frozenRowIdx])
 
   const vScrollEnabled = !usePagination && pagedGroupedRows.length > 80
 
@@ -6542,19 +7272,6 @@ function ReportViewerInner({ report = {} as ReportData, onLinkClick, refreshSign
         Math.ceil((scrollTop + vpHeight) / ROW_H) + OVERSCAN)) * ROW_H) : 0
 
   // ── Cell selection stats ──
-  const stats = useMemo(() => {
-    if (!selectedCells.size) return null
-    const nums: number[] = []
-    selectedCells.forEach(key => {
-      const [r,c] = key.split(':').map(Number)
-      const row = sortedData[r]; const col = visCols[c]
-      if (row && col && col.dataType==='numeric') { const n=parseNum(row[col.cname]); if (!isNaN(n)) nums.push(n) }
-    })
-    if (!nums.length) return { count: selectedCells.size }
-    const sum = nums.reduce((a,b)=>a+b,0)
-    return { count: selectedCells.size, sum, average: sum/nums.length }
-  }, [selectedCells, sortedData, visCols])
-
   // ── Totals ──
   const totals = useMemo(() => {
     const t: Record<string,number> = {}
@@ -6585,7 +7302,13 @@ function ReportViewerInner({ report = {} as ReportData, onLinkClick, refreshSign
 
   const fmtTotal = useCallback((k: string, v: number) => {
     const col = visCols.find(c => c.cname === k)
-    return `${col?.caption || k}: ${v.toLocaleString('en-IN', {
+    // a column under a group header carries the group's name — "Opening Debit", not three "Debit"s
+    const cap = String(col?.caption || k).replace(/~/g, ' ').trim()
+    let grp = String(col?.colGroup ?? '').replace(/~/g, ' ').trim()
+    // an all-caps group (OPENING) reads as "Opening" next to the column caption
+    if (grp && grp === grp.toUpperCase() && /[A-Z]/.test(grp)) grp = grp.toLowerCase().replace(/\b\w/g, ch => ch.toUpperCase())
+    const label = grp && !cap.toLowerCase().startsWith(grp.toLowerCase()) ? `${grp} ${cap}` : cap
+    return `${label}: ${v.toLocaleString('en-IN', {
       minimumFractionDigits: col?.colDecimal ?? 0,
       maximumFractionDigits: col?.colDecimal ?? 2,
       useGrouping: col?.applyComma !== false })}`
@@ -6601,9 +7324,9 @@ function ReportViewerInner({ report = {} as ReportData, onLinkClick, refreshSign
   // runningTotal columns: accumulate value row-by-row; if groups exist → reset per group
   const runningTotals = useMemo(() => {
     const rtCols = visCols.filter(c => c.runningTotal && (c.dataType === 'numeric' || c.dataType === 'character'))
-    if (!rtCols.length) return new Map<number, Record<string, number>>()
+    if (!rtCols.length) return new Map<number, Record<string, any>>()
     // map: originalIndex → { cname: cumulativeValue }
-    const result = new Map<number, Record<string, number>>()
+    const result = new Map<number, Record<string, any>>()
     const acc: Record<string, number> = {}
     rtCols.forEach(c => { acc[c.cname] = 0 })
     const rows = groups.length ? fullGroupedRows : sortedData.map((r, i) => ({ ...r, __isDataRow: true, __originalIndex: i }))
@@ -6616,8 +7339,13 @@ function ReportViewerInner({ report = {} as ReportData, onLinkClick, refreshSign
       if (row.__groupTotal || row.__extraFooter) continue
       if (!row.__isDataRow) continue
       const rowIdx = row.__originalIndex as number
-      const snap: Record<string, number> = {}
+      const snap: Record<string, any> = {}
       rtCols.forEach(c => {
+        // a row whose own value is empty (expression gives '' / null, e.g. lvl == 1 ? debit - credit : '') adds
+        // nothing and shows no running figure ('' → blank cell) — detail / narration lines under a voucher stay blank.
+        // The raw result is read un-coerced: a numeric column's evalColVal would turn '' into 0.
+        const raw = c.colexpression?.trim() ? colRawVal(c, { ...row, rowNo: rowIdx }, exprScope) : row[c.cname]
+        if (raw === null || raw === undefined || raw === '') { snap[c.cname] = ''; return }
         const v = parseNum(c.colexpression?.trim() ? evalColVal(c, { ...row, rowNo: rowIdx }, exprScope) : row[c.cname])
         acc[c.cname] = (acc[c.cname] ?? 0) + (isNaN(v) ? 0 : v)
         snap[c.cname] = acc[c.cname]
@@ -6626,6 +7354,28 @@ function ReportViewerInner({ report = {} as ReportData, onLinkClick, refreshSign
     }
     return result
   }, [sortedData, visCols, groups, fullGroupedRows])
+
+  // Status bar Count / Sum / Average of the selected cells — the value each cell SHOWS: an expression / manual
+  // column (bal = debit - credit) and a Running Total column count as on screen, not the empty SQL field
+  const stats = useMemo(() => {
+    if (!selectedCells.size) return null
+    const nums: number[] = []
+    selectedCells.forEach(key => {
+      const [r,c] = key.split(':').map(Number)
+      const row = sortedData[r]; const col = visCols[c]
+      if (!row || !col || col.dataType !== 'numeric') return
+      const base = cellValueFor(col, row, r, r)
+      const v = col.runningTotal ? (runningTotals.get(r)?.[col.cname] ?? base) : base
+      if (v === null || v === undefined || v === '') return
+      const n = parseNum(v); if (!isNaN(n)) nums.push(n)
+    })
+    if (!nums.length) return { count: selectedCells.size }
+    const sum = nums.reduce((a,b)=>a+b,0)
+    // all cells in one column → Sum / Average in that column's own format (decimals, Accounting "(25,400.00)" …)
+    const cs = new Set([...selectedCells].map(k => +k.slice(k.lastIndexOf(':') + 1)))
+    const col = cs.size === 1 ? visCols[[...cs][0]] : undefined
+    return { count: selectedCells.size, sum, average: sum/nums.length, col: col?.dataType === 'numeric' ? col : undefined }
+  }, [selectedCells, sortedData, visCols, cellValueFor, runningTotals])
 
   // Keep the print-args snapshot current (used by the reportHtml() script helper).
   // Inject running total values so print / PDF see the same computed values as the table view
@@ -6724,7 +7474,35 @@ function ReportViewerInner({ report = {} as ReportData, onLinkClick, refreshSign
     })
     return out.filter(c => c.dataType !== 'image' && c.dataType !== 'attachment')
   }
-  const exportExcelNow = () => {
+  // Server paging holds one page in `rows`; an export must carry the whole result
+  const fetchAllRows = async (): Promise<any[]> => {
+    const p: Record<string, any> = {}
+    for (const [k, v] of Object.entries(appliedParams || {})) {
+      if (v === null || v === undefined) { p[k] = v; continue }
+      if (typeof v === 'function') continue
+      if (typeof v === 'string' && /^\d{2}\/\d{2}\/\d{4}$/.test(v)) { const [d, m, y] = v.split('/'); p[k] = `${y}-${m}-${d}`; continue }
+      if (Array.isArray(v)) { p[k] = v.join(','); continue }
+      if (typeof v === 'object') { try { JSON.stringify(v); p[k] = v } catch { /* circular — skip */ } continue }
+      p[k] = v
+    }
+    const ps0 = pagedSortRef.current
+    const base = (report.sqlData || '').replace(/;\s*$/, '').trim()
+    const sql = ps0 && /^[A-Za-z_][A-Za-z0-9_]*$/.test(ps0.cname) ? `SELECT * FROM (\n${base}\n) all_q ORDER BY ${ps0.cname} ${ps0.dir === 'desc' ? 'DESC' : 'ASC'}` : base
+    const res = await queryData(app ?? '', sql, p, undefined, { noCache: true })
+    if (res.data?.status === false) throw new Error(res.data?.message || 'Query failed')
+    return res.data?.rows ?? res.data?.Data?.[0] ?? []
+  }
+  const exportExcelNow = async () => {
+    if (usePagination && eachPageCall) {
+      try {
+        const all = await fetchAllRows()
+        dpdpService.logExport(report?.rname ?? 'report', 'Excel', all.length)
+        exportExcel(all, exportCols(), report?.rcaption ?? report?.rname ?? 'Report', themeColor,
+          [report?.rcaption ?? report?.rname ?? '', ...[report?.title1, report?.title2, report?.title3].filter(Boolean).map(t => resolveStr(t!))].filter(Boolean) as string[],
+          printAnnotated, groups, report?.column, summaryVals, sumColor, !!report?.grandTotal)
+      } catch (e: any) { toast.error(e?.message || 'Export failed') }
+      return
+    }
     dpdpService.logExport(report?.rname ?? 'report', 'Excel', treeVisible ? treeVisible.size : sortedData.length)
     // Inject running total values into data rows for export
     const rtCols = exportCols().filter(c => c.runningTotal)
@@ -6842,7 +7620,7 @@ body{margin:0;font-family:'Segoe UI',Arial,sans-serif;color:#111827;background:#
         // PDF and Image use the report's print layout (same as 🖨 Print)
         // PDF / Image look like the screen: the on-screen columns, stacked values below their main column
         // Card view → the cards; Table view → the table
-        let html = (cardView ? printCards(printData, visCols, { ...report, __summaryVals: summaryVals, __exprScope: exprScope, __cardPer: cardPerRow, __cardMerge: cardMergeKey } as any, themeColor, resolveStr, report?.column, (report as any)?.cardsPerRow, groups.length ? printAnnotated : undefined) : printReport(printData, visCols, { ...report, __summaryVals: summaryVals, __exprScope: exprScope } as any, themeColor, printAnnotated, groups, resolveStr, report?.column)) || ''
+        let html = (cardView ? printCards(printData, visCols, { ...report, __summaryVals: summaryVals, __exprScope: exprScope, __cardPer: cardPerRow, __cardMerge: cardMergeKey, __cardTable: cardTableRow } as any, themeColor, resolveStr, report?.column, (report as any)?.cardsPerRow, groups.length ? printAnnotated : undefined) : printReport(printData, visCols, { ...report, __summaryVals: summaryVals, __exprScope: exprScope } as any, themeColor, printAnnotated, groups, resolveStr, report?.column)) || ''
         if (!html) throw new Error('nothing to export')
         html = await withOneByOne(html)   // One By One: + every Pivot / Chart
         const widthPx = visCols.reduce((s, c) => s + (Number(c.colWith) || 100), 0)
@@ -6892,6 +7670,18 @@ body{margin:0;font-family:'Segoe UI',Arial,sans-serif;color:#111827;background:#
   // ── Auto-fit all columns ──
   const autoFitAll = () => {
     const canvas = document.createElement('canvas'); const ctx = canvas.getContext('2d'); if (!ctx) return
+    // measure with the fonts the table really uses (report theme font / size), read from the DOM
+    const box = scrollContainerRef.current
+    const fontOf = (el: Element | null | undefined, fb: string) => {
+      if (!el) return fb
+      const cs = getComputedStyle(el)
+      return `${cs.fontWeight} ${cs.fontSize} ${cs.fontFamily}`
+    }
+    const baseFam = rptFont || getComputedStyle(document.body).fontFamily || 'sans-serif'
+    const headFont = fontOf(box?.querySelector('thead th'), `700 ${rptFontSize || 12}px ${baseFam}`)
+    const cellFont = fontOf(box?.querySelector('tbody td'), `400 ${rptFontSize || 13}px ${baseFam}`)
+    const tagFont  = cellFont.replace(/^\S+/, '600')
+    const headLs   = parseFloat(getComputedStyle(box?.querySelector('thead th') ?? document.body).letterSpacing) || 0
     // ref kept in sync so setColumnHidden (defined earlier) can schedule a re-fit
     const newWidths = new Map<number,number>()
     visCols.forEach((col, i) => {
@@ -6902,18 +7692,88 @@ body{margin:0;font-family:'Segoe UI',Arial,sans-serif;color:#111827;background:#
         newWidths.set(i, col.colWith ?? Math.min(240, 60 * most))
         return
       }
-      ctx.font = '700 11pt Outfit, sans-serif'
-      let max = Math.max(60, ctx.measureText(col.caption || col.cname).width + 40)
-      ctx.font = '400 11pt Outfit, sans-serif'
-      const sample = Math.min(100, sortedData.length)
-      for (let r = 0; r < sample; r++) {
-        max = Math.max(max, ctx.measureText(String(sortedData[r][col.cname] ?? '')).width + 24)
+      // Header: caption in the header's own font + room for the sort / menu icons
+      ctx.font = headFont
+      // + letter-spacing (canvas ignores it: 'Season' wrapped to 'Seaso n') + padding 20, menu ⋮, sort icon
+      const cap = String(col.caption || col.cname)
+      let max = Math.max(60, ctx.measureText(cap).width + cap.length * headLs + 60)
+      // Cells: the text the cell SHOWS (formatted dates / numbers, prefix-less), in the cell
+      // font — raw values made dates as wide as '2026-03-31T18:30:00.000Z' and numbers short
+      const sample = Math.min(300, sortedData.length)
+      // the text a cell shows: formatted value + Prefix / Suffix ("45,000.00 Cr")
+      const hasFix = !!(col.colPrefix || col.colPrefixExpr || col.colSuffix || col.colSuffixExpr)
+      // value the cell shows: a manual / expression column has nothing in the SQL row (bal = debit - credit),
+      // a Running Total column shows the running sum (runningTotals is keyed by the row's place in sortedData)
+      const valOf = (row: any, r: number) => {
+        const base = cellValueFor(col, row, r, r)
+        return col.runningTotal ? (runningTotals.get(r)?.[col.cname] ?? base) : base
       }
-      // Never go below the stored colWith — respect designer-set widths as minimum
-      const storedW = col.colWith ?? 60
-      newWidths.set(i, Math.max(storedW, Math.min(max, 600)))
+      const shownOf = (row: any, r: number) => { const v = valOf(row, r); const f = formatValue(v, col); return hasFix ? applyColFix(col, f, { ...row, rowNo: r, [col.cname]: v }) : f }
+      // Tree view: the first column also holds the open / close chevron (18 px + 5 px gap)
+      const treePad = treeOn && i === 0 ? 23 : 0
+      const treeTopLevel = treeOn && sortedData.length ? Math.min(...sortedData.slice(0, 2000).map(treeLevelOf)) : 0
+      for (let r = 0; r < sample; r++) {
+        const row = sortedData[r]; if (!row) continue
+        // Conditional Format of this cell: its indent replaces the 12 px left padding (Tree levels are
+        // indented this way — Trial Balance - Tree), and bold / a bigger font are wider too
+        const cs: any = (col.condFormat?.length ? evalCondFmt(col, row) : {}) ?? {}
+        const indentExtra = cs.paddingLeft ? Math.max(0, parseFloat(String(cs.paddingLeft)) - 12) : 0
+        let font = col.tag ? tagFont : cellFont
+        // css-dev column Font Size / Family / Bold (conditional formatting below still wins)
+        if (col.colFontFamily?.trim()) font = font.replace(/^(\S+\s+\S+)\s.*$/, `$1 ${colTextStyle(col).fontFamily}`)
+        if (col.colFontSize && col.colFontSize > 0) font = font.replace(/\d+(\.\d+)?px/, `${col.colFontSize}px`)
+        if (col.fontPick?.includes('bold')) font = font.replace(/^\S+/, '700')
+        if (cs.fontWeight === 'bold') font = font.replace(/^\S+/, '700')
+        if (cs.fontSize) font = font.replace(/\d+(\.\d+)?px/, String(cs.fontSize))
+        if (cs.fontFamily) font = font.replace(/^(\S+\s+\S+)\s.*$/, `$1 ${cs.fontFamily}`)
+        ctx.font = font
+        const shown = shownOf(row, r)
+        let w = ctx.measureText(String(shown ?? '')).width + (col.tag ? 22 : 0) + treePad + indentExtra
+        // stacked values (shown below the main value) need their own width too
+        ctx.font = cellFont
+        for (const sc of (col.stackCols ?? [])) {
+          const sd = colByName.get(sc)
+          w = Math.max(w, ctx.measureText(String(sd ? formatValue(row[sc], sd) : (row[sc] ?? ''))).width * 0.92)
+        }
+        // Tree View: a detail line under a parent (narration, a long description) widens the column only so far —
+        // a column sized to one long narration pushed the amounts off the screen
+        if (treeOn && treeLevelOf(row) > treeTopLevel) w = Math.min(w, 300)
+        max = Math.max(max, w + 26)   // cell padding 12 + 10, plus a little air
+      }
+      // Row Freeze Condition rows are drawn bold under the header — measure them in the bold font
+      ctx.font = cellFont.replace(/^\S+/, '700')
+      for (const fi of frozenRowIdx) {
+        const row = pagedGroupedRows[fi]; if (!row) continue
+        max = Math.max(max, ctx.measureText(String(shownOf(row, row.__originalIndex ?? fi) ?? '')).width + 26)
+      }
+      // Fit to the content (60–600 px). The designer width used to be a minimum, so a column
+      // saved at 400 px never shrank and Auto-fit looked like it did nothing.
+      newWidths.set(i, Math.round(Math.max(60, Math.min(max, 600))))
     })
     setColWidths(newWidths)
+    // Second pass on what is actually drawn: a cell whose own style differs from the sampled one
+    // (Conditional Format indent / bold / font size — Trial Balance - Tree's Particulars in Verdana
+    // bold with a 36 px indent) can still be clipped. Widen each column to its widest drawn cell.
+    requestAnimationFrame(() => requestAnimationFrame(() => {
+      const host = box ?? document
+      const grow = new Map<number, number>()
+      visCols.forEach((col, i) => {
+        if (col.dataType === 'image') return
+        let need = 0
+        host.querySelectorAll<HTMLElement>(`td[data-cname="${CSS.escape(col.cname)}"]`).forEach(td => {
+          if (td.offsetParent === null) return
+          const over = td.scrollWidth - td.clientWidth
+          if (over > 0) need = Math.max(need, over)
+        })
+        if (need > 0) grow.set(i, need)
+      })
+      if (!grow.size) return
+      setColWidths(prev => {
+        const next = new Map(prev)
+        grow.forEach((extra, i) => next.set(i, Math.round(Math.min(600, (next.get(i) ?? newWidths.get(i) ?? 120) + extra + 4))))
+        return next
+      })
+    }))
   }
   // keep ref in sync so earlier-defined callbacks (setColumnHidden) can call it
   autoFitAllRef.current = autoFitAll
@@ -6971,7 +7831,7 @@ body{margin:0;font-family:'Segoe UI',Arial,sans-serif;color:#111827;background:#
         {showCheckbox && <td style={{ borderTop: 'none', boxShadow: line, padding: '7px 6px', background: tint }} />}
         {visCols.map((c, ci) => (
           <td key={c.cname} style={{ padding: '7px 10px', background: tint, textAlign: c.alignment as any ?? (c.dataType === 'numeric' ? 'right' : 'left'), borderTop: 'none', boxShadow: line, color: rptHeaderBg || 'var(--css-primary,#106ebe)', fontWeight: 700, fontSize: 13 }}>
-            {ci === 0 ? 'Total' : totals[c.cname] !== undefined ? formatValue(totals[c.cname], { ...c, dataType: 'numeric' as const }) : ''}
+            {ci === 0 ? (usePagination && eachPageCall ? 'Page Total' : 'Total') : totals[c.cname] !== undefined ? formatValue(totals[c.cname], { ...c, dataType: 'numeric' as const }) : ''}
           </td>
         ))}
       </tr>
@@ -7144,6 +8004,9 @@ body{margin:0;font-family:'Segoe UI',Arial,sans-serif;color:#111827;background:#
         const pivotRows = cfgIn.rows, pivotCols = cfgIn.cols, pivotMeasures = cfgIn.meas, pivotAgg = cfgIn.agg, pivotOrder = cfgIn.order, pivotKind = cfgIn.kind
         const pivotTab = bodyOnly ? kindV : pivotTabState
         const chartType = bodyOnly ? (((vDef?.defaultType as any) || 'bar') as typeof chartTypeState) : chartTypeState
+        // the Pivot config on show (its own, or the one picked in the dropdown / tab) — its "Use Report Groups"
+        const pvDefNow: any = bodyOnly ? vDef : (kindV === 'pivot' ? (pivotViewList.find(v => v.id === pvActive.pivot) ?? pivotViewList[0]) : null)
+        const useReportGroups = pvDefNow?.noGroups !== true
         // Classify cols: numeric → measure candidates, others → dimension
         // … unless the report's Pivot tab moved a field (⇄): role 'kind' entries
         const isMeas = (c: ColDef) => (pivotKind[c.cname] ?? (c.dataType === 'numeric' ? 'measure' : 'dim')) === 'measure'
@@ -7206,7 +8069,11 @@ body{margin:0;font-family:'Segoe UI',Arial,sans-serif;color:#111827;background:#
           }
           // Report Groups (Group tab) group the pivot rows too: the group columns lead the row identity
           // (each group a block of consecutive rows), even when they are not pivot Rows themselves
-          const grpKeys = groups.map(g => g.groupName).filter(k => !!k && sortedData.some(r => k in r))
+          // Not for a Chart: its points are labelled by the Chart's own Rows only, so a group column there would split
+          // one label into several points (Age Wise pie: "91-180" once per party)
+          // Pivot config "Use Report Groups" off (css-dev Pivot configs) → the pivot leaves the report groups out too,
+          // while the table keeps them (View Switch One By One shows both at once)
+          const grpKeys = pivotTab === 'chart' || !useReportGroups ? [] : groups.map(g => g.groupName).filter(k => !!k && sortedData.some(r => k in r))
           const rkKeys  = [...grpKeys, ...rowKeys.filter(k => !grpKeys.includes(k))]
           const rowCombos = combosOf(rkKeys, grpKeys.length > 0)
           const colCombos = colKeys.length ? combosOf(colKeys) : [{}]
@@ -7777,24 +8644,14 @@ thead th{border-color:rgba(255,255,255,.4)}
                     // the Chart's own fields (⚙ Fields on the Chart) decide the series — the Chart config only seeds them
                     void configYAxis
                     const activeMeasKeys = pivot.measKeys
-                    const COLORS = [themeColor,'#f59e0b','#10b981','#8b5cf6','#ef4444','#06b6d4','#ec4899','#84cc16']
-                    // X-axis: use configXAxis col if it's in rowKeys, else use raw data
-                    const xAxisKey = (configXAxis && pivot.rowKeys.includes(configXAxis))
-                      ? configXAxis : pivot.rowKeys[0]
-                    // If configXAxis is set but not in pivot rows → build chart from raw data
-                    const useRawData = false
-                    const chartData = useRawData
-                      ? sortedData.map(row => {
-                          const point: Record<string,any> = { name: String(row[configXAxis!] ?? '') }
-                          activeMeasKeys.forEach(m => {
-                            const key = allCols.find(c=>c.cname===m)?.caption||m
-                            point[key] = Number(row[m]) || 0
-                          })
-                          return point
-                        })
-                      : pivot.rowCombos.map(rc => {
+                    // Chart Options of this chart config (css-dev Chart tab → Chart Options); empty = defaults
+                    const co: any = ((bodyOnly ? vDef : activeChartView) as any)?.opts ?? (bodyOnly ? {} : (report as any)?.chartConfig?.opts) ?? {}
+                    const userColors = String(co.colors ?? '').split(',').map((s: string) => s.trim()).filter(Boolean)
+                    const COLORS = userColors.length ? userColors : [themeColor,'#f59e0b','#10b981','#8b5cf6','#ef4444','#06b6d4','#ec4899','#84cc16']
+                    void configXAxis
+                    const measCap = (m: string) => allCols.find(c=>c.cname===m)?.caption||m
+                    let chartData: Record<string, any>[] = pivot.rowCombos.map(rc => {
                           // X label: every Row field of the Chart (formatted) joined — the Chart config's X axis only seeds the Rows
-                          void xAxisKey
                           const label = pivot.rowKeys.map(k => pvDim(k, (rc as any)[k])).filter(Boolean).join(' / ') || 'Total'
                           const point: Record<string,any> = { name: label }
                           pivot.colCombos.forEach(cc => {
@@ -7802,13 +8659,77 @@ thead th{border-color:rgba(255,255,255,.4)}
                             activeMeasKeys.forEach(m => {
                               const rk = pivot.rkKeys.map(k=>String((rc as any)[k]??'')).join('|')
                               const ck = pivot.colKeys.map(k=>String((cc as any)[k]??'')).join('|')
-                              const key = colLabel ? `${colLabel} · ${allCols.find(c=>c.cname===m)?.caption||m}` : (allCols.find(c=>c.cname===m)?.caption||m)
-                              { const v = pivot.agg.get(`${rk}||${ck}||${m}`); point[key] = typeof v === 'number' ? v : (parseNum(v) || 0) }
+                              // one measure → the series is named by its column value alone ("31-60", not "31-60 · Payable")
+                              const key = colLabel ? (activeMeasKeys.length > 1 ? `${colLabel} · ${measCap(m)}` : colLabel) : measCap(m)
+                              const v = pivot.agg.get(`${rk}||${ck}||${m}`)
+                              let n = typeof v === 'number' ? v : (parseNum(v) || 0)
+                              if (co.hideNegative && n < 0) n = 0
+                              point[key] = n
                             })
                           })
                           return point
                         })
-                    const dataKeys = Object.keys(chartData[0] ?? {}).filter(k=>k!=='name')
+                    let dataKeys = Object.keys(chartData[0] ?? {}).filter(k=>k!=='name')
+                    // Hide Negative: a series that is now zero everywhere (On Account …) leaves the legend too
+                    if (co.hideNegative) dataKeys = dataKeys.filter(k => chartData.some(p => Number(p[k]) !== 0))
+                    const totOf = (p: Record<string, any>) => dataKeys.reduce((t, k) => t + (Number(p[k]) || 0), 0)
+                    if (co.sortBy === 'valueDesc' || co.sortBy === 'valueAsc') chartData = [...chartData].sort((a, b) => (totOf(a) - totOf(b)) * (co.sortBy === 'valueDesc' ? -1 : 1))
+                    // Top N: the N largest X values keep their place; the rest are summed into "Others" at the end
+                    const topN = Math.floor(Number(co.topN) || 0)
+                    if (topN > 0 && chartData.length > topN) {
+                      const keep = new Set([...chartData].sort((a, b) => totOf(b) - totOf(a)).slice(0, topN))
+                      const others: Record<string, any> = { name: 'Others' }
+                      dataKeys.forEach(k => { others[k] = 0 })
+                      chartData.filter(p => !keep.has(p)).forEach(p => dataKeys.forEach(k => { others[k] += Number(p[k]) || 0 }))
+                      chartData = [...chartData.filter(p => keep.has(p)), others]
+                    }
+                    // Compact Numbers: Indian K / L / Cr
+                    const fmtN = (v: any, dec = 2) => {
+                      const n = Number(v) || 0
+                      if (co.compact) {
+                        const a = Math.abs(n)
+                        if (a >= 1e7) return (n / 1e7).toFixed(2).replace(/\.?0+$/, '') + ' Cr'
+                        if (a >= 1e5) return (n / 1e5).toFixed(2).replace(/\.?0+$/, '') + ' L'
+                        if (a >= 1e3) return (n / 1e3).toFixed(1).replace(/\.?0+$/, '') + ' K'
+                      }
+                      return n.toLocaleString('en-IN', { maximumFractionDigits: dec })
+                    }
+                    const labelsMode: string = co.labels ?? 'auto'
+                    const angle = Number.isFinite(Number(co.xAngle)) && co.xAngle !== undefined && co.xAngle !== '' ? Number(co.xAngle) : -30
+                    // X axis height from the longest label and the angle, so rotated names never run into the legend
+                    const maxLen = Math.min(narrow ? 12 : 28, Math.max(0, ...chartData.map(p => String(p.name ?? '').length)))
+                    const xH = angle === 0 ? 30 : Math.min(160, Math.round(16 + maxLen * 6.2 * Math.abs(Math.sin(angle * Math.PI / 180))))
+                    const xTick = (v: any) => { const t = String(v ?? ''); return t.length > maxLen ? t.slice(0, maxLen - 1) + '…' : t }
+                    const legendEl = co.legend === 'none' ? null
+                      : co.legend === 'right' ? <Legend layout="vertical" align="right" verticalAlign="middle" wrapperStyle={{ fontSize: narrow ? 11 : 12, paddingLeft: 12 }} />
+                      : co.legend === 'top' ? <Legend verticalAlign="top" wrapperStyle={{ fontSize: narrow ? 11 : 12, paddingBottom: 8 }} />
+                      : <Legend wrapperStyle={{ fontSize: narrow ? 11 : 12, paddingTop: 6 }} />
+                    const gridEl = co.grid === false ? null : <CartesianGrid strokeDasharray="3 3" stroke="#f0f0f0" />
+                    const tipEl = <Tooltip formatter={(v:any)=>fmtN(v)} />
+                    const horiz = !!co.horizontal && (chartType === 'bar' || chartType === 'stacked')
+                    const catW = Math.min(220, Math.max(60, Math.round(maxLen * 6.6)))
+                    const axesEl = horiz ? <>
+                        <XAxis type="number" tick={{ fontSize:11 }} tickFormatter={v=>fmtN(v, 0)} />
+                        <YAxis type="category" dataKey="name" width={catW} tick={{ fontSize:11 }} interval={0} tickFormatter={xTick} />
+                      </> : <>
+                        <XAxis dataKey="name" angle={angle} textAnchor={angle === 0 ? 'middle' : 'end'} tick={{ fontSize:11 }} height={xH} interval={0} tickFormatter={xTick} />
+                        <YAxis tick={{ fontSize:11 }} tickFormatter={v=>fmtN(v, 0)} />
+                      </>
+                    const barLabel = labelsMode === 'value' ? { position: (horiz ? 'right' : 'top') as any, fontSize: 10, formatter: (v: any) => (Number(v) ? fmtN(v) : '') } : undefined
+                    const stackLabel = labelsMode === 'value' ? { position: 'center' as any, fontSize: 10, fill: '#fff', formatter: (v: any) => (Number(v) ? fmtN(v) : '') } : undefined
+                    const margin = { top: 8, right: 20, left: 10, bottom: 4 }
+                    // Pie: positive slices only; labels per Data Labels, none under Min Label % (default 3)
+                    const pieData = chartData.filter(p => Number(p[dataKeys[0]]) > 0)
+                    const pieTotal = pieData.reduce((t, p) => t + (Number(p[dataKeys[0]]) || 0), 0)
+                    const minPct = co.minLabelPct === undefined || co.minLabelPct === '' ? 3 : Number(co.minLabelPct) || 0
+                    const pieLabel = labelsMode === 'none' ? false : ({ name, percent, value }: any) => {
+                      if (percent * 100 < minPct) return ''
+                      const pct = `${(percent * 100).toFixed(0)}%`
+                      if (labelsMode === 'value') return fmtN(value)
+                      if (labelsMode === 'percent' || (labelsMode === 'auto' && narrow)) return pct
+                      if (labelsMode === 'name') return name
+                      return `${name} ${pct}`
+                    }
                     const chartTypes: { key: 'bar'|'line'|'area'|'pie'|'stacked'; label: string }[] = [
                       { key:'bar',     label:'Bar'     },
                       { key:'stacked', label:'Stacked' },
@@ -7816,10 +8737,11 @@ thead th{border-color:rgba(255,255,255,.4)}
                       { key:'area',    label:'Area'    },
                       { key:'pie',     label:'Pie'     },
                     ]
+                    const h = Number(co.height) > 0 ? Number(co.height) : 0
                     return (
                       <>
                         {/* Chart type selector */}
-                        <div style={{ display:'flex', gap:6, marginBottom:12, flexShrink:0, alignItems:'center' }}>
+                        <div style={{ display:'flex', gap:6, marginBottom:12, flexShrink:0, alignItems:'center', flexWrap:'wrap' }}>
                           {configTitle && <span style={{ fontSize:14, fontWeight:700, color:'#374151', marginRight:8 }}>{configTitle}</span>}
                           {!bodyOnly && chartTypes.map(ct => (
                             <button key={ct.key} onClick={()=>setChartType(ct.key)}
@@ -7829,51 +8751,40 @@ thead th{border-color:rgba(255,255,255,.4)}
                           ))}
                         </div>
                         {/* Chart */}
-                        <div style={{ flex:1, minHeight:0 }}>
+                        <div style={h ? { height: h, flexShrink: 0 } : { flex:1, minHeight:0 }}>
                           <ResponsiveContainer width="100%" height="100%">
                             {chartType === 'pie' ? (
                               <PieChart>
-                                <Pie data={chartData} dataKey={dataKeys[0]} nameKey="name" cx="50%" cy="50%" outerRadius="70%" label={({name,percent})=> narrow ? `${(percent*100).toFixed(0)}%` : `${name} ${(percent*100).toFixed(0)}%`}>
-                                  {chartData.map((_,i) => <Cell key={i} fill={COLORS[i%COLORS.length]} />)}
+                                {/* a pie can only show shares of a positive total: zero / negative slices (credits,
+                                    on-account) are left out instead of breaking the angles and percentages */}
+                                <Pie data={pieData} dataKey={dataKeys[0]} nameKey="name" cx="50%" cy="50%" outerRadius="70%" innerRadius={co.donut ? '45%' : 0}
+                                  label={pieLabel as any} labelLine={labelsMode !== 'none' ? ((p: any) => p.percent * 100 < minPct ? <g /> : <path d={`M${p.points?.[0]?.x},${p.points?.[0]?.y}L${p.points?.[1]?.x},${p.points?.[1]?.y}`} stroke={p.stroke} fill="none" />) as any : false}>
+                                  {pieData.map((_,i) => <Cell key={i} fill={COLORS[i%COLORS.length]} />)}
                                 </Pie>
-                                <Tooltip formatter={(v:any)=>Number(v).toLocaleString('en-IN',{maximumFractionDigits:2})} />
-                                <Legend wrapperStyle={{ fontSize: narrow ? 11 : 12 }} />
+                                {co.donut && <text x="50%" y="50%" textAnchor="middle" dominantBaseline="middle" style={{ fontSize: narrow ? 12 : 15, fontWeight: 700, fill: '#374151' }}>{fmtN(pieTotal)}</text>}
+                                {tipEl}
+                                {legendEl}
                               </PieChart>
                             ) : chartType === 'line' ? (
-                              <LineChart data={chartData} margin={{ top:5, right:20, left:10, bottom:60 }}>
-                                <CartesianGrid strokeDasharray="3 3" stroke="#f0f0f0" />
-                                <XAxis dataKey="name" angle={-30} textAnchor="end" tick={{ fontSize:11 }} height={narrow ? 74 : 64} interval={0} tickFormatter={(v: any) => { const t = String(v ?? ''); return narrow && t.length > 12 ? t.slice(0, 11) + '…' : t }} />
-                                <YAxis tick={{ fontSize:11 }} tickFormatter={v=>Number(v).toLocaleString('en-IN',{maximumFractionDigits:0})} />
-                                <Tooltip formatter={(v:any)=>Number(v).toLocaleString('en-IN',{maximumFractionDigits:2})} />
-                                <Legend wrapperStyle={{ fontSize: narrow ? 11 : 12 }} />
-                                {dataKeys.map((k,i) => <Line key={k} type="monotone" dataKey={k} stroke={COLORS[i%COLORS.length]} strokeWidth={2} dot={{ r:4 }} />)}
+                              <LineChart data={chartData} margin={margin}>
+                                {gridEl}{axesEl}{tipEl}{legendEl}
+                                {dataKeys.map((k,i) => <Line key={k} type="monotone" dataKey={k} stroke={COLORS[i%COLORS.length]} strokeWidth={2} dot={{ r:4 }} label={barLabel as any} />)}
                               </LineChart>
                             ) : chartType === 'area' ? (
-                              <AreaChart data={chartData} margin={{ top:5, right:20, left:10, bottom:60 }}>
-                                <CartesianGrid strokeDasharray="3 3" stroke="#f0f0f0" />
-                                <XAxis dataKey="name" angle={-30} textAnchor="end" tick={{ fontSize:11 }} height={narrow ? 74 : 64} interval={0} tickFormatter={(v: any) => { const t = String(v ?? ''); return narrow && t.length > 12 ? t.slice(0, 11) + '…' : t }} />
-                                <YAxis tick={{ fontSize:11 }} tickFormatter={v=>Number(v).toLocaleString('en-IN',{maximumFractionDigits:0})} />
-                                <Tooltip formatter={(v:any)=>Number(v).toLocaleString('en-IN',{maximumFractionDigits:2})} />
-                                <Legend wrapperStyle={{ fontSize: narrow ? 11 : 12 }} />
-                                {dataKeys.map((k,i) => <Area key={k} type="monotone" dataKey={k} stroke={COLORS[i%COLORS.length]} fill={COLORS[i%COLORS.length]+'33'} strokeWidth={2} />)}
+                              <AreaChart data={chartData} margin={margin}>
+                                {gridEl}{axesEl}{tipEl}{legendEl}
+                                {dataKeys.map((k,i) => <Area key={k} type="monotone" dataKey={k} stroke={COLORS[i%COLORS.length]} fill={COLORS[i%COLORS.length]+'33'} strokeWidth={2} label={barLabel as any} />)}
                               </AreaChart>
                             ) : chartType === 'stacked' ? (
-                              <BarChart data={chartData} margin={{ top:5, right:20, left:10, bottom:60 }}>
-                                <CartesianGrid strokeDasharray="3 3" stroke="#f0f0f0" />
-                                <XAxis dataKey="name" angle={-30} textAnchor="end" tick={{ fontSize:11 }} height={narrow ? 74 : 64} interval={0} tickFormatter={(v: any) => { const t = String(v ?? ''); return narrow && t.length > 12 ? t.slice(0, 11) + '…' : t }} />
-                                <YAxis tick={{ fontSize:11 }} tickFormatter={v=>Number(v).toLocaleString('en-IN',{maximumFractionDigits:0})} />
-                                <Tooltip formatter={(v:any)=>Number(v).toLocaleString('en-IN',{maximumFractionDigits:2})} />
-                                <Legend wrapperStyle={{ fontSize: narrow ? 11 : 12 }} />
-                                {dataKeys.map((k,i) => <Bar key={k} dataKey={k} fill={COLORS[i%COLORS.length]} stackId="a" radius={i===dataKeys.length-1?[3,3,0,0]:[0,0,0,0]} />)}
+                              <BarChart data={chartData} margin={margin} layout={horiz ? 'vertical' : 'horizontal'}>
+                                {gridEl}{axesEl}{tipEl}{legendEl}
+                                {dataKeys.map((k,i) => <Bar key={k} dataKey={k} fill={COLORS[i%COLORS.length]} stackId="a" label={stackLabel as any}
+                                  radius={i===dataKeys.length-1 ? (horiz ? [0,3,3,0] : [3,3,0,0]) : [0,0,0,0]} />)}
                               </BarChart>
                             ) : (
-                              <BarChart data={chartData} margin={{ top:5, right:20, left:10, bottom:60 }}>
-                                <CartesianGrid strokeDasharray="3 3" stroke="#f0f0f0" />
-                                <XAxis dataKey="name" angle={-30} textAnchor="end" tick={{ fontSize:11 }} height={narrow ? 74 : 64} interval={0} tickFormatter={(v: any) => { const t = String(v ?? ''); return narrow && t.length > 12 ? t.slice(0, 11) + '…' : t }} />
-                                <YAxis tick={{ fontSize:11 }} tickFormatter={v=>Number(v).toLocaleString('en-IN',{maximumFractionDigits:0})} />
-                                <Tooltip formatter={(v:any)=>Number(v).toLocaleString('en-IN',{maximumFractionDigits:2})} />
-                                <Legend wrapperStyle={{ fontSize: narrow ? 11 : 12 }} />
-                                {dataKeys.map((k,i) => <Bar key={k} dataKey={k} fill={COLORS[i%COLORS.length]} radius={[3,3,0,0]} />)}
+                              <BarChart data={chartData} margin={margin} layout={horiz ? 'vertical' : 'horizontal'}>
+                                {gridEl}{axesEl}{tipEl}{legendEl}
+                                {dataKeys.map((k,i) => <Bar key={k} dataKey={k} fill={COLORS[i%COLORS.length]} label={barLabel as any} radius={horiz ? [0,3,3,0] : [3,3,0,0]} />)}
                               </BarChart>
                             )}
                           </ResponsiveContainer>
@@ -8058,6 +8969,7 @@ thead th{border-color:rgba(255,255,255,.4)}
         <div ref={moreRef} style={narrow ? { display:'flex', gap:6, alignItems:'center', position:'relative', marginLeft:'auto' } : { display:'flex', gap:6, alignItems:'center', flexWrap:'wrap' }}>
           {narrow && <>
             {showFilterBtn && <button style={btnS} title="Filters" onClick={() => { safeSetParamValues({...appliedParams}); setParamModalOpen(true) }}>🔍</button>}
+            {configParams.length > 0 && <button style={btnS} title="Configure" aria-label="Configure" onClick={() => setConfigOpen(true)}>⚙</button>}
             <button style={btnS} title="Refresh" onClick={() => { executeActions('OnRefresh', appliedParams); setCurrentPage(1); runReport(appliedParams, 1) }}>↺</button>
             <button style={{ ...btnS, padding:'4px 10px', fontSize:16, lineHeight:1, background: moreOpen ? 'rgba(255,255,255,.35)' : btnS.background }} title="More" aria-label="More" aria-expanded={moreOpen}
               onClick={() => setMoreOpen(o => !o)}>⋮</button>
@@ -8076,9 +8988,14 @@ thead th{border-color:rgba(255,255,255,.4)}
             style={narrow ? (moreOpen ? undefined : { display:'none' }) : { display:'contents' }}
             onClick={() => { if (narrow) setTimeout(() => setMoreOpen(false), 0) }}>
           {/* Toolbar order: Auto-fit · Refresh (Filters) · Columns · Collapse · Group · Cards · Pivot · Chart · Export · Excel · Print */}
-          {report?.autoFitColumn !== false && <button style={btnS} onClick={autoFitAll} title="Auto-fit all columns">📏{narrow ? ' Auto-fit columns' : ''}</button>}
+          {/* css-dev "Auto Fit Column" On: columns fit by themselves on load, so no button.
+              Off: the designer's widths are kept and the button fits them on demand */}
+          {report?.autoFitColumn === false && (
+            <button style={btnS} onClick={autoFitAll} title="Auto-fit all columns">📏{narrow ? ' Auto-fit columns' : ''}</button>
+          )}
           <button data-compact-hide style={btnS} onClick={() => { executeActions('OnRefresh', appliedParams); setCurrentPage(1); runReport(appliedParams, 1) }}>↺ Refresh</button>
           {showFilterBtn && <button data-compact-hide style={btnS} onClick={() => { safeSetParamValues({...appliedParams}); setParamModalOpen(true) }}>🔍 Filters</button>}
+          {configParams.length > 0 && <button data-compact-hide style={btnS} title="Configure" onClick={() => setConfigOpen(true)}>⚙ Configure</button>}
           {hasFilters && <button style={btnS} onClick={clearAllFilters}>🔄 Clear Filters</button>}
           {/* Show Column — toggle column visibility panel */}
           {report?.showColumn && (
@@ -8248,7 +9165,7 @@ thead th{border-color:rgba(255,255,255,.4)}
           )}
           {report?.print && (
             <button style={{ ...btnS, background:'rgba(255,255,255,.25)', borderColor:'rgba(255,255,255,.5)' }}
-              onClick={() => { executeActions('OnPrint', appliedParams); if (pivotActive) { if (pivotExportRef.current) pivotExportRef.current('print'); else toast.error('Build the pivot first'); return }; const h = cardView ? printCards(printData, visCols, { ...report, __summaryVals: summaryVals, __exprScope: exprScope, __cardPer: cardPerRow, __cardMerge: cardMergeKey } as any, themeColor, resolveStr, report?.column, (report as any)?.cardsPerRow, groups.length ? printAnnotated : undefined) : printReport(printData, visCols, { ...report, __summaryVals: summaryVals, __exprScope: exprScope } as any, themeColor, printAnnotated, groups, resolveStr, report?.column); if(h) { if (viewSwitch === 'onebyone') withOneByOne(h).then(setPrintHtml).catch(() => setPrintHtml(h)); else setPrintHtml(h) } }}
+              onClick={() => { executeActions('OnPrint', appliedParams); if (pivotActive) { if (pivotExportRef.current) pivotExportRef.current('print'); else toast.error('Build the pivot first'); return }; const h = cardView ? printCards(printData, visCols, { ...report, __summaryVals: summaryVals, __exprScope: exprScope, __cardPer: cardPerRow, __cardMerge: cardMergeKey, __cardTable: cardTableRow } as any, themeColor, resolveStr, report?.column, (report as any)?.cardsPerRow, groups.length ? printAnnotated : undefined) : printReport(printData, visCols, { ...report, __summaryVals: summaryVals, __exprScope: exprScope } as any, themeColor, printAnnotated, groups, resolveStr, report?.column); if(h) { if (viewSwitch === 'onebyone') withOneByOne(h).then(setPrintHtml).catch(() => setPrintHtml(h)); else setPrintHtml(h) } }}
               title={pivotActive ? 'Print the pivot' : 'Print report'}>
               <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" style={{ marginRight:5 }}><polyline points="6 9 6 2 18 2 18 9"/><path d="M6 18H4a2 2 0 0 1-2-2v-5a2 2 0 0 1 2-2h16a2 2 0 0 1 2 2v5a2 2 0 0 1-2 2h-2"/><rect x="6" y="14" width="12" height="8"/></svg>
               Print
@@ -8267,11 +9184,16 @@ thead th{border-color:rgba(255,255,255,.4)}
           { k: 'table', label: 'Table' }, ...(showPivot ? [{ k: 'pivot' as const, label: 'Pivot' }] : []), ...(showChart ? [{ k: 'chart' as const, label: 'Chart' }] : []),
         ]
         const cur = pivotPanelOpen ? pvView : 'table'
+        // the same report actions as the toolbar buttons: leaving a Pivot / Chart tab → OnPivotClose / OnChartClose,
+        // opening one → OnPivotOpen / OnChartOpen (Pivot → Chart fires both)
         const go = (k: 'table' | 'pivot' | 'chart') => {
+          if (k === cur) return
+          if (cur !== 'table') executeActions(cur === 'chart' ? 'OnChartClose' : 'OnPivotClose', appliedParams)
           if (k === 'table') { setPivotPanelOpen(false); return }
           const toFields = !hasMeasOf(k) && (k === 'chart' ? chartUserCfg : pivotUserCfg)
           if (toFields) setPivotSidebarOpen(true)
           setPvView(k); setPivotPanelOpen(true); setPivotTab(toFields ? 'fields' : k)
+          executeActions(k === 'chart' ? 'OnChartOpen' : 'OnPivotOpen', appliedParams)
         }
         return (
           <div style={{ display:'flex', gap:2, padding:'0 12px', background:'#fff', borderBottom:'1px solid #e5e7eb', flexShrink:0, overflowX:'auto' }}>
@@ -8538,7 +9460,63 @@ thead th{border-color:rgba(255,255,255,.4)}
                 {selectedRows.size > 0 && <span style={{ color: themeColor, fontWeight:600 }}>· {selectedRows.size} selected</span>}
               </div>
             )}
-            {(() => { let n = 0, seg = 0, sp = 0, line = 0, used = 0; return pagedGroupedRows.slice(0, cardLimit).map((row: any, ri: number) => {
+            {(() => { let n = 0, seg = 0, sp = 0, line = 0, used = 0
+              // Sub Reports in a card — the same ▸ chip on the column that carries the sub report
+              // and the same detail tables as the table view, under the card's fields
+              const cardSubChip = (c: ColDef, row: any, origIdx: number) => {
+                if (!subOn || !c.subReport) return null
+                if (c.dataType === 'numeric' && !subChipWorthy(cellValueFor(c, row, origIdx, origIdx))) return null   // 0 / empty: nothing to break down
+                const d = subDefs.find(x => x.name === c.subReport)
+                if (!d || !d.collapsed) return null
+                const open = subIsOpen(origIdx, d)
+                const lz = isLazySub(d) ? subRowData[subRowKey(row, d)] : undefined
+                const cnt = isLazySub(d)
+                  ? (lz && !lz.busy ? subRowMatch(lz.rows, row, d).length : -1)
+                  : subMatch(subData[d.name!]?.byKey.get(masterKey(row, d)) ?? [], row, d).length
+                if (d.hideEmpty && cnt === 0) return null
+                return (
+                  <span onClick={e => { e.stopPropagation(); setSubRowOpen(origIdx, d, 'toggle') }}
+                    title={open ? `Hide ${d.caption || 'detail'}` : `Show ${d.caption || 'detail'}${cnt > 0 ? ` (${cnt})` : ''}`}
+                    style={{ display:'inline-flex', alignItems:'center', gap:3, marginRight:6, padding:'0 7px', height:20,
+                      borderRadius:10, border:`1px solid ${themeColor}55`, background: open ? themeColor + '1a' : '#fff',
+                      color: themeColor, fontSize:11, fontWeight:700, cursor:'pointer', userSelect:'none', verticalAlign:'middle' }}>
+                    {open ? '▾' : '▸'}{cnt > 0 ? cnt : ''}
+                  </span>
+                )
+              }
+              const cardSubs = (row: any, origIdx: number) => {
+                if (!subOn) return null
+                const items = subDefs.map(d => {
+                  if (d.collapsed && !subIsOpen(origIdx, d)) return null
+                  const st = isLazySub(d) ? subRowData[subRowKey(row, d)] : subData[d.name!]
+                  const kids = isLazySub(d)
+                    ? subRowMatch(st?.rows ?? [], row, d)
+                    : subMatch((st as any)?.byKey?.get(masterKey(row, d)) ?? [], row, d)
+                  const srcSt = d.sourceReport?.trim() ? subSource(d) : null
+                  const busy = !!srcSt?.busy || !!st?.busy || (isLazySub(d) && !st)
+                  const err = srcSt?.error || st?.error || ''
+                  if (d.hideEmpty && !kids.length && !busy) return null
+                  return (
+                    <div key={d.name} style={{ minWidth:0, overflowX:'auto' }}>
+                      {busy
+                        ? <span style={{ fontSize:12, color:'#9ca3af' }}>Loading {d.caption || 'detail'}…</span>
+                        : err
+                          ? <span style={{ fontSize:12, color:'#b91c1c' }}>{err}</span>
+                          : <SubTable cols={st?.cols ?? []} rows={kids} themeColor={themeColor} def={d} indent={0}
+                              ctx={{ app: app ?? '', params: appliedParams, vars: svc?.variables }}
+                              onClose={d.collapsed ? () => setSubRowOpen(origIdx, d, false) : undefined} />}
+                    </div>
+                  )
+                }).filter(Boolean)
+                if (!items.length) return null
+                return (
+                  <div onClick={e => e.stopPropagation()} style={{ gridColumn:'1 / -1', minWidth:0, marginTop:6, paddingTop:6,
+                    borderTop:'1px dashed #d1d5db', display:'flex', flexDirection:'column', gap:8, cursor:'default' }}>
+                    {items}
+                  </div>
+                )
+              }
+              const cardOne = (row: any, ri: number): React.ReactNode => {
               if (row.__groupTotal) {
                 // Group footer in card view: subtotal (count + Σ of "Display Total" columns) and Extra Footer rows,
                 // the same numbers as the table's footer rows
@@ -8604,22 +9582,129 @@ thead th{border-color:rgba(255,255,255,.4)}
                 const gc = visCols.find((c: ColDef) => c.cname === (row.labelCol ?? row.groupColumn)) ?? (report?.column ?? []).find((c: ColDef) => c.cname === row.groupColumn)
                 const collapsed = collapsedGroups.has(row.groupKey)
                 seg++; sp = 0; line = 0; used = 0   // a group header starts a new run of card rows
+                // same as the table's group header: count (Show Count header / both) and the
+                // "Display Total" sums when the group's Total In is header / both
+                const grows: any[] = row.rows ?? []
+                const hShowCnt = row.showCount === 'header' || row.showCount === 'both' || !row.showCount
+                const hTotCols = row.totalIn === 'header' || row.totalIn === 'both'
+                  ? visCols.filter((c: ColDef) => c.displayToatl && (c.dataType === 'numeric' || c.dataType === 'character')) : []
+                const hSum = (c: ColDef) => c.noRepeat
+                  ? (grows.length ? (evalColVal(c, grows[0]) || 0) : 0)
+                  : grows.reduce((s: number, r: any) => s + (evalColVal(c, r) || 0), 0)
                 return (
                   <div key={`cg-${ri}`} onClick={() => toggleGroup(row.groupKey)}
-                    style={{ gridColumn:'1 / -1', display:'flex', alignItems:'center', gap:6, padding:`6px 10px 6px ${10 + (row.level ?? 0) * 14}px`, marginTop: ri ? 4 : 0, cursor:'pointer',
+                    style={{ gridColumn:'1 / -1', display:'flex', flexWrap:'wrap', alignItems:'center', columnGap:6, rowGap:3, padding:`6px 10px 6px ${10 + (row.level ?? 0) * 14}px`, marginTop: ri ? 4 : 0, cursor:'pointer',
                       borderLeft:`4px solid ${(row.level ?? 0) === 0 ? themeColor : '#aaa'}`, background:(row.level ?? 0) === 0 ? '#f1f5f9' : '#f8fafc', borderRadius:6 }}>
                     <span style={{ fontSize:10, color: themeColor }}>{collapsed ? '▶' : '▼'}</span>
                     <span style={{ fontSize:11, fontWeight:700, color:'#9ca3af' }}>{gc?.caption ?? row.groupColumn}:</span>
                     <span style={{ fontSize:13, fontWeight:700, color:'#111827', textTransform:'uppercase' }}>{formatValue(row.groupValue, gc ?? visCols[0])}</span>
+                    {hShowCnt && <span style={{ fontSize:12, color:'#888' }}>({grows.length})</span>}
+                    {hTotCols.length > 0 && (
+                      <span style={{ display:'flex', flexWrap:'wrap', columnGap:14, rowGap:2, marginLeft:'auto', paddingLeft:8 }}>
+                        {hTotCols.map((c: ColDef) => (
+                          <span key={c.cname} style={{ display:'inline-flex', gap:4, alignItems:'baseline', whiteSpace:'nowrap' }}>
+                            <span style={{ fontSize:11, color:'#6b7280', fontWeight:500 }}>{c.caption || c.cname}:</span>
+                            <span style={{ fontSize:13, fontWeight:700, color: themeColor, fontVariantNumeric:'tabular-nums' }}>{formatValue(hSum(c), { ...c, dataType:'numeric' as const })}</span>
+                          </span>
+                        ))}
+                      </span>
+                    )}
                   </div>
                 )
               }
               const origIdx = row.__originalIndex ?? ri
               n++
+              // Table Row Condition: this record (and the "true" ones right after it) as a normal table
+              if (cardTableRuns?.skip.has(ri)) return null   // shown in the run's table
+              const tRun = cardTableRuns?.runs.get(ri)
+              if (tRun) {
+                n += tRun.length - 1
+                line++; used = cardGridN   // the table takes a whole line; the next card starts a new one
+                // which columns this table shows: a column given an empty Table Row Caption is left out; with
+                // "Card: Hide Empty Fields" (default on) so is a column empty in every record of this table
+                const tCaps = cardTableCapsOf(report)
+                const tRows = tRun.map(ix => ({ r: pagedGroupedRows[ix], oi: pagedGroupedRows[ix].__originalIndex ?? ix }))
+                const tBlank = (v: any) => v === null || v === undefined || String(v).trim() === '' || /^(null|undefined)$/i.test(String(v).trim())
+                const tCols = cardTableOrder(visCols as ColDef[], tCaps).filter(c => {
+                  if (tCaps.has(c.cname) && tCaps.get(c.cname) === '') return false
+                  if ((report as any)?.cardHideEmpty === false) return true
+                  return tRows.some(({ r, oi }) => !tBlank(cellValueFor(c, r, oi, oi)))
+                })
+                // text that holds numbers in every record (qty::text …) lines up on the right like a number column
+                const tNumLike = new Set(tCols.filter(c => c.dataType === 'numeric' || tRows.every(({ r, oi }) => {
+                  const v = cellValueFor(c, r, oi, oi); return tBlank(v) || /^-?[\d,]*\.?\d+$/.test(String(v).trim())
+                })).map(c => c.cname))
+                // a text column's alignment is "left" by default in the designer, so that one does not count
+                // against a number-only column; centre / right set by the designer are kept
+                const tAlign = (c: ColDef) => (tNumLike.has(c.cname) && (!c.alignment || (c.alignment === 'left' && c.dataType !== 'numeric'))
+                  ? 'right' : (c.alignment || 'left')) as any
+                const tHead = (c: ColDef) => tCaps.get(c.cname) ?? String(c.caption ?? '').trim()
+                const tShowHead = tCols.some(c => tHead(c) !== '')   // no caption at all → no header row
+                const extraCols = (showCheckbox ? 1 : 0)
+                const thS: React.CSSProperties = { padding:'6px 10px', fontSize:12, fontWeight:700, color:'#fff', whiteSpace:'nowrap',
+                  background: rptHeaderBg || themeColor, borderRight:'1px solid rgba(255,255,255,.18)', position:'sticky', top:0 }
+                return (
+                  <div key={`ct-${origIdx}`} style={{ gridColumn:'1 / -1', border:'1px solid #e5e7eb', borderRadius:8, background:'#fff',
+                    overflowX:'auto', boxShadow:'0 1px 3px rgba(0,0,0,.06)' }}>
+                    <table style={{ width:'100%', borderCollapse:'collapse', fontSize: rptFontSize || 13, fontFamily: rptFont || undefined }}>
+                      {tShowHead && <thead><tr>
+                        {showCheckbox && <th style={{ ...thS, width:36 }} />}
+                        {tCols.map((c: ColDef) => <th key={c.cname} style={{ ...thS, textAlign: tAlign(c) }}>{tHead(c)}</th>)}
+                      </tr></thead>}
+                      <tbody>
+                        {tRun.map((ix, k) => {
+                          const r = pagedGroupedRows[ix]
+                          const oi = r.__originalIndex ?? ix
+                          const sel = showCheckbox && selectedRows.has(ridOf(r, oi))
+                          const subs = cardSubs(r, oi)
+                          return (
+                            <React.Fragment key={`ctr-${oi}`}>
+                              <tr onClick={() => { onRowSelect?.(r); onCellClick?.('__card__', { ...r, __card: true }, false) }}
+                                style={{ background: sel ? '#eef3ff' : altRows && k % 2 === 1 ? 'color-mix(in srgb, var(--css-primary,#106ebe) 8%, #ffffff)' : '#fff',
+                                  cursor: onRowSelect ? 'pointer' : 'default' }}>
+                                {showCheckbox && <td style={{ padding:'5px 10px', borderBottom:'1px solid #eef0f4' }} onClick={e => e.stopPropagation()}>
+                                  <CssChk checked={selectedRows.has(ridOf(r, oi))} color={themeColor}
+                                    onChange={v => setSelectedRows(p => { const s = new Set(p); const kk = ridOf(r, oi); v ? s.add(kk) : s.delete(kk); return s })} />
+                                </td>}
+                                {tCols.map((c: ColDef) => {
+                                  const base = cellValueFor(c, r, oi, oi)
+                                  const v = c.runningTotal ? (runningTotals.get(oi)?.[c.cname] ?? base) : base
+                                  const cf: any = evalCondFmt(c, r)
+                                  const own = c.colorPick && c.colorPick !== '#000000' ? c.colorPick : undefined
+                                  const hasLink = !!(c.colLink?.lname && onLinkClick)
+                                  const clickable = hasLink || !!c.colAction
+                                  return (
+                                    <td key={c.cname} onClick={clickable ? (e => { e.stopPropagation(); if (onCellClick?.(c.cname, r, true)) return; if (c.colAction) { runAction(c.colAction, r); return } handleCellLink(c, r, oi) }) : undefined}
+                                      style={{ padding:'5px 10px', borderBottom:'1px solid #eef0f4', whiteSpace:'nowrap', fontVariantNumeric:'tabular-nums',
+                                        textAlign: tAlign(c), ...colTextStyle(c),
+                                        ...(c.colBgColor ? { background: c.colBgColor } : {}),
+                                        color: cf.color ?? (clickable ? themeColor : own), fontWeight: cf.fontWeight ?? (c.fontPick?.includes('bold') ? 'bold' : undefined),
+                                        fontStyle: cf.fontStyle ?? (c.fontPick?.includes('italic') ? 'italic' : undefined),
+                                        ...(cf.backgroundColor ? { background: cf.backgroundColor } : {}),
+                                        ...(cf.fontSize ? { fontSize: cf.fontSize } : {}), ...(cf.fontFamily ? { fontFamily: cf.fontFamily } : {}),
+                                        ...(cf.textTransform ? { textTransform: cf.textTransform } : {}),
+                                        ...(clickable ? { cursor:'pointer', textDecoration:'underline' } : {}) }}>
+                                      {cardSubChip(c, r, oi)}{formatValue(v, c)}
+                                    </td>
+                                  )
+                                })}
+                              </tr>
+                              {subs && <tr><td colSpan={tCols.length + extraCols} style={{ padding:'0 10px 8px', background:'#f7f9fc' }}>{subs}</td></tr>}
+                            </React.Fragment>
+                          )
+                        })}
+                      </tbody>
+                    </table>
+                  </div>
+                )
+              }
               if (cardMerge?.skip.has(ri)) return null   // Card Merge Rows: shown inside the run's first card
               sp++
               // Cards Per Row / Full Row Card Condition: this card spans cardGridN / (its cards per row) tracks
-              const span = cardSpans ? cardGridN / (cardSpans.ks[ri] || 1) : 1
+              // a card whose sub report the user opened takes the whole line, so the detail table
+              // gets the same width it has in the table view (always-on sub reports keep the layout)
+              const subWide = cardGridN > 1 && subOn && subDefs.some(d => d.collapsed && subIsOpen(origIdx, d))
+              const span = subWide ? cardGridN : cardSpans ? cardGridN / (cardSpans.ks[ri] || 1) : 1
               if (used + span > cardGridN) { line++; used = 0 }   // no room left on this line → the card starts the next one
               used += span
               // "Same row together": all cards on one line of the grid open / close as one
@@ -8693,6 +9778,15 @@ thead th{border-color:rgba(255,255,255,.4)}
                     const tint = mergeRuleColor
                       ? { background: mergeRuleColor, borderRadius: 6, padding: mergeCols ? '6px 8px' : '4px 8px' }
                       : null
+                    // An image column with Stack Columns shows those fields BESIDE the photo — on a record
+                    // that has a photo they are not shown a second time on their own (Order Details:
+                    // photo + column1..4 listed every value twice). Without a photo the image column
+                    // shows nothing and the fields keep their own place and look.
+                    const imgStacked = new Set<string>()
+                    for (const ic of visCols as ColDef[]) {
+                      if (ic.dataType !== 'image' || !(ic.stackCols ?? []).length) continue
+                      if (imgList(cellValueFor(ic, row, origIdx, origIdx)).length) (ic.stackCols ?? []).forEach(s => imgStacked.add(s))
+                    }
                     // column layout: each record its own label | : | value grid; row layout: display contents → the card's grid
                     // (a coloured record cannot use display:contents — it needs a box of its own to paint)
                     return <div key={`m${mi}`} style={mergeCols
@@ -8708,6 +9802,8 @@ thead th{border-color:rgba(255,255,255,.4)}
                     const isBlank = (v: any) => v === null || v === undefined || String(v).trim() === '' || /^(null|undefined)$/i.test(String(v).trim())
                     const empty = isBlank(rawVal) || (c.dataType !== 'image' && formatValue(rawVal, c) === '')
                     const editable = !!c.editableCell
+                    if (imgStacked.has(c.cname)) return null                       // shown beside the photo
+                    if (c.dataType === 'image' && (c.stackCols ?? []).length && !imgList(rawVal).length) return null   // no photo here
                     // "Card: Hide Empty Fields" (default on): a field with no value is not shown at all
                     if (empty && !editable && (report as any)?.cardHideEmpty !== false && !(c.stackCols ?? []).some(sc => !isBlank(row[sc]))) return null
                     if (cardClosedNow) { if (cardShownOne) return null; cardShownOne = true }
@@ -8737,7 +9833,8 @@ thead th{border-color:rgba(255,255,255,.4)}
                         return { text: sd ? formatValue(v, sd) : (v ?? ''), click: sd && cClickable(sd) ? () => cClick(sd, { ...row, __stackedIn: c.cname }) : undefined, plain: () => { onRowSelect?.(row); onCellClick?.(sc, { ...row, __stackedIn: c.cname, __card: true }, false) }, style: { color: sf.color ?? own ?? '#374151',
                           fontWeight: sf.fontWeight ?? (sd?.fontPick?.includes('bold') ? 'bold' : 400), fontStyle: sf.fontStyle ?? (sd?.fontPick?.includes('italic') ? 'italic' : 'normal'),
                           ...(sf.fontSize ? { fontSize: sf.fontSize } : {}), ...(sf.backgroundColor ? { background: sf.backgroundColor } : {}),
-                          ...(sf.textDecoration ? { textDecoration: sf.textDecoration } : {}) } as React.CSSProperties, cf: sf, cap: c.stackCaption && !c.stackInline ? String(sd?.caption ?? '').trim() : '' }   // caption: card + next line only
+                          ...(sf.textDecoration ? { textDecoration: sf.textDecoration } : {}),
+                          ...(sf.fontFamily ? { fontFamily: sf.fontFamily } : {}), ...(sf.textTransform ? { textTransform: sf.textTransform } : {}) } as React.CSSProperties, cf: sf, cap: c.stackCaption && !c.stackInline ? String(sd?.caption ?? '').trim() : '' }   // caption: card + next line only
                       }).filter(x => x.text !== null && x.text !== undefined && String(x.text) !== ''),
                     ]
                     // Show caption (Next line): captioned stacked values become their own rows — caption in the label
@@ -8746,12 +9843,17 @@ thead th{border-color:rgba(255,255,255,.4)}
                     if (ci !== 0 && lines.some(l => l.cap)) { capRows = lines.filter(l => l.cap); lines = lines.filter(l => !l.cap) }
                     // a clickable stacked value keeps its conditional format (color / underline) instead of the link look
                     const clickLook = (l: { cf?: any }): React.CSSProperties => ({ cursor:'pointer', color: l.cf?.color ?? themeColor, textDecoration: l.cf?.color ? (l.cf?.textDecoration ?? 'none') : 'underline' })
+                    const cTxt = colTextStyle(c)
                     const valueStyle: React.CSSProperties = {
+                      ...cTxt,
+                      ...(cTxt.fontSize ? { lineHeight: 1.25 } : {}),
                       color: cf.color ?? (hasLink ? themeColor : (colColor ?? (ci === 0 ? '#111' : '#374151'))),
-                      background: cf.backgroundColor, fontWeight: cf.fontWeight ?? (c.fontPick?.includes('bold') ? 'bold' : (ci === 0 ? 600 : 400)),
-                      fontStyle: cf.fontStyle ?? (c.fontPick?.includes('italic') ? 'italic' : undefined), textDecoration: hasLink ? 'underline' : cf.textDecoration,
+                      background: cf.backgroundColor ?? c.colBgColor, ...(!cf.backgroundColor && c.colBgColor ? { padding: '0 4px', borderRadius: 3 } : {}),
+                      fontWeight: cf.fontWeight ?? (c.fontPick?.includes('bold') ? 'bold' : (ci === 0 ? 600 : 400)),
+                      fontStyle: cf.fontStyle ?? (c.fontPick?.includes('italic') ? 'italic' : undefined), textDecoration: hasLink ? 'underline' : (cf.textDecoration ?? cTxt.textDecoration),
                       // conditional Size / Indent — same as the table cell
                       ...(cf.fontSize ? { fontSize: cf.fontSize, lineHeight: 1.25 } : {}), ...(cf.paddingLeft ? { paddingLeft: cf.paddingLeft } : {}),
+                      ...(cf.fontFamily ? { fontFamily: cf.fontFamily } : {}), ...(cf.textTransform ? { textTransform: cf.textTransform } : {}),
                     }
                     let content: React.ReactNode
                     if (c.dataType === 'attachment') {
@@ -8774,7 +9876,7 @@ thead th{border-color:rgba(255,255,255,.4)}
                         <span style={{ display:'flex', gap:4, flexShrink:0 }}>
                           {srcs.map((sv, si) => (
                             <img key={si} src={sv} alt="" title={srcs.length > 1 ? `Click to enlarge (${si + 1}/${srcs.length})` : 'Click to enlarge'}
-                              style={{ width:60, height:60, objectFit:'cover', borderRadius:6, border:'1px solid #e5e7eb', flexShrink:0, cursor:'zoom-in' }}
+                              style={{ width:60, height:60, objectFit:'cover', borderRadius: c.imageShape === 'round' ? '50%' : 6, border:'1px solid #e5e7eb', flexShrink:0, cursor:'zoom-in' }}
                               onClick={e => { e.stopPropagation(); showImagePopup(sv, srcs) }}
                               onError={e => { (e.currentTarget as HTMLImageElement).style.display = 'none' }} />
                           ))}
@@ -8813,12 +9915,13 @@ thead th{border-color:rgba(255,255,255,.4)}
                     } else if (editable) {
                       content = <div onClick={e => e.stopPropagation()} style={{ border:'1px solid #e5e7eb', borderRadius:6, padding:'4px 8px', background:'#fff' }}>
                         <EditableCell initialValue={String(rawVal ?? '')} themeColor={themeColor} dataType={c.dataType} alignment={c.alignment as string} decimal={c.decimal}
+                          onSave={v => { editedRowFor(row, origIdx, c.cname, v) }}
                           onEnter={(newVal, lbl) => { const ur = editedRowFor(row, origIdx, c.cname, newVal, lbl); if (c.cellEnterAction) runAction(c.cellEnterAction, ur) }} /></div>
                     } else {
                       const mainClick = lines.length && cClickable(c) ? () => cClick(c, parts ? { ...row, splitValue: parts[0], splitIndex: 0 } : row) : undefined
                       const inner = <>
                         <span style={{ ...valueStyle, ...(mainClick ? { cursor:'pointer' } : {}) }} onClick={mainClick ? (e => { e.stopPropagation(); mainClick() })
-                          : parts ? (e => { e.stopPropagation(); onRowSelect?.(row); onCellClick?.(c.cname, { ...row, splitValue: parts[0], splitIndex: 0, __card: true }, false) }) : undefined}>{mainVal}</span>
+                          : parts ? (e => { e.stopPropagation(); onRowSelect?.(row); onCellClick?.(c.cname, { ...row, splitValue: parts[0], splitIndex: 0, __card: true }, false) }) : undefined}>{cardNumTab(mainVal) ?? mainVal}</span>
                         {lines.map((l, li) => <span key={li} onClick={e => { e.stopPropagation(); if (l.click) l.click(); else l.plain?.() }}
                           style={{ display: c.stackInline ? 'inline' : 'block', ...(c.stackInline ? { marginLeft: 8 } : {}), fontSize:'0.92em', ...l.style, ...(l.click ? clickLook(l) : {}) }}>{l.cap ? <span style={{ color:'#6b7280', fontWeight:500, fontStyle:'normal', textDecoration:'none' }}>{l.cap}: </span> : null}{c.stackInline ? l.text : cardTabLine(l.text)}</span>)}
                       </>
@@ -8829,15 +9932,16 @@ thead th{border-color:rgba(255,255,255,.4)}
                     // a click on this field = a click on this column (relations "Related To" it); stacked / split / link
                     // values handle their own clicks (stopPropagation) before this
                     const fieldClick = (e: React.MouseEvent) => { e.stopPropagation(); onRowSelect?.(row); onCellClick?.(c.cname, { ...row, __card: true }, false) }
+                    const chip = cardSubChip(c, row, origIdx)
                     if (ci === 0) return (
-                      <div key={c.cname} onClick={fieldClick} style={{ gridColumn:'1 / -1', fontSize:14, paddingRight: ((report as any)?.cardRowNo === true ? 28 : 0) + (cardCollapsible ? 26 : 0), marginBottom:4, whiteSpace:'pre-wrap', tabSize:'13em' as any }}>{content}</div>
+                      <div key={c.cname} onClick={fieldClick} style={{ gridColumn:'1 / -1', fontSize:14, paddingRight: ((report as any)?.cardRowNo === true ? 28 : 0) + (cardCollapsible ? 26 : 0), marginBottom:4, whiteSpace:'pre-wrap', tabSize:'13em' as any }}>{chip}{content}</div>
                     )
                     return (
                       <React.Fragment key={c.cname}>
                       <div onClick={fieldClick} style={{ display:'contents' }}>
                         {/* no caption → no label / colon: the value uses the whole width */}
                         {String(c.caption ?? '').trim() !== '' && <><span onClick={fieldClick} style={{ fontSize:11, color:'#6b7280', fontWeight:500, whiteSpace:'nowrap', alignSelf:'baseline' }}>{c.caption}</span><span onClick={fieldClick} style={{ alignSelf:'baseline',  fontSize:11, color:'#6b7280', fontWeight:500 }}>:</span></>}
-                        <span onClick={fieldClick} style={{ ...(String(c.caption ?? '').trim() === '' ? { gridColumn:'1 / -1' } : {}), alignSelf:'baseline', fontSize:13, minWidth:0, textAlign: (c.alignment || (isNum ? 'right' : 'left')) as any, wordBreak:'break-word', whiteSpace:'pre-wrap', tabSize:'13em' as any, fontVariantNumeric:'tabular-nums' }}>{content}</span>
+                        <span onClick={fieldClick} style={{ ...(String(c.caption ?? '').trim() === '' ? { gridColumn:'1 / -1' } : {}), alignSelf:'baseline', fontSize:13, minWidth:0, textAlign: (c.alignment || (isNum ? 'right' : 'left')) as any, wordBreak:'break-word', whiteSpace:'pre-wrap', tabSize:'13em' as any, fontVariantNumeric:'tabular-nums' }}>{chip}{content}</span>
                       </div>
                       {capRows.map((l, li) => (
                         <div key={`cap${li}`} style={{ display:'contents' }}>
@@ -8851,20 +9955,44 @@ thead th{border-color:rgba(255,255,255,.4)}
                   })}
                     </div>
                   })}
+                  {!cardClosedNow && cardSubs(row, origIdx)}
                 </div>
               )
-            }) })()}
+              }
+              // Row Freeze Condition: those records' cards stay fixed at the top while the other cards scroll
+              const frozenEls: React.ReactNode[] = []
+              const els = pagedGroupedRows.slice(0, cardLimit).map((row: any, ri: number) => {
+                const el = cardOne(row, ri)
+                if (el && frozenRowSet.has(ri)) { frozenEls.push(el); return null }
+                return el
+              })
+              return [
+                frozenEls.length ? (
+                  <div key="__frozen_cards" style={{ gridColumn:'1 / -1', display:'flex', flexDirection:'column', gap:6,
+                    ...(cardStickyOk ? { position:'sticky' as const, top:0, zIndex:6, padding:'4px 0 6px', margin:'-4px 0 0', background:'var(--pf-page-bg, #f3f5f8)', boxShadow:'0 4px 6px -4px rgba(0,0,0,.25)' } : {}) }}>
+                    {frozenEls.map((el, k) => <div key={k} style={{ borderLeft:'4px solid #f59e0b', borderRadius:8, background:'#fffbeb' }}>{el}</div>)}
+                  </div>
+                ) : null,
+                ...els,
+              ]
+            })()}
             {pagedGroupedRows.length > cardLimit && (
               <button onClick={() => setCardLimit(l => l + 100)}
                 style={{ gridColumn:'1 / -1', padding:'9px', border:`1px solid ${themeColor}`, borderRadius:8, background:'#fff', color: themeColor, fontWeight:600, fontSize:13, cursor:'pointer' }}>
                 Show more ({pagedGroupedRows.length - cardLimit} more)
               </button>
             )}
-            {hasGrandTotal && totalPos === 'footer' && grandTotalCard}
-            {sumCard(sumFoot)}
+            {/* footer Total + Report Summary stay at the bottom while the cards scroll — like the table's sticky tfoot */}
+            {((hasGrandTotal && totalPos === 'footer') || sumFoot.length > 0) && (
+              <div style={{ gridColumn:'1 / -1', display:'flex', flexDirection:'column', gap:6,
+                ...(cardStickyOk ? { position:'sticky' as const, bottom:0, zIndex:6, padding:'6px 0 4px', margin:'0 0 -8px', background:'var(--pf-page-bg, #f3f5f8)', boxShadow:'0 -4px 6px -4px rgba(0,0,0,.25)' } : {}) }}>
+                {hasGrandTotal && totalPos === 'footer' && grandTotalCard}
+                {sumCard(sumFoot)}
+              </div>
+            )}
           </div>
         ) : (
-          <table style={{ borderCollapse:'collapse', fontSize: rptFontSize || 13, tableLayout:'fixed', fontFamily: rptFont || undefined }}>
+          <table style={{ borderCollapse:'separate', borderSpacing:0, fontSize: rptFontSize || 13, tableLayout:'fixed', fontFamily: rptFont || undefined }}>
             <thead style={{ position:'sticky', top:0, zIndex:11, background: rptHeaderBg || 'var(--css-primary,#106ebe)' }}>
               {/* Merge group header */}
               {/* Group header row — non-grouped cols get rowSpan=2 and show caption inline */}
@@ -8892,7 +10020,7 @@ thead th{border-color:rgba(255,255,255,.4)}
                           : undefined
                         cells.push(
                           <th key={`g-${grp}`} colSpan={span}
-                            style={{ padding:'5px 10px', background: themeColor, color:'#fff', fontSize:11, fontWeight:700, textAlign:'center', textTransform:'uppercase', letterSpacing:'.08em', borderLeft:'2px solid rgba(255,255,255,.3)', borderRight:'2px solid rgba(255,255,255,.3)', borderBottom:'2px solid rgba(255,255,255,.4)', verticalAlign:'middle',
+                            style={{ padding:'5px 10px', background: themeColor, color:'#fff', fontSize:11, fontWeight:700, textAlign:'center', textTransform:'uppercase', letterSpacing:'.08em', borderRight:'2px solid rgba(255,255,255,.3)', borderBottom:'2px solid rgba(255,255,255,.4)', verticalAlign:'middle',
                               position: isFrozenGrp ? 'sticky' : 'relative',
                               left: isFrozenGrp ? grpLeft : undefined,
                               zIndex: isFrozenGrp ? 13 : 2,
@@ -8923,12 +10051,12 @@ thead th{border-color:rgba(255,255,255,.4)}
                               <span onClick={e=>{e.stopPropagation(); const r=(e.currentTarget as HTMLElement).getBoundingClientRect(); setColMenu(colMenu?.col===ci?null:{col:ci,x:r.left,y:r.bottom+4})}}
                                 style={{ position:'absolute', right:0, top:'50%', transform:'translateY(-50%)', cursor:'pointer', color: rptHeaderColor || '#fff', fontSize:14, padding:'0 3px', lineHeight:1, fontWeight:700, opacity:0.7 }}
                                 title="Column Options">⋮</span>
-                              {canResize && (
-                                <div onMouseDown={e=>{e.preventDefault();e.stopPropagation();setResizingCol(ci);setResizeStartX(e.clientX);setResizeStartW(getColW(ci))}}
-                                  onMouseEnter={()=>setHoveredResize(ci)} onMouseLeave={()=>setHoveredResize(null)}
-                                  style={{ position:'absolute', right:-8, top:0, bottom:0, width:8, cursor:'col-resize', background: resizingCol===ci?themeColor+'66':hoveredResize===ci?themeColor+'33':'transparent', borderRight: hoveredResize===ci||resizingCol===ci?'2px solid '+themeColor:'none', zIndex:20 }} />
-                              )}
                             </div>
+                            {canResize && (
+                              <div onMouseDown={e=>{e.preventDefault();e.stopPropagation();setResizingCol(ci);setResizeStartX(e.clientX);setResizeStartW(getColW(ci))}}
+                                onMouseEnter={()=>setHoveredResize(ci)} onMouseLeave={()=>setHoveredResize(null)}
+                                style={{ position:'absolute', right:0, top:0, bottom:0, width:6, cursor:'col-resize', background: resizingCol===ci?themeColor+'66':hoveredResize===ci?themeColor+'33':'transparent', borderRight: hoveredResize===ci||resizingCol===ci?'2px solid '+themeColor:'none', zIndex:20 }} />
+                            )}
                           </th>
                         )
                         i++
@@ -8985,12 +10113,12 @@ thead th{border-color:rgba(255,255,255,.4)}
                         <span onClick={e=>{e.stopPropagation(); const r=(e.currentTarget as HTMLElement).getBoundingClientRect(); setColMenu(colMenu?.col===i?null:{col:i,x:r.left,y:r.bottom+4})}}
                           style={{ position:'absolute', right:0, top:'50%', transform:'translateY(-50%)', cursor:'pointer', color: rptHeaderColor || '#fff', fontSize:14, padding:'0 3px', lineHeight:1, fontWeight:700, opacity: colMenu?.col===i ? 1 : 0.6 }}
                           title="Column Options">⋮</span>
-                        {canResize && (
-                          <div onMouseDown={e=>{e.preventDefault();e.stopPropagation();setResizingCol(i);setResizeStartX(e.clientX);setResizeStartW(getColW(i))}}
-                            onMouseEnter={()=>setHoveredResize(i)} onMouseLeave={()=>setHoveredResize(null)}
-                            style={{ position:'absolute', right:-8, top:0, bottom:0, width:8, cursor:'col-resize', background: resizingCol===i?themeColor+'66':hoveredResize===i?themeColor+'33':'transparent', borderRight: hoveredResize===i||resizingCol===i?'2px solid '+themeColor:'none', zIndex:20 }} />
-                        )}
                       </div>
+                      {canResize && (
+                        <div onMouseDown={e=>{e.preventDefault();e.stopPropagation();setResizingCol(i);setResizeStartX(e.clientX);setResizeStartW(getColW(i))}}
+                          onMouseEnter={()=>setHoveredResize(i)} onMouseLeave={()=>setHoveredResize(null)}
+                          style={{ position:'absolute', right:0, top:0, bottom:0, width:6, cursor:'col-resize', background: resizingCol===i?themeColor+'66':hoveredResize===i?themeColor+'33':'transparent', borderRight: hoveredResize===i||resizingCol===i?'2px solid '+themeColor:'none', zIndex:20 }} />
+                      )}
                     </th>
                   )
                 })}
@@ -9002,20 +10130,85 @@ thead th{border-color:rgba(255,255,255,.4)}
                 {showCheckbox && <td style={{ borderRight:'1px solid '+themeColor+'33', borderBottom:'1px solid #d1d1d1', background:'#f5f7fa', position:frozen>0?'sticky':'static', left:0, zIndex:frozen>0?12:2 }} />}
                 {visCols.map((c,i) => (
                   <td key={c.cname} style={{ padding:'3px 5px', borderRight:'1px solid '+themeColor+'22', borderBottom:'2px solid #d1d1d1', background:'#f5f7fa', minWidth:getColW(i), width:getColW(i), position:i<frozen?'sticky':'static', left:i<frozen?visCols.slice(0,i).reduce((s,_,j)=>s+getColW(j),0)+(showCheckbox?50:0):0, zIndex:i<frozen?11:1 }}>
-                    <input
+                    <div style={{ display:'flex', alignItems:'center', gap:3 }}>
+                    {c.searchBox !== false && c.dataType !== 'image' && c.dataType !== 'attachment' && <input
                       value={colSearchVals.get(i) ?? ''}
                       placeholder="Search"
                       onChange={e => {
                         const v = e.target.value
                         setColSearchVals(prev => { const m = new Map(prev); if (v) m.set(i, v); else m.delete(i); return m })
                       }}
-                      style={{ width:'100%', padding:'3px 6px', border:`1px solid ${colSearchVals.has(i) ? themeColor : '#e5e7eb'}`, borderRadius:4, fontSize:11, outline:'none', background:'#fff', color:'#111', minWidth:0, boxSizing:'border-box' as const }}
+                      style={{ flex:1, width:'100%', padding:'3px 6px', border:`1px solid ${colSearchVals.has(i) ? themeColor : '#e5e7eb'}`, borderRadius:4, fontSize:11, outline:'none', background:'#fff', color:'#111', minWidth:0, boxSizing:'border-box' as const }}
                       onFocus={e=>e.currentTarget.style.borderColor=themeColor}
-                      onBlur={e=>e.currentTarget.style.borderColor=colSearchVals.has(i)?themeColor:'#e5e7eb'} />
+                      onBlur={e=>e.currentTarget.style.borderColor=colSearchVals.has(i)?themeColor:'#e5e7eb'} />}
+                    {c.allowFilter !== false && c.dataType !== 'image' && c.dataType !== 'attachment' && (
+                      <span ref={el => { modeFilterAnchors.current[c.cname] = el }} style={{ display:'inline-flex', flexShrink:0 }}>
+                        <FunnelIcon active={isFilterActive(modeFilters[c.cname])}
+                          title={`Filter ${c.caption || c.cname}`}
+                          onClick={e => { e.stopPropagation(); setOpenModeFilter(o => o === c.cname ? null : c.cname) }} />
+                      </span>
+                    )}
+                    </div>
                   </td>
                 ))}
               </tr>
               )}
+              {/* Row Freeze Condition: those records stay fixed with the column header while the rows scroll */}
+              {frozenRowIdx.map(fi => {
+                const row = pagedGroupedRows[fi]
+                if (!row) return null
+                const oi = row.__originalIndex ?? fi
+                const frBg = '#fffbeb'
+                return (
+                  <tr key={'frz' + fi} onClick={() => { onRowSelect?.(row); onCellClick?.('__row__', row, false) }} style={{ cursor: onRowSelect ? 'pointer' : 'default' }}>
+                    {showIndCol && <td style={{ width:cardIndWidth, minWidth:cardIndWidth, padding:0, background:frBg, boxShadow:'inset 0 -2px 0 #f59e0b55' }} />}
+                    {showCheckbox && <td style={{ background:frBg, boxShadow:'inset 0 -2px 0 #f59e0b55', position: frozen > 0 ? 'sticky' : 'static', left:0, zIndex:12 }} />}
+                    {visCols.map((c: ColDef, i: number) => {
+                      const base = cellValueFor(c, row, oi, oi)
+                      const v = c.runningTotal ? (runningTotals.get(oi)?.[c.cname] ?? base) : base
+                      const cf: any = evalCondFmt(c, row)
+                      const own = c.colorPick && c.colorPick !== '#000000' ? c.colorPick : undefined
+                      // cell selection like a body cell (click / Ctrl / Shift range / drag) → status bar Count / Sum / Average
+                      const fKey = `${oi}:${i}`
+                      const fSel = selectedCells.has(fKey)
+                      return (
+                        <td key={c.cname} data-cell-r={oi} data-cell-c={i}
+                          onMouseDown={e => {
+                            e.stopPropagation()
+                            const anchor = selAnchorRef.current
+                            if (e.shiftKey && anchor) {
+                              e.preventDefault(); dragOrigin.current = null; selStartRef.current = null
+                              const r1 = Math.min(anchor.r, oi), r2 = Math.max(anchor.r, oi), c1 = Math.min(anchor.c, i), c2 = Math.max(anchor.c, i)
+                              const next = new Set<string>()
+                              for (let rr = r1; rr <= r2; rr++) for (let cc = c1; cc <= c2; cc++) next.add(`${rr}:${cc}`)
+                              setSelectedCells(next)
+                            } else if (e.ctrlKey || e.metaKey) {
+                              dragOrigin.current = null; selStartRef.current = null
+                              setSelectedCells(prev => { const s = new Set(prev); s.has(fKey) ? s.delete(fKey) : s.add(fKey); return s })
+                            } else {
+                              dragOrigin.current = { x: e.clientX, y: e.clientY }
+                              selStartRef.current = { r: oi, c: i }
+                              selAnchorRef.current = { r: oi, c: i }
+                              setSelectedCells(new Set([fKey]))
+                            }
+                            if (!showCheckbox) setSelectedRows(new Set())
+                          }}
+                          style={{ padding:'7px 10px', background: cf.backgroundColor ?? frBg, boxShadow: fSel ? `inset 0 0 0 2px ${themeColor}` : 'inset 0 -2px 0 #f59e0b55', cursor:'cell',
+                          color: cf.color ?? own ?? '#111827', fontWeight: cf.fontWeight ?? 700, fontStyle: cf.fontStyle ?? (c.fontPick?.includes('italic') ? 'italic' : undefined),
+                          fontSize: rptFontSize || 13, fontFamily: rptFont || undefined, whiteSpace:'nowrap', overflow:'hidden', textOverflow:'ellipsis', fontVariantNumeric:'tabular-nums',
+                          textAlign: (c.alignment as any) || (c.dataType === 'numeric' ? 'right' : 'left'),
+                          minWidth: getColW(i), width: getColW(i), maxWidth: getColW(i),
+                          ...(i < frozen ? { position:'sticky' as const, left: visCols.slice(0, i).reduce((s, _, j) => s + getColW(j), 0) + (showCheckbox ? 50 : 0), zIndex: 12 } : {}),
+                          ...(i === frozen - 1 ? { borderRight: FREEZE_BORDER } : {}) }}>
+                          {(c.colPrefix || c.colPrefixExpr || c.colSuffix || c.colSuffixExpr)
+                            ? applyColFix(c, formatValue(v, c), { ...row, rowNo: oi, [c.cname]: v })
+                            : formatValue(v, c)}
+                        </td>
+                      )
+                    })}
+                  </tr>
+                )
+              })}
               {/* Report Summary rows — Position = Header: first, fixed with the column header */}
               {sumHead.map((sv, si) => (
                 <tr key={'sumh' + si}>
@@ -9036,6 +10229,7 @@ thead th{border-color:rgba(255,255,255,.4)}
               {vPaddingTop > 0 && <tr style={{ height: vPaddingTop }}><td colSpan={visCols.length + (showCheckbox ? 1 : 0) + (showIndCol ? 1 : 0) + 1} /></tr>}
               {(vScrollEnabled ? virtualRows : pagedGroupedRows).map((row, _origRi) => {
                 const ri = (row.__vri !== undefined ? row.__vri : _origRi) as number
+                if (frozenRowSet.has(ri)) return null   // Row Freeze Condition: shown fixed in the header instead
                 if (row.__group) {
                   const isCollapsed = collapsedGroups.has(row.groupKey)
                   const showTotInHeader = row.totalIn === 'header' || row.totalIn === 'both'
@@ -9234,6 +10428,7 @@ thead th{border-color:rgba(255,255,255,.4)}
                 // Data row
                 const origIdx = row.__originalIndex ?? ri
                 const isSel = selectedRows.has(ridOf(row, origIdx))
+                const isCur = curRowRid !== null && ridOf(row, origIdx) === curRowRid   // last clicked row
                 const rowRuleColor = (() => {
                   if (!rowColorRules.length) return undefined
                   const sc = { ...cardScope, ...row, rowNo: ri + 1 }
@@ -9242,7 +10437,9 @@ thead th{border-color:rgba(255,255,255,.4)}
                   }
                   return undefined
                 })()
-                const bgRow = isSel ? '#eef3ff'
+                // the current (last clicked / ticked) row shows strongest; other ticked rows a lighter tint
+                const bgRow = isCur ? 'color-mix(in srgb, var(--css-primary,#106ebe) 16%, #ffffff)'
+                  : isSel ? '#eef3ff'
                   : rowRuleColor ? rowRuleColor
                   : altRows ? ((stripeOf[ri] ?? ri) % 2 === 1 ? 'color-mix(in srgb, var(--css-primary,#106ebe) 8%, #ffffff)' : '#fff')
                   : origIdx%2===0?'#fff':'#fafafa'
@@ -9260,18 +10457,18 @@ thead th{border-color:rgba(255,255,255,.4)}
                 return (
                   <React.Fragment key={ri}>
                   <tr style={{ background: bgRow, cursor: onRowSelect ? 'pointer' : undefined }}
-                    onClick={() => onRowSelect?.(row)}
-                    onMouseEnter={e=>{ if(!isSel)(e.currentTarget as HTMLElement).style.background='#f3f6fb' }}
-                    onMouseLeave={e=>{ if(!isSel)(e.currentTarget as HTMLElement).style.background=bgRow }}>
+                    onClick={() => { setCurRowRid(ridOf(row, origIdx)); onRowSelect?.(row) }}
+                    onMouseEnter={e=>{ if(!isSel && !isCur)(e.currentTarget as HTMLElement).style.background='#f3f6fb' }}
+                    onMouseLeave={e=>{ if(!isSel && !isCur)(e.currentTarget as HTMLElement).style.background=bgRow }}>
                     {/* Table Left-Border Indicator — dedicated narrow column (like checkbox column) */}
                     {showIndCol && (
-                      <td style={{ padding:0, width:cardIndWidth, minWidth:cardIndWidth, maxWidth:cardIndWidth, borderBottom:'1px solid #e2e8f0', background:'inherit', position:'relative', overflow:'hidden' }}>
+                      <td style={{ padding:0, width:cardIndWidth, minWidth:cardIndWidth, maxWidth:cardIndWidth, borderBottom: gridOn ? '1px solid #e2e8f0' : 'none', background:'inherit', position:'relative', overflow:'hidden' }}>
                         {tblIndEl}
                       </td>
                     )}
                     {showCheckbox && (
-                      <td style={{ padding:'0 6px', textAlign:'center', borderBottom:'1px solid #f0f0f0', borderRight:'1px solid #f3f4f6', background:'inherit', width:50, position:frozen>0?'sticky':'static', left:0, zIndex:5 }}>
-                        <CssChk checked={isSel} onChange={v=>{setSelectedRows(p=>{const s=new Set(p);const k=ridOf(row,origIdx);v?s.add(k):s.delete(k);return s})}} color={themeColor} />
+                      <td style={{ padding:'0 6px', textAlign:'center', borderBottom: gridOn ? '1px solid #f0f0f0' : 'none', borderRight: gridOn ? '1px solid #f3f4f6' : 'none', background:'inherit', width:50, position:frozen>0?'sticky':'static', left:0, zIndex:5 }}>
+                        <CssChk checked={isSel} onChange={v=>{setSelectedRows(p=>{const s=new Set(p);const k=ridOf(row,origIdx);v?s.add(k):s.delete(k);return s}); setCurRowRid(ridOf(row,origIdx)); setSelectedCells(new Set())}} color={themeColor} />
                       </td>
                     )}
                     {visCols.map((c,ci) => {
@@ -9292,7 +10489,8 @@ thead th{border-color:rgba(255,255,255,.4)}
                       const colFontW  = c.fontPick?.includes('bold')   ? 'bold'   : undefined
                       const colFontSt = c.fontPick?.includes('italic') ? 'italic' : undefined
                       const baseColor  = condSt.color ?? colColor ?? (isNumNeg ? '#ca0c45' : '#323130')
-                      const baseBg     = condSt.backgroundColor ?? 'inherit'
+                      const baseBg     = condSt.backgroundColor ?? c.colBgColor ?? 'inherit'
+                      const colTxt     = colTextStyle(c)
                       const baseFontW  = condSt.fontWeight ?? colFontW
                       const baseFontSt = condSt.fontStyle  ?? colFontSt
                       const styleOverride = colStyleOverrides[c.cname] ?? {}
@@ -9340,6 +10538,7 @@ thead th{border-color:rgba(255,255,255,.4)}
                           fontStyle:       cf.fontStyle ?? (sd?.fontPick?.includes('italic') ? 'italic' : 'normal'),
                           backgroundColor: cf.backgroundColor,
                           ...(cf.fontSize ? { fontSize: cf.fontSize } : {}), ...(cf.textDecoration ? { textDecoration: cf.textDecoration } : {}),
+                          ...(cf.fontFamily ? { fontFamily: cf.fontFamily } : {}), ...(cf.textTransform ? { textTransform: cf.textTransform } : {}),
                         } as React.CSSProperties, cf, cap: '' }   // captions: card view only
                       }).filter(x => x.text !== null && x.text !== undefined && String(x.text) !== '')
                       const stackVals: { text: any; style: React.CSSProperties; click?: () => void; plain?: () => void; cap?: string }[] = [...splitVals, ...stackColVals]
@@ -9357,10 +10556,10 @@ thead th{border-color:rgba(255,255,255,.4)}
                                 ...(sv.click ? { cursor: 'pointer', color: (sv as any).cf?.color ?? themeColor, textDecoration: (sv as any).cf?.color ? ((sv as any).cf?.textDecoration ?? 'none') : 'underline' } : {}),
                                 ...(sv.style.backgroundColor ? { padding: '0 3px', borderRadius: 3, alignSelf: 'flex-start' } : {}) }}>{sv.cap ? <span style={{ color: '#9ca3af', fontWeight: 400, fontStyle: 'normal', textDecoration: 'none' }}>{sv.cap}: </span> : null}{sv.text}</span>)}
                           </span>
-                        : val
+                        : (c.tag && String(rawVal ?? '').trim() !== '' ? <TagPill color={tagColorOf(c, rawVal, themeColor)}>{val}</TagPill> : val)
                       const isClickable = hasLink || !!c.colAction
                       return (
-                        <td key={c.cname}
+                        <td key={c.cname} data-cname={c.cname}
                           rowSpan={rowSpanVal > 1 ? rowSpanVal : undefined}
                           data-cell-r={origIdx}
                           data-cell-c={ci}
@@ -9368,7 +10567,19 @@ thead th{border-color:rgba(255,255,255,.4)}
                           onMouseDown={(e)=>{
                             e.stopPropagation()
                             const _key = `${origIdx}:${ci}`
-                            if (e.ctrlKey || e.metaKey) {
+                            const anchor = selAnchorRef.current
+                            if (e.shiftKey && anchor) {
+                              // Shift+click: every cell from the last clicked cell to this one (no Ctrl
+                              // needed) — the status bar then shows Count / Sum / Average for the range
+                              e.preventDefault()
+                              dragOrigin.current = null
+                              selStartRef.current = null
+                              const r1 = Math.min(anchor.r, origIdx), r2 = Math.max(anchor.r, origIdx)
+                              const c1 = Math.min(anchor.c, ci),      c2 = Math.max(anchor.c, ci)
+                              const next = new Set<string>()
+                              for (let rr = r1; rr <= r2; rr++) for (let cc = c1; cc <= c2; cc++) next.add(`${rr}:${cc}`)
+                              setSelectedCells(next)
+                            } else if (e.ctrlKey || e.metaKey) {
                               // Ctrl/Cmd+click: toggle cell, no drag
                               dragOrigin.current = null
                               selStartRef.current = null
@@ -9376,14 +10587,17 @@ thead th{border-color:rgba(255,255,255,.4)}
                             } else {
                               dragOrigin.current = { x: e.clientX, y: e.clientY }
                               selStartRef.current = { r: origIdx, c: ci }
+                              selAnchorRef.current = { r: origIdx, c: ci }
                               setSelectedCells(new Set([_key]))
                             }
-                            setSelectedRows(new Set())
+                            // rows ticked in the checkbox column stay ticked — a click on a value (or a link /
+                            // action in it) used to untick every selected row
+                            if (!showCheckbox) setSelectedRows(new Set())
                           }}
                           style={{
                             padding: c.dataType === 'image' && rowSpanVal > 1 ? '0' : '3px 10px 3px 12px',
                             textAlign: c.alignment as any ?? (c.dataType==='numeric'?'right':'left'),
-                            borderBottom: '1px solid #e2e8f0', borderRight: '1px solid #e8edf2',
+                            borderBottom: gridOn ? '1px solid #e2e8f0' : 'none', borderRight: gridOn ? '1px solid #e8edf2' : 'none',
                             height: c.dataType === 'image' && rowSpanVal > 1 ? undefined : rowH+'px',
                             maxWidth: getColW(ci),
                             overflow: 'hidden',
@@ -9397,8 +10611,10 @@ thead th{border-color:rgba(255,255,255,.4)}
                             background:     colIndBg,
                             fontWeight:     baseFontW,
                             fontStyle:      baseFontSt,
-                            textDecoration: hasLink && !stackVals.length ? 'underline' : condSt.textDecoration,
-                            fontSize:       condSt.fontSize,
+                            fontFamily:     condSt.fontFamily ?? colTxt.fontFamily,
+                            textTransform:  condSt.textTransform ?? colTxt.textTransform,
+                            textDecoration: hasLink && !stackVals.length ? 'underline' : (condSt.textDecoration ?? colTxt.textDecoration),
+                            fontSize:       condSt.fontSize ?? colTxt.fontSize,
                             paddingLeft:    condSt.paddingLeft,
                             cursor: 'default',
                             boxShadow: isCellSel
@@ -9434,6 +10650,8 @@ thead th{border-color:rgba(255,255,255,.4)}
                           {subOn && c.subReport && (() => {
                             const d = subDefs.find(x => x.name === c.subReport)
                             if (!d || !d.collapsed) return null
+                            // a number cell that is 0 / empty has nothing to break down (Ageing bucket 0.00) → no chip
+                            if (c.dataType === 'numeric' && !subChipWorthy(rawVal)) return null
                             const open = subIsOpen(origIdx, d)
                             // Load On Click knows no count until the row has been
                             // opened once — -1 keeps the chip visible and bare.
@@ -9449,7 +10667,9 @@ thead th{border-color:rgba(255,255,255,.4)}
                                 style={{ display: 'inline-flex', alignItems: 'center', gap: 3, marginRight: 6, padding: '0 6px', height: 17,
                                   borderRadius: 9, border: `1px solid ${themeColor}55`, background: open ? themeColor + '1a' : '#fff',
                                   color: themeColor, fontSize: 10.5, fontWeight: 700, cursor: 'pointer', userSelect: 'none',
-                                  verticalAlign: 'middle', flexShrink: 0 }}>
+                                  verticalAlign: 'middle', flexShrink: 0,
+                                  // a right-aligned (number) cell: the chip sits at the cell's left edge, the value stays right
+                                  ...((c.alignment || (c.dataType === 'numeric' ? 'right' : 'left')) === 'right' ? { float: 'left' as const, marginTop: 1 } : {}) }}>
                                 {open ? '▾' : '▸'}{n > 0 ? n : ''}
                               </span>
                             )
@@ -9489,6 +10709,22 @@ thead th{border-color:rgba(255,255,255,.4)}
                                 // each opening full size on its own click.
                                 const srcs = imgList(row[c.cname])
                                 const one = srcs.length === 1
+                                if (c.imageShape === 'square' || c.imageShape === 'round') {
+                                  // fixed square box (row height), cropped to fill; round = avatar
+                                  const box = Math.max(20, (rowSpanVal > 1 ? 60 : rowH - 6))
+                                  return (
+                                    <div style={{ display: 'flex', gap: 4, alignItems: 'center', height: '100%',
+                                      justifyContent: c.alignment === 'center' ? 'center' : c.alignment === 'right' ? 'flex-end' : 'flex-start' }}>
+                                      {srcs.map((src, si) => (
+                                        <img key={si} src={src} alt="" title={one ? undefined : `${si + 1} / ${srcs.length}`}
+                                          style={{ width: box, height: box, objectFit: 'cover', borderRadius: c.imageShape === 'round' ? '50%' : 6,
+                                            border: '1px solid #e5e7eb', display: 'block', cursor: 'zoom-in', flexShrink: 0 }}
+                                          onClick={e => { e.stopPropagation(); showImagePopup(src, srcs) }}
+                                          onError={e => { (e.currentTarget as HTMLImageElement).style.display = 'none' }} />
+                                      ))}
+                                    </div>
+                                  )
+                                }
                                 return (
                                   <div style={{ display: 'flex', gap: 3, alignItems: 'flex-start',
                                     height: rowSpanVal > 1 ? '100%' : `${rowH - 4}px`, width: '100%' }}>
@@ -9540,6 +10776,7 @@ thead th{border-color:rgba(255,255,255,.4)}
                                   dataType={c.dataType}
                                   alignment={c.alignment as string}
                                   decimal={c.decimal}
+                                  onSave={v => { editedRowFor(row, origIdx, c.cname, v) }}
                                   onEnter={(newVal, lbl) => {
                                     // edits of this row are kept, so later actions of the row see them too
                                     const updatedRow = editedRowFor(row, origIdx, c.cname, newVal, lbl)
@@ -9567,7 +10804,10 @@ thead th{border-color:rgba(255,255,255,.4)}
 
                   {/* Sub Reports — always-on ones, plus any the user opened
                       by clicking the column that carries them */}
-                  {subOn && subDefs.map(d => {
+                  {subOn && (() => {
+                    // several sub reports open under this row → side by side when they fit
+                    // (wrapping when not); one sub report renders exactly as before
+                    const items = subDefs.map(d => {
                     const shown = !d.collapsed || subIsOpen(origIdx, d)
                     if (!shown) return null
                     // Load On Click reads its own per-row result; the others
@@ -9589,20 +10829,35 @@ thead th{border-color:rgba(255,255,255,.4)}
                     const indent = openCi < 0 ? 22
                       : (showCheckbox ? 50 : 0) + (showIndCol ? cardIndWidth : 0)
                         + visCols.slice(0, openCi).reduce((a, _c, j) => a + getColW(j), 0)
-                    return (
-                      <tr key={`sub_${origIdx}_${d.name}`}>
-                        <td colSpan={visCols.length + (showCheckbox ? 1 : 0) + (showIndCol ? 1 : 0)}
-                          style={{ padding: '4px 10px 10px', background: '#f7f9fc', borderBottom: '1px solid #e5e8f0' }}>
-                          {busy
-                            ? <span style={{ fontSize: 12, color: '#9ca3af', marginLeft: indent }}>Loading {d.caption || 'detail'}…</span>
+                    return { d, indent, render: (ind: number) => busy
+                            ? <span style={{ fontSize: 12, color: '#9ca3af', marginLeft: ind }}>Loading {d.caption || 'detail'}…</span>
                             : err
-                              ? <span style={{ fontSize: 12, color: '#b91c1c', marginLeft: indent }}>{err}</span>
-                              : <SubTable cols={st?.cols ?? []} rows={kids} themeColor={themeColor} def={d} indent={indent}
-                                  onClose={d.collapsed ? () => setSubRowOpen(origIdx, d, false) : undefined} />}
+                              ? <span style={{ fontSize: 12, color: '#b91c1c', marginLeft: ind }}>{err}</span>
+                              : <SubTable cols={st?.cols ?? []} rows={kids} themeColor={themeColor} def={d} indent={ind}
+                                  ctx={{ app: app ?? '', params: appliedParams, vars: svc?.variables }}
+                                  onClose={d.collapsed ? () => setSubRowOpen(origIdx, d, false) : undefined} /> }
+                    }).filter(Boolean) as { d: SubReportDef; indent: number; render: (ind: number) => React.ReactNode }[]
+                    if (!items.length) return null
+                    const span = visCols.length + (showCheckbox ? 1 : 0) + (showIndCol ? 1 : 0)
+                    if (items.length === 1) return (
+                      <tr key={`sub_${origIdx}_${items[0].d.name}`}>
+                        <td colSpan={span} style={{ padding: '4px 10px 10px', background: '#f7f9fc', borderBottom: '1px solid #e5e8f0' }}>
+                          {items[0].render(items[0].indent)}
                         </td>
                       </tr>
                     )
-                  })}
+                    return (
+                      <tr key={`sub_${origIdx}_multi`}>
+                        <td colSpan={span} style={{ padding: '4px 10px 10px', background: '#f7f9fc', borderBottom: '1px solid #e5e8f0' }}>
+                          <div style={{ display: 'flex', flexWrap: 'wrap', alignItems: 'flex-start', gap: '8px 0' }}>
+                            {items.map((it, k) => (
+                              <div key={it.d.name} style={{ minWidth: 0, maxWidth: '100%' }}>{it.render(k === 0 ? it.indent : 14)}</div>
+                            ))}
+                          </div>
+                        </td>
+                      </tr>
+                    )
+                  })()}
 
                   {/* DrillDown expanded panel — shown below the clicked row */}
                   {drillDown?.rowIndex === origIdx && drillDown && (
@@ -9679,9 +10934,9 @@ thead th{border-color:rgba(255,255,255,.4)}
                 <strong>{c1===c2 ? colStart : `${colStart} → ${colEnd}`}</strong> · Rows {r1+1}–{r2+1}
               </span>
             })() : null}
-            {stats.average!==undefined && <span style={{ fontWeight:600 }}>Average: <span style={{ color:themeColor }}>{stats.average.toLocaleString('en-IN',{maximumFractionDigits:2})}</span></span>}
+            {stats.average!==undefined && <span style={{ fontWeight:600 }}>Average: <span style={{ color:themeColor }}>{stats.col ? formatValue(stats.average, stats.col) : stats.average.toLocaleString('en-IN',{maximumFractionDigits:2})}</span></span>}
             <span style={{ fontWeight:600 }}>Count: <span style={{ color:themeColor }}>{stats.count}</span></span>
-            {stats.sum!==undefined && <span style={{ fontWeight:600 }}>Sum: <span style={{ color:themeColor }}>{stats.sum.toLocaleString('en-IN',{maximumFractionDigits:2})}</span></span>}
+            {stats.sum!==undefined && <span style={{ fontWeight:600 }}>Sum: <span style={{ color:themeColor }}>{stats.col ? formatValue(stats.sum, stats.col) : stats.sum.toLocaleString('en-IN',{maximumFractionDigits:2})}</span></span>}
           </>
         ) : (
           <>
@@ -9806,6 +11061,32 @@ thead th{border-color:rgba(255,255,255,.4)}
       {/* ── Pivot / Chart Panel ────────────────────────────────────────────── */}
       {pivotPanelOpen ? pvPanel(curCfg, false) : null}
       {pivotPanelOpen && paginationEl}
+
+      {/* ── Column search → filter popup (mode + value + pick values), like the form list view ── */}
+      {openModeFilter && modeFilterAnchors.current[openModeFilter] && (() => {
+        const col = visCols.find(c => c.cname === openModeFilter)
+        if (!col) return null
+        const meta = { isNum: col.dataType === 'numeric', isDate: col.dataType === 'date' }
+        const f = modeFilters[openModeFilter] ?? makeEmptyFilter(meta)
+        const shownOf = (v: any) => { try { return String(formatValue(v, col) ?? '') } catch { return String(v ?? '') } }
+        return (
+          <ColumnFilterPopup
+            anchorEl={modeFilterAnchors.current[openModeFilter]!}
+            colName={openModeFilter}
+            colCaption={col.caption || col.cname}
+            col={meta}
+            filter={f}
+            getDistinctValues={() => {
+              const set = new Set<string>()
+              for (const r of rows) set.add(shownOf(r[openModeFilter]))
+              return Array.from(set).sort((a, b) => compareFormatted(a, b, meta))
+            }}
+            onChange={next => setModeFilters(prev => ({ ...prev, [openModeFilter]: next }))}
+            onClear={() => { setModeFilters(prev => { const n = { ...prev }; delete n[openModeFilter]; return n }); setOpenModeFilter(null) }}
+            onClose={() => setOpenModeFilter(null)}
+          />
+        )
+      })()}
 
       {/* ── Per-column Excel filter popup ──────────────────────────────────────── */}
       {filterPopup && createPortal(
@@ -10022,6 +11303,12 @@ thead th{border-color:rgba(255,255,255,.4)}
           <iframe id="print-ifr" srcDoc={printHtml}
             style={{ flex:1, border:'none', background:'#fff' }} title="Print Preview" />
         </div>
+      )}
+
+      {configOpen && (
+        <ConfigModal params={configParams} values={{ ...paramValues, ...appliedParams }} app={app ?? ''} appVars={svc?.variables ?? {}}
+          onCancel={() => setConfigOpen(false)}
+          onApply={(vals) => { setConfigOpen(false); handleApply(vals) }} />
       )}
 
       {paramModalOpen && (

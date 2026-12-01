@@ -39,4 +39,31 @@ const authorize = (...roles) => (req, res, next) => {
   next();
 };
 
-module.exports = { authenticate, authorize };
+// css-admin role: the admin token's role is 'superadmin' or 'admin' (authController normalises it).
+// css-dev / css-app tokens carry username/userrole and no `role` claim.
+const isSuperAdminReq = (req) => String(req.user?.role || '').toLowerCase() === 'superadmin';
+
+/**
+ * Superadmin-only guard — use after authenticate().
+ * Any other token (css-admin 'admin', css-dev, css-app) gets 403.
+ */
+const requireSuperAdmin = (req, res, next) => {
+  if (!req.user) return res.status(401).json({ message: 'Access token required.' });
+  if (!isSuperAdminReq(req))
+    return res.status(403).json({ message: 'Only a superadmin can perform this action.' });
+  next();
+};
+
+/**
+ * For endpoints css-dev / css-app also call — use after authenticate().
+ * Blocks only css-admin tokens (they carry `role`) that are not superadmin;
+ * css-dev / css-app tokens (no `role` claim) pass through unchanged.
+ */
+const denyCssAdminNonSuperAdmin = (req, res, next) => {
+  if (!req.user) return res.status(401).json({ message: 'Access token required.' });
+  if (req.user.role != null && !isSuperAdminReq(req))
+    return res.status(403).json({ message: 'Only a superadmin can perform this action.' });
+  next();
+};
+
+module.exports = { authenticate, authorize, isSuperAdminReq, requireSuperAdmin, denyCssAdminNonSuperAdmin };

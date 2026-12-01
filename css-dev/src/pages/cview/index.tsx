@@ -18,7 +18,7 @@ import type { LayoutItem } from 'react-grid-layout'
 import 'react-grid-layout/css/styles.css'
 // @ts-ignore
 import 'react-resizable/css/styles.css'
-import ScriptEditor from './ScriptEditor'
+import ScriptEditor, { parseScriptBlocks } from './ScriptEditor'
 import { useAuthStore } from '../../store/auth'
 import { getCViews, saveCView, deleteCView, runCViewSQL } from '../../api'
 import MonacoEditor from '@monaco-editor/react'
@@ -46,6 +46,38 @@ interface CTableColumn {
   badgeColors?: Record<string, string>  // value → color map
   badgeOrder?: string[]  // display order of badge values
   align?: 'left' | 'center' | 'right'
+  badgeColor?: string    // one badge colour for every value (used when no value colour matches)
+  image?: boolean        // render the (first) field as an image
+  imageSize?: number     // image box in px (default 40)
+  imageRound?: boolean   // round (avatar) instead of rounded square
+}
+
+// ── Custom Table image column ────────────────────────────────────────────────
+// The field holds an image path (/api/app-users/<app>/screen/.../x.jpg), a full URL or a
+// data: URL; several paths separated by , ; or new line show side by side.
+function cImageSrcs(v: string): string[] {
+  const s = String(v ?? '').trim()
+  if (!s) return []
+  if (s.startsWith('data:')) return [s]
+  return s.split(/[,;\n]+/).map(x => x.trim()).filter(Boolean)
+    .map(x => (/^(https?:|\/|blob:)/i.test(x) ? x : /^[A-Za-z0-9+/=]{100,}$/.test(x) ? `data:image/png;base64,${x}` : x))
+}
+function CImageCell({ value, size, round, align }: { value: string; size?: number; round?: boolean; align?: string }) {
+  const srcs = cImageSrcs(value)
+  const px = size && size > 8 ? size : 40
+  if (!srcs.length) return <span style={{ color:'#d1d5db', fontSize:11 }}>—</span>
+  return (
+    <div style={{ display:'flex', gap:4, flexWrap:'wrap',
+      justifyContent: align === 'center' ? 'center' : align === 'right' ? 'flex-end' : 'flex-start' }}>
+      {srcs.map((src, i) => (
+        <img key={i} src={src} alt="" loading="lazy"
+          onClick={e => { e.stopPropagation(); if ((e.currentTarget as HTMLImageElement).getAttribute('src')) window.open(src, '_blank', 'noopener') }}
+          onError={e => { const el = e.currentTarget as HTMLImageElement; el.onerror = null; el.removeAttribute('src'); el.alt = '📷'; el.title = 'Image not found'; el.style.cursor = 'default'; el.style.fontSize = Math.round(px / 2.6) + 'px'; el.style.textAlign = 'center'; el.style.lineHeight = px + 'px'; el.style.borderStyle = 'dashed' }}
+          style={{ width:px, height:px, objectFit:'cover', borderRadius: round ? '50%' : 6,
+            border:'1px solid #e5e7eb', background:'#f9fafb', cursor:'zoom-in', display:'block' }} />
+      ))}
+    </div>
+  )
 }
 
 interface CFilter {
@@ -238,7 +270,7 @@ const defaultView      = (): CView      => ({ viewid:uid(), viewname:'new_view',
   const migrateViewContainers = (v: CView): CView => {
     if (!v.viewconfig.sheets?.length || !v.viewconfig.containers?.length) return v
     const legacyContainers = v.viewconfig.containers
-    const newSheets = v.viewconfig.sheets.map(s => {
+    const newSheets = v.viewconfig.sheets.map((s, sIdx) => {
       const newContainers = (s.containers || []).map(sCt => {
         const legacyCt = legacyContainers.find(lc => lc.id === sCt.id)
         if (!legacyCt) return sCt
@@ -255,11 +287,14 @@ const defaultView      = (): CView      => ({ viewid:uid(), viewname:'new_view',
         return { ...sCt, rows: [...newRows, ...extraRows] }
       })
       // Also add any legacy containers not present in this sheet
-      const sheetCtIds = new Set((s.containers || []).map(c => c.id))
-      const extraCts = legacyContainers.filter(lc => !sheetCtIds.has(lc.id))
+      // only onto the FIRST sheet — adding every unmatched legacy container to every sheet
+      // showed a sheet-1 container on all sheets (and the next Save kept the copies)
+      const allSheetCtIds = new Set((v.viewconfig.sheets || []).flatMap(s2 => (s2.containers || []).map(c => c.id)))
+      const extraCts = sIdx === 0 ? legacyContainers.filter(lc => !allSheetCtIds.has(lc.id)) : []
       return { ...s, containers: [...newContainers, ...extraCts] }
     })
-    return { ...v, viewconfig: { ...v.viewconfig, sheets: newSheets } }
+    // the legacy list is merged now — keeping it re-ran this merge on every load
+    return { ...v, viewconfig: { ...v.viewconfig, sheets: newSheets, containers: [] } }
   }
 
 // ── FitText — a KPI number that shrinks to fit its card (same as css-app) ─────
@@ -350,12 +385,70 @@ function filterRows(rows: any[], filterExpr?: string): any[] {
   } catch { return rows }
 }
 
+// null / '' → NaN so avg/min/max skip missing values (`?? 0` counted them as 0)
+function numOrNaN(v: any): number {
+  if (v === null || v === undefined || (typeof v === 'string' && !v.trim())) return NaN
+  if (typeof v === 'number') return v
+  const t = String(v).trim()
+  return parseFloat(/^-?[\d,]+(\.\d+)?$/.test(t) ? t.replace(/,/g, '') : t)   // "1,234.50" → 1234.5
+}
+
+/** scope keys from titles / columns: "2024_target" or `case` is not a valid parameter name and
+ *  made new Function() throw for EVERY formula panel — such keys are left out */
+const CV_RESERVED = new Set(('break case catch class const continue debugger default delete do else enum export extends false finally for function if import in instanceof new null return super switch this throw true try typeof var void while with yield let static implements interface package private protected public await arguments eval undefined NaN Infinity').split(' '))
+function cvSafeScope(scope: Record<string, any>): Record<string, any> {
+  const out: Record<string, any> = {}
+  for (const [k, v] of Object.entries(scope || {})) if (/^[A-Za-z_$][A-Za-z0-9_$]*$/.test(k) && !CV_RESERVED.has(k)) out[k] = v
+  return out
+}
+
+/** runtime-only data never goes into the saved viewconfig: _panelScope (global values), the
+ *  filter options computed from the loaded rows, and series computed from a seriesCol /
+ *  cyclic dim (they held only the series visible under the current filter) */
+function stripCViewRuntime(cfg: any): any {
+  const c = JSON.parse(JSON.stringify(cfg ?? {}))
+  const walk = (o: any) => {
+    if (!o || typeof o !== 'object') return
+    if (Array.isArray(o)) { o.forEach(walk); return }
+    if ('_panelScope' in o) delete o._panelScope
+    if (o.labelCol !== undefined && (o.seriesCol || o.cyclicDims?.length) && Array.isArray(o.series)) delete o.series
+    for (const k of Object.keys(o)) walk(o[k])
+  }
+  walk(c)
+  const clearOpts = (fs: any[]) => (fs || []).forEach((f: any) => { if (f && f.paramName) f.options = [] })
+  clearOpts(c.filters); (c.sheets || []).forEach((s: any) => clearOpts(s.filters))
+  return c
+}
+
+/** a DB date ("2026-03-31T18:30:00.000Z" for 1 Apr IST) as the LOCAL calendar day — slice(0,10)
+ *  took the UTC day, so date / range filters missed rows */
+function cvDay(raw: any): string {
+  const d = raw instanceof Date ? raw : (typeof raw === 'string' && /^\d{4}-\d{2}-\d{2}T/.test(raw) ? new Date(raw) : null)
+  if (!d || isNaN(d.getTime())) return ''
+  return `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}-${String(d.getDate()).padStart(2, '0')}`
+}
+
+/** scalar filter values for the :name / {{name}} tokens the SQL actually uses */
+function cvSqlParams(sql: string, fv: Record<string, any> | undefined): Record<string, any> {
+  const out: Record<string, any> = {}
+  if (!fv) return out
+  const used = new Set<string>()
+  for (const m of String(sql || '').matchAll(/\{\{([a-zA-Z_][a-zA-Z0-9_]*)\}\}|(?<!:):([a-zA-Z_][a-zA-Z0-9_]*)/g)) used.add(m[1] || m[2])
+  for (const [k, v] of Object.entries(fv)) {
+    const key = k.replace(/^:/, '')
+    if (!used.has(key) || v === null || v === undefined || Array.isArray(v)) continue
+    out[key] = v
+  }
+  return out
+}
+
 function computeMetric(m: CMetric, rows: any[], allPanelValues: Record<string,number> = {}): number {
   // Cross-panel expression: (planqty/totalplanqty)*100
   if (m.panelExpr?.trim()) {
     try {
-      const keys = Object.keys(allPanelValues)
-      const vals = keys.map(k => allPanelValues[k])
+      const safe = cvSafeScope(allPanelValues)
+      const keys = Object.keys(safe)
+      const vals = keys.map(k => safe[k])
       // eslint-disable-next-line no-new-func
       const result = new Function(...keys, `"use strict"; try { return (${m.panelExpr}) } catch(e) { return 0 }`)(...vals)
       return isFinite(Number(result)) ? Number(result) : 0
@@ -380,7 +473,7 @@ function computeMetric(m: CMetric, rows: any[], allPanelValues: Record<string,nu
   if (m.aggType === 'count') return filteredRows.length
   const col = (m.valueCol||'').toLowerCase()
   if (!col) return 0
-  const vals = filteredRows.map(r => parseFloat(String(r[col] ?? r[col.toUpperCase()] ?? 0))).filter(v => !isNaN(v))
+  const vals = filteredRows.map(r => numOrNaN(r[col] ?? r[col.toUpperCase()])).filter(v => !isNaN(v))
   if (!vals.length) return 0
   switch (m.aggType) {
     case 'avg':   return vals.reduce((a,b) => a+b, 0) / vals.length
@@ -433,17 +526,18 @@ function computePctBadge(m: CMetric, data: any[]): string | null {
     tot = data.length  // total count of all rows
   } else {
     // tc is a column name — sum from ALL rows (no filterExpr)
-    const totVals = data.map(r => parseFloat(String(r[tc]??0))).filter(v=>!isNaN(v))
+    const _tcl = tc.toLowerCase()   // row keys are lowercased — an uppercase totalCol summed to 0
+    const totVals = data.map(r => numOrNaN(r[_tcl] ?? r[tc])).filter(v=>!isNaN(v))
     tot = totVals.reduce((s,v)=>s+v,0)
   }
   // numerator: filtered rows value
-  const col = m.valueCol
+  const col = (m.valueCol || '').toLowerCase()  // row keys are lowercased (see total above)
   const agg = m.aggType || 'sum'
   let num = 0
   if (agg === 'count') {
     num = numRows.length
   } else {
-    const numVals = numRows.map(r => parseFloat(String(r[col]??0))).filter(v=>!isNaN(v))
+    const numVals = numRows.map(r => numOrNaN(r[col] ?? r[m.valueCol])).filter(v=>!isNaN(v))
     num = numVals.reduce((s,v)=>s+v,0)
   }
   return tot ? (num/tot*100).toFixed(1)+'%' : '0%'
@@ -629,8 +723,9 @@ const PanelCard = memo(({ panel, data, loading, mode, clickFilters, onEdit, onCh
       const pageSize = panel.pageSize || 200
       const renderCell = (row: any, col: CTableColumn) => {
         const vals = col.fields.map(f => String(row[f.toLowerCase()] ?? row[f.toUpperCase()] ?? ''))
+        if (col.image) return <CImageCell value={vals[0]} size={col.imageSize} round={col.imageRound} align={col.align} />
         const primary = vals[0]; const secondary = vals.slice(1)
-        const bgColor = col.badge ? (col.badgeColors?.[primary] || col.badgeColors?.[primary.toUpperCase()] || STATUS_COLORS[primary.toUpperCase()] || '#6b7280') : undefined
+        const bgColor = col.badge ? (col.badgeColors?.[primary] || col.badgeColors?.[primary.toUpperCase()] || col.badgeColor || STATUS_COLORS[primary.toUpperCase()] || '#6b7280') : undefined
         return col.badge ? (
           <span style={{ display:'inline-block', padding:'3px 12px', borderRadius:20, background:bgColor, color:'#fff', fontSize:11, fontWeight:700, whiteSpace:'nowrap' }}>{primary}</span>
         ) : (
@@ -1271,6 +1366,9 @@ const EditPanelModal = memo(({ panel:initPanel, onClose, onSave, availableFields
                 ))}
               </div>
               {((ep as any).dataSource ?? 'Dataset') === 'SQL' && (<>
+                <div style={{ fontSize:11, color:'#92400e', background:'#fffbeb', border:'1px solid #fde68a', borderRadius:6, padding:'6px 10px', marginBottom:8 }}>
+                  ⚠ Panel SQL is not run yet — the panel uses the rows of the view's script (Dataset). Put this query in the script instead.
+                </div>
                 <label style={SS.label}>SQL Query</label>
                 <div style={{ border:'1px solid #d1d5db', borderRadius:8, overflow:'hidden' }}>
                   <MonacoEditor height="140px" language="sql" theme="vs" value={ep.sql} onChange={v => patch({ sql:v??'' })}
@@ -2615,8 +2713,14 @@ const EditPanelModal = memo(({ panel:initPanel, onClose, onSave, availableFields
                         onChange={e => { const n = parseInt(e.target.value); updateCol({ width: Number.isFinite(n) && n >= 30 ? n : undefined }) }} />
                       <div style={{ display:'flex', alignItems:'center', gap:4 }}>
                         <span style={{ fontSize:11, color:'#6b7280' }}>Badge</span>
-                        <div onClick={() => updateCol({ badge: !col.badge })} style={{ width:32, height:18, borderRadius:9, cursor:'pointer', background:col.badge?'#0747bd':'#d1d5db', position:'relative', transition:'background .15s' }}>
+                        <div onClick={() => updateCol({ badge: !col.badge, ...(!col.badge ? { image: false } : {}) })} style={{ width:32, height:18, borderRadius:9, cursor:'pointer', background:col.badge?'#0747bd':'#d1d5db', position:'relative', transition:'background .15s' }}>
                           <div style={{ position:'absolute', top:2, left:col.badge?14:2, width:14, height:14, borderRadius:'50%', background:'#fff', transition:'left .15s' }} />
+                        </div>
+                      </div>
+                      <div style={{ display:'flex', alignItems:'center', gap:4 }} title="Show the field's value (image path / URL) as an image">
+                        <span style={{ fontSize:11, color:'#6b7280' }}>Image</span>
+                        <div onClick={() => updateCol({ image: !col.image, ...(!col.image ? { badge: false } : {}) })} style={{ width:32, height:18, borderRadius:9, cursor:'pointer', background:col.image?'#0747bd':'#d1d5db', position:'relative', transition:'background .15s' }}>
+                          <div style={{ position:'absolute', top:2, left:col.image?14:2, width:14, height:14, borderRadius:'50%', background:'#fff', transition:'left .15s' }} />
                         </div>
                       </div>
                       <button onClick={() => patch({ customColumns:(ep.customColumns||[]).filter((_,j)=>j!==ci) })}
@@ -2637,16 +2741,49 @@ const EditPanelModal = memo(({ panel:initPanel, onClose, onSave, availableFields
                     {/* Selected fields */}
                     <div style={{ display:'flex', gap:4, flexWrap:'wrap' }}>
                       {col.fields.map((fld, fi) => (
-                        <div key={fi} style={{ display:'flex', alignItems:'center', gap:4, padding:'2px 8px', borderRadius:4, background:'#eff6ff', fontSize:11, fontFamily:'monospace' }}>
+                        <div key={fi} style={{ display:'flex', alignItems:'center', gap:4, padding:'2px 8px', borderRadius:4, background:'#eff6ff', color:'#1e3a8a', fontSize:11, fontFamily:'monospace', border:'1px solid #bfdbfe' }}>
                           {fld}
                           <span onClick={() => updateCol({ fields: col.fields.filter((_,j)=>j!==fi) })} style={{ cursor:'pointer', color:'#9ca3af' }}>×</span>
                         </div>
                       ))}
                     </div>
+                    {/* Image options */}
+                    {col.image && (
+                      <div style={{ display:'flex', gap:10, alignItems:'center', marginTop:8, flexWrap:'wrap' }}>
+                        <span style={{ fontSize:10, fontWeight:700, color:'#6b7280', letterSpacing:'0.05em' }}>IMAGE</span>
+                        <label style={{ display:'flex', alignItems:'center', gap:4, fontSize:11, color:'#374151' }}>
+                          Size
+                          <input type="number" min={16} max={300} style={{ ...IS, width:64, fontSize:11 }} value={col.imageSize ?? ''} placeholder="40"
+                            onChange={e => { const n = parseInt(e.target.value); updateCol({ imageSize: Number.isFinite(n) && n >= 16 ? n : undefined }) }} />
+                          px
+                        </label>
+                        <select style={{ ...IS, width:110, fontSize:11 }} value={col.imageRound ? 'round' : 'square'}
+                          onChange={e => updateCol({ imageRound: e.target.value === 'round' })}>
+                          <option value="square">Square</option>
+                          <option value="round">Round</option>
+                        </select>
+                        <span style={{ fontSize:10.5, color:'#9ca3af' }}>First field = image path / URL; click opens it</span>
+                      </div>
+                    )}
                     {/* Badge colors */}
                     {col.badge && (
                       <div style={{ marginTop:8 }}>
                         <div style={{ fontSize:10, fontWeight:700, color:'#6b7280', letterSpacing:'0.05em', marginBottom:6 }}>BADGE COLORS</div>
+                        {/* One colour for every value — no condition needed */}
+                        <div style={{ display:'flex', gap:6, alignItems:'center', marginBottom:8, padding:'6px 8px', background:'#f9fafb', border:'1px solid #e5e7eb', borderRadius:6 }}>
+                          <span style={{ fontSize:11, color:'#374151', flex:1 }}>Default colour <span style={{ color:'#9ca3af' }}>(all values)</span></span>
+                          <input type="color" value={col.badgeColor || '#6b7280'}
+                            onChange={e => updateCol({ badgeColor: e.target.value })}
+                            style={{ width:36, height:28, border:'1px solid #d1d5db', borderRadius:6, cursor:'pointer', padding:2, flexShrink:0 }} />
+                          <input style={{ ...IS, flex:'0 0 90px', fontSize:11, fontFamily:'monospace' }} value={col.badgeColor || ''}
+                            onChange={e => updateCol({ badgeColor: e.target.value || undefined })} placeholder="auto" />
+                          <span style={{ display:'inline-block', padding:'2px 10px', borderRadius:20, background:col.badgeColor || '#6b7280', color:'#fff', fontSize:10, fontWeight:700 }}>Sample</span>
+                          {col.badgeColor && (
+                            <button onClick={() => updateCol({ badgeColor: undefined })} title="Clear (use status colours)"
+                              style={{ background:'none', border:'none', cursor:'pointer', color:'#9ca3af', fontSize:14 }}>✕</button>
+                          )}
+                        </div>
+                        <div style={{ fontSize:10, color:'#9ca3af', marginBottom:4 }}>Value colours below override the default for those values</div>
                         {Object.entries(col.badgeColors||{}).map(([status, color], bi) => (
                           <div key={bi} style={{ display:'flex', gap:6, alignItems:'center', marginBottom:4 }}>
                             <input style={{ ...IS, flex:1, fontSize:11 }} value={status}
@@ -3494,7 +3631,7 @@ const GroupedTable = memo(({ panel, data }: GroupedTableProps) => {
       })
     }
     return entries.map(([val, cnt]) => {
-      const color = badgeColDef?.badgeColors?.[val] || badgeColDef?.badgeColors?.[val.toUpperCase()] || STATUS_COLORS[val.toUpperCase()] || '#6b7280'
+      const color = badgeColDef?.badgeColors?.[val] || badgeColDef?.badgeColors?.[val.toUpperCase()] || badgeColDef?.badgeColor || STATUS_COLORS[val.toUpperCase()] || '#6b7280'
       return (
         <span key={val} title={`${val}: ${cnt}`}
           style={{ display:'inline-flex', alignItems:'center', gap:3, padding: countOnly ? '1px 7px' : '1px 8px', borderRadius:20, background:color, color:'#fff', fontSize:11, fontWeight:700, marginLeft:4, cursor:'default' }}>
@@ -3548,8 +3685,9 @@ const GroupedTable = memo(({ panel, data }: GroupedTableProps) => {
 
   const renderCell = (row: any, col: CTableColumn) => {
     const vals    = col.fields.map(f => String(row[f.toLowerCase()] ?? row[f.toUpperCase()] ?? ''))
+    if (col.image) return <CImageCell value={vals[0]} size={col.imageSize} round={col.imageRound} align={col.align} />
     const primary = vals[0]; const secondary = vals.slice(1)
-    const bgColor = col.badge ? (col.badgeColors?.[primary] || col.badgeColors?.[primary.toUpperCase()] || STATUS_COLORS[primary.toUpperCase()] || '#6b7280') : undefined
+    const bgColor = col.badge ? (col.badgeColors?.[primary] || col.badgeColors?.[primary.toUpperCase()] || col.badgeColor || STATUS_COLORS[primary.toUpperCase()] || '#6b7280') : undefined
     return col.badge ? (
       <span style={{ display:'inline-block', padding:'3px 12px', borderRadius:20, background:bgColor, color:'#fff', fontSize:11, fontWeight:700, whiteSpace:'nowrap' }}>{primary}</span>
     ) : (
@@ -4134,6 +4272,10 @@ export default function CViewPage() {
   const [activeTabMap, setActiveTabMap] = useState<Record<string,string>>({})  // panelId -> active cyclicDim index
   const [panelLoading]                  = useState<Record<string,boolean>>({})
   const [cachedRows, setCachedRows]     = useState<any[]>([])
+  const cachedRowsViewRef = useRef<string | null>(null)   // the view the cached rows belong to
+  const loadSeqRef        = useRef(0)                     // newest script load wins
+  const optSeqRef         = useRef(0)                     // newest filter-options run wins
+  const savedSnapRef      = useRef<string>('')            // saved config, for the unsaved-changes check
   const [clickFilters, setClickFilters] = useState<Record<string,any>>({})
   const [editPanel, setEditPanel]   = useState<CPanel|null>(null)
   const [activeSheetId, setActiveSheetId] = useState<string | null>(null)
@@ -4190,6 +4332,7 @@ export default function CViewPage() {
     setLoading(true)
     getCViews(app)
       .then(({ data }) => {
+        if (data?.status === false) { toast.error('Failed to load cViews: ' + (data.message || '')); return }
         const loaded: CView[] = (data.views || []).map(migrateViewContainers)
         setViews(loaded)
         if (loaded.length > 0 && !activeId) { setActiveId(loaded[0].viewid); setView(migrateViewContainers(loaded[0])) }
@@ -4200,13 +4343,17 @@ export default function CViewPage() {
 
   const loadFilterOptions = useCallback(async (v: CView, rows: any[], activeFilters?: Record<string, any>) => {
     if (!v?.viewconfig?.filters?.length) return
+    const seq = ++optSeqRef.current
     const updatedFilters = await Promise.all(v.viewconfig.filters.map(async f => {
       if (!f.paramName) return f
 
-      // If filter has SQL — run it against DB
+      // If filter has SQL — run it against DB (other filters' values go in as :params)
       if (f.sql?.trim()) {
         try {
-          const { data } = await runCViewSQL(app!, f.sql, {}, 500)
+          const { data } = await runCViewSQL(app!, f.sql, cvSqlParams(f.sql, activeFilters), 500)
+          // a SQL error used to wipe this filter's options silently
+          if (data?.status === false) { toast.error(`Filter "${f.label || f.paramName}": ${data.message || 'query error'}`); return f }
+          if (data?.truncated) toast(`Filter "${f.label || f.paramName}": only the first 500 options`, { icon: '⚠' })
           const sqlRows: any[] = data?.data?.rows || data?.rows || []
           const options = sqlRows.map((r: any) => {
             const rLow = Object.fromEntries(Object.entries(r).map(([k,v]) => [k.toLowerCase(), v]))
@@ -4231,7 +4378,7 @@ export default function CViewPage() {
           if (!val || (Array.isArray(val) && !val.length)) continue
           // trimmed + case-insensitive, like the trimmed option values (CHAR-padded data
           // emptied other filters' option lists in the preview)
-          const rowVal = String(row[otherFilter.paramName] ?? row[otherFilter.paramName?.toUpperCase()] ?? '').trim().toLowerCase()
+          const rowVal = String(row[otherFilter.paramName] ?? row[otherFilter.paramName?.toLowerCase()] ?? '').trim().toLowerCase()
           if (Array.isArray(val)) { if (!val.some((x: any) => String(x).trim().toLowerCase() === rowVal)) return false }
           else if (otherFilter.type === 'text') { if (!rowVal.includes(String(val).toLowerCase().trim())) return false }
           else if (otherFilter.type === 'date') { if (!rowVal.startsWith(String(val).trim().toLowerCase())) return false }
@@ -4244,7 +4391,7 @@ export default function CViewPage() {
       const selfVal = activeFilters?.[f.paramName]
       const allRows = selfVal ? rows : filteredRows
       const sourceRows = selfVal ? rows.filter(row => {
-        const rv = String(row[f.paramName] ?? row[f.paramName?.toUpperCase()] ?? '').trim().toLowerCase()
+        const rv = String(row[f.paramName] ?? row[f.paramName?.toLowerCase()] ?? '').trim().toLowerCase()
         if (Array.isArray(selfVal)) return selfVal.some((x: any) => String(x).trim().toLowerCase() === rv) || filteredRows.includes(row)
         return rv === String(selfVal).trim().toLowerCase() || filteredRows.includes(row)
       }) : filteredRows
@@ -4252,13 +4399,20 @@ export default function CViewPage() {
       const seen = new Set<string>()
       const options: { value: string; label: string }[] = []
       for (const row of sourceRows) {
-        const v2 = String(row[f.paramName] ?? row[f.paramName?.toUpperCase()] ?? '').trim()
+        const v2 = String(row[f.paramName] ?? row[f.paramName?.toLowerCase()] ?? '').trim()
         if (v2 && !seen.has(v2)) { seen.add(v2); options.push({ value: v2, label: v2 }) }
       }
       return { ...f, options: options.sort((a, b) => a.label.localeCompare(b.label)) }
     }))
 
-    setView(prev => prev ? { ...prev, viewconfig: { ...prev.viewconfig, filters: updatedFilters } } : prev)
+    // only the OPTIONS are merged, by filter id, into the CURRENT view — writing the whole
+    // filter list built from `v` replaced filters added / edited (or another view's
+    // filters, after a switch) while the SQL was running
+    if (seq !== optSeqRef.current) return
+    const optMap = new Map(updatedFilters.map(f => [f.id, (f as any).options]))
+    setView(prev => (!prev || prev.viewid !== v.viewid) ? prev : {
+      ...prev, viewconfig: { ...prev.viewconfig, filters: prev.viewconfig.filters.map(f => optMap.has(f.id) ? { ...f, options: optMap.get(f.id) ?? f.options } : f) },
+    })
   }, [app])
 
   const runPanels = useCallback((v: CView, fv: Record<string,any>, cf: Record<string,any>, rows: any[], dimMap?: Record<string,number>) => {
@@ -4266,18 +4420,20 @@ export default function CViewPage() {
       || (v?.viewconfig?.containers||[]).some(c=>c.rows.some(r=>r.panels.length>0))
       || (v?.viewconfig?.sheets||[]).some(s=>(s.containers||[]).some(c=>c.rows.some(r=>r.panels.length>0)))
     if (!hasPanels) return
+    // the cyclic-dim tab picked by the user survives filter / click re-runs (it reset to dim 0)
+    dimMap = dimMap ?? activeDimMapRef.current
 
     const getRowVal = (row: any, col: string): string => {
-      const raw = row[col] ?? row[col.toUpperCase()] ?? ''
-      if (raw instanceof Date) return raw.toISOString().slice(0, 10)
-      const s = String(raw ?? '').trim()
-      return s.length >= 10 && s.includes('T') ? s.slice(0, 10) : s
+      const raw = row[col] ?? row[col.toLowerCase()] ?? ''
+      const day = cvDay(raw); if (day) return day
+      return String(raw ?? '').trim()
     }
+    const _empty = (val: any) => val === null || val === undefined || val === '' || (Array.isArray(val) && !val.length)
 
     const filtered = rows.filter(row => {
       for (const fil of v.viewconfig.filters) {
         const val = fv[fil.paramName]
-        if (!val || (Array.isArray(val) && !val.length)) continue
+        if (_empty(val)) continue   // a value of 0 is a real selection (`!val` skipped it)
 
         // Skip column-selector filters (e.g. dtfor — its value is a column name, not data)
         if (v.viewconfig.filters.some(other => other.linkedColFilter === fil.paramName)) continue
@@ -4290,6 +4446,7 @@ export default function CViewPage() {
             const [from, to] = val
             if (!from && !to) continue
             const rv = getRowVal(row, colName)
+            if (!rv) return false   // no date → outside any range
             if (from && rv < from) return false
             if (to   && rv > to)   return false
           }
@@ -4300,8 +4457,12 @@ export default function CViewPage() {
         const rowVal = getRowVal(row, fil.paramName).trim()
         if (fil.type === 'daterange' && Array.isArray(val)) {
           const [from, to] = val
+          if ((from || to) && !rowVal) return false   // a row with no date kept slipping through a "to"-only range
           if (from && rowVal < from) return false
           if (to   && rowVal > to)   return false
+        } else if (fil.type === 'number' && !Array.isArray(val) && !isNaN(numOrNaN(val))) {
+          // numbers compare as numbers ("10" = "10.00")
+          if (numOrNaN(rowVal) !== numOrNaN(val)) return false
         } else if (Array.isArray(val)) {
           // exact, trimmed, case-insensitive (the prefix match let "10" match "100" and an
           // empty row value match every selection) — same rule as css-app
@@ -4316,7 +4477,10 @@ export default function CViewPage() {
         }
       }
       for (const [param, val] of Object.entries(cf)) {
-        if (String(row[param] ?? row[param.toUpperCase()] ?? '') !== String(val)) return false
+        // trimmed + case-insensitive, key lowercased like the rows (CHAR-padded values or a
+        // clickFilter typed as STATUS filtered everything out)
+        const rv = String(row[param] ?? row[param.toLowerCase()] ?? '').trim().toLowerCase()
+        if (rv !== String(val ?? '').trim().toLowerCase()) return false
       }
       return true
     })
@@ -4342,7 +4506,7 @@ export default function CViewPage() {
       if (!lc || !vc) { newPanelData[panel.id] = filtered; continue }
       if (panel.type === 'kpi') {
         const kpiRows = filterRows(filtered, panel.filterExpr)
-        const total = kpiRows.reduce((s, r) => { const v2 = parseFloat(String(r[vc] ?? 0)); return s + (isNaN(v2) ? 0 : v2) }, 0)
+        const total = kpiRows.reduce((s, r) => { const v2 = numOrNaN(r[vc]); return s + (isNaN(v2) ? 0 : v2) }, 0)
         newPanelData[panel.id] = [{ [vc]: total }]
       } else if (panel.type === 'kpi-multi' || panel.type === 'table' || panel.type === 'table-custom' || panel.type === 'plain' || panel.type === 'text') {
         newPanelData[panel.id] = filtered
@@ -4353,7 +4517,7 @@ export default function CViewPage() {
           const label = String(row[lc] ?? row[lc?.toUpperCase()] ?? '')
           if (!label) continue
           if (!grouped[label]) grouped[label] = []
-          const val = agg === 'count' ? 1 : parseFloat(String(row[vc] ?? row[vc?.toUpperCase()] ?? 0))
+          const val = agg === 'count' ? 1 : numOrNaN(row[vc])   // null is skipped, not 0
           if (!isNaN(val)) grouped[label].push(val)
           else if (agg === 'count') grouped[label].push(1)
         }
@@ -4387,9 +4551,9 @@ export default function CViewPage() {
             const sKey = String(row[sc] ?? row[sc.toUpperCase()] ?? '').trim()
             if (!baseKey) continue
             if (!pivoted[xKey]) { pivoted[xKey] = { [lc]: baseKey, ...(subKey ? { _subLabel: subKey, _xKey: xKey } : {}) } }
-            const val = agg === 'count' ? 1 : parseFloat(String(row[vc] ?? 0))
+            const val = agg === 'count' ? 1 : numOrNaN(row[vc])
             if (!pivoted[xKey][sKey]) pivoted[xKey][sKey] = []
-            pivoted[xKey][sKey].push(isNaN(val) ? 0 : val)
+            if (!isNaN(val)) pivoted[xKey][sKey].push(val)   // null skipped (pulled avg / min down)
           }
           const pivotedRows = Object.values(pivoted).map((row: any) => {
             const out: any = { [lc]: row[lc] }
@@ -4465,8 +4629,9 @@ export default function CViewPage() {
       ;(p as any)._panelScope = globalScope
       if ((p as any).expr?.trim()) {
         try {
-          const keys = Object.keys(globalScope)
-          const vals = keys.map(k => globalScope[k])
+          const _safe = cvSafeScope(globalScope)
+          const keys = Object.keys(_safe)
+          const vals = keys.map(k => _safe[k])
           // eslint-disable-next-line no-new-func
           const result = new Function(...keys, `"use strict"; try { return (${(p as any).expr}) } catch(e) { return 0 }`)(...vals)
           const num = parseFloat(String(result))
@@ -4478,23 +4643,29 @@ export default function CViewPage() {
     setPanelData(newPanelData)
   }, [])
 
-  const autoLoadData = useCallback(async (v: CView) => {
+  const autoLoadData = useCallback(async (v: CView, fvIn?: Record<string, any>) => {
     if (!app || !v?.viewconfig?.script) return
+    const seq = ++loadSeqRef.current
     try {
-      const lines = v.viewconfig.script.split('\n')
-      const sqlLines: string[] = []
-      for (const line of lines) { if (!line.trim().startsWith('//')) sqlLines.push(line) }
-      const sql = sqlLines.join('\n').replace(/;\s*$/, '').trim()
-      if (!sql.toUpperCase().includes('SELECT')) return
-      const { data } = await runCViewSQL(app, sql, {}, 999999)
+      // the FIRST dataset of the script — the whole multi-dataset script (// A … ; // B …)
+      // went out as ONE statement and failed silently, so such views opened blank
+      const sql = parseScriptBlocks(String(v.viewconfig.script))[0]?.sql || ''
+      if (!sql) return
+      const fv: Record<string, any> = fvIn ?? {}
+      if (!fvIn) v.viewconfig.filters.forEach(f => { fv[f.paramName] = f.defaultAll ? null : (f.value ?? null) })
+      const { data } = await runCViewSQL(app, sql, cvSqlParams(sql, fv), 999999)
+      if (seq !== loadSeqRef.current) return   // a newer load (another view) started
+      if (data?.status === false) { toast.error('cView script: ' + (data.message || 'query error')); return }
+      if (data?.truncated) toast('Row limit reached — totals may be incomplete', { icon: '⚠' })
       const raw: any[] = data?.data?.rows || data?.rows || []
       const rows = raw.map((r: any) => { const o: any = {}; for (const k of Object.keys(r)) o[k.toLowerCase()] = r[k]; return o })
+      cachedRowsViewRef.current = v.viewid
       setCachedRows(rows)
-      const fv: Record<string, any> = {}
-      v.viewconfig.filters.forEach(f => { fv[f.paramName] = f.defaultAll ? null : (f.value ?? null) })
       loadFilterOptions(v, rows, fv)
       runPanels(v, fv, {}, rows)
-    } catch {}
+    } catch (e: any) {
+      if (seq === loadSeqRef.current) toast.error('cView script: ' + (e?.response?.data?.message || e?.message || 'load failed'))
+    }
   }, [app, loadFilterOptions, runPanels])
 
   useEffect(() => {
@@ -4507,8 +4678,11 @@ export default function CViewPage() {
     ;(view?.viewconfig?.sheets||[]).forEach((s:any) => (s.containers||[]).forEach((c:any) => { if (c.defaultCollapsed) initCt[c.id] = true }))
     ;(view?.viewconfig?.containers||[]).forEach((c:any) => { if (c.defaultCollapsed) initCt[c.id] = true })
     setCollapsedCts(initCt); setCollapsedHMap({})
-    if (cachedRows.length > 0) { void loadFilterOptions(view, cachedRows); runPanels(view, fv, {}, cachedRows) }
-    else autoLoadData(view)
+    // the cached rows are reused only when they belong to THIS view — after a switch they were
+    // the previous view's rows, so the new view's charts were built from the wrong data
+    if (cachedRows.length > 0 && cachedRowsViewRef.current === view.viewid) { void loadFilterOptions(view, cachedRows); runPanels(view, fv, {}, cachedRows) }
+    else { setCachedRows([]); cachedRowsViewRef.current = null; autoLoadData(view) }
+    savedSnapRef.current = JSON.stringify(stripCViewRuntime(view.viewconfig))
   }, [view?.viewid])
 
   const applyFilters = useCallback(() => {
@@ -4577,9 +4751,29 @@ export default function CViewPage() {
   const clickFiltersRef = useRef(clickFilters)
   clickFiltersRef.current = clickFilters
 
+  // whenever the loaded rows change, the panels are rebuilt from them — an earlier run
+  // with no rows (a view switch, a filter default arriving first) left them empty
+  // although the rows were there
   useEffect(() => {
-    if (viewRef.current && cachedRowsRef.current.length > 0) {
-      runPanelsRef.current(viewRef.current, filterValues, clickFiltersRef.current, cachedRowsRef.current)
+    if (viewRef.current && cachedRows.length > 0)
+      runPanelsRef.current(viewRef.current, filterValuesRef.current, clickFiltersRef.current, cachedRows)
+  }, [cachedRows])
+
+  const scriptParamKeyRef = useRef('')
+  useEffect(() => {
+    const v = viewRef.current
+    // a script that uses a filter as :param / {{param}} is re-run with the new value
+    const sql = v?.viewconfig?.script ? (parseScriptBlocks(String(v.viewconfig.script))[0]?.sql || '') : ''
+    const used = sql ? cvSqlParams(sql, filterValues) : {}
+    const key = JSON.stringify(used)
+    if (v && sql && Object.keys(used).length && key !== scriptParamKeyRef.current) {
+      scriptParamKeyRef.current = key
+      void autoLoadData(v, filterValues)
+      return
+    }
+    scriptParamKeyRef.current = key
+    if (v && cachedRowsRef.current.length > 0) {
+      runPanelsRef.current(v, filterValues, clickFiltersRef.current, cachedRowsRef.current)
     }
   }, [filterValues])
 
@@ -4839,11 +5033,14 @@ export default function CViewPage() {
     if (editLock.readOnly) { toast.error(`${editLock.message} — not saved`); return }
     setSaving(true)
     try {
-      const configToSave = {
+      const configToSave = stripCViewRuntime({
         ...view.viewconfig,
         datasets: (view.viewconfig.datasets||[]).map(d => ({ name:d.name, columns:d.columns.map(c=>({ name:c.name, type:c.type, sample:c.sample, distinct:(c as any).distinct })) })),
-      }
-      await saveCView(app, { viewid:view.viewid, viewname:view.viewname, viewcaption:view.viewcaption, viewconfig:configToSave })
+      })
+      const { data: sr } = await saveCView(app, { viewid:view.viewid, viewname:view.viewname, viewcaption:view.viewcaption, viewconfig:configToSave })
+      // the server answers a DB error with 200 + status:false — that showed "saved ✓"
+      if (sr?.status === false) throw new Error(sr.message || 'Save failed')
+      savedSnapRef.current = JSON.stringify(stripCViewRuntime(view.viewconfig))
       setViews(prev => { const idx=prev.findIndex(v=>v.viewid===view.viewid); return idx>=0 ? prev.map((v,i)=>i===idx?view:v) : [...prev,view] })
       toast.success('cView saved ✓')
     } catch (e:any) { toast.error(e.message) }
@@ -4852,7 +5049,7 @@ export default function CViewPage() {
 
   // ── Export / Import (encoded .cssview — not editable JSON; imports into the logged-in app) ──
   const VIEW_MAGIC = 'CSSVIEW1'
-  const cleanConfig = (cfg: any) => ({
+  const cleanConfig = (cfg: any) => stripCViewRuntime({
     ...cfg,
     datasets: (cfg?.datasets||[]).map((d:any) => ({ name:d.name, columns:(d.columns||[]).map((c:any)=>({ name:c.name, type:c.type, sample:c.sample, distinct:c.distinct })) })),
   })
@@ -4881,7 +5078,8 @@ export default function CViewPage() {
       if (ex && !window.confirm(`cView "${it.viewname}" already exists. Replace it?`)) continue
       const nv: CView = migrateViewContainers({ viewid: ex ? ex.viewid : uid(), viewname:it.viewname, viewcaption:it.viewcaption || it.viewname, viewconfig:it.viewconfig })
       try {
-        await saveCView(app, { viewid:nv.viewid, viewname:nv.viewname, viewcaption:nv.viewcaption, viewconfig:cleanConfig(nv.viewconfig) })
+        const { data: ir } = await saveCView(app, { viewid:nv.viewid, viewname:nv.viewname, viewcaption:nv.viewcaption, viewconfig:cleanConfig(nv.viewconfig) })
+        if (ir?.status === false) throw new Error(ir.message || 'Save failed')
         next = ex ? next.map(v => v.viewid===ex.viewid ? nv : v) : [...next, nv]
         done++; last = nv
       } catch (e:any) { toast.error(`${it.viewname}: ${e.message}`) }
@@ -4891,11 +5089,19 @@ export default function CViewPage() {
     if (done) toast.success(`${done} cView(s) imported`)
   }
 
+  /** unsaved designer edits are lost on a switch — ask first */
+  const confirmLeave = () => {
+    if (!view || mode !== 'designer' || !savedSnapRef.current) return true
+    if (JSON.stringify(stripCViewRuntime(view.viewconfig)) === savedSnapRef.current) return true
+    return window.confirm(`"${view.viewcaption}" has unsaved changes. Leave without saving?`)
+  }
+
   const deleteView = async () => {
     if (editLock.readOnly) { toast.error(editLock.message); return }
     if (!view || !app || !window.confirm(`Delete "${view.viewcaption}"?`)) return
     try {
-      await deleteCView(app, view.viewid)
+      const { data: dr } = await deleteCView(app, view.viewid)
+      if (dr?.status === false) throw new Error(dr.message || 'Delete failed')
       const next = views.filter(v=>v.viewid!==view.viewid)
       setViews(next); setView(next[0]||null); setActiveId(next[0]?.viewid||null)
       toast.success('Deleted')
@@ -4933,8 +5139,8 @@ export default function CViewPage() {
 
       <div style={{ flex:1, display:'flex', overflow:'hidden' }}>
         <Sidebar views={views} activeId={activeId} loading={loading} open={sidebarOpen} onToggle={() => setSidebarOpen(o => !o)}
-          onSelect={v => { const mv = migrateViewContainers(v); setActiveId(mv.viewid); setView(mv); setMode('viewer') }}
-          onNew={() => { const v=defaultView(); setViews(p=>[...p,v]); setView(v); setActiveId(v.viewid); setMode('designer') }} />
+          onSelect={v => { if (!confirmLeave()) return; const mv = migrateViewContainers(v); setActiveId(mv.viewid); setView(mv); setMode('viewer') }}
+          onNew={() => { if (!confirmLeave()) return; const v=defaultView(); setViews(p=>[...p,v]); setView(v); setActiveId(v.viewid); setMode('designer') }} />
 
         <div style={{ flex:1, overflow:'auto', padding:16 }}>
           {!view ? (
@@ -5310,16 +5516,20 @@ export default function CViewPage() {
       {scriptOpen && (
         <ScriptEditor onClose={() => setScriptOpen(false)} initialScript={view?.viewconfig.script as string || ''}
           onApply={datasets => {
+            // a failed first dataset is not applied (it saved the script and showed 0 rows)
+            if (datasets[0]?.error && !datasets[0]?.rows?.length) { toast.error(`${datasets[0].name}: ${datasets[0].error}`); return }
+            if (datasets[0]?.error) toast(datasets[0].error, { icon: '⚠' })
             const rows = datasets[0]?.rows || []
+            cachedRowsViewRef.current = view?.viewid ?? null
             setCachedRows(rows)
-            if (view) {            }
             if (view) {
               const newView: CView = {
                 ...view,
                 viewconfig: {
                   ...view.viewconfig,
                   script: datasets.map(d => `// ${d.name}\n${d.sql}`).join('\n\n;\n\n'),
-                  datasets: datasets.map(d => ({ name:d.name, columns:d.columns.map(c=>({ name:c.name, type:c.type, sample:c.sample })) })),
+                  // distinct kept — the "add from distinct values" picker read it and was always empty
+                  datasets: datasets.map(d => ({ name:d.name, columns:d.columns.map(c=>({ name:c.name, type:c.type, sample:c.sample, distinct:(c.distinct || []).slice(0, 500) } as any)) })),
                 },
               }
               setView(newView)

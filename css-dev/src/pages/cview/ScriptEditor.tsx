@@ -30,6 +30,26 @@ interface ScriptEditorProps {
   initialScript?: string
 }
 
+/** script → blocks: "// Name" starts a dataset, ";" ends one. Shared with the designer, which
+ *  loads the FIRST block on open (it sent the whole multi-dataset script as one statement). */
+export function parseScriptBlocks(src: string): { name: string; sql: string }[] {
+  const lines = String(src || '').split('\n')
+  const blocks: { name: string; sql: string }[] = []
+  let name = 'Result', sqlLines: string[] = []
+  for (const line of lines) {
+    const t = line.trim()
+    if (t.startsWith('//')) {
+      if (sqlLines.join('').trim()) { blocks.push({ name, sql: sqlLines.join('\n').replace(/;\s*$/, '').trim() }); sqlLines = [] }
+      name = t.replace(/^\/\/\s*/, '').trim() || 'Result'; continue
+    }
+    sqlLines.push(line)
+    if (t.endsWith(';')) { const sql = sqlLines.join('\n').replace(/;\s*$/, '').trim(); if (sql) blocks.push({ name, sql }); sqlLines = []; name = 'Result' }
+  }
+  const rem = sqlLines.join('\n').replace(/;\s*$/, '').trim()
+  if (rem) blocks.push({ name, sql: rem })
+  return blocks.filter(b => b.sql.toUpperCase().includes('SELECT'))
+}
+
 function detectType(values: any[]): 'number' | 'date' | 'text' {
   const v = values.filter(x => x !== null && x !== undefined && x !== '')
   if (!v.length) return 'text'
@@ -56,23 +76,7 @@ export default function ScriptEditor({ onClose, onApply, initialScript = '' }: S
   const [activeTab, setActiveTab] = useState<'fields' | 'data'>('fields')
   const [search, setSearch]       = useState('')
 
-  const parseBlocks = (src: string) => {
-    const lines = src.split('\n')
-    const blocks: { name: string; sql: string }[] = []
-    let name = 'Result', sqlLines: string[] = []
-    for (const line of lines) {
-      const t = line.trim()
-      if (t.startsWith('//')) {
-        if (sqlLines.join('').trim()) { blocks.push({ name, sql: sqlLines.join('\n').replace(/;\s*$/, '').trim() }); sqlLines = [] }
-        name = t.replace(/^\/\/\s*/, '').trim() || 'Result'; continue
-      }
-      sqlLines.push(line)
-      if (t.endsWith(';')) { const sql = sqlLines.join('\n').replace(/;\s*$/, '').trim(); if (sql) blocks.push({ name, sql }); sqlLines = []; name = 'Result' }
-    }
-    const rem = sqlLines.join('\n').replace(/;\s*$/, '').trim()
-    if (rem) blocks.push({ name, sql: rem })
-    return blocks.filter(b => b.sql.toUpperCase().includes('SELECT'))
-  }
+  const parseBlocks = parseScriptBlocks
 
   const runScript = useCallback(async () => {
     if (!app) return
@@ -83,12 +87,15 @@ export default function ScriptEditor({ onClose, onApply, initialScript = '' }: S
     for (const block of blocks) {
       try {
         const { data } = await runCViewSQL(app, block.sql, {}, 999999)
+        // a SQL error came back as 0 rows with no message (and Apply then saved the script)
+        if (data?.status === false) throw new Error(data.message || 'Query error')
         const raw: any[] = data?.data?.rows || data?.rows || []
         const rows = raw.map((r: any) => { const o: any = {}; for (const k of Object.keys(r)) o[k.toLowerCase()] = r[k]; return o })
         const cols: CachedColumn[] = rows[0]
           ? Object.keys(rows[0]).map(name => ({ name, type: detectType(rows.slice(0, 100).map((r: any) => r[name])), sample: String(rows[0]?.[name] ?? ''), distinct: getDistinct(rows, name) }))
           : []
-        results.push({ name: block.name, sql: block.sql, columns: cols, rows, rowCount: rows.length })
+        results.push({ name: block.name, sql: block.sql, columns: cols, rows, rowCount: rows.length,
+          ...(data?.truncated ? { error: `Row limit reached — only the first ${rows.length.toLocaleString()} rows were loaded` } : {}) })
       } catch (e: any) {
         results.push({ name: block.name, sql: block.sql, columns: [], rows: [], rowCount: 0, error: e.message })
       }
