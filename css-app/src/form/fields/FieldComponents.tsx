@@ -22,7 +22,7 @@ import { useFormState, FormServiceContext } from '../service/FormContext'
 import toast from 'react-hot-toast'
 import { isPasteDownKey, gridCellOf, pasteTargets, copyCellValue, applyFillFields } from '../layout/gridPaste'
 import { ensureReadable } from '../layout/themeTokens'
-import { RowEntryPopup, closeInlineDropdowns, isEmptyRowValue } from '../layout/RowEntryPopup'
+import { RowEntryPopup, closeInlineDropdowns, isEmptyRowValue, topLayerZ } from '../layout/RowEntryPopup'
 import FormPreview from '../FormPreview'
 import jsQR from 'jsqr'
 
@@ -2693,7 +2693,10 @@ function SubGridDialog({ open, onClose, onDone, onSetback, onRefresh, onClear, o
   const sgRowEntry = String((doc as any)?.rowEntry || 'grid')
   const sgUsePopup = sgRowEntry === 'popup' || sgRowEntry === 'both'
   const sgPopupOnly = sgRowEntry === 'popup'
-  const [sgRowForm, setSgRowForm] = useState<{ ri: number; isNew: boolean; snap: any | null } | null>(null)
+  // above whatever window is open when it opens (a popup form window, the Row Entry popup …)
+  const sgZ = useMemo(() => (open ? topLayerZ(1000) : 1000), [open])
+  // view = the row may not be edited (form / DC / pop grid / row read-only) → read-only popup
+  const [sgRowForm, setSgRowForm] = useState<{ ri: number; isNew: boolean; snap: any | null; view: boolean } | null>(null)
   const [sgRowFormErr, setSgRowFormErr] = useState<Record<string, string>>({})
   // Row right-click → Insert Row Above / Below, Delete Row (same rules as + Add Row / ✕)
   const [rowMenu, setRowMenu] = useState<{ x: number; y: number; ri: number } | null>(null)
@@ -3419,16 +3422,17 @@ function SubGridDialog({ open, onClose, onDone, onSetback, onRefresh, onClear, o
     // e.g. combo expr=color → chkfild/test1 fillSource=combo fillTarget=CHK
     void (svc as any)._applyRowFillFields?.(doc.name, doc.tableName, _newRowIdx)
     // Row Entry popup: the new row opens as a form (Tab out of the last cell passes false)
-    if (popup ?? sgUsePopup) { closeInlineDropdowns(); setSgRowFormErr({}); setSgRowForm({ ri: localIdx, isNew: true, snap: null }) }
+    if (popup ?? sgUsePopup) { closeInlineDropdowns(); setSgRowFormErr({}); setSgRowForm({ ri: localIdx, isNew: true, snap: null, view: false }) }
   }
 
   // ── Row Entry popup (shared RowEntryPopup; same SmartField + setCell as the inline row) ──
   const openSgRowForm = (ri: number) => {
     if (!rows[ri]) return
     closeInlineDropdowns()
-    setActiveRow(ri); svc.setActiveRowIndex(doc.name, ri)
+    const view = isDisabled || !!svc.rowOverrides?.[doc.name]?.[ri]?.readonly
+    if (!view) { setActiveRow(ri); svc.setActiveRowIndex(doc.name, ri) }
     setSgRowFormErr({})
-    setSgRowForm({ ri, isNew: false, snap: { ...rows[ri] } })
+    setSgRowForm({ ri, isNew: false, snap: view ? null : { ...rows[ri] }, view })
   }
   const cancelSgRowForm = () => {
     if (!sgRowForm) return
@@ -3459,6 +3463,34 @@ function SubGridDialog({ open, onClose, onDone, onSetback, onRefresh, onClear, o
       svc.runSchemeActions(17, doc.name)                      // OnRowChange — the row is complete
       ;(svc as any).fireDCEvent?.(doc.name, 'onRowChange')
       if (thenAdd) setTimeout(() => addRow(undefined, true), 0)
+    }, 650)   // after the 600ms "final" setCell of the last typed value
+  }
+  /** the pop-grid row up (-1) / down (+1) from the popup's row, or null — a read-only row opens read-only */
+  const sgRowFormStep = (dir: 1 | -1): number | null => {
+    if (!sgRowForm) return null
+    const i = sgRowForm.ri + dir
+    return i >= 0 && i < rows.length ? i : null
+  }
+  /** Previous / Next: the current row is checked and completed like OK, then the other row opens.
+   *  Next on the last row adds a new row when the grid allows new rows. */
+  const goSgRowForm = (dir: 1 | -1) => {
+    if (!sgRowForm) return
+    const ri = sgRowForm.ri
+    // a read-only row was only viewed: nothing to check or complete
+    if (sgRowForm.view) { const t = sgRowFormStep(dir); if (t !== null) openSgRowForm(t); return }
+    ;(document.activeElement as HTMLElement | null)?.blur()
+    setTimeout(() => {
+      const all: any[] = (svc.values[doc.tableName] as any[]) ?? []
+      const mine = subKey != null && subKey !== '' ? all.filter(r => r[subNoField] === subKey) : all
+      const row = mine[ri] ?? {}
+      const errs: Record<string, string> = {}
+      for (const f of visibleFields) if ((f as any).allowEmpty === false && isEmptyRowValue(row[f.name])) errs[f.name] = `${String(f.caption || f.name).replace(/~/g, ' ')} is required`
+      if (Object.keys(errs).length) { setSgRowFormErr(errs); toast.error(Object.values(errs)[0]); return }
+      svc.runSchemeActions(17, doc.name)                    // OnRowChange — the row is complete
+      ;(svc as any).fireDCEvent?.(doc.name, 'onRowChange')
+      const target = sgRowFormStep(dir)
+      if (target !== null) openSgRowForm(target)
+      else if (dir === 1 && doc.allowNewRow && !isDisabled) { setSgRowForm(null); setSgRowFormErr({}); setTimeout(() => addRow(undefined, true), 0) }
     }, 650)   // after the 600ms "final" setCell of the last typed value
   }
 
@@ -3514,7 +3546,7 @@ function SubGridDialog({ open, onClose, onDone, onSetback, onRefresh, onClear, o
         }
       }}
       style={{
-        position: 'fixed', inset: 0, zIndex: 1000,
+        position: 'fixed', inset: 0, zIndex: sgZ,
         background: 'rgba(0,0,0,.5)',
         display: 'flex', alignItems: 'center', justifyContent: 'center',
       }}
@@ -3522,9 +3554,9 @@ function SubGridDialog({ open, onClose, onDone, onSetback, onRefresh, onClear, o
       {rowMenu && createPortal((() => {
         const ro = isDisabled || !!svc.rowOverrides?.[doc.name]?.[rowMenu.ri]?.readonly
         const items: { label: string; icon: string; on: () => void; enabled: boolean; danger?: boolean }[] = [
-          ...(sgUsePopup ? [{ label: 'Edit Row', icon: '✎', enabled: !ro, on: () => openSgRowForm(rowMenu.ri) }] : []),
-          { label: 'Insert Row Above', icon: '↥', enabled: !!doc.allowNewRow, on: () => addRow(rowMenu.ri) },
-          { label: 'Insert Row Below', icon: '↧', enabled: !!doc.allowNewRow, on: () => addRow(rowMenu.ri + 1 < rows.length ? rowMenu.ri + 1 : undefined) },
+          ...(sgUsePopup ? [{ label: ro ? 'View Row' : 'Edit Row', icon: '✎', enabled: true, on: () => openSgRowForm(rowMenu.ri) }] : []),
+          { label: 'Insert Row Above', icon: '↥', enabled: !!doc.allowNewRow && !isDisabled, on: () => addRow(rowMenu.ri) },
+          { label: 'Insert Row Below', icon: '↧', enabled: !!doc.allowNewRow && !isDisabled, on: () => addRow(rowMenu.ri + 1 < rows.length ? rowMenu.ri + 1 : undefined) },
           { label: `Delete Row ${rowMenu.ri + 1}`, icon: '✕', enabled: !!doc.allowDelRow && !ro, danger: true, on: () => deleteRow(rowMenu.ri) },
         ]
         const W = 200
@@ -3566,11 +3598,18 @@ function SubGridDialog({ open, onClose, onDone, onSetback, onRefresh, onClear, o
             canAddMore={!!doc.allowNewRow}
             zIndex={1300}
             focusKey={`${ri}:${sgRowForm.isNew}`}
+            nav={(() => {
+              const prev = sgRowFormStep(-1), next = sgRowFormStep(1)
+              const canNew = !!doc.allowNewRow && !isDisabled && !sgRowForm.view
+              return { pos: ri + 1, total: rows.length, canPrev: prev !== null, canNext: next !== null || canNew,
+                nextIsNew: next === null && canNew, onPrev: () => goSgRowForm(-1), onNext: () => goSgRowForm(1) }
+            })()}
+            readOnly={sgRowForm.view}
             onCancel={cancelSgRowForm}
             onOk={okSgRowForm}
             renderField={(fld: any) => {
               const f = fld as IField
-              const locked = !!f.readonly || !!(rowOverride?.fieldOverrides?.[f.name]?.readonly) || (f.exprMode === 'expr' && f.isCalculated !== false)
+              const locked = sgRowForm.view || !!f.readonly || !!(rowOverride?.fieldOverrides?.[f.name]?.readonly) || (f.exprMode === 'expr' && f.isCalculated !== false)
               return (
                 <SmartField
                   field={f}
@@ -3585,7 +3624,7 @@ function SubGridDialog({ open, onClose, onDone, onSetback, onRefresh, onClear, o
                   }}
                   disabled={!(f as any).allowSubButton && (isDisabled || locked)}
                   readOnly={(f as any).allowSubButton ? false : locked}
-                  subReadonly={false}
+                  subReadonly={sgRowForm.view}   // read-only popup → its nested pop grid opens read-only
                   appName={svc.appName}
                   formValues={svc.values}
                   appVars={svc.appVars}
@@ -3702,10 +3741,10 @@ function SubGridDialog({ open, onClose, onDone, onSetback, onRefresh, onClear, o
                 return (
                   <tr key={ri} data-rowindex={ri}
                     onClick={() => { if (!rowReadonly) { setActiveRow(ri); svc.setActiveRowIndex(doc.name, ri) } }}
-                    onDoubleClick={() => { if (sgUsePopup && !rowReadonly) openSgRowForm(ri) }}
+                    onDoubleClick={() => { if (sgUsePopup) openSgRowForm(ri) }}   // a read-only row opens read-only
                     onContextMenu={e => {
-                      // nothing this grid allows → keep the browser's own menu
-                      if (isDisabled || (!doc.allowNewRow && !doc.allowDelRow && !sgUsePopup)) return
+                      // nothing this grid allows → keep the browser's own menu (Row Entry popup → View Row)
+                      if ((isDisabled && !sgUsePopup) || (!doc.allowNewRow && !doc.allowDelRow && !sgUsePopup)) return
                       e.preventDefault(); e.stopPropagation()
                       setRowMenu({ x: e.clientX, y: e.clientY, ri })
                     }}
@@ -3752,8 +3791,9 @@ function SubGridDialog({ open, onClose, onDone, onSetback, onRefresh, onClear, o
                     <td style={{ padding: '2px 8px', textAlign: 'center', fontSize: 11,
                       color: '#6b7280', fontFamily: 'var(--mono)',
                       width: 12, minWidth: 12 }}>
-                      {sgUsePopup && !rowReadonly
-                        ? <button type="button" title="Edit row (double-click the row)" aria-label={`Edit row ${ri + 1}`}
+                      {sgUsePopup
+                        ? <button type="button" title={rowReadonly ? 'View row — read only (double-click the row)' : 'Edit row (double-click the row)'}
+                            aria-label={rowReadonly ? `View row ${ri + 1} (read only)` : `Edit row ${ri + 1}`}
                             onClick={e => { e.stopPropagation(); openSgRowForm(ri) }}
                             style={{ display: 'inline-flex', alignItems: 'center', gap: 3, border: 'none', background: 'transparent', cursor: 'pointer',
                               padding: 0, font: 'inherit', color: 'inherit', whiteSpace: 'nowrap' }}>

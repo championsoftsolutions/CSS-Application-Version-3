@@ -3609,8 +3609,10 @@ function SelectCell({ initialValue, onEnter, themeColor, alignment, listType, sq
   )
 }
 
-function EditableCell({ initialValue, onEnter, onSave, themeColor, dataType, alignment, decimal }: {
+function EditableCell({ initialValue, onEnter, onSave, themeColor, dataType, alignment, decimal, caption }: {
   initialValue: string
+  /** the column caption — title of the double-click entry popup */
+  caption?: string
   onEnter: (val: any, label?: string) => void
   /** Leaving the cell keeps what was typed (no Enter action). Without it a value typed and then
    *  left by clicking a row / an action button was lost — Yarn GRN Pending's Party Dc No never
@@ -3672,18 +3674,48 @@ function EditableCell({ initialValue, onEnter, onSave, themeColor, dataType, ali
     return String(dec !== undefined ? Number(n.toFixed(dec)) : n)
   }
   const lastValue = useRef<string>(isNum ? normNum(start) : start)
-  const commit = () => {
+  /** Enter (or OK in the entry popup): returns false when the number is not valid */
+  const commit = (v: string = val): boolean => {
     if (isNum) {
-      if (val !== '' && (val === '-' || val === '.' || !Number.isFinite(Number(val)))) { flash(); return }
-      const key = normNum(val)
-      if (key === lastValue.current) return
+      if (v !== '' && (v === '-' || v === '.' || !Number.isFinite(Number(v)))) { flash(); return false }
+      const key = normNum(v)
+      if (key === lastValue.current) return true
       lastValue.current = key
-      return onEnter(key === '' ? '' : Number(key))
+      onEnter(key === '' ? '' : Number(key)); return true
     }
-    if (isDate) return commitDate(val)
-    if (val === lastValue.current) return
-    lastValue.current = val
-    onEnter(val)
+    if (isDate) { commitDate(v); return true }
+    if (v === lastValue.current) return true
+    lastValue.current = v
+    onEnter(v); return true
+  }
+  // Double-click → entry popup: type the value in a bigger box, OK puts it in the cell and runs the
+  // Enter action (same as Enter in the cell); Cancel / Esc leaves the cell as it was
+  const [pop, setPop] = useState<string | null>(null)
+  const [popBad, setPopBad] = useState(false)
+  const popRef = useRef<any>(null)
+  // text (Remarks …): a big wrapping box the user can drag to resize; its size is kept per column
+  const isText = !isNum && !isDate
+  const sizeKey = `css-cellpop:${caption || 'value'}`
+  const popSize = (() => { try { const s = JSON.parse(localStorage.getItem(sizeKey) || 'null'); return s && s.w > 0 ? s : null } catch { return null } })()
+  // dragging the ◢ corner: the size is saved as it changes (the corner's mouse-up never reaches the box)
+  useEffect(() => {
+    if (pop === null || !isText) return
+    const el = popRef.current as HTMLElement | null
+    if (!el || typeof ResizeObserver === 'undefined') return
+    const start = `${el.offsetWidth}x${el.offsetHeight}`
+    const ro = new ResizeObserver(() => {
+      if (`${el.offsetWidth}x${el.offsetHeight}` === start) return
+      try { localStorage.setItem(sizeKey, JSON.stringify({ w: el.offsetWidth, h: el.offsetHeight })) } catch { /* private mode */ }
+    })
+    ro.observe(el)
+    return () => ro.disconnect()
+  }, [pop !== null, isText, sizeKey])
+  useEffect(() => { if (pop !== null) setTimeout(() => { popRef.current?.focus(); popRef.current?.select?.() }, 30) }, [pop !== null])
+  const popOk = () => {
+    if (pop === null) return
+    if (isNum && pop !== '' && (pop === '-' || pop === '.' || !Number.isFinite(Number(pop)))) { setPopBad(true); setTimeout(() => setPopBad(false), 450); return }
+    setVal(pop)
+    if (commit(pop)) setPop(null)
   }
   // blur: keep the typed value in the row (Enter still runs the Enter action — lastValue is untouched)
   const lastSaved = useRef<string>(isNum ? normNum(start) : start)
@@ -3701,12 +3733,19 @@ function EditableCell({ initialValue, onEnter, onSave, themeColor, dataType, ali
     onSave(v)
   }
   return (
+    <>
     <input
       ref={inputRef}
       type={isDate ? 'date' : 'text'}
       inputMode={isNum ? (dec === 0 ? 'numeric' : 'decimal') : undefined}
       value={val}
-      title={isNum ? `Number${dec !== undefined ? ` · ${dec} decimal${dec === 1 ? '' : 's'}` : ''} — Enter to save` : 'Enter to save'}
+      title={isNum ? `Number${dec !== undefined ? ` · ${dec} decimal${dec === 1 ? '' : 's'}` : ''} — Enter to save · double-click to enter in a popup` : 'Enter to save · double-click to enter in a popup'}
+      onDoubleClick={e => {
+        e.preventDefault(); e.stopPropagation()
+        window.clearTimeout(dateTimer.current)
+        cancelled.current = true          // the blur caused by the popup taking the focus must not save
+        setPop(val)
+      }}
       onChange={e => {
         const v = e.target.value
         if (isNum && !numOk(v)) { flash(); return }      // letters / extra decimals are refused
@@ -3739,6 +3778,60 @@ function EditableCell({ initialValue, onEnter, onSave, themeColor, dataType, ali
         else saveOnly(e.currentTarget.value)
       }}
     />
+    {pop !== null && createPortal(
+      <div role="dialog" aria-modal="true" aria-label={`Enter ${caption || 'value'}`}
+        onMouseDown={e => { e.stopPropagation(); if (e.target === e.currentTarget) setPop(null) }}
+        onClick={e => e.stopPropagation()} onDoubleClick={e => e.stopPropagation()}
+        onKeyDown={e => {
+          e.stopPropagation()
+          if (e.key === 'Escape') { e.preventDefault(); setPop(null) }
+          else if (e.key === 'Enter') { e.preventDefault(); popOk() }
+        }}
+        style={{ position: 'fixed', inset: 0, zIndex: 9000, background: 'rgba(15,23,42,.45)', display: 'flex', alignItems: 'center', justifyContent: 'center', padding: 16 }}>
+        <div style={{ ...(isText ? { width: 'fit-content', minWidth: 380 } : { width: 380 }), maxWidth: '100%', background: '#fff', borderRadius: 10, boxShadow: '0 24px 64px rgba(0,0,0,.28)', overflow: 'hidden', fontFamily: 'inherit' }}>
+          <div style={{ padding: '10px 16px', background: themeColor, color: '#fff', fontSize: 14, fontWeight: 700, display: 'flex', alignItems: 'center', justifyContent: 'space-between' }}>
+            <span>{caption || 'Enter value'}</span>
+            <button type="button" onClick={() => setPop(null)} aria-label="Close (Esc)" title="Close (Esc)"
+              style={{ border: 'none', background: 'transparent', color: '#fff', fontSize: 16, cursor: 'pointer', lineHeight: 1 }}>✕</button>
+          </div>
+          <div style={{ padding: 16 }}>
+            <label style={{ display: 'block', fontSize: 12, fontWeight: 600, color: '#374151', marginBottom: 6 }}>
+              {caption || 'Value'}{isNum && dec !== undefined && <span style={{ fontWeight: 400, color: '#9ca3af' }}> · {dec} decimal{dec === 1 ? '' : 's'}</span>}
+            </label>
+            {isText ? (
+              <textarea ref={popRef}
+                value={pop}
+                // one line in the cell: a pasted line break becomes a space; Enter is OK
+                onChange={e => setPop(e.target.value.replace(/\r?\n/g, ' '))}
+                title="Drag the corner ◢ to resize"
+                style={{ display: 'block', boxSizing: 'border-box', width: popSize?.w ?? 348, height: popSize?.h ?? 110,
+                  minWidth: 240, minHeight: 60, maxWidth: 'calc(100vw - 64px)', maxHeight: 'calc(100vh - 220px)', resize: 'both',
+                  padding: '9px 12px', fontSize: 14, lineHeight: 1.45, borderRadius: 7, outline: 'none',
+                  border: `1.5px solid ${themeColor}`, background: '#fff', fontFamily: 'inherit', color: '#111827' }} />
+            ) : (
+            <input ref={popRef}
+              type={isDate ? 'date' : 'text'}
+              inputMode={isNum ? (dec === 0 ? 'numeric' : 'decimal') : undefined}
+              value={pop}
+              onChange={e => { const v = e.target.value; if (isNum && !numOk(v)) { setPopBad(true); setTimeout(() => setPopBad(false), 450); return } setPop(v) }}
+              style={{ width: '100%', boxSizing: 'border-box', padding: '9px 12px', fontSize: 15, borderRadius: 7, outline: 'none',
+                border: `1.5px solid ${popBad ? '#dc2626' : themeColor}`, background: popBad ? '#fee2e2' : '#fff',
+                textAlign: (isNum ? 'right' : 'left') as any, fontVariantNumeric: 'tabular-nums', fontFamily: 'inherit', color: '#111827' }} />
+            )}
+          </div>
+          <div style={{ padding: '10px 16px', borderTop: '1px solid #e5e7eb', background: '#f9fafb', display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 8 }}>
+            <span style={{ fontSize: 11, color: '#9ca3af' }}>Enter = OK · Esc = Cancel{isText ? ' · ◢ resize' : ''}</span>
+            <div style={{ display: 'flex', gap: 8 }}>
+              <button type="button" onClick={() => setPop(null)}
+                style={{ padding: '7px 16px', borderRadius: 6, border: '1px solid #d1d5db', background: '#fff', color: '#374151', fontSize: 13, fontWeight: 600, cursor: 'pointer' }}>Cancel</button>
+              <button type="button" onClick={popOk}
+                style={{ padding: '7px 22px', borderRadius: 6, border: 'none', background: themeColor, color: '#fff', fontSize: 13, fontWeight: 600, cursor: 'pointer' }}>OK</button>
+            </div>
+          </div>
+        </div>
+      </div>,
+      document.body)}
+    </>
   )
 }
 
@@ -9915,6 +10008,7 @@ thead th{border-color:rgba(255,255,255,.4)}
                     } else if (editable) {
                       content = <div onClick={e => e.stopPropagation()} style={{ border:'1px solid #e5e7eb', borderRadius:6, padding:'4px 8px', background:'#fff' }}>
                         <EditableCell initialValue={String(rawVal ?? '')} themeColor={themeColor} dataType={c.dataType} alignment={c.alignment as string} decimal={c.decimal}
+                          caption={String(c.caption || c.cname).replace(/~/g, ' ')}
                           onSave={v => { editedRowFor(row, origIdx, c.cname, v) }}
                           onEnter={(newVal, lbl) => { const ur = editedRowFor(row, origIdx, c.cname, newVal, lbl); if (c.cellEnterAction) runAction(c.cellEnterAction, ur) }} /></div>
                     } else {
@@ -10776,6 +10870,7 @@ thead th{border-color:rgba(255,255,255,.4)}
                                   dataType={c.dataType}
                                   alignment={c.alignment as string}
                                   decimal={c.decimal}
+                                  caption={String(c.caption || c.cname).replace(/~/g, ' ')}
                                   onSave={v => { editedRowFor(row, origIdx, c.cname, v) }}
                                   onEnter={(newVal, lbl) => {
                                     // edits of this row are kept, so later actions of the row see them too

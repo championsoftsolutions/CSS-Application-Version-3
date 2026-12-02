@@ -23,8 +23,19 @@ const ANY_FOCUSABLE = `${FIELD_FOCUSABLE}, button:not([disabled])`
 
 type Box = { x: number; y: number; w: number; h: number }
 
+/** Previous / Next row: the caller checks + commits the current row, then opens the other one */
+export interface RowEntryNav {
+  pos: number                      // 1-based place of this row in the grid
+  total: number
+  canPrev: boolean
+  canNext: boolean
+  nextIsNew?: boolean              // Next on the last row adds a new row (Allow New Row)
+  onPrev: () => void
+  onNext: () => void
+}
+
 export function RowEntryPopup({ title, fields, captionOf, cols, width, storeKey, primary, errors, isNew, canAddMore,
-  zIndex = 1100, focusKey, renderField, onCancel, onOk }: {
+  zIndex = 1100, focusKey, nav, readOnly = false, renderField, onCancel, onOk }: {
   title: string
   fields: RowEntryField[]
   captionOf: (f: RowEntryField) => string
@@ -37,12 +48,16 @@ export function RowEntryPopup({ title, fields, captionOf, cols, width, storeKey,
   canAddMore: boolean              // show "Save & Add Row"
   zIndex?: number
   focusKey: string                 // changes when another row opens → focus the first field again
+  nav?: RowEntryNav
+  /** view only (form / DC / row read-only, grid disabled): no OK / Save & Add, Cancel reads "Close" */
+  readOnly?: boolean
   renderField: (f: RowEntryField) => React.ReactNode
   onCancel: () => void
   onOk: (thenAdd?: boolean) => void
 }) {
   const wrapRef = useRef<HTMLDivElement>(null)
   const boxRef = useRef<HTMLDivElement>(null)
+  const [z] = useState(() => topLayerZ(zIndex))
   const fit = (b: Box): Box => {
     const w = Math.min(Math.max(360, b.w), window.innerWidth - 16)
     const h = Math.min(Math.max(220, b.h), window.innerHeight - 16)
@@ -83,16 +98,29 @@ export function RowEntryPopup({ title, fields, captionOf, cols, width, storeKey,
   }
   // the first editable field in field order — a Select (div tabindex=0) counts, a read-only one does not
   useEffect(() => {
-    const t = setTimeout(() => wrapRef.current?.querySelector<HTMLElement>(FIELD_FOCUSABLE)?.focus(), 80)
+    // read-only: nothing to type in, so the Close button takes the focus (Esc / PageUp / PageDown work)
+    const t = setTimeout(() => {
+      const w = wrapRef.current
+      if (!w) return
+      const el = (readOnly ? null : w.querySelector<HTMLElement>(FIELD_FOCUSABLE))
+        ?? [...w.querySelectorAll<HTMLElement>('button:not([disabled])')].pop()
+      el?.focus()
+    }, 80)
     return () => clearTimeout(t)
-  }, [focusKey])
+  }, [focusKey, readOnly])
 
   return createPortal(
     <div ref={wrapRef} role="dialog" aria-modal="true" aria-label={title}
       onKeyDown={e => {
         e.stopPropagation()
         if (e.key === 'Escape') { e.preventDefault(); onCancel() }
-        else if (e.key === 'Enter' && (e.ctrlKey || e.metaKey)) { e.preventDefault(); onOk() }
+        else if (e.key === 'Enter' && (e.ctrlKey || e.metaKey)) { e.preventDefault(); if (readOnly) onCancel(); else onOk() }
+        // PageUp / PageDown = Previous / Next row (not while a dropdown list is open)
+        else if (nav && (e.key === 'PageUp' || e.key === 'PageDown') && !(e.target as HTMLElement).closest?.('[role="listbox"]')) {
+          e.preventDefault()
+          if (e.key === 'PageUp' && nav.canPrev) nav.onPrev()
+          if (e.key === 'PageDown' && nav.canNext) nav.onNext()
+        }
         else if (e.key === 'Tab' && wrapRef.current) {
           // focus stays in the popup: Tab past OK goes back to the first field (Shift+Tab the other way)
           const list = [...wrapRef.current.querySelectorAll<HTMLElement>(ANY_FOCUSABLE)].filter(el => el.offsetParent !== null)
@@ -103,7 +131,7 @@ export function RowEntryPopup({ title, fields, captionOf, cols, width, storeKey,
           else if (e.shiftKey && act === first) { e.preventDefault(); last.focus() }
         }
       }}
-      style={{ position: 'fixed', inset: 0, zIndex, background: 'rgba(15,23,42,.45)', display: 'flex', alignItems: 'center', justifyContent: 'center', padding: 12 }}>
+      style={{ position: 'fixed', inset: 0, zIndex: z, background: 'rgba(15,23,42,.45)', display: 'flex', alignItems: 'center', justifyContent: 'center', padding: 12 }}>
       <div ref={boxRef}
         style={{
           ...(box
@@ -131,7 +159,11 @@ export function RowEntryPopup({ title, fields, captionOf, cols, width, storeKey,
           title="Drag to move · double-click to reset size and place"
           style={{ padding: '10px 16px', background: primary, color: '#fff', display: 'flex', alignItems: 'center', justifyContent: 'space-between',
             flexShrink: 0, cursor: 'move', userSelect: 'none' }}>
-          <span style={{ fontSize: 14, fontWeight: 700 }}>{title}</span>
+          <span style={{ fontSize: 14, fontWeight: 700, display: 'inline-flex', alignItems: 'center', gap: 8 }}>
+            {title}
+            {readOnly && <span style={{ fontSize: 10.5, fontWeight: 700, letterSpacing: '.04em', padding: '2px 8px', borderRadius: 999,
+              background: 'rgba(255,255,255,.2)', border: '1px solid rgba(255,255,255,.45)' }}>READ ONLY</span>}
+          </span>
           <button type="button" tabIndex={-1} onMouseDown={e => e.stopPropagation()} onClick={onCancel} aria-label="Close (Esc)" title="Close (Esc)"
             style={{ border: 'none', background: 'transparent', color: '#fff', fontSize: 16, cursor: 'pointer', lineHeight: 1 }}>✕</button>
         </div>
@@ -147,9 +179,25 @@ export function RowEntryPopup({ title, fields, captionOf, cols, width, storeKey,
             </div>
           ))}
         </div>
-        <div style={{ padding: '10px 16px', borderTop: '1px solid #e5e7eb', background: '#f9fafb', display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 8, flexShrink: 0 }}>
-          <span style={{ fontSize: 11, color: '#9ca3af' }}>Esc to cancel · Ctrl+Enter to save</span>
+        <div style={{ padding: '10px 16px', borderTop: '1px solid #e5e7eb', background: '#f9fafb', display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 8, flexShrink: 0, flexWrap: 'wrap' }}>
+          {nav ? (
+            <div style={{ display: 'flex', alignItems: 'center', gap: 6 }}
+              title={readOnly ? 'PageUp / PageDown · Esc to close' : 'PageUp / PageDown · Esc to cancel · Ctrl+Enter to save'}>
+              <button type="button" onClick={nav.onPrev} disabled={!nav.canPrev} aria-label="Previous row (PageUp)" title="Previous row (PageUp)"
+                style={navBtn(nav.canPrev, primary)}>‹ Previous</button>
+              <span style={{ fontSize: 12, color: '#6b7280', minWidth: 74, textAlign: 'center', fontVariantNumeric: 'tabular-nums' }}>
+                {isNew ? 'New row' : `Row ${nav.pos} of ${nav.total}`}
+              </span>
+              <button type="button" onClick={nav.onNext} disabled={!nav.canNext}
+                aria-label={nav.nextIsNew ? 'Next — new row (PageDown)' : 'Next row (PageDown)'} title={nav.nextIsNew ? 'Save and add a new row (PageDown)' : 'Next row (PageDown)'}
+                style={navBtn(nav.canNext, primary)}>{nav.nextIsNew ? 'New Row ›' : 'Next ›'}</button>
+            </div>
+          ) : <span style={{ fontSize: 11, color: '#9ca3af' }}>{readOnly ? 'Esc to close' : 'Esc to cancel · Ctrl+Enter to save'}</span>}
           <div style={{ display: 'flex', gap: 8 }}>
+            {readOnly ? (
+              <button type="button" onClick={onCancel}
+                style={{ padding: '7px 22px', borderRadius: 6, border: 'none', background: primary, color: '#fff', fontSize: 13, fontWeight: 600, cursor: 'pointer' }}>Close</button>
+            ) : <>
             <button type="button" onClick={onCancel}
               style={{ padding: '7px 16px', borderRadius: 6, border: '1px solid #d1d5db', background: '#fff', color: '#374151', fontSize: 13, fontWeight: 600, cursor: 'pointer' }}>Cancel</button>
             {isNew && canAddMore && (
@@ -158,6 +206,7 @@ export function RowEntryPopup({ title, fields, captionOf, cols, width, storeKey,
             )}
             <button type="button" onClick={() => onOk()}
               style={{ padding: '7px 22px', borderRadius: 6, border: 'none', background: primary, color: '#fff', fontSize: 13, fontWeight: 600, cursor: 'pointer' }}>OK</button>
+            </>}
           </div>
         </div>
       </div>
@@ -165,6 +214,24 @@ export function RowEntryPopup({ title, fields, captionOf, cols, width, storeKey,
     document.body,
   )
 }
+
+/** z-index for a window opened now: above whatever window is already open (a form opened as a
+ *  popup window sits at 2000+, the Row Entry popup above it …), but below the dropdown lists
+ *  (9999) and the row menu (10000), so a Select inside it still shows. Read once, on open. */
+export function topLayerZ(min: number): number {
+  let top = min
+  document.body.querySelectorAll<HTMLElement>('*').forEach(el => {
+    if (el.style.position !== 'fixed') return
+    const zi = parseInt(el.style.zIndex || '', 10)
+    if (zi >= top && zi < 9000) top = zi + 10
+  })
+  return top
+}
+
+const navBtn = (on: boolean, primary: string): React.CSSProperties => ({
+  padding: '6px 12px', borderRadius: 6, border: `1px solid ${on ? primary + '66' : '#e5e7eb'}`, background: '#fff',
+  color: on ? primary : '#c0c4cc', fontSize: 12.5, fontWeight: 600, cursor: on ? 'pointer' : 'not-allowed', whiteSpace: 'nowrap',
+})
 
 /** Close dropdowns a grid row opened, before the popup opens (Selects close on an outside mousedown) */
 export function closeInlineDropdowns() {

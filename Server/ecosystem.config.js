@@ -36,14 +36,14 @@ module.exports = {
     interpreter,
     cwd:      __dirname,
 
-    // ── Cluster mode ─────────────────────────────────────────────────────
-    // 'max' starts one worker per CPU core. PM2 round-robins requests across
-    // them. If your server has anything stateful in process memory (in-mem
-    // cache, websocket connections, sticky session data) that wouldn't survive
-    // being split across processes, change to instances: 1 + exec_mode: 'fork'.
-    // For request/response APIs hitting a shared DB this is fine.
-    instances: 'max',
-    exec_mode: 'cluster',
+    // ── Fork / cluster mode ──────────────────────────────────────────────
+    // css-server.exe is not a Node.js script, and PM2 cluster mode only runs Node.js scripts
+    // (cluster workers of an .exe exit at once → "too many unstable restarts", errored).
+    // So the EXE runs as ONE fork-mode process. The app.min.js fallback can use cluster mode:
+    // 'max' = one worker per CPU core, PM2 round-robins requests across them. If anything
+    // stateful lives in process memory (in-mem cache, websockets, sticky sessions), use 1 + fork.
+    instances: exeExists ? 1 : 'max',
+    exec_mode: exeExists ? 'fork' : 'cluster',
 
     // ── Crash supervision ────────────────────────────────────────────────
     autorestart: true,
@@ -71,15 +71,19 @@ module.exports = {
 
     // ── Environment ──────────────────────────────────────────────────────
     // Most config comes from the .env file (loaded by dotenv inside app.min.js).
-    // Anything set here OVERRIDES .env. Keep this slot for values that must
-    // differ per-environment without editing .env.
+    // Anything set here OVERRIDES .env (dotenv never replaces a variable that is already set).
+    // Keep this slot for values that must differ per-environment without editing .env.
+    // PORT 3100: the host must not take 3000, which the dev API server (npm run dev) uses, and
+    // .env is re-copied to the host on every build, so the host port is set here.
     env: {
       NODE_ENV: 'production',
       APP_ROOT: __dirname,
+      PORT: 3100,
     },
     env_production: {
       NODE_ENV: 'production',
       APP_ROOT: __dirname,
+      PORT: 3100,
     },
   }],
 };

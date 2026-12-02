@@ -12,7 +12,8 @@ import MenuPage from './pages/menu'
 import PagesPage from './pages/pages'
 import ParametersPage from './pages/parameters/ndex'
 import CViewPage from './pages/cview'
- 
+import ReleaseNotesPage from './pages/release-notes'
+
 
 function RequireAuth({ children }: { children: React.ReactNode }) {
   const token = useAuthStore(s => s.token)
@@ -41,6 +42,7 @@ export default function App() {
           <Route path="pages"     element={<PagesPage />} />
           <Route path="parameters" element={<ParametersPage />} />
           <Route path="cview"      element={<CViewPage />} />
+          <Route path="release-notes" element={<ReleaseNotesPage />} />
         </Route>
         <Route path="*" element={<Navigate to="/login" replace />} />
       </Routes>

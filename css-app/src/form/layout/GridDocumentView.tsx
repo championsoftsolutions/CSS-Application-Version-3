@@ -1045,7 +1045,8 @@ export default function GridDocumentView({ doc, style, autoFocus: enableAutoFocu
   const usePopup = rowEntry === 'popup' || rowEntry === 'both'
   const popupOnly = rowEntry === 'popup'
   // the row being edited in the popup; snap = the row before editing (Cancel puts it back), null for a new row
-  const [rowForm, setRowForm] = useState<{ ri: number; isNew: boolean; snap: any | null } | null>(null)
+  // view = the row may not be edited (form / DC / row read-only, Row Control false) → read-only popup
+  const [rowForm, setRowForm] = useState<{ ri: number; isNew: boolean; snap: any | null; view: boolean } | null>(null)
   const [rowFormErr, setRowFormErr] = useState<Record<string, string>>({})
   // the row last clicked — highlighted, also on a read-only row (which never becomes the active row)
   const [hiRow, setHiRow] = useState<number | null>(null)
@@ -1676,7 +1677,7 @@ export default function GridDocumentView({ doc, style, autoFocus: enableAutoFocu
     // setGridRows above may have set expr fields (e.g. combo) — apply Fill now so
     // chkfild/test1 get their values without waiting for a user interaction.
     void (svc as any)._applyRowFillFields?.(doc.name, doc.tableName, newRowIdx)
-    if (openPopup) { closeInlineDropdowns(); setRowFormErr({}); setRowForm({ ri: newRowIdx, isNew: true, snap: null }); return }
+    if (openPopup) { closeInlineDropdowns(); setRowFormErr({}); setRowForm({ ri: newRowIdx, isNew: true, snap: null, view: false }); return }
     // Scroll to bottom (new row visible) AND back to the left edge (first column,
     // e.g. LEDGER NAME) — without this, tabbing out of the last column of a wide
     // grid leaves the view scrolled right, so the new row appears to start at
@@ -2956,9 +2957,12 @@ export default function GridDocumentView({ doc, style, autoFocus: enableAutoFocu
   const openRowForm = (ri: number) => {
     if (!rows[ri]) return
     closeInlineDropdowns()
-    setActiveRow(ri); svc.setActiveRowIndex(doc.name, ri); setHiRow(ri)
+    const view = rowLocked(ri)
+    // a read-only row never becomes the active row (same as clicking it) — it is only highlighted
+    if (!view) { setActiveRow(ri); svc.setActiveRowIndex(doc.name, ri) }
+    setHiRow(ri)
     setRowFormErr({})
-    setRowForm({ ri, isNew: false, snap: { ...rows[ri] } })
+    setRowForm({ ri, isNew: false, snap: view ? null : { ...rows[ri] }, view })
   }
   /** Required fields of the popup row (Allow Empty off) — returns the errors, empty = OK */
   const rowFormErrors = (ri: number): Record<string, string> => {
@@ -3007,6 +3011,37 @@ export default function GridDocumentView({ doc, style, autoFocus: enableAutoFocu
       setRowForm(null); setRowFormErr({})
       svc.runSchemeActions(17, doc.name, rowForm.ri)      // OnRowChange — the row is complete
       if (thenAdd) setTimeout(() => addRow(undefined, true), 0)
+    }, 120)
+  }
+  /** a row the popup may not edit: grid disabled, row.readonly from a script, Row Control false */
+  const rowLocked = (ri: number): boolean => {
+    const row = rows[ri]
+    if (!row) return true
+    if (isDisabled || svc.rowOverrides?.[doc.name]?.[ri]?.readonly) return true
+    if (!doc.rowControl || !String(doc.rowControl).trim()) return false
+    try { return !fsEvalExpr(doc.rowControl, buildRowExprScope(row, ri)) } catch { return false }
+  }
+  /** the row up (-1) / down (+1) from the popup's row, or null — a read-only row opens read-only */
+  const rowFormStep = (dir: 1 | -1): number | null => {
+    if (!rowForm) return null
+    const i = rowForm.ri + dir
+    return i >= 0 && i < rows.length ? i : null
+  }
+  /** Previous / Next: the current row is checked and completed like OK, then the other row opens.
+   *  Next on the last row adds a new row when the grid allows new rows. */
+  const goRowForm = (dir: 1 | -1) => {
+    if (!rowForm) return
+    const cur = rowForm.ri
+    const target = rowFormStep(dir)
+    // a read-only row was only viewed: nothing to check or complete
+    if (rowForm.view) { if (target !== null) openRowForm(target); return }
+    ;(document.activeElement as HTMLElement | null)?.blur()   // a cell's pending commit goes in first
+    setTimeout(() => {
+      const errs = rowFormErrors(cur)
+      if (Object.keys(errs).length) { setRowFormErr(errs); toast.error(Object.values(errs)[0]); return }
+      svc.runSchemeActions(17, doc.name, cur)              // OnRowChange — the row is complete
+      if (target !== null) openRowForm(target)
+      else if (dir === 1 && doc.allowNewRow && !isDisabled) { setRowForm(null); setRowFormErr({}); setTimeout(() => addRow(undefined, true), 0) }
     }, 120)
   }
 
@@ -3294,13 +3329,14 @@ export default function GridDocumentView({ doc, style, autoFocus: enableAutoFocu
                 data-rowindex={ri}
                 className={isHi ? 'css-grid-hirow' : undefined}
                 onClick={() => { setHiRow(ri); if (!rowReadonly) { if (aRow !== ri) (svc as any).triggerAutoOpen?.(doc.name, ri); setActiveRow(ri); svc.setActiveRowIndex(doc.name, ri) } }}
-                onDoubleClick={() => { if (usePopup && !rowReadonly) openRowForm(ri) }}
+                onDoubleClick={() => { if (usePopup) openRowForm(ri) }}   // a read-only row opens read-only
                 onContextMenu={e => {
                   // nothing this grid allows → keep the browser's own menu (copy / paste in a cell)
-                  if (isDisabled || (!doc.allowNewRow && !doc.allowDelRow && !usePopup)) return
+                  // (a read-only grid with Row Entry popup still gets the menu, for View Row)
+                  if ((isDisabled && !usePopup) || (!doc.allowNewRow && !doc.allowDelRow && !usePopup)) return
                   e.preventDefault()
                   setColMenu(null)
-                  setRowMenu({ x: e.clientX, y: e.clientY, ri, ro: (rowOverride?.readonly ?? false) || rowCtrlReadonly })
+                  setRowMenu({ x: e.clientX, y: e.clientY, ri, ro: rowReadonly })
                 }}
                 onKeyDown={e => {
                   // Tab out of the last editable cell of the active row
@@ -3384,8 +3420,9 @@ export default function GridDocumentView({ doc, style, autoFocus: enableAutoFocu
                   position: 'sticky', left: 0, background: rowBg ?? (isHi ? hiBg : (ri % 2 === 0 ? '#fff' : '#fafafa')),
                   fontWeight: isHi ? 700 : undefined,
                   zIndex: 1 }}>
-                  {usePopup && !rowReadonly
-                    ? <button type="button" title="Edit row (double-click the row)" aria-label={`Edit row ${ri + 1}`}
+                  {usePopup
+                    ? <button type="button" title={rowReadonly ? 'View row — read only (double-click the row)' : 'Edit row (double-click the row)'}
+                        aria-label={rowReadonly ? `View row ${ri + 1} (read only)` : `Edit row ${ri + 1}`}
                         onClick={e => { e.stopPropagation(); openRowForm(ri) }}
                         style={{ display: 'inline-flex', alignItems: 'center', gap: 3, border: 'none', background: 'transparent', cursor: 'pointer',
                           padding: 0, font: 'inherit', color: 'inherit' }}>
@@ -3594,11 +3631,18 @@ export default function GridDocumentView({ doc, style, autoFocus: enableAutoFocu
           isNew={rowForm.isNew}
           canAddMore={!!doc.allowNewRow}
           focusKey={`${ri}:${rowForm.isNew}`}
+          nav={(() => {
+            const prev = rowFormStep(-1), next = rowFormStep(1)
+            const canNew = !!doc.allowNewRow && !isDisabled && !rowForm.view
+            return { pos: ri + 1, total: rows.length, canPrev: prev !== null, canNext: next !== null || canNew,
+              nextIsNew: next === null && canNew, onPrev: () => goRowForm(-1), onNext: () => goRowForm(1) }
+          })()}
+          readOnly={rowForm.view}
           onCancel={cancelRowForm}
           onOk={okRowForm}
           renderField={(fld: any) => {
             const f = fld as IField
-            const locked = !!f.readonly || !!(rowOverride?.fieldOverrides?.[f.name]?.readonly) || (f.exprMode === 'expr' && f.isCalculated !== false)
+            const locked = rowForm.view || !!f.readonly || !!(rowOverride?.fieldOverrides?.[f.name]?.readonly) || (f.exprMode === 'expr' && f.isCalculated !== false)
             return (
               <SmartField
                 field={f}
@@ -3611,7 +3655,8 @@ export default function GridDocumentView({ doc, style, autoFocus: enableAutoFocu
                 onProgrammaticChange={(name, val) => setProgrammaticCell(ri, name, val)}
                 disabled={!(f as any).allowSubButton && locked}
                 readOnly={(f as any).allowSubButton ? false : locked}
-                subReadonly={false}
+                // read-only popup: the sub button still opens its pop grid, read-only
+                subReadonly={rowForm.view}
                 appName={svc.appName}
                 formValues={svc.values}
                 appVars={svc.appVars}
@@ -3627,10 +3672,10 @@ export default function GridDocumentView({ doc, style, autoFocus: enableAutoFocu
 
     {rowMenu && createPortal((() => {
       const items: { label: string; icon: string; on: () => void; enabled: boolean; danger?: boolean }[] = [
-        ...(usePopup ? [{ label: 'Edit Row', icon: '✎', enabled: !rowMenu.ro, on: () => openRowForm(rowMenu.ri) }] : []),
-        { label: 'Insert Row Above', icon: '↥', enabled: !!doc.allowNewRow, on: () => addRow(rowMenu.ri) },
-        { label: 'Insert Row Below', icon: '↧', enabled: !!doc.allowNewRow, on: () => addRow(rowMenu.ri + 1 < rows.length ? rowMenu.ri + 1 : undefined) },
-        { label: `Delete Row ${rowMenu.ri + 1}`, icon: '✕', enabled: !!doc.allowDelRow && !rowMenu.ro, danger: true, on: () => deleteRow(rowMenu.ri) },
+        ...(usePopup ? [{ label: rowMenu.ro ? 'View Row' : 'Edit Row', icon: '✎', enabled: true, on: () => openRowForm(rowMenu.ri) }] : []),
+        { label: 'Insert Row Above', icon: '↥', enabled: !!doc.allowNewRow && !isDisabled, on: () => addRow(rowMenu.ri) },
+        { label: 'Insert Row Below', icon: '↧', enabled: !!doc.allowNewRow && !isDisabled, on: () => addRow(rowMenu.ri + 1 < rows.length ? rowMenu.ri + 1 : undefined) },
+        { label: `Delete Row ${rowMenu.ri + 1}`, icon: '✕', enabled: !!doc.allowDelRow && !rowMenu.ro && !isDisabled, danger: true, on: () => deleteRow(rowMenu.ri) },
       ]
       const W = 200
       const left = Math.max(8, Math.min(rowMenu.x, window.innerWidth - W - 8))
