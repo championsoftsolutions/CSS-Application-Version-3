@@ -92,6 +92,26 @@ function buildSearchQuery(schema: any, appVars: Record<string, any> = {}): { sql
   const cols: ColDef[]        = []
   let joinIdx = 1
 
+  // A header DC kept in another table (einve: dc4 → shipdet) is a 1:1 row whose own
+  // PK (<table>id) holds the master id — LEFT JOIN it and read its fields from there.
+  const srcOf = new Map<string, string>()          // field name (lc) → table alias
+  {
+    const aliasOfTbl = new Map<string, string>()
+    for (const doc of allDocs) {
+      if (doc.asGrid || doc.asPopGrid) continue
+      const t = String(doc.tableName || '').trim().toLowerCase()
+      if (!t || t === tbl) continue
+      if (!aliasOfTbl.has(t)) {
+        const a = `x${aliasOfTbl.size + 1}`
+        aliasOfTbl.set(t, a)
+        joinParts.push(`LEFT JOIN "${t}" ${a} ON ${a}."${t}id" = t1."${pkCol}"`)
+      }
+      for (const f of doc.fields || []) if (f?.name && !srcOf.has(f.name.toLowerCase())) srcOf.set(f.name.toLowerCase(), aliasOfTbl.get(t)!)
+    }
+    for (const f of (masterDoc.fields || [])) if (f?.name) srcOf.delete(f.name.toLowerCase())
+  }
+  const src = (name: string) => srcOf.get(String(name).toLowerCase()) ?? 't1'
+
   for (const f of headerFields) {
     const isRef = f.isReference && f.sql?.sourceField && f.sql?.sourceTable
     if (isRef) {
@@ -100,10 +120,10 @@ function buildSearchQuery(schema: any, appVars: Record<string, any> = {}): { sql
       const refPK      = f.sql.sourceField.toLowerCase()
       const dispField  = (f.sql.fields?.length > 1 ? f.sql.fields[1] : (f.sql.fields?.[0] ?? refPK)).toLowerCase()
       const alias      = `j${joinIdx++}`
-      joinParts.push(`LEFT JOIN ${isCrossSchema1 ? refTable : `"${refTable}"`} ${alias} ON t1."${f.name}" = ${alias}."${refPK}"`)
+      joinParts.push(`LEFT JOIN ${isCrossSchema1 ? refTable : `"${refTable}"`} ${alias} ON ${src(f.name)}."${f.name}" = ${alias}."${refPK}"`)
       selectParts.push(`${alias}."${dispField}" AS "${f.name}"`)
     } else {
-      selectParts.push(`t1."${f.name}" AS "${f.name}"`)
+      selectParts.push(`${src(f.name)}."${f.name}" AS "${f.name}"`)
     }
     cols.push({ name: f.name, caption: resolveC(f.caption || f.name), isNum: f.fieldType === 'numeric', isDate: f.fieldType === 'date' || f.fieldType === 'datetime', dateMode: f.dateMode, isBinary: f.fieldType === 'binary' })
   }

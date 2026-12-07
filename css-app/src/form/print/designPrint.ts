@@ -90,7 +90,23 @@ export function buildPrintData(svc: any, design: IPrintDesign): PrintData {
  * For a list (Select) field both forms are returned: its id and its text — the SQL may
  * compare either (e.g. `ordmasid = :iono` needs the id, `docid = :iono` the text).
  */
+/** A date that arrived as a timestamp at LOCAL midnight ("2026-10-03T18:30:00.000Z" — a DB date of 4 Oct
+ *  read in IST, e.g. a report row passed to the print) → "2026-10-04". As a timestamp it was bound as
+ *  text and Postgres refused `date = varchar`; a real time of day is left as it is. */
+function sqlDateParam(v: any): any {
+  const s = v instanceof Date ? v.toISOString() : v
+  if (typeof s !== 'string' || !/^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}(:\d{2}(\.\d+)?)?(Z|[+-]\d{2}:?\d{2})$/i.test(s.trim())) return v
+  const d = new Date(s)
+  if (isNaN(d.getTime()) || d.getHours() || d.getMinutes() || d.getSeconds() || d.getMilliseconds()) return v
+  const p = (n: number) => String(n).padStart(2, '0')
+  return `${d.getFullYear()}-${p(d.getMonth() + 1)}-${p(d.getDate())}`
+}
+
 function sqlParamValue(svc: any, name: string): { id: any; text: any } {
+  const r = sqlParamValueRaw(svc, name)
+  return { id: sqlDateParam(r.id), text: sqlDateParam(r.text) }
+}
+function sqlParamValueRaw(svc: any, name: string): { id: any; text: any } {
   const values: Record<string, any> = svc?.values ?? {}
   const n = name.toLowerCase()
   if (n === 'recordid' || n === 'recid') { const v = svc?.recid ?? values.recid ?? null; return { id: v, text: v } }
@@ -122,6 +138,8 @@ export async function buildPrintDataAsync(svc: any, design: IPrintDesign): Promi
     try {
       let params = byId
       let res: any = await queryData(svc.appName, q.sql, params)
+      // the server answers an SQL error with status:false (HTTP 200) — it read as "no rows"; say so
+      if (res?.data?.status === false) console.warn(`[print SQL] ${q.name} failed: ${res.data.message}`, params)
       let rows: any[] = res?.data?.rows ?? []
       // No rows with the ids of list fields? try their text (what you usually type in Test)
       if (!rows.length && hasTextVariant) {

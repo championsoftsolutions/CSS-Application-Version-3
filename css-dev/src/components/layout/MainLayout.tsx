@@ -1,9 +1,10 @@
-import { useState } from 'react'
+import { useState, useEffect } from 'react'
 import { Outlet, useNavigate, useLocation } from 'react-router-dom'
 import { useAuthStore } from '../../store/auth'
 import toast, { Toaster } from 'react-hot-toast'
 import { useIdleLogout } from '../../hooks/useIdleLogout'
 import TwoFactorModal from '../TwoFactorModal'
+import { NexGenWord } from '../NexGenBrand'
 import { useAskNotificationPermission, useIdleNotification, notifySessionExpired } from '../../hooks/useIdleNotification'
 
 // ── Idle logout settings ─────────────────────────────────────────────────────
@@ -24,12 +25,25 @@ const NAV = [
   { path: '/home/pages',     icon: PagesIcon,    label: 'Pages' },
   { path: '/home/dashboard', icon: DashIcon,     label: 'Dashboard' },
   { path: '/home/cview',     icon: CViewIcon,    label: 'cView' },
+  { path: '/home/sql',       icon: SqlIcon,      label: 'SQL Editor' },
   { path: '/home/menu',      icon: MenuIcon,     label: 'Menu Builder' },
   { path: '/home/functions', icon: JSIcon,       label: 'JS Functions' },
   { path: '/home/settings',  icon: SettingsIcon, label: 'Settings' },
   { path: '/home/release-notes', icon: NotesIcon, label: 'Release Notes' },
   // { path: '/home/parameters', icon: ParamsIcon,  label: 'App Parameters' },
 ]
+
+/** SQL Editor (pages/sql): schema tree, tabbed SQL editors, results */
+function SqlIcon() {
+  return (
+    <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round">
+      <ellipse cx="12" cy="5" rx="8" ry="3"/>
+      <path d="M4 5v6c0 1.66 3.58 3 8 3s8-1.34 8-3V5"/>
+      <path d="M4 11v6c0 1.66 3.58 3 8 3"/>
+      <path d="M17 15l-2 2.5 2 2.5M20 15l2 2.5-2 2.5"/>
+    </svg>
+  )
+}
 
 /** what changed in each build (tools/release.js) */
 function NotesIcon() {
@@ -130,7 +144,24 @@ export default function MainLayout() {
   const { user, app, logout } = useAuthStore()
   const navigate  = useNavigate()
   const location  = useLocation()
-  const [collapsed, setCollapsed] = useState(false)
+  const [collapsedPref, setCollapsed] = useState(false)
+  // Phones: the side menu is a drawer (☰ in the topbar), always shown full width when open
+  const [isMobile, setIsMobile] = useState(() => typeof window !== 'undefined' && window.matchMedia('(max-width: 767px)').matches)
+  const [drawerOpen, setDrawerOpen] = useState(false)
+  useEffect(() => {
+    const mq = window.matchMedia('(max-width: 767px)')
+    const h = () => { setIsMobile(mq.matches); if (!mq.matches) setDrawerOpen(false) }
+    mq.addEventListener('change', h)
+    return () => mq.removeEventListener('change', h)
+  }, [])
+  useEffect(() => { setDrawerOpen(false) }, [location.pathname])   // choosing a page closes the drawer
+  useEffect(() => {
+    if (!drawerOpen) return
+    const h = (e: KeyboardEvent) => { if (e.key === 'Escape') setDrawerOpen(false) }
+    window.addEventListener('keydown', h)
+    return () => window.removeEventListener('keydown', h)
+  }, [drawerOpen])
+  const collapsed = collapsedPref && !isMobile
   const [show2fa, setShow2fa]     = useState(false)
 
   const handleLogout = () => { logout(); navigate('/login') }
@@ -193,6 +224,12 @@ export default function MainLayout() {
         <TwoFactorModal app={app} username={user.username} onClose={() => setShow2fa(false)} />
       )}
 
+      {/* ── Phone: backdrop behind the open drawer ─────────────────────────── */}
+      {isMobile && drawerOpen && (
+        <div onClick={() => setDrawerOpen(false)} aria-hidden="true"
+          style={{ position: 'fixed', inset: 0, background: 'rgba(13,26,58,.45)', zIndex: 1199 }} />
+      )}
+
       {/* ── Sidebar ──────────────────────────────────────────────────────── */}
       <aside style={{
         width: W, minHeight: '100vh', background: '#0d1a3a',
@@ -200,6 +237,11 @@ export default function MainLayout() {
         transition: 'width .2s ease', overflow: 'hidden',
         flexShrink: 0, position: 'relative', zIndex: 100,
         boxShadow: '2px 0 16px rgba(0,0,0,.25)',
+        ...(isMobile ? {
+          position: 'fixed', top: 0, left: 0, bottom: 0, minHeight: 0, zIndex: 1200, overflowY: 'auto',
+          transform: drawerOpen ? 'none' : 'translateX(-100%)', transition: 'transform .2s ease',
+          visibility: drawerOpen ? 'visible' : 'hidden',
+        } : {}),
       }}>
 
         {/* Logo */}
@@ -208,15 +250,15 @@ export default function MainLayout() {
           borderBottom: '1px solid rgba(255,255,255,.08)',
           display: 'flex', alignItems: 'center', gap: 10,
           cursor: 'pointer', transition: 'padding .2s',
-        }} onClick={() => setCollapsed(c => !c)}>
+        }} onClick={() => isMobile ? setDrawerOpen(false) : setCollapsed(c => !c)}>
           {LOGO(28)}
           {!collapsed && (
             <div>
-              <div style={{ color: '#fff', fontWeight: 800, fontSize: 13, letterSpacing: '0.04em', lineHeight: 1.2 }}>
-                CSS Developer Studio
+              <div style={{ lineHeight: 1, marginBottom: 6 }}>
+                <NexGenWord color="#fff" size={18} />
               </div>
-              <div style={{ color: 'rgba(255,255,255,.4)', fontSize: 10, fontFamily: "'JetBrains Mono', monospace", letterSpacing: '0.06em' }}>
-                v3.1
+              <div style={{ color: 'rgba(255,255,255,.55)', fontSize: 10, fontFamily: "'JetBrains Mono', monospace", letterSpacing: '0.01em', whiteSpace: 'nowrap' }}>
+                Developer Studio · v3.1
               </div>
             </div>
           )}
@@ -346,11 +388,19 @@ export default function MainLayout() {
           height: 52, background: '#fff',
           borderBottom: '1px solid #e5e8f0',
           display: 'flex', alignItems: 'center',
-          padding: '0 24px', gap: 16,
+          padding: isMobile ? '0 12px' : '0 24px', gap: isMobile ? 10 : 16,
           boxShadow: '0 1px 4px rgba(0,0,0,.06)',
           flexShrink: 0,
         }}>
-          <div style={{ flex: 1, fontSize: 13, color: '#6b7280' }}>
+          {isMobile && (
+            <button onClick={() => setDrawerOpen(true)} aria-label="Open menu" aria-expanded={drawerOpen} style={{
+              width: 36, height: 36, borderRadius: 8, border: '1px solid #e5e8f0', background: '#fff', cursor: 'pointer',
+              display: 'flex', alignItems: 'center', justifyContent: 'center', color: '#0d1a3a', flexShrink: 0,
+            }}>
+              <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" aria-hidden="true"><path d="M4 6h16M4 12h16M4 18h16" /></svg>
+            </button>
+          )}
+          <div style={{ flex: 1, minWidth: 0, fontSize: 13, color: '#6b7280', whiteSpace: 'nowrap', overflow: 'hidden', textOverflow: 'ellipsis' }}>
             {location.pathname.split('/').filter(Boolean).map((seg, i, arr) => (
               <span key={i}>
                 <span style={{ color: i === arr.length - 1 ? '#0d1a3a' : '#9ca3af', fontWeight: i === arr.length - 1 ? 600 : 400, textTransform: 'capitalize' }}>
@@ -374,7 +424,7 @@ export default function MainLayout() {
         </div>
 
         {/* Page content */}
-        <div style={{ flex: 1, padding: '28px 28px', overflow: 'auto' }}>
+        <div style={{ flex: 1, padding: isMobile ? '14px 12px' : '28px 28px', overflow: 'auto' }}>
           <Outlet />
         </div>
       </main>

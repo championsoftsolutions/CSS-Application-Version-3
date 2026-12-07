@@ -46,7 +46,8 @@ const PUNCH_LABELS: Record<number, string> = {
 const PUNCH_COLORS: Record<number, string> = {
   0:'green', 1:'blue', 2:'amber', 3:'amber', 4:'gray', 5:'gray', 15:'gray'
 }
-const VERIFY_LABELS: Record<number, string> = { 0:'Fingerprint', 1:'PIN', 2:'Card', 15:'Face' }
+// device verify codes (byte 26 of the log record): 1 Fingerprint, 15 Face, 0 / 3 Password, 2 / 4 Card
+const VERIFY_LABELS: Record<number, string> = { 0:'Password', 1:'Fingerprint', 2:'Card', 3:'Password', 4:'Card', 15:'Face' }
 
 function today()    { return new Date().toISOString().slice(0, 10) }
 function monthStart() {
@@ -75,6 +76,42 @@ function toIST(d: string) {
     hour:'2-digit', minute:'2-digit', second:'2-digit',
     hour12: false, timeZone: 'Asia/Kolkata',
   }).replace(/(\d+)\/(\d+)\/(\d+),/, '$3-$2-$1')
+}
+
+// ── Attendance Summary (ESSL.SUMMARY) — one row per employee per IST day ─────
+interface SumPunch { t: string; type: number; io: 'in' | 'out' | null; dup: boolean }
+interface SumPair { in: string | null; out: string | null; hours: number }
+interface SumRec {
+  emp_id: string; punch_date: string; first_in: string; last_out: string
+  total_punches: string | number; hours_present: string | number; devices?: string
+  // In→Out pairs: by device In/Out state ('status') or in time order ('order'); repeats within 2 min marked dup
+  punches?: SumPunch[]; pairs?: SumPair[]; pair_mode?: 'status' | 'order'
+  valid_punches?: number; dup_count?: number; worked_hours?: number; break_hours?: number; missing_out?: boolean; missing_in?: boolean
+}
+/** "7.5" → "7h 30m" */
+function fmtHours(h: string | number) {
+  const n = Number(h); if (!isFinite(n) || n <= 0) return '0h 00m'
+  let hh = Math.floor(n), mm = Math.round((n - hh) * 60); if (mm === 60) { hh++; mm = 0 }
+  return `${hh}h ${String(mm).padStart(2, '0')}m`
+}
+/** "2026-12-07 09:05:00" → "09:05:00" */
+const timeOf = (s?: string) => String(s ?? '').slice(11, 19) || '—'
+const uniqDevices = (s?: string) => [...new Set(String(s ?? '').split(',').map(x => x.trim()).filter(Boolean))]
+
+function exportSummaryCSV(rows: SumRec[], filename: string) {
+  const header = 'Emp ID,Date,First In (IST),Last Out (IST),Punches,Repeats,Worked Hours,Break Hours,Span Hours,Missing Out,Missing In,Paired By,In-Out Pairs,Devices'
+  const lines = rows.map(r => [
+    r.emp_id, r.punch_date, timeOf(r.first_in), timeOf(r.last_out),
+    r.total_punches, r.dup_count ?? 0, Number(r.worked_hours ?? 0).toFixed(2), Number(r.break_hours ?? 0).toFixed(2),
+    Number(r.hours_present).toFixed(2), r.missing_out ? 'Yes' : '', r.missing_in ? 'Yes' : '',
+    r.pair_mode === 'status' ? 'In/Out state' : 'Time order',
+    (r.pairs ?? []).map(p => `${p.in ?? '?'}-${p.out ?? '?'}`).join(' '), uniqDevices(r.devices).join(' '),
+  ].map(v => `"${String(v).replace(/"/g, '""')}"`).join(','))
+  const blob = new Blob([[header, ...lines].join('\n')], { type: 'text/csv' })
+  const a = document.createElement('a')
+  a.href = URL.createObjectURL(blob)
+  a.download = filename
+  a.click()
 }
 
 function exportCSV(rows: AttRec[], filename: string) {
@@ -137,6 +174,17 @@ export default function PunchingMachine() {
   const [attPage, setAttPage]       = useState(1)
   const [loadingAtt, setLoadingAtt] = useState(false)
   const PAGE_SIZE = 200
+
+  // ── Attendance Summary state ─────────────────────────────────────────────
+  const [sumDevice, setSumDevice]   = useState('ALL')
+  const [sumFrom, setSumFrom]       = useState(monthStart())
+  const [sumTo, setSumTo]           = useState(today())
+  const [sumEmp, setSumEmp]         = useState('')
+  const [sumRows, setSumRows]       = useState<SumRec[]>([])
+  const [sumDone, setSumDone]       = useState(false)
+  const [loadingSum, setLoadingSum] = useState(false)
+  const [sumOpen, setSumOpen]       = useState<Set<string>>(new Set())   // rows with the punch list shown
+  const toggleSum = (k: string) => setSumOpen(s => { const n = new Set(s); n.has(k) ? n.delete(k) : n.add(k); return n })
 
   // ── Load apps (only those with esslEnabled = true in Security settings) ─────
   useEffect(() => {
@@ -321,6 +369,24 @@ export default function PunchingMachine() {
     } catch (e: any) { toast.error(e.message) }
     finally { setLoadingAtt(false) }
   }
+
+  // ── Attendance Summary ───────────────────────────────────────────────────
+  const loadSummary = async () => {
+    if (!selectedApp) return
+    if (sumFrom && sumTo && sumFrom > sumTo) { toast.error('From Date is after To Date'); return }
+    setLoadingSum(true)
+    try {
+      const { data } = await execPlugin(selectedApp, 'com.css.essl', 'ESSL.SUMMARY', {
+        from_date: sumFrom, to_date: sumTo, emp_id: sumEmp.trim(),
+        device_id: sumDevice === 'ALL' ? '' : sumDevice,
+      })
+      if (!data.status) throw new Error(data.message)
+      setSumRows(data.data || []); setSumDone(true); setSumOpen(new Set())
+    } catch (e: any) { toast.error(e.message || 'Summary failed') }
+    finally { setLoadingSum(false) }
+  }
+  // another application → its own summary
+  useEffect(() => { setSumRows([]); setSumDone(false); setSumDevice('ALL') }, [selectedApp])
 
   // ── Download all records for export ──────────────────────────────────────
   const downloadAllForExport = async (fmt: 'csv') => {
@@ -674,6 +740,139 @@ export default function PunchingMachine() {
               </div>
             </div>
           )}
+        </Card>
+
+        {/* ── Attendance Summary — first in / last out per employee per day ── */}
+        <Card>
+          <div style={{ padding:'16px 20px', borderBottom:'1px solid var(--border)', display:'flex', alignItems:'center', justifyContent:'space-between' }}>
+            <div style={{ fontFamily:'var(--font-head)', fontWeight:700, fontSize:15 }}>
+              🕘 Attendance Summary
+              {sumRows.length > 0 && (
+                <span style={{ marginLeft:10, fontSize:12, fontWeight:500, color:'var(--text3)' }}>
+                  {sumRows.length.toLocaleString()} employee-days · {new Set(sumRows.map(r => r.emp_id)).size} employees
+                </span>
+              )}
+            </div>
+            {sumRows.length > 0 && (
+              <Btn size="sm" variant="ghost" onClick={() => { exportSummaryCSV(sumRows, `attendance_summary_${sumFrom}_${sumTo}.csv`); toast.success(`Exported ${sumRows.length} rows`) }}>
+                ↓ Export CSV
+              </Btn>
+            )}
+          </div>
+
+          {/* Filter row */}
+          <div style={{ padding:'16px 20px', borderBottom:'1px solid var(--border)', display:'grid', gridTemplateColumns:'1fr 150px 150px 150px auto', gap:12, alignItems:'flex-end' }}>
+            <Field label="Device">
+              <select value={sumDevice} onChange={e => setSumDevice(e.target.value)} aria-label="Summary device">
+                <option value="ALL">All Devices</option>
+                {devices.map(d => <option key={d.device_id} value={d.device_id}>{d.name}</option>)}
+              </select>
+            </Field>
+            <Field label="From Date">
+              <input type="date" value={sumFrom} onChange={e => setSumFrom(e.target.value)} aria-label="Summary from date" />
+            </Field>
+            <Field label="To Date">
+              <input type="date" value={sumTo} onChange={e => setSumTo(e.target.value)} aria-label="Summary to date" />
+            </Field>
+            <Field label="Employee ID">
+              <input value={sumEmp} onChange={e => setSumEmp(e.target.value)} placeholder="All employees" aria-label="Summary employee ID"
+                onKeyDown={e => { if (e.key === 'Enter') loadSummary() }} />
+            </Field>
+            <div style={{ marginBottom:16 }}>
+              <Btn onClick={loadSummary} loading={loadingSum}>📊 Show Summary</Btn>
+            </div>
+          </div>
+
+          {/* Quick presets */}
+          <div style={{ padding:'8px 20px', borderBottom:'1px solid var(--border)', display:'flex', gap:8, flexWrap:'wrap', alignItems:'center' }}>
+            {[
+              { label:'Today',       from:today(),      to:today() },
+              { label:'Yesterday',   from:(() => { const d=new Date(); d.setDate(d.getDate()-1); return d.toISOString().slice(0,10) })(),
+                                     to:  (() => { const d=new Date(); d.setDate(d.getDate()-1); return d.toISOString().slice(0,10) })() },
+              { label:'This Week',   from:(() => { const d=new Date(); d.setDate(d.getDate()-d.getDay()); return d.toISOString().slice(0,10) })(), to:today() },
+              { label:'This Month',  from:monthStart(), to:today() },
+              { label:'Last Month',  from:(() => { const d=new Date(); d.setDate(1); d.setMonth(d.getMonth()-1); return d.toISOString().slice(0,10) })(),
+                                     to:  (() => { const d=new Date(); d.setDate(0); return d.toISOString().slice(0,10) })() },
+            ].map(p => (
+              <button key={p.label} onClick={() => { setSumFrom(p.from); setSumTo(p.to) }} style={{
+                padding:'3px 10px', borderRadius:6, border:'1px solid var(--border)',
+                background:'var(--bg3)', color:'var(--text2)', fontSize:11, cursor:'pointer', transition:'all .15s',
+              }}
+                onMouseEnter={e => { e.currentTarget.style.borderColor='var(--accent)'; e.currentTarget.style.color='var(--accent)' }}
+                onMouseLeave={e => { e.currentTarget.style.borderColor='var(--border)'; e.currentTarget.style.color='var(--text2)' }}
+              >
+                {p.label}
+              </button>
+            ))}
+            <span style={{ marginLeft:'auto', fontSize:11, color:'var(--text3)' }}>
+              Worked = sum of In→Out pairs (device In/Out state; time order when it is missing or all In / all Out) · repeats within 2 min ignored · Break = gaps between pairs
+            </span>
+          </div>
+
+          <Table
+            empty={loadingSum ? 'Loading…' : sumDone ? 'No punches in this period' : 'Choose a period and click Show Summary'}
+            cols={[
+              { key:'emp_id',     label:'Emp ID', render:(_v,r) => <span style={{ fontFamily:'var(--font-mono)', fontSize:12 }}>{r.emp_id}</span> },
+              { key:'punch_date', label:'Date',   render:(_v,r) => <span style={{ fontFamily:'var(--font-mono)', fontSize:12 }}>{r.punch_date}</span> },
+              { key:'first_in',   label:'First In', render:(_v,r) => <span style={{ fontFamily:'var(--font-mono)', fontSize:12, color:'var(--green, #16a34a)' }}>{timeOf(r.first_in)}</span> },
+              { key:'last_out',   label:'Last Out', render:(_v,r) => Number(r.total_punches) > 1
+                  ? <span style={{ fontFamily:'var(--font-mono)', fontSize:12, color:'var(--accent)' }}>{timeOf(r.last_out)}</span>
+                  : <span style={{ fontSize:12, color:'var(--text3)' }} title="Only one punch this day">—</span> },
+              { key:'total_punches', label:'Punches', render:(_v,r) => {
+                  const k = `${r.emp_id}|${r.punch_date}`, open = sumOpen.has(k)
+                  return (
+                    <div>
+                      <button type="button" onClick={() => toggleSum(k)} aria-expanded={open} aria-label={`Punch list of ${r.emp_id} on ${r.punch_date}`}
+                        title="Show every punch and the In→Out pairs"
+                        style={{ background:'none', border:'1px solid var(--border)', borderRadius:6, padding:'2px 8px', fontSize:12, cursor:'pointer', color:'var(--text)' }}>
+                        {open ? '▾' : '▸'} {r.total_punches}{r.dup_count ? <span style={{ color:'var(--text3)' }}> ({r.dup_count} repeat)</span> : null}
+                      </button>
+                      {open && (
+                        <div style={{ marginTop:8, display:'flex', flexDirection:'column', gap:6, minWidth:260 }}>
+                          <div style={{ display:'flex', flexWrap:'wrap', gap:4 }}>
+                            {(r.punches ?? []).map((p: SumPunch, i: number) => (
+                              <span key={i} title={p.dup ? 'Repeat within 2 min — ignored' : p.io ? (p.io === 'in' ? 'Device state: In' : 'Device state: Out') : 'No device In/Out state'}
+                                style={{ fontFamily:'var(--font-mono)', fontSize:11, padding:'1px 6px', borderRadius:4, background:'var(--bg3)',
+                                  color: p.dup ? 'var(--text3)' : 'var(--text)', textDecoration: p.dup ? 'line-through' : 'none' }}>
+                                {p.t}{p.io && r.pair_mode === 'status'
+                                  ? <b style={{ marginLeft:4, color: p.io === 'in' ? 'var(--green, #16a34a)' : 'var(--accent)' }}>{p.io === 'in' ? 'IN' : 'OUT'}</b> : null}
+                              </span>
+                            ))}
+                          </div>
+                          {(r.pairs ?? []).map((p: SumPair, i: number) => (
+                            <div key={i} style={{ fontFamily:'var(--font-mono)', fontSize:11, color:'var(--text2)' }}>
+                              {p.in ? <span style={{ color:'var(--green, #16a34a)' }}>{p.in}</span> : <span style={{ color:'var(--amber, #d97706)' }}>no In</span>}
+                              {' → '}
+                              {p.out ? <span style={{ color:'var(--accent)' }}>{p.out}</span> : <span style={{ color:'var(--amber, #d97706)' }}>no Out</span>}
+                              {p.in && p.out ? <> · {fmtHours(p.hours)}</> : null}
+                            </div>
+                          ))}
+                          <div style={{ fontSize:10, color:'var(--text3)' }}>
+                            Paired by {r.pair_mode === 'status' ? 'device In/Out state' : 'time order (no usable device In/Out state)'}
+                          </div>
+                        </div>
+                      )}
+                    </div>
+                  )
+                } },
+              { key:'worked_hours', label:'Worked', render:(_v,r) => (r.valid_punches ?? Number(r.total_punches)) <= 1
+                  ? <Badge color="amber">Single punch</Badge>
+                  : <span style={{ display:'inline-flex', alignItems:'center', gap:6 }} title={`Span (Last Out − First In): ${fmtHours(r.hours_present)}`}>
+                      <span style={{ fontFamily:'var(--font-mono)', fontSize:12, fontWeight:600 }}>{fmtHours(r.worked_hours ?? r.hours_present)}</span>
+                      {r.missing_out && <Badge color="amber">Missing Out</Badge>}
+                      {r.missing_in && <Badge color="amber">Missing In</Badge>}
+                    </span> },
+              { key:'break_hours', label:'Break', render:(_v,r) => Number(r.break_hours) > 0
+                  ? <span style={{ fontFamily:'var(--font-mono)', fontSize:12, color:'var(--text2)' }}>{fmtHours(r.break_hours ?? 0)}</span>
+                  : <span style={{ fontSize:12, color:'var(--text3)' }}>—</span> },
+              { key:'devices', label:'Devices', render:(_v,r) => (
+                  <span style={{ fontSize:12, color:'var(--text2)' }}>
+                    {uniqDevices(r.devices).map(id => devices.find(d => d.device_id === id)?.name || id).join(', ')}
+                  </span>
+                ) },
+            ]}
+            rows={sumRows}
+          />
         </Card>
 
       </>)}

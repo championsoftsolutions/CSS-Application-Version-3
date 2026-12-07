@@ -46,6 +46,9 @@ export interface IFieldElement extends IElBase {
   format: ValueFormat
   labelStyle?: ILabelStyle   // the label's own look; unset parts follow the element style
   hideColon?: boolean        // no ":" between label and value
+  shape?:  'rect' | 'rounded' | 'circle'   // format 'image': same as an image element
+  radius?: number
+  fit?:    'contain' | 'cover'
 }
 /** Style of a field's label (the value keeps the element's style). */
 export interface ILabelStyle {
@@ -55,7 +58,13 @@ export interface IImageElement extends IElBase {
   type: 'image'
   src: string          // uploaded picture (data: URL)
   srcField?: string    // OR take the picture path/URL from a field: garimage, dc1.logo, q1.imgpath …
+  shape?:   'rect' | 'rounded' | 'circle'   // unset = rect; circle = round (oval when the box is not square)
+  radius?:  number     // mm — corner radius of 'rounded' (default 3)
+  fit?:     'contain' | 'cover'             // unset = contain (whole picture); cover = fill the shape, edges cropped
 }
+/** Corner radius of an image element: '50%' (circle), mm (rounded) or 0. */
+export const imageRadius = (el: { shape?: string; radius?: number }): number | '50%' =>
+  el.shape === 'circle' ? '50%' : el.shape === 'rounded' ? Math.max(0, el.radius ?? 3) : 0
 /** QR code — value may contain {{field}} placeholders (e.g. {{docid}} or a URL). */
 export interface IQrElement extends IElBase { type: 'qrcode'; value: string; level?: 'L' | 'M' | 'Q' | 'H' }
 /** Code 128 barcode — value may contain {{field}} placeholders. */
@@ -107,6 +116,7 @@ export interface IGridElement extends IElBase {
   cells:       IGridCell[][] // [row][col]
   borders:     'all' | 'outer' | 'rows' | 'none'
   borderColor?: string
+  rowHeight?:  number        // header / footer table: mm per row (minimum; grows with the text); unset = rows fill the box
 }
 
 export type IPrintElement = ITextElement | IFieldElement | IImageElement | IQrElement | IBarcodeElement | ILineElement | IBoxElement | IGridElement
@@ -129,6 +139,9 @@ export interface IPrintColumn {
   expr?: string             // calculated column: e.g. qty * rate, round(amount * 5 / 100, 2) — field is then just its key
   format:  ValueFormat
   total:   boolean
+  /** Same value on consecutive rows: unset = print on every row; 'merge' = one cell spanning those rows;
+   *  'noRepeat' = print on the first row only. A run also ends where such a column on its left changes. */
+  sameValue?: 'merge' | 'noRepeat'
 }
 
 /** Cross-tab (matrix): rows = rowFields, columns = distinct values of colField, cells = values. */
@@ -172,6 +185,7 @@ export interface IPrintTable {
   titleColor?:     string
   gapBefore?:  number        // mm of space above the table
   width?:      number        // mm; default = full content width
+  x?:          number        // mm from the left margin — the first table of a row (a table beside another uses gapLeft)
   sameRow?:    boolean       // print BESIDE the previous table (side by side) instead of below it
   gapLeft?:    number        // mm between this table and the one on its left (sameRow)
   hideWhenEmpty?: boolean    // no rows → print nothing (no title, no header). Default true
@@ -363,11 +377,15 @@ export function normalizeDesign(d: IPrintDesign): IPrintDesign {
   }
 }
 
-/** Tables grouped into rows: a table with sameRow joins the row of the table before it. */
+/** Tables grouped into rows: a table with sameRow joins the row of the table before it — only when both
+ *  print in the same place (body / footer …). A row takes its first table's placement, so a body table
+ *  beside a footer table never printed, and a footer table beside a body table printed twice. */
 export function tableRows(tables: IPrintTable[]): { t: IPrintTable; i: number }[][] {
   const rows: { t: IPrintTable; i: number }[][] = []
+  const place = (t: IPrintTable) => t.placement ?? 'body'
   tables.forEach((t, i) => {
-    if (t.sameRow && rows.length) rows[rows.length - 1].push({ t, i })
+    const prev = rows[rows.length - 1]
+    if (t.sameRow && prev && place(prev[prev.length - 1].t) === place(t)) prev.push({ t, i })
     else rows.push([{ t, i }])
   })
   return rows

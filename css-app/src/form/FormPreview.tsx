@@ -15,6 +15,7 @@ import DebugPanel from './components/DebugPanel'
 import ListViewMode from './layout/ListViewMode'
 import { acquireRecordLock, releaseRecordLock, releaseRecordLockBeacon } from '../api'
 import { dpdpService } from '../services/DPDPService'
+import { applyVoicePrefill } from './service/voicePrefill'
 
 // ── Public API: <FormPreview page={...} /> ─────────────────────────────────
 interface FormPreviewProps {
@@ -149,16 +150,25 @@ function FormShell({ openRecId, initialValues, onSaveClose, onValues, onModified
       // the setFieldValue calls back to default values — causing NaN / blank fields
       // on the second popup open (params applied, then wiped by late _initNew).
       const extra: Record<string, any> = {}
+      // __prefill = chatbot "new advance payment kaveri 25000 for diesel": party / amount / narration, matched to
+      // this screen's fields after the new entry is ready (the chatbot does not know the field names)
+      const { __prefill, ...initVals } = initialValues || {}
       if (initialValues) {
-        Object.entries(initialValues).forEach(([field, value]) => {
+        Object.entries(initVals).forEach(([field, value]) => {
           if (value !== undefined && value !== null && value !== '')
             extra[field] = value
         })
       }
-      svc.newForm(extra)
+      const ready = svc.newForm(extra)
       // Opened from a link to create a record (report "Add Group" → Ledger Group with its parent):
       // start on the form, not the screen's default List View
       if (initialValues && Object.keys(initialValues).length) svc.setFormMode('page')
+      if (__prefill && typeof __prefill === 'object') {
+        Promise.resolve(ready).then(() => applyVoicePrefill(svc, __prefill)).then(({ filled, missed }) => {
+          if (filled.length) toast.success(`Filled — ${filled.join(' · ')}`, { duration: 5000 })
+          if (missed.length) toast(`Not found on this screen: ${missed.join(', ')} — please enter it.`, { icon: 'ℹ️', duration: 6000 })
+        }).catch(() => { /* the entry stays as a plain new entry */ })
+      }
     }
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [])
@@ -580,7 +590,9 @@ export function normalise(page: any): IFormMeta {
       showAttachment: page.buttons?.showAttachment ?? false,
       showTask:       page.buttons?.showTask       ?? false,
       showAudit:      !!page.buttons?.showAudit,
+      showAiFill:     !!page.buttons?.showAiFill,   // 📄 Fill from invoice (form/service/invoiceFill.ts)
     },
+    aiFillHint: page.aiFillHint,
     functions: page.functions,
     styles: parseStyles(page.styles),
     _rawStyles: page.styles,  // keep raw for responsive re-parse on resize
@@ -643,6 +655,7 @@ function normaliseDoc(doc: any) {
     rowEntry:      doc.rowEntry === 'popup' || doc.rowEntry === 'both' ? doc.rowEntry : undefined,
     rowEntryCols:  doc.rowEntryCols,
     rowEntryWidth: doc.rowEntryWidth,
+    mobileCols:    doc.mobileCols,     // mobile view: Row Entry popup columns (default 1)
   }
 }
 

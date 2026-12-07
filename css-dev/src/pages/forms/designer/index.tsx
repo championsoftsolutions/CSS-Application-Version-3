@@ -5,7 +5,7 @@ import toast from 'react-hot-toast'
 import {
   IFormBase, IDocumentData, IField, IFieldValidator, IDbTrigger, ContainerType, ContainerItem,
   FieldType, InputType, FieldRelation, RelationType,
-  defaultField, defaultGroup, defaultDocument, defaultFormBase, uid,
+  defaultField, defaultGroup, defaultDocument, defaultFormBase, uid, groupId,
 } from '../../../types/form'
 import { useAuthStore } from '../../../store/auth'
 import ActionPanel from '../ActionPanel'
@@ -15,6 +15,7 @@ import MDMapPanel from '../MDMapPanel'
 import PrintTab from '../print/PrintTab'
 import FormLayoutDesigner from './FormLayoutDesigner'
 import VisualDesigner from './VisualDesigner'
+import AiNotesFromSample from './AiNotesFromSample'
 import MonacoEditor from '@monaco-editor/react'
 import { useEditLock, EditLockBanner } from '../../../hooks/useEditLock'
 
@@ -175,6 +176,51 @@ function syncFieldRelations(
 // ── Constants ─────────────────────────────────────────────────────────────────
 const TOP_TABS_BASE = ['Documents', 'Action', 'Fill', 'Post', 'Map', 'Print', 'DataStore', 'Functions', 'Properties', 'Styles', 'Designer', 'Visual Designer', 'Schema', 'Preview']
 const DOC_SUBTABS = ['Fields', 'Properties', 'Styles']
+// Top tabs in three groups: building the screen, its logic, and what it outputs
+const TAB_GROUPS: { label: string; tabs: string[] }[] = [
+  { label: 'Build',  tabs: ['Documents', 'Designer', 'Visual Designer', 'Properties', 'Styles'] },
+  { label: 'Logic',  tabs: ['Action', 'Fill', 'Post', 'Map', 'Functions', 'DataStore'] },
+  { label: 'Output', tabs: ['Print', 'Schema', 'Preview'] },
+]
+
+// Designer topbar icons (16px, stroke = currentColor)
+const dIcon = (d: React.ReactNode, size = 16) => (
+  <svg width={size} height={size} viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">{d}</svg>
+)
+const DI = {
+  back:    dIcon(<path d="M15 18l-6-6 6-6" />, 18),
+  chevron: dIcon(<path d="M6 9l6 6 6-6" />, 14),
+  save:    dIcon(<><path d="M19 21H5a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h11l5 5v11a2 2 0 0 1-2 2z" /><path d="M17 21v-8H7v8M7 3v5h8" /></>),
+  lock:    dIcon(<><rect x="4" y="11" width="16" height="10" rx="2" /><path d="M8 11V7a4 4 0 0 1 8 0v4" /></>),
+  copy:    dIcon(<><rect x="9" y="9" width="12" height="12" rx="2" /><path d="M5 15H4a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2h9a2 2 0 0 1 2 2v1" /></>),
+  saveAs:  dIcon(<><path d="M12 3v12M7 10l5 5 5-5" /><path d="M5 21h14" /></>),
+  eraser:  dIcon(<><path d="M20 20H9l-6-6 10-10 7 7-6 6" /><path d="M6 11l7 7" /></>),
+  trash:   dIcon(<><path d="M3 6h18M8 6V4h8v2M19 6l-1 14H6L5 6" /><path d="M10 11v6M14 11v6" /></>),
+}
+
+/** One row of the designer's More menu */
+function MenuItem({ icon, label, hint, onClick, danger, disabled, autoFocus }: {
+  icon: React.ReactNode; label: string; hint?: string; onClick: () => void; danger?: boolean; disabled?: boolean; autoFocus?: boolean
+}) {
+  const [hover, setHover] = useState(false)
+  const color = disabled ? '#9ca3af' : danger ? '#b91c1c' : '#111827'
+  return (
+    <button role="menuitem" type="button" disabled={disabled} autoFocus={autoFocus} onClick={onClick} title={hint}
+      onMouseEnter={() => setHover(true)} onMouseLeave={() => setHover(false)} onFocus={() => setHover(true)} onBlur={() => setHover(false)}
+      style={{
+        display: 'flex', alignItems: 'flex-start', gap: 10, width: '100%', textAlign: 'left', padding: '8px 10px',
+        border: 'none', borderRadius: 7, cursor: disabled ? 'not-allowed' : 'pointer', fontFamily: 'inherit',
+        background: hover && !disabled ? (danger ? '#fef2f2' : '#f3f4f6') : 'transparent', color, outline: 'none',
+      }}>
+      <span style={{ marginTop: 1, display: 'flex', color: disabled ? '#9ca3af' : danger ? '#dc2626' : '#6b7280' }}>{icon}</span>
+      <span style={{ display: 'flex', flexDirection: 'column', gap: 1 }}>
+        <span style={{ fontSize: 13, fontWeight: 600 }}>{label}</span>
+        {hint && <span style={{ fontSize: 11.5, color: '#6b7280', fontWeight: 400 }}>{hint}</span>}
+      </span>
+    </button>
+  )
+}
+
 const FIELD_TABS = ['Field Info', 'Appearance', 'Data Source', 'Expression', 'Validation', 'Events', 'Pop Events', 'Styles']
 const LAYOUTS: IFormBase['layout'][] = ['default', 'tabbed', 'header-tabbed-footer']
 const VIEW_MODES: IFormBase['viewMode'][] = ['page', 'list']
@@ -200,13 +246,16 @@ interface Props {
   formName: string
   formCaption: string
   initialData?: any | null   // full IFormBase JSON from datafile — null for new form
+  /** new form only: 'grid' → also start with a grid document (dc2, table <formName>1) */
+  template?: 'grid'
   onClose: () => void
-  onSave: (form: IFormBase) => void | Promise<void>
+  /** resolves false when the save failed (the designer then keeps showing "Unsaved changes") */
+  onSave: (form: IFormBase) => void | boolean | Promise<void | boolean>
   onDelete?: () => void | Promise<void>
   onOpenForm?: (name: string, caption: string, data: any) => void
 }
 
-export default function FormDesigner({ formName, formCaption, initialData, onClose, onSave, onDelete, onOpenForm }: Props) {
+export default function FormDesigner({ formName, formCaption, template, initialData, onClose, onSave, onDelete, onOpenForm }: Props) {
   // Another developer (or another tab) has this form open → read-only, Save disabled
   const editLock = useEditLock('form', initialData ? formName : null)
   const { user, app: appName } = useAuthStore()
@@ -362,8 +411,14 @@ export default function FormDesigner({ formName, formCaption, initialData, onClo
           )
 
           // Normalize groups — rebuild ContainerItem.field from fieldByKey
+          // A repeated group id (older forms) gets a fresh id so each group is its own.
+          const seenGroupIds = new Set<string>()
           const normalizedGroups = (doc.groups || []).map((g: any) => ({
-            id: g.id || `g_${uid()}`,
+            id: (() => {
+              const id = g.id && !seenGroupIds.has(String(g.id)) ? String(g.id) : groupId()
+              seenGroupIds.add(id)
+              return id
+            })(),
             title: g.title || 'Default Group',
             showTitle: g.showTitle !== false,
             collapsible: g.collapsible !== false,  // preserve false; undefined/true → true
@@ -468,7 +523,8 @@ export default function FormDesigner({ formName, formCaption, initialData, onClo
           showPrint: src.buttons?.showPrint ?? false,
           showAttachment: src.buttons?.showAttachment ?? false,
           showTask: src.buttons?.showTask ?? false,
-        },
+          showAiFill: src.buttons?.showAiFill ?? false,   // css-app: 📄 Fill from invoice (AI reads a bill PDF / photo)
+        } as any,
         // Normalize events — old schema uses onUserFormXxx keys
         events: src.events || {},
         // Preserve tables[] if present
@@ -590,7 +646,19 @@ export default function FormDesigner({ formName, formCaption, initialData, onClo
   const { baseForm, dc1, defaultGrp, allDocs } = buildInitialState()
 
   const [form, setForm] = useState<IFormBase>(baseForm)
-  const [docs, setDocs] = useState<IDocumentData[]>(allDocs || [dc1])
+  const [docs, setDocs] = useState<IDocumentData[]>(() => {
+    if (allDocs) return allDocs
+    if (template !== 'grid') return [dc1]
+    // New Form → "Header + grid": a grid document for the item rows next to the header
+    const grp = defaultGroup()
+    grp.title = 'Details'
+    const grid: IDocumentData = {
+      ...defaultDocument(formName),
+      name: 'dc2', caption: 'Details', tScreen: formName, tableName: `${formName}1`,
+      dcNo: 2, asGrid: true, fields: [], groups: [grp],
+    }
+    return [dc1, grid]
+  })
   const [activeDoc, setActiveDoc] = useState(0)
   const [activeGroupId, setActiveGroupId] = useState<string | number | null>(
     allDocs ? (allDocs[0]?.groups?.[0]?.id ?? null) : defaultGrp.id
@@ -747,7 +815,14 @@ export default function FormDesigner({ formName, formCaption, initialData, onClo
   }
 
   // ── Field type dropdown state ───────────────────────────────────────────────
-  const [fieldDropdown, setFieldDropdown] = useState<{ gid: string | number; x: number; y: number; openUp: boolean } | null>(null)
+  // afterKey: opened by right-clicking a field → the new field goes right below it (else at the end of the group)
+  const [fieldDropdown, setFieldDropdown] = useState<{ gid: string | number; x: number; y: number; openUp: boolean; afterKey?: string } | null>(null)
+  // Right-click in the field list → the Add Field menu at the mouse
+  const openFieldMenuAt = (e: React.MouseEvent, gid: string | number, afterKey?: string) => {
+    e.preventDefault(); e.stopPropagation()
+    const openUp = window.innerHeight - e.clientY < 340
+    setFieldDropdown({ gid, x: Math.min(e.clientX, window.innerWidth - 200), y: e.clientY, openUp, afterKey })
+  }
 
   // ── Field name search (across all docs) ─────────────────────────────────────
   const [fieldSearch, setFieldSearch] = useState('')
@@ -903,7 +978,7 @@ export default function FormDesigner({ formName, formCaption, initialData, onClo
   ]
 
   // ── Field ops ─────────────────────────────────────────────────────────────────
-  const addFieldToGroup = (gid: string | number, typeDef: typeof FIELD_TYPES[number]) => {
+  const addFieldToGroup = (gid: string | number, typeDef: typeof FIELD_TYPES[number], afterKey?: string) => {
     const f = defaultField(formName, doc.name)
     f.fieldType = typeDef.fieldType
     f.modeOfEntry = typeDef.modeOfEntry
@@ -917,9 +992,11 @@ export default function FormDesigner({ formName, formCaption, initialData, onClo
     }
     updateDoc({
       fields: [...doc.fields, f],
-      groups: doc.groups.map(g =>
-        g.id === gid ? { ...g, items: [...g.items, item] } : g
-      ),
+      groups: doc.groups.map(g => {
+        if (g.id !== gid) return g
+        const at = afterKey ? g.items.findIndex(it => String(it.id) === afterKey) : -1
+        return { ...g, items: at >= 0 ? [...g.items.slice(0, at + 1), item, ...g.items.slice(at + 1)] : [...g.items, item] }
+      }),
     })
     setActiveField(f)
     setActiveGroupId(gid)
@@ -1154,7 +1231,11 @@ export default function FormDesigner({ formName, formCaption, initialData, onClo
     console.groupEnd()
 
     setIsCopyForm(false)
-    onSave(out)
+    const snap = snapRef.current
+    setSaving(true)
+    Promise.resolve(onSave(out))
+      .then((ok: unknown) => { if (ok !== false) { setSavedSnap(snap); setSavedOnce(true) } })
+      .finally(() => setSaving(false))
   }
 
   // Helper used by Copy To — builds the same output as handleSave without saving
@@ -1194,6 +1275,42 @@ export default function FormDesigner({ formName, formCaption, initialData, onClo
   }
 
 
+  // ── Unsaved changes · Ctrl+S · More menu ─────────────────────────────────────
+  // The designer edits `form` + `docs`. Their JSON is compared with the copy taken once the designer has
+  // settled after opening (its first effects adjust the loaded schema) and again after each successful save.
+  const snapshot = React.useMemo(() => { try { return JSON.stringify({ form, docs }) } catch { return '' } }, [form, docs])
+  const snapRef = useRef(snapshot)
+  snapRef.current = snapshot
+  const [savedSnap, setSavedSnap] = useState<string | null>(null)
+  const [savedOnce, setSavedOnce] = useState(false)
+  const [saving, setSaving] = useState(false)
+  const [moreOpen, setMoreOpen] = useState(false)
+  useEffect(() => { const t = setTimeout(() => setSavedSnap(snapRef.current), 800); return () => clearTimeout(t) }, [])
+  const dirty = savedSnap !== null && snapshot !== savedSnap
+  // browser tab close / reload with unsaved changes → the browser's own "Leave site?" prompt
+  useEffect(() => {
+    if (!dirty) return
+    const h = (e: BeforeUnloadEvent) => { e.preventDefault(); e.returnValue = '' }
+    window.addEventListener('beforeunload', h)
+    return () => window.removeEventListener('beforeunload', h)
+  }, [dirty])
+  const closeDesigner = () => {
+    if (dirty && !window.confirm('This form has unsaved changes. Leave without saving?')) return
+    onClose()
+  }
+  // Ctrl+S / ⌘S anywhere in the designer saves (the browser's "Save page" is suppressed)
+  const saveRef = useRef<() => void>(() => {})
+  useEffect(() => {
+    const h = (e: KeyboardEvent) => {
+      if ((e.ctrlKey || e.metaKey) && !e.altKey && !e.shiftKey && e.key.toLowerCase() === 's') {
+        e.preventDefault()
+        saveRef.current()
+      }
+    }
+    window.addEventListener('keydown', h)
+    return () => window.removeEventListener('keydown', h)
+  }, [])
+
   // ── Clear All Events ──────────────────────────────────────────────────────
   // Clears events on: all fields in every DC, all DC-level events,
   // and the top-level form events object. popevents are intentionally left intact.
@@ -1218,6 +1335,8 @@ export default function FormDesigner({ formName, formCaption, initialData, onClo
     setClearEventsConfirm(false)
   }
 
+
+  saveRef.current = () => { if (!saving) handleSave() }
 
   // ── Shared styles ─────────────────────────────────────────────────────────────
   const tabStyle = (active: boolean): React.CSSProperties => ({
@@ -1251,72 +1370,110 @@ export default function FormDesigner({ formName, formCaption, initialData, onClo
       display: 'flex', flexDirection: 'column', fontFamily: "'Outfit', sans-serif",
     }}>
 
-      {/* ── Topbar ── */}
+      {/* Phones: one pane at a time in the Fields view, a lighter topbar */}
+      <style>{`
+        .des-mobile-only { display: none !important; }
+        @media (max-width: 767px) {
+          .des-mobile-only { display: inline-flex !important; }
+          .des-kbd, .des-namebadge, .des-more-label, .des-tabgroup-label { display: none !important; }
+          .des-split .des-left { width: 100% !important; border-right: none !important; }
+          .des-split[data-hasfield="1"] .des-left { display: none !important; }
+          .des-split[data-hasfield="0"] .des-right { display: none !important; }
+          .des-right-body { padding: 14px 12px !important; }
+        }
+      `}</style>
+      {/* ── Topbar: back · caption + name + save state │ More ▾ · Save ── */}
       <div style={{
-        height: 46, display: 'flex', alignItems: 'center', justifyContent: 'space-between',
+        height: 54, display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 12,
         padding: '0 16px', borderBottom: '1px solid #e5e7eb', flexShrink: 0,
       }}>
-        <div style={{ display: 'flex', alignItems: 'center', gap: 10 }}>
-          <button onClick={onClose} style={{ background: 'none', border: 'none', cursor: 'pointer', color: '#6b7280', fontSize: 18, padding: '0 4px' }}>←</button>
-          <span style={{ fontWeight: 600, fontSize: 14, color: '#111' }}>
-            {formCaption} - [ {formName} ]
-          </span>
-        </div>
-        <div style={{ display: 'flex', gap: 8 }}>
-          <button onClick={() => {
-              setCopyToNewName('')
-              setCopyToNewCaption('')
-              setCopyToError('')
-              setCopyToModal(true)
-            }}
-            style={{ padding: '7px 18px', borderRadius: 7, border: '1.5px solid #374151', background: '#fff', color: '#374151', fontSize: 13, fontWeight: 600, cursor: 'pointer' }}>
-            Copy To
-          </button>
-          <button onClick={() => {
-              setSaveAsName('')
-              setSaveAsCaption('')
-              setSaveAsError('')
-              setSaveAsModal(true)
-            }}
-            style={{ padding: '7px 18px', borderRadius: 7, border: '1.5px solid #374151', background: '#fff', color: '#374151', fontSize: 13, fontWeight: 600, cursor: 'pointer' }}>
-            Save As
-          </button>
-          {/* Clear All Events — with inline confirm */}
-          {clearEventsConfirm ? (
-            <div style={{ display: 'flex', alignItems: 'center', gap: 6 }}>
-              <span style={{ fontSize: 12, color: '#b91c1c', fontWeight: 600, whiteSpace: 'nowrap' }}>Clear all events?</span>
-              <button
-                onClick={handleClearAllEvents}
-                style={{ padding: '7px 14px', borderRadius: 7, border: 'none', background: '#dc2626', color: '#fff', fontSize: 13, fontWeight: 700, cursor: 'pointer' }}
-              >Yes</button>
-              <button
-                onClick={() => setClearEventsConfirm(false)}
-                style={{ padding: '7px 14px', borderRadius: 7, border: '1.5px solid #e5e7eb', background: '#fff', color: '#374151', fontSize: 13, fontWeight: 600, cursor: 'pointer' }}
-              >No</button>
+        <div style={{ display: 'flex', alignItems: 'center', gap: 12, minWidth: 0 }}>
+          <button onClick={closeDesigner} title="Back to the form list" aria-label="Back to the form list" style={{
+            width: 32, height: 32, borderRadius: 8, border: '1px solid #e5e7eb', background: '#fff', cursor: 'pointer',
+            color: '#374151', display: 'flex', alignItems: 'center', justifyContent: 'center', flexShrink: 0,
+          }}>{DI.back}</button>
+          <div style={{ minWidth: 0 }}>
+            <div style={{ display: 'flex', alignItems: 'center', gap: 8, minWidth: 0 }}>
+              <span style={{ fontWeight: 700, fontSize: 15, color: '#111827', whiteSpace: 'nowrap', overflow: 'hidden', textOverflow: 'ellipsis' }}>
+                {formCaption || formName}
+              </span>
+              <span title="Form name" className="des-namebadge" style={{
+                fontFamily: "'JetBrains Mono', monospace", fontSize: 11, color: '#475569', background: '#f1f5f9',
+                border: '1px solid #e2e8f0', borderRadius: 5, padding: '1px 6px', flexShrink: 0,
+              }}>{formName}</span>
+              {!initialData && (
+                <span style={{ fontSize: 10.5, fontWeight: 700, color: '#1d4ed8', background: '#eff6ff', border: '1px solid #bfdbfe', borderRadius: 5, padding: '1px 6px', flexShrink: 0 }}>NEW</span>
+              )}
             </div>
-          ) : (
-            <button
-              onClick={() => setClearEventsConfirm(true)}
-              style={{ padding: '7px 18px', borderRadius: 7, border: '1.5px solid #b91c1c', background: '#fff', color: '#b91c1c', fontSize: 13, fontWeight: 600, cursor: 'pointer' }}
-              title="Clear all event handlers in all fields, DCs and form"
-            >🗑 Clear Events</button>
+            <div aria-live="polite" style={{ fontSize: 11.5, marginTop: 2, color: dirty ? '#b45309' : '#6b7280', display: 'flex', alignItems: 'center', gap: 5, minHeight: 15 }}>
+              {saving ? 'Saving…'
+                : dirty ? <><span style={{ width: 7, height: 7, borderRadius: '50%', background: '#f59e0b' }} />Unsaved changes</>
+                : savedOnce ? 'All changes saved' : ''}
+            </div>
+          </div>
+        </div>
+
+        <div style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
+          {/* Clear all events — confirm inline (opened from the More menu) */}
+          {clearEventsConfirm && (
+            <div style={{ display: 'flex', alignItems: 'center', gap: 6, padding: '4px 6px 4px 10px', borderRadius: 8, background: '#fef2f2', border: '1px solid #fecaca' }}>
+              <span style={{ fontSize: 12, color: '#b91c1c', fontWeight: 600, whiteSpace: 'nowrap' }}>Clear every event handler in this form?</span>
+              <button onClick={handleClearAllEvents}
+                style={{ padding: '5px 12px', borderRadius: 6, border: 'none', background: '#dc2626', color: '#fff', fontSize: 12, fontWeight: 700, cursor: 'pointer' }}>Clear events</button>
+              <button onClick={() => setClearEventsConfirm(false)} autoFocus
+                style={{ padding: '5px 12px', borderRadius: 6, border: '1px solid #e5e7eb', background: '#fff', color: '#374151', fontSize: 12, fontWeight: 600, cursor: 'pointer' }}>Keep</button>
+            </div>
           )}
-          {onDelete && initialData && (
-            <button disabled={editLock.readOnly} title={editLock.readOnly ? editLock.message : undefined} onClick={async () => {
-              if (!window.confirm(`Delete form "${formCaption || formName}"? This cannot be undone.`)) return
-              await onDelete()
-            }} style={{
-              padding: '7px 18px', borderRadius: 7, border: '1.5px solid #dc2626',
-              background: '#fff', color: '#dc2626', fontSize: 13, fontWeight: 600, cursor: editLock.readOnly ? 'not-allowed' : 'pointer',
-              opacity: editLock.readOnly ? 0.45 : 1,
-            }}>🗑 Delete</button>
-          )}
-          <button onClick={handleSave} disabled={editLock.readOnly} title={editLock.readOnly ? editLock.message : undefined} style={{
-            padding: '7px 18px', borderRadius: 7, border: 'none',
-            background: editLock.readOnly ? '#9ca3af' : '#111', color: '#fff', fontSize: 13, fontWeight: 600,
-            cursor: editLock.readOnly ? 'not-allowed' : 'pointer',
-            display: 'flex', alignItems: 'center', gap: 6,
-          }}>{editLock.readOnly ? '🔒 Save' : '💾 Save'}</button>
+
+          {/* More ▾ — the less used and the destructive actions, away from Save */}
+          <div style={{ position: 'relative' }}>
+            <button onClick={() => setMoreOpen(o => !o)} aria-haspopup="menu" aria-expanded={moreOpen} title="More actions"
+              style={{
+                padding: '7px 12px', borderRadius: 8, border: '1px solid #d1d5db', background: moreOpen ? '#f3f4f6' : '#fff',
+                color: '#374151', fontSize: 13, fontWeight: 600, cursor: 'pointer', display: 'flex', alignItems: 'center', gap: 6, fontFamily: 'inherit',
+              }}><span className="des-more-label">More</span> {DI.chevron}</button>
+            {moreOpen && (
+              <>
+                <div onMouseDown={() => setMoreOpen(false)} style={{ position: 'fixed', inset: 0, zIndex: 998 }} />
+                <div role="menu" onKeyDown={e => { if (e.key === 'Escape') setMoreOpen(false) }} style={{
+                  position: 'absolute', right: 0, top: 'calc(100% + 6px)', zIndex: 999, background: '#fff',
+                  border: '1px solid #e5e7eb', borderRadius: 10, boxShadow: '0 12px 32px rgba(15,23,42,.14)', padding: 6, minWidth: 240,
+                }}>
+                  <MenuItem icon={DI.copy} label="Copy To…" hint="Copy this form to a new form name" autoFocus onClick={() => {
+                    setMoreOpen(false)
+                    setCopyToNewName(''); setCopyToNewCaption(''); setCopyToError(''); setCopyToModal(true)
+                  }} />
+                  <MenuItem icon={DI.saveAs} label="Save As…" hint="Save a copy under a new name" onClick={() => {
+                    setMoreOpen(false)
+                    setSaveAsName(''); setSaveAsCaption(''); setSaveAsError(''); setSaveAsModal(true)
+                  }} />
+                  <div style={{ height: 1, background: '#f1f5f9', margin: '6px 4px' }} />
+                  <MenuItem icon={DI.eraser} label="Clear all events" hint="Empty every event handler in fields, DCs and form" danger onClick={() => {
+                    setMoreOpen(false); setClearEventsConfirm(true)
+                  }} />
+                  {onDelete && initialData && (
+                    <MenuItem icon={DI.trash} label="Delete form" hint={editLock.readOnly ? editLock.message : 'Delete this form — cannot be undone'} danger
+                      disabled={editLock.readOnly} onClick={async () => {
+                        setMoreOpen(false)
+                        if (!window.confirm(`Delete form "${formCaption || formName}"?\n\nIts data tables are DROPPED (all records) and its CSS records removed. This cannot be undone.\nIf a table cannot be dropped (another table or view depends on it) nothing is deleted.`)) return
+                        await onDelete()
+                      }} />
+                  )}
+                </div>
+              </>
+            )}
+          </div>
+
+          <button onClick={handleSave} disabled={editLock.readOnly || saving} title={editLock.readOnly ? editLock.message : 'Save (Ctrl+S)'} style={{
+            padding: '7px 16px', borderRadius: 8, border: 'none',
+            background: editLock.readOnly ? '#9ca3af' : '#0747bd', color: '#fff', fontSize: 13, fontWeight: 600,
+            cursor: editLock.readOnly ? 'not-allowed' : saving ? 'wait' : 'pointer', fontFamily: 'inherit',
+            display: 'flex', alignItems: 'center', gap: 7, boxShadow: editLock.readOnly ? 'none' : '0 1px 2px rgba(7,71,189,.3)',
+          }}>
+            {editLock.readOnly ? DI.lock : DI.save}
+            {saving ? 'Saving…' : 'Save'}
+            {!editLock.readOnly && <span className="des-kbd" style={{ fontSize: 10.5, fontWeight: 500, opacity: .75, border: '1px solid rgba(255,255,255,.35)', borderRadius: 4, padding: '0 4px' }}>Ctrl S</span>}
+          </button>
         </div>
       </div>
       <EditLockBanner lock={editLock} />
@@ -1368,7 +1525,13 @@ export default function FormDesigner({ formName, formCaption, initialData, onClo
 
       {/* ── Main tabs ── */}
       <div style={{ display: 'flex', alignItems: 'center', gap: 2, padding: '0 16px', borderBottom: '1px solid #e5e7eb', flexShrink: 0, overflowX: 'auto' }}>
-        {TOP_TABS.map(t => <button key={t} style={tabStyle(topTab === t)} onClick={() => setTopTab(t)}>{t}</button>)}
+        {TAB_GROUPS.map((g, gi) => (
+          <React.Fragment key={g.label}>
+            {gi > 0 && <span aria-hidden="true" style={{ width: 1, height: 18, background: '#e5e7eb', margin: '0 8px', flexShrink: 0 }} />}
+            <span className="des-tabgroup-label" style={{ fontSize: 10, fontWeight: 700, letterSpacing: '.08em', textTransform: 'uppercase', color: '#9ca3af', padding: '0 4px 0 2px', flexShrink: 0 }}>{g.label}</span>
+            {g.tabs.filter(t => TOP_TABS.includes(t)).map(t => <button key={t} style={tabStyle(topTab === t)} onClick={() => setTopTab(t)}>{t}</button>)}
+          </React.Fragment>
+        ))}
       </div>
 
       {/* ── Body ── */}
@@ -1436,10 +1599,10 @@ export default function FormDesigner({ formName, formCaption, initialData, onClo
 
           {/* Split */}
           {docSubTab === 'Fields' ? (
-            <div style={{ flex: 1, display: 'flex', overflow: 'hidden' }}>
+            <div className="des-split" data-hasfield={activeField ? '1' : '0'} style={{ flex: 1, display: 'flex', overflow: 'hidden' }}>
 
               {/* Left: groups */}
-              <div style={{ width: 520, borderRight: '1px solid #e5e7eb', display: 'flex', flexDirection: 'column', overflow: 'hidden' }}>
+              <div className="des-left" style={{ width: 520, borderRight: '1px solid #e5e7eb', display: 'flex', flexDirection: 'column', overflow: 'hidden' }}>
 
                 {/* Search bar */}
                 <div style={{ padding: '8px 10px 6px', borderBottom: '1px solid #f3f4f6', flexShrink: 0, background: '#fff' }}>
@@ -1562,6 +1725,7 @@ export default function FormDesigner({ formName, formCaption, initialData, onClo
                           onDrop={e => { e.preventDefault(); e.stopPropagation(); handleGroupDrop() }}
                           onDragEnd={resetGroupDrag}
                           onClick={() => setActiveGroupId(activeGroupId === group.id ? null : group.id)}
+                          onContextMenu={e => openFieldMenuAt(e, group.id)}
                           style={{
                             display: 'flex', alignItems: 'center', padding: '7px 10px',
                             background: dragGroupId === group.id ? 'rgba(0,0,0,.04)' : '#f9fafb',
@@ -1623,6 +1787,7 @@ export default function FormDesigner({ formName, formCaption, initialData, onClo
                         {activeGroupId === group.id && (
                           <div
                             style={{ border: '1px solid #e5e7eb', borderTop: 'none', borderRadius: '0 0 6px 6px', overflow: 'hidden', minHeight: 40 }}
+                            onContextMenu={e => openFieldMenuAt(e, group.id)}
                             onDragOver={e => {
                               // Allow drop on empty group area
                               if (group.items.length === 0) { e.preventDefault(); setOverFieldGid(group.id); setOverFieldKey('__empty__') }
@@ -1653,7 +1818,7 @@ export default function FormDesigner({ formName, formCaption, initialData, onClo
                                 border: overFieldGid === group.id ? '2px dashed #0747bd' : '2px dashed transparent',
                                 borderRadius: '0 0 6px 6px',
                               }}>
-                                No fields — click + to add or drag here
+                                No fields — click + or right-click to add, or drag here
                               </div>
                             ) : group.items.map(item => {
                               const fld = doc.fields.find(f => f.key === item.id)
@@ -1682,6 +1847,7 @@ export default function FormDesigner({ formName, formCaption, initialData, onClo
                                   onDrop={e => { e.preventDefault(); e.stopPropagation(); handleFieldDrop() }}
                                   onDragEnd={resetFieldDrag}
                                   onClick={() => setActiveField(fld)}
+                                  onContextMenu={e => openFieldMenuAt(e, group.id, String(item.id))}
                                   style={{
                                     display: 'flex', alignItems: 'center', gap: 10,
                                     padding: '8px 12px', cursor: 'grab', fontSize: 13,
@@ -1777,11 +1943,16 @@ export default function FormDesigner({ formName, formCaption, initialData, onClo
               </div>
 
               {/* Right: Field inspector */}
-              <div style={{ flex: 1, display: 'flex', flexDirection: 'column', overflow: 'hidden' }}>
+              <div className="des-right" style={{ flex: 1, display: 'flex', flexDirection: 'column', overflow: 'hidden' }}>
                 {activeField ? (
                   <>
-                    <div style={{ padding: '12px 20px', borderBottom: '1px solid #e5e7eb', fontWeight: 700, fontSize: 16, color: '#111', flexShrink: 0 }}>
-                      {activeField.caption} ({activeField.name})
+                    <div style={{ padding: '12px 20px', borderBottom: '1px solid #e5e7eb', fontWeight: 700, fontSize: 16, color: '#111', flexShrink: 0, display: 'flex', alignItems: 'center', gap: 10, minWidth: 0 }}>
+                      {/* phones: back to the field list */}
+                      <button className="des-mobile-only" onClick={() => setActiveField(null)} aria-label="Back to the field list" style={{
+                        alignItems: 'center', gap: 4, padding: '4px 8px', borderRadius: 7, border: '1px solid #e5e7eb', background: '#fff',
+                        color: '#374151', fontSize: 12, fontWeight: 600, cursor: 'pointer', fontFamily: 'inherit', flexShrink: 0,
+                      }}>{DI.back} Fields</button>
+                      <span style={{ overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>{activeField.caption} ({activeField.name})</span>
                     </div>
                     <div style={{ display: 'flex', gap: 2, padding: '0 16px', borderBottom: '1px solid #e5e7eb', flexShrink: 0, overflowX: 'auto' }}>
                       {FIELD_TABS.filter(t => {
@@ -1791,7 +1962,7 @@ export default function FormDesigner({ formName, formCaption, initialData, onClo
                         return true
                       }).map(t => <button key={t} style={fTabStyle(fieldTab === t)} onClick={() => setFieldTab(t)}>{t}</button>)}
                     </div>
-                    <div style={{ flex: 1, overflowY: 'auto', padding: '20px 24px' }}>
+                    <div className="des-right-body" style={{ flex: 1, overflowY: 'auto', padding: '20px 24px' }}>
                       {fieldTab === 'Field Info' && <FieldInfoPanel field={activeField} onChange={updateField} docs={docs} fieldKey={activeField.key} traceOn={!!(form as any).trace} />}
                       {fieldTab === 'Appearance' && <AppearancePanel field={activeField} onChange={updateField} docs={docs} />}
                       {fieldTab === 'Data Source' && <DataSourcePanel field={activeField} onChange={updateField} docs={docs} />}
@@ -2320,7 +2491,7 @@ export default function FormDesigner({ formName, formCaption, initialData, onClo
               <line x1="12" y1="5" x2="12" y2="19"/><line x1="5" y1="12" x2="19" y2="12"/>
             </svg>
             <span style={{ fontSize: 11, fontWeight: 700, color: '#374151', letterSpacing: '0.04em', textTransform: 'uppercase' }}>
-              Add Field
+              {fieldDropdown.afterKey ? 'Add field below' : 'Add Field'}
             </span>
           </div>
           {/* Scrollable list */}
@@ -2331,7 +2502,7 @@ export default function FormDesigner({ formName, formCaption, initialData, onClo
                 onMouseDown={e => e.stopPropagation()}
                 onClick={e => {
                   e.stopPropagation()
-                  addFieldToGroup(fieldDropdown.gid, ft)
+                  addFieldToGroup(fieldDropdown.gid, ft, fieldDropdown.afterKey)
                   setFieldDropdown(null)
                 }}
                 style={{
@@ -2610,6 +2781,7 @@ function DCPropertiesPanel({ doc, docs, setDocs, activeDoc, advancedMode }: {
                   <div style={{ fontSize: 13, fontWeight: 600, color: '#374151', marginBottom: 4 }}>Row Entry</div>
                   <div style={{ fontSize: 11, color: '#6b7280', marginBottom: 10 }}>
                     Popup: + Add Row and Edit (double-click a row, ✎, or right-click → Edit Row) open the row's fields as a form.
+                    Mobile view always uses the popup (tap a row to edit).
                   </div>
                   <div style={{ display: 'flex', flexWrap: 'wrap', alignItems: 'center', gap: '10px 16px' }}>
                     <div style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
@@ -2619,6 +2791,14 @@ function DCPropertiesPanel({ doc, docs, setDocs, activeDoc, advancedMode }: {
                         <option value="grid">Grid — edit in the row (default)</option>
                         <option value="popup">Popup — add / edit in a form popup</option>
                         <option value="both">Both — edit in the row, or in the popup</option>
+                      </select>
+                    </div>
+                    {/* mobile view (< 768px) always adds / edits rows in the popup, whatever the Mode */}
+                    <div style={{ display: 'flex', alignItems: 'center', gap: 8 }}
+                      title="Mobile view (< 768px) always uses the Row Entry popup — its fields are laid out in this many columns">
+                      <span style={{ fontSize: 12, color: '#374151', flexShrink: 0 }}>Mobile Columns</span>
+                      <select value={(doc as any).mobileCols || 1} onChange={e => { const n = parseInt(e.target.value) || 1; patch({ mobileCols: n === 1 ? undefined : n } as any) }} style={{ ...pinp, width: 70 }}>
+                        {[1, 2, 3, 4].map(n => <option key={n} value={n}>{n}</option>)}
                       </select>
                     </div>
                     {(doc as any).rowEntry && (doc as any).rowEntry !== 'grid' && (<>
@@ -3103,7 +3283,8 @@ function AppearancePanel({ field, onChange, docs }: { field: IField; onChange: (
       <Row label="Readonly">
         <Toggle value={field.readonly} disabled={field.hidden} onChange={v => set('readonly', v)} />
       </Row>
-      <Row label="Pretty Style" hidden={!field.readonly}>
+      {/* an Auto Generate field is read-only by nature — Pretty Style applies to it without Readonly */}
+      <Row label="Pretty Style" hidden={!field.readonly && field.modeOfEntry !== 'AutoGenerate'}>
         <Toggle value={!!field.prettyStyle} onChange={v => set('prettyStyle', v)} />
       </Row>
       <Row label="Freeze Column" hidden={!isGrid}>
@@ -6061,6 +6242,9 @@ function PropertiesPanel({ form, onChange, layouts, viewModes, docs = [] }: {
       { key: 'showTask', label: 'Task' },
       { key: 'allowCancel', label: 'Cancel' },   // form-level: opened records get a Cancel button
     ],
+    [
+      { key: 'showAiFill', label: 'Fill from invoice (AI)' },   // css-app new entries: the AI reads a bill PDF / photo and fills the fields
+    ],
   ] as const
 
   const ToggleBlue = ({ value, onChange }: { value: boolean; onChange: (v: boolean) => void }) => (
@@ -6215,6 +6399,24 @@ function PropertiesPanel({ form, onChange, layouts, viewModes, docs = [] }: {
               </div>
             ))}
           </div>
+
+          {/* css-app 📄 Fill from invoice: what this screen's fields mean, for the AI that reads the bill */}
+          {(form.buttons as any).showAiFill && (
+            <div style={{ marginTop: 8 }}>
+              <div style={{ fontSize: 13, color: '#374151', marginBottom: 6 }}>
+                Fill from invoice — notes for the AI <span style={{ fontSize: 12, color: '#9ca3af' }}>(optional, e.g. "Amount = grand total. Bill Type YARN BILL for yarn bills.")</span>
+              </div>
+              <textarea
+                value={(form as any).aiFillHint || ''}
+                onChange={e => onChange({ ...form, aiFillHint: e.target.value } as any)}
+                style={ta}
+                onFocus={e => e.currentTarget.style.borderColor = '#2563eb'}
+                onBlur={e => e.currentTarget.style.borderColor = '#e5e7eb'}
+              />
+              <AiNotesFromSample caption={String((form as any).caption || form.name || '')} docs={docs}
+                notes={(form as any).aiFillHint || ''} onApply={n => onChange({ ...form, aiFillHint: n } as any)} />
+            </div>
+          )}
         </div>
 
         {/* ── RIGHT COLUMN ────────────────────────────────────────────────── */}

@@ -1925,6 +1925,9 @@ function UnsavedGuardDialog({ guard, primary }: {
 }
 
 // ── Home ──────────────────────────────────────────────────────────────────────
+/** menu page types the chatbot opens through handleSelectMenu (no page name to load — their config is in the menu item) */
+const MENU_OPENED = new Set(['Dashboard', 'cView', 'Composite'])
+
 export default function Home() {
   const { user, app, logout, token } = useAuthStore()
   const isQRLogin = !!(user as any)?._isQRLogin
@@ -4421,7 +4424,41 @@ export default function Home() {
       {!isQRLogin && chatbotEnabled && <ChatbotPanel open={chatbotOpen} onClose={() => setChatbotOpen(false)} onOpen={() => setChatbotOpen(true)}
         app={app ?? ''} apiInstance={apiInstance} currentUser={user?.username ?? ''} primary={primary}
         appVars={svc.variables as Record<string,any>}
-        side={chatSide} />}
+        side={chatSide}
+        pages={menuLeaves.filter(m => m.pagecat || MENU_OPENED.has(String(m.pagetype))).map(m => MENU_OPENED.has(String(m.pagetype))
+          // dashboard / cView / composite page: opened like its menu item (its config is in the menu item, not a page name)
+          ? { page: `menu:${m.name}`, caption: m.caption || m.name, type: 'page' as const }
+          : { page: m.pagecat, caption: m.caption || m.pagecat,
+              type: (m.pagetype === 'Report' || m.pagetype === 'View') ? 'report' as const : 'screen' as const })}
+        onOpenPage={(type, name, params, lcate) => {
+          if (type === 'page') { const it = menuLeaves.find(m => `menu:${m.name}` === name); if (it) void handleSelectMenu(it); return }
+          // same rule as the menu / default page: only pages the user may open
+          const perms = (svc as any).getScreenPerms?.(String(name))
+          if (perms && !perms.canView && !perms.canNew) { toast.error(`"${name}" is not in your permissions — ask the administrator.`); return }
+          // with report parameters (party, ledger, dates from the chat answer) the report runs with them — an open tab re-runs
+          const p = params && Object.keys(params).length ? params : undefined
+          // lcate 'new' = the screen ready for a new entry (chatbot "new advance payment"): a tab showing a loaded
+          // record starts afresh; a tab with a new entry (maybe half typed) is only brought to the front
+          if (lcate === 'new') {
+            const ex = tabs.find(t => t.pageName === name)
+            // "new advance payment kaveri 25000": values to fill (__prefill) — the screen starts a fresh entry with them,
+            // even when its tab is open (a half-typed entry there is replaced: the user asked for this one)
+            if (p?.__prefill) {
+              if (ex) {
+                setTabs(prev => prev.map(t => t.id === ex.id ? { ...t, lcate: 'open', linkParams: p, draft: undefined, loadKey: `${Date.now()}` } : t))
+                setActiveTabId(ex.id)
+              } else void openPageTab(type, name, p, false, false, 'open')
+              return
+            }
+            if (ex && ex.lcate === 'load') {
+              setTabs(prev => prev.map(t => t.id === ex.id ? { ...t, lcate: undefined, linkParams: {}, draft: undefined, loadKey: `${Date.now()}` } : t))
+              setActiveTabId(ex.id)
+            } else void openPageTab(type, name, {}, false, false, undefined)
+            return
+          }
+          // lcate 'load' = open that record in the screen (chatbot "load APAY/5")
+          void openPageTab(type, name, p ?? {}, false, false, lcate ?? (p ? 'open' : undefined))
+        }} />}
       {chatEnabled && <ChatPanel open={chatOpen} onClose={() => setChatOpen(false)} primary={primary}
         onRead={() => setChatUnread(0)} onlineUsers={chatOnline}
         side={chatSide} />}

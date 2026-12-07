@@ -1,55 +1,1281 @@
 {
   "items": [
-    { "area": "Form", "app": "both", "type": "New", "title": "Grid Row Entry popup (DC property Row Entry: Grid / Popup / Both)", "detail": "css-dev DC → Row Entry: Mode, Columns, Width. In css-app Add Row and Edit Row open the grid row as a form (same fields, expressions, Fill and actions as the grid). Popup can be moved and resized; size and place are remembered per form + DC.", "commits": ["a681f89"] },
-    { "area": "Form", "app": "css-app", "type": "New", "title": "Row Entry popup for pop grids", "detail": "Pop grids (sub grids) use the same Row Entry popup. The clicked grid row is highlighted; read-only and input cells keep their colours in the highlighted row.", "commits": ["96ca7f8"] },
-    { "area": "Form", "app": "css-app", "type": "New", "title": "Row Entry popup: Previous / Next row", "detail": "‹ Previous / Next › buttons, Row x of y and PageUp / PageDown. The current row is checked like OK first. Next on the last row adds a new row when Allow New Row is on.", "commits": ["547a4b7"] },
-    { "area": "Form", "app": "css-app", "type": "New", "title": "Read-only Row Entry popup for locked rows", "detail": "When the form, DC or row is read-only (or the grid is disabled) the ✎ icon, double-click and right-click → View Row still open the popup, read-only (READ ONLY badge, only Close). Sub buttons open their pop grid read-only.", "commits": ["547a4b7"] },
-    { "area": "Form", "app": "css-app", "type": "Fix", "title": "Row Entry popup and pop grid shown above a form opened as a popup window", "detail": "They opened behind the form window (z-index). They now open above whatever window is open, below dropdown lists.", "commits": ["547a4b7"] },
-    { "area": "Form", "app": "css-app", "type": "New", "title": "Grid row right-click menu", "detail": "Insert Row Above / Below and Delete Row (same rules as + Add Row and ✕). Edit Row / View Row when Row Entry is Popup or Both.", "commits": ["5e79c50"] },
-    { "area": "Form", "app": "both", "type": "New", "title": "Tab groups can hold non-grid (form) DCs", "detail": "css-dev Page Layout → Tab groups lists form DCs too (marked · form). In css-app a form DC tab shows its fields and scrolls inside the tab. Pop grids are never tabs.", "commits": ["5ef0853"] },
-    { "area": "Form", "app": "both", "type": "New", "title": "Time fields: Time Format (HH:MM / HH:MM:SS)", "detail": "New field option. Time-only values also save into time / timestamp columns.", "commits": ["ce98cc8"] },
-    { "area": "Form", "app": "css-app", "type": "Change", "title": "DC Tab order follows the grid layout", "detail": "DCs are placed in the page in the reading order of gridTemplateAreas, so the keyboard Tab order matches what you see.", "commits": ["ca99fad"] },
-    { "area": "Form", "app": "css-app", "type": "Fix", "title": "Form validation rounds computed numbers to their decimals", "detail": "A computed numeric field is rounded to its Decimal before validation, so 10.000000001 no longer fails a check against 10.", "commits": ["f75e3da"] },
-    { "area": "Form", "app": "css-app", "type": "Fix", "title": "Grid / pop-grid Select: full option list after loading a record", "detail": "When the cache held only the loaded record's values, the dropdown now reloads the full list.", "commits": ["06ff21b"] },
-    { "area": "Form", "app": "css-app", "type": "Fix", "title": "AutoGenerate Regenerate button uses the normal numbering path", "commits": ["09d34d2"] },
-    { "area": "Form", "app": "css-app", "type": "Fix", "title": "Grid expressions: NaN / Infinity shows 0", "commits": ["04031eb"] },
-    { "area": "Form", "app": "css-app", "type": "Fix", "title": "Pop-grid Subparts: Fill, booleans and label-only Select ids", "commits": ["a27c1ef"] },
-    { "area": "Form", "app": "css-app", "type": "Fix", "title": "Grid SQL params and pop-grid Fill", "detail": "Also: the import SQL splitter.", "commits": ["24fe103"] },
-    { "area": "Form", "app": "css-app", "type": "Fix", "title": "Image field: a single preview that closes properly", "commits": ["f1c9a2c"] },
-    { "area": "Form", "app": "css-app", "type": "Fix", "title": "Form opened from a link to create a record starts in form view", "commits": ["7b5a702"] },
-    { "area": "Form", "app": "both", "type": "Fix", "title": "SQL params: a ::type cast is not a :param", "commits": ["9033f59"] },
-
-    { "area": "Report", "app": "both", "type": "New", "title": "Column text style props", "detail": "css-dev Column → Font Size, Font Family, Background, Text Case, Decoration (with a live sample). Applied in table, card, card table rows and print / HTML. Conditional formatting still wins. Fonts get a generic fallback family.", "commits": ["cabac3f", "5da6360"] },
-    { "area": "Report", "app": "both", "type": "New", "title": "Conditional Format: Font Family and Text Case", "commits": ["0e51e47"] },
-    { "area": "Report", "app": "css-app", "type": "New", "title": "Editable input cell: double-click entry popup", "detail": "Double-click an Editable Cell (Edit Mode Input): popup titled with the column caption. OK / Enter puts the value in the cell and runs the Cell Enter Action; Cancel / Esc leaves it. Text columns (Remarks …) get a big box resizable from its corner, size kept per column.", "commits": ["073807d"] },
-    { "area": "Report", "app": "css-app", "type": "New", "title": "Card view group header shows count and header totals", "detail": "Same as the table: record count (Show Count header / both) and Display Total sums when the group's Total In is header / both.", "commits": ["bd7abd8"] },
-    { "area": "Report", "app": "both", "type": "Change", "title": "Auto-fit 📏 button only when Auto Fit Column is off", "detail": "On: columns fit on load, no button. Off: the designer's widths are kept and the button fits them on demand.", "commits": ["e1a2814"] },
-    { "area": "Report", "app": "css-app", "type": "Change", "title": "Auto-fit counts Conditional Format styles; status-bar totals show the column group", "detail": "Indent / bold / bigger font from condition rules widen the column (Trial Balance - Tree). Footer totals read Debit (Opening) etc. when columns share a caption.", "commits": ["bdcb83d"] },
-    { "area": "Report", "app": "css-app", "type": "New", "title": "Date params: own calendar with Clear / Today / Apply", "commits": ["4d5aba3"] },
-    { "area": "Report", "app": "both", "type": "New", "title": "Configure screen for params", "detail": "Params marked Config Screen open in a ⚙ Configure dialog instead of the filter popup / header.", "commits": ["ebd7d4d"] },
-    { "area": "Report", "app": "both", "type": "New", "title": "Row Freeze Condition", "detail": "Rows matching the condition stay fixed under the header (table and card view); sort keeps them first; their cells can be selected. Auto Fit counts suffix, tree chevron and frozen rows.", "commits": ["35ad945", "8febfed", "7fe73b2"] },
-    { "area": "Report", "app": "both", "type": "New", "title": "Card view: sub reports, Table Row Condition and captions", "detail": "Table Row Captions set the table's column order; Table Row Condition rows also print as a table; \"label<TAB>: number\" values pin to the card's right edge.", "commits": ["0be6a2c", "6d1f5d8", "284b287", "f94f6d7"] },
-    { "area": "Report", "app": "both", "type": "New", "title": "Charts: Chart Options per chart config; View Switch tabs fire actions", "detail": "Charts ignore report groups; non-positive slices are left out of a pie.", "commits": ["0c52c5e", "4276110"] },
-    { "area": "Report", "app": "both", "type": "New", "title": "Pivot: per-config \"Use Report Groups\" option", "commits": ["8aa8adb"] },
-    { "area": "Report", "app": "css-app", "type": "Change", "title": "Status bar Sum / Average use the values the cells show, in the column format", "commits": ["df59e3c"] },
-    { "area": "Report", "app": "css-app", "type": "Change", "title": "Open sub reports sit side by side when they fit", "detail": "Accordion sub reports: one detail open across all of them.", "commits": ["a50d999", "4a7988d"] },
-    { "area": "Report", "app": "css-app", "type": "Fix", "title": "Editable cells keep a typed value when you leave the cell", "commits": ["148d9a8"] },
-    { "area": "Report", "app": "css-app", "type": "Fix", "title": "Groups: a row with a NULL group value stays outside the groups", "commits": ["8de3cad"] },
-    { "area": "Report", "app": "css-app", "type": "Fix", "title": "Tree view: sort moves rows with their parent; Auto Fit widens for detail lines only up to 300 px", "commits": ["85bc277", "41e4b57"] },
-    { "area": "Report", "app": "css-app", "type": "Fix", "title": "Running Total: rows with an empty value add nothing and stay blank", "commits": ["22659b6"] },
-    { "area": "Report", "app": "css-app", "type": "Fix", "title": "Sub report chip: none on a 0 / empty number cell; left edge in right-aligned cells", "commits": ["66a8760"] },
-    { "area": "Report", "app": "css-app", "type": "Fix", "title": "Live search strips the whole trailing ORDER BY before wrapping the SQL", "commits": ["02118d7"] },
-    { "area": "Report", "app": "css-app", "type": "Fix", "title": "Card view: image column with stacked fields shows them once", "commits": ["d986b8a"] },
-
-    { "area": "Dashboard", "app": "both", "type": "New", "title": "KPI / number / text cards can be 1 row high", "commits": ["c5de09a"] },
-    { "area": "Dashboard", "app": "both", "type": "Change", "title": "Real canvas width; optional fit-to-screen height", "commits": ["b13f700"] },
-
-    { "area": "CView", "app": "both", "type": "Fix", "title": "Viewer and designer logic fixes", "detail": "Cache, races, filters and saves.", "commits": ["e8f1fd8"] },
-
-    { "area": "Other", "app": "css-app", "type": "New", "title": "Home: Modules card opens the module dashboard", "detail": "Same as clicking the module in the side menu. Collapsing a first-level module in the side menu closes its module tab. The module tab has a Back to Home button (other tabs stay open).", "commits": ["6af7c64", "4872a08"] },
-    { "area": "Other", "app": "both", "type": "Change", "title": "Pages: safe delete, name checks, per-page variables, designer fixes", "commits": ["a4af4cc"] },
-    { "area": "Other", "app": "css-dev", "type": "Fix", "title": "Menu Builder: icon picker, logic fixes; Edit Menu Item modal scrolls", "commits": ["448e5ba", "6766d62"] },
-    { "area": "Other", "app": "css-app", "type": "Fix", "title": "Tab popups stack: closing a popup keeps the one it was opened from", "commits": ["d456806"] },
-    { "area": "Other", "app": "css-app", "type": "Fix", "title": "Composite page: the screen beside a report does not auto-focus on load", "commits": ["5cb9d27"] }
+    {
+      "area": "Form",
+      "app": "css-dev",
+      "type": "Fix",
+      "title": "Print designer: number boxes can be typed",
+      "detail": "A box with a minimum (Custom page W/H, table width, label size, stamp / watermark size …) no longer replaces a half-typed value (\"100\" used to become 30 → 300; stamp size 10 became 16). Empty or \"-\" means no change yet, so a negative watermark angle can be typed.",
+      "commits": [
+        "75c5902"
+      ]
+    },
+    {
+      "area": "Form",
+      "app": "css-dev",
+      "type": "Fix",
+      "title": "Print designer: layout table Columns / Rows apply on Enter",
+      "detail": "Typing 12 over 4 used to make the table 1 column first and delete the text of columns 2–4.",
+      "commits": [
+        "75c5902"
+      ]
+    },
+    {
+      "area": "Form",
+      "app": "css-dev",
+      "type": "Fix",
+      "title": "Print designer: renaming a SQL applies on Enter and refuses a name in use",
+      "detail": "Renaming per keystroke moved tables between queries (q12 → \"q1\" → q13 took q1's tables along).",
+      "commits": [
+        "75c5902"
+      ]
+    },
+    {
+      "area": "Form",
+      "app": "css-dev",
+      "type": "Fix",
+      "title": "Print designer: switching design starts clean",
+      "detail": "Opening another design selects its first table and the band its mode shows. Before, after a design with more tables, table edits and Fit columns did nothing, and Add Text in a labels / report design went into a band that is not drawn.",
+      "commits": [
+        "75c5902"
+      ]
+    },
+    {
+      "area": "Form",
+      "app": "css-dev",
+      "type": "Fix",
+      "title": "Print designer: imported bundles keep their designs",
+      "detail": "Designs exported with a bundle and imported into another form: the bundle showed \"Design no longer exists\". A table without a DC no longer stops the import.",
+      "commits": [
+        "75c5902"
+      ]
+    },
+    {
+      "area": "Form",
+      "app": "css-dev",
+      "type": "Fix",
+      "title": "Print designer: smaller fixes",
+      "detail": "Box Fill can be removed (∅); Space above shows 1 mm for the first table, as printed; column width at least 1 mm (0 printed as 20 mm); an ƒx expression no longer offers 'Text' (it printed as 0.00); \"Beside the previous table\" only for tables printed in the same place; FastReport download shows the server's error.",
+      "commits": [
+        "75c5902"
+      ]
+    },
+    {
+      "area": "Form",
+      "app": "both",
+      "type": "Fix",
+      "title": "Print: dates and {{today}} in local time",
+      "detail": "{{today}} printed yesterday's date before 05:30 IST; a DB date that arrives as a UTC timestamp (2026-01-14T18:30:00Z) printed a day early.",
+      "commits": [
+        "75c5902"
+      ]
+    },
+    {
+      "area": "Form",
+      "app": "both",
+      "type": "Fix",
+      "title": "Print: table totals and placement",
+      "detail": "When the first column is a total column and S No is off, the Total / Page Total / group total label prints on its own line (it vanished). A body table marked beside a footer table now prints, and a footer table beside a body table prints once.",
+      "commits": [
+        "75c5902"
+      ]
+    },
+    {
+      "area": "Form",
+      "app": "both",
+      "type": "Fix",
+      "title": "Print: {{count:dcN}} / {{sum:dcN.col}} of a DC that is not loaded give 0",
+      "detail": "They used the first table's rows and printed a plausible wrong number.",
+      "commits": [
+        "75c5902"
+      ]
+    },
+    {
+      "area": "Form",
+      "app": "both",
+      "type": "Fix",
+      "title": "Print: amount in words, cross-tab grand total, page stamp",
+      "detail": "1234.996 printed \"… and One Hundred Paise\"; a cross-tab without row fields shifted the grand total one column; a page-stamp value containing </style> could inject markup.",
+      "commits": [
+        "75c5902"
+      ]
+    },
+    {
+      "area": "Form",
+      "app": "both",
+      "type": "New",
+      "title": "Print placeholders {{datetime}} and {{time}}",
+      "detail": "{{datetime}} = date and time now (02-12-2026 14:35), {{time}} = time now (14:35), local 24-hour. {{today}} stays date only. Also offered in the page stamp and listed in the Text placeholders help.",
+      "commits": [
+        "1f6f190"
+      ]
+    },
+    {
+      "area": "Form",
+      "app": "css-dev",
+      "type": "Fix",
+      "title": "Print designer: Header fields / Detail tables / Columns / SQL lists keep a usable height",
+      "detail": "They were squeezed to 3–4 rows each to fit the panel; now each list shows about 10 rows and scrolls, and the left panel scrolls when everything does not fit.",
+      "commits": [
+        "1f6f190"
+      ]
+    },
+    {
+      "area": "Form",
+      "app": "both",
+      "type": "New",
+      "title": "Print designer: Row height for header / footer tables",
+      "detail": "Table element in a band → Row height (mm). Set: each row prints at that height (grows with the text) and the box resizes to rows × height. Empty: rows share the box height, as before.",
+      "commits": [
+        "4249e4d"
+      ]
+    },
+    {
+      "area": "Form",
+      "app": "css-dev",
+      "type": "Fix",
+      "title": "Print designer SQL Test: date test values and SQL errors",
+      "detail": "A test date typed dd-mm-yyyy / dd/mm/yyyy / dd.mm.yyyy is sent as yyyy-mm-dd (dd-mm-yyyy failed with \"date >= varchar\", dd/mm/yyyy was read month-first). An SQL error now shows its message; it used to read \"returned no rows\".",
+      "commits": [
+        "4249e4d"
+      ]
+    },
+    {
+      "area": "Form",
+      "app": "css-dev",
+      "type": "Fix",
+      "title": "Print designer SQL Test: columns listed when the query returns no rows",
+      "detail": "The server query API now also returns the column names, so a SELECT with no rows for the test values still lists its columns, which can be added as fields or as a table.",
+      "commits": [
+        "4249e4d"
+      ]
+    },
+    {
+      "area": "Form",
+      "app": "both",
+      "type": "New",
+      "title": "Print designer: detail table X position and left-edge resize",
+      "detail": "Drag a detail table's LEFT edge to move where it starts (the right edge stays): the first table of a row gets an X from the left margin, a table beside another changes its gap. Also typed in the table properties as \"X from left margin (mm)\". Printed in css-app the same way; a narrower page never pushes the table off.",
+      "commits": [
+        "4249e4d"
+      ]
+    },
+    {
+      "area": "Form",
+      "app": "css-dev",
+      "type": "New",
+      "title": "Print designer: Undo / Redo",
+      "detail": "↶ Undo / ↷ Redo on the Print toolbar, Ctrl+Z / Ctrl+Y (or Ctrl+Shift+Z). Every change is one step: a drag is one step, quick typing merges into one; up to 100 steps. Inside a text box Ctrl+Z stays the box's own undo. Undo also brings back a deleted design or element.",
+      "commits": [
+        "0e9b12e"
+      ]
+    },
+    {
+      "area": "Report",
+      "app": "css-app",
+      "type": "New",
+      "title": "Reports: arrow keys move through the rows",
+      "detail": "After clicking a cell, ↑ ↓ move the selected cell row by row (group headers skipped, as sorted / filtered / collapsed on screen) and ← → move it across the columns; PageUp / PageDown jump 10 rows; Shift + arrows extend the selection (status bar Count / Sum). The current row follows, so a linked panel updates, and the table scrolls to keep the cell visible (below the header, beside frozen columns). Typing in a search or filter box is not affected.",
+      "commits": [
+        "7789b27"
+      ]
+    },
+    {
+      "area": "Form",
+      "app": "css-app",
+      "type": "Fix",
+      "title": "Print SQL: a date passed in as a timestamp works as a date parameter",
+      "detail": "A date that reaches the print as a timestamp at local midnight (e.g. 2026-10-03T18:30:00.000Z from a report row / composite page map) is sent as 2026-10-04. It was bound as text and the query failed (date = varchar) — the print showed blank fields. An SQL error of a print query is now logged in the browser console.",
+      "commits": [
+        "349a221"
+      ]
+    },
+    {
+      "area": "Other",
+      "app": "css-app",
+      "type": "New",
+      "title": "Composite pages on phones: containers stack",
+      "detail": "At 768 px or less a page with a grid / side-by-side layout shows its containers one under another, full width, in the grid's reading order (side by side each got ~120 px and a print showed as thumbnails). A print (iFrame) container takes most of the screen height, and the page scrolls to the container that a row click just filled. Desktop layout unchanged.",
+      "commits": [
+        "0fd3bf3"
+      ]
+    },
+    {
+      "area": "Other",
+      "app": "css-app",
+      "type": "Fix",
+      "title": "Chatbot: login required, better keyword match",
+      "detail": "The chatbot config and query APIs now need a logged-in user (before, anyone could read the slot SQL and run the queries without logging in); the table list is superadmin only and now lists the app schema for Postgres (it showed nothing). {username} / :username always come from the logged-in user. Keyword matching prefers an exact keyword, then a keyword inside the text, and an empty text no longer runs the first slot. The message template is found by slot id (duplicate labels picked the wrong one), Oracle LIMIT conversion no longer crashes, and the panel shows the server error instead of only \"Request failed\". css-admin Chatbot: keywords are kept even when Save is clicked right after typing, and a failed save is reported as an error.",
+      "commits": [
+        "bda661b"
+      ]
+    },
+    {
+      "area": "Other",
+      "app": "css-app",
+      "type": "New",
+      "title": "Chatbot: Open report button",
+      "detail": "A chatbot slot can name a report or screen (css-admin Chatbot: Open Page, Page Type, Button Text). The answer then shows a button that opens that page as a tab, only if the user has access to it; on a phone the chatbot closes so the opened tab is seen. Example: Finance Payable / Receivable Outstanding open the Bill Wise Outstanding reports.",
+      "commits": [
+        "cd21664"
+      ]
+    },
+    {
+      "area": "Other",
+      "app": "css-app",
+      "type": "Fix",
+      "title": "Chatbot: longest keyword wins",
+      "detail": "When several slot keywords appear in the question, the longer keyword now wins (\"payable due today\" picks the \"payable due\" slot, not \"payable\"); extra spaces are ignored. Finance example slots added: Payable Due / Receivable Due (today, this week Mon–Sun, this month, overdue) and Due Summary (both, as a table).",
+      "commits": [
+        "78c8d5a"
+      ]
+    },
+    {
+      "area": "Other",
+      "app": "css-app",
+      "type": "New",
+      "title": "Chatbot: sub queries inside a slot",
+      "detail": "A slot can hold Sub Queries (css-admin Chatbot → slot → Sub Queries): the slot keyword picks the slot (\"payable\") and the words after it pick a sub query by its keywords (\"party wise\", \"due\", \"today\", \"this week\"). Text that no sub keyword matches goes to the sub query marked Other text as :rest — e.g. \"payable vetri\" lists that party's bills by name or code. Nothing after the slot keyword runs the slot's own SQL. Each sub query has its own message template and Open report link (blank = the slot's). With a slot chip selected, the input suggests the sub-query keywords.",
+      "commits": [
+        "c3fd79f"
+      ]
+    },
+    {
+      "area": "Other",
+      "app": "css-app",
+      "type": "Fix",
+      "title": "Chatbot tables: number alignment",
+      "detail": "Formatted amounts such as 46,52,070.00 or -5,600.00 are now right-aligned like numbers in the chatbot table and its full-view popup (the commas made them count as text). Headers follow their column, numbers use even-width digits, and popup cells stay on one line (dates and names broke over several lines).",
+      "commits": [
+        "8e987aa"
+      ]
+    },
+    {
+      "area": "Other",
+      "app": "css-app",
+      "type": "New",
+      "title": "Chatbot full view: wider, frozen first column, totals",
+      "detail": "The chatbot result full view (click the table title) is now up to 980 px wide (was 480 px, so a bill list always scrolled sideways) and nearly full screen on a phone. The first column stays visible while scrolling sideways, a Total row sums the amount / count columns (not days, codes or rates), the Open report button is in the footer, and Esc closes it.",
+      "commits": [
+        "8e987aa"
+      ]
+    },
+    {
+      "area": "Other",
+      "app": "css-app",
+      "type": "New",
+      "title": "Chatbot full view: sort by column",
+      "detail": "Click a column header in the chatbot full view to sort: ascending, then descending, then back to the original order (▲ / ▼ shows the sorted column). Amounts sort by value (46,52,070.00 incl. negatives), DD-MM-YYYY dates by date, text alphabetically; empty cells go last. The Total row stays the same.",
+      "commits": [
+        "84ab24c"
+      ]
+    },
+    {
+      "area": "Other",
+      "app": "css-app",
+      "type": "New",
+      "title": "Chatbot full view: group by drag and drop",
+      "detail": "In the chatbot full view, drag a column header into the new Group by bar to group the rows by it (or pick it from + Add group, e.g. on touch screens). Several columns nest in the order added (Party › Due Date). Each group row shows the value, row count and subtotals of the amount columns, and clicks open / close it; Collapse all, Expand all and Clear are in the bar, and ✕ removes one column. Grouped columns leave the table, sorting still works inside groups, and the Total row stays.",
+      "commits": [
+        "84ab24c"
+      ]
+    },
+    {
+      "area": "Other",
+      "app": "css-app",
+      "type": "New",
+      "title": "Chatbot: AI Insight per slot",
+      "detail": "A chatbot slot or sub query can switch on AI Insight (css-admin Chatbot → slot / sub query → ✨ AI Insight, with an optional Focus text). Its answers then show an ✨ AI Insight button: the server re-runs the same query (rows from the browser are never used) and asks Claude (claude-opus-5-5, low effort; CHATBOT_AI_MODEL in .env to change) for 3–5 bullet insights — totals, concentration, overdue / risk and one suggested action. Up to 300 rows are sent to Anthropic. Needs ANTHROPIC_API_KEY on the server; errors show in the chat with Retry. A sub query's own setting wins over the slot's.",
+      "commits": [
+        "84ab24c"
+      ]
+    },
+    {
+      "area": "Other",
+      "app": "css-app",
+      "type": "Fix",
+      "title": "AI Agent: Claude proxy needs a login",
+      "detail": "POST /api/ai/chat (which spends the server's ANTHROPIC_API_KEY) and GET /api/ai/status had no login check, so anyone who could reach the server could use the key. Both now need the login token (401 without it, 403 for a bad one). The AI Agent page sends it through the app's API client. The proxy also accepts only the models in AI_CHAT_MODELS (.env, comma list; default claude-sonnet-4-6, claude-opus-5-5, claude-sonnet-5-5, claude-haiku-5-5) and caps max_tokens at AI_CHAT_MAX_TOKENS (default 8000).",
+      "commits": []
+    },
+    {
+      "area": "Other",
+      "app": "css-app",
+      "type": "New",
+      "title": "Chatbot: Question & answer mode",
+      "detail": "New Answer Mode in css-admin Chatbot (bot setting, each slot can override): Direct answers at once as before; Question & answer replies to just the slot keyword (e.g. \"payable\") with its options as buttons — the slot's own SQL (Main option label, e.g. Outstanding) and one per sub query (Party Wise, Due Today …). Clicking one shows its result; an option marked Other text first asks for a name or code (Ask text) and the next message is used for it. A full phrase like \"payable today\" still answers directly. Optional Question text per slot.",
+      "commits": [
+        "04c43ac"
+      ]
+    },
+    {
+      "area": "Other",
+      "app": "css-app",
+      "type": "New",
+      "title": "Chatbot: Ask for text on any sub query",
+      "detail": "A sub query can be marked Ask for text (css-admin Chatbot → sub query): in Question & answer mode clicking that option first asks for a name or code (Ask text), which the query gets as :rest — like the Other text option, but only when picked. Finance example: new Ledger slot (Trial Balance, Group Wise, Cash & Bank, Ledger Statement, Ledger Balance) using the Trial Balance / Ledger Report logic.",
+      "commits": [
+        "f100e31"
+      ]
+    },
+    {
+      "area": "Other",
+      "app": "css-app",
+      "type": "New",
+      "title": "Chatbot: name / code suggestions for asked text",
+      "detail": "When a Question & answer option asks for a name or code (Other text / Ask for text), the chatbot now lists matching values while you type — e.g. ledger or party names with their code and group. Pick one with the mouse or ↑ / ↓ + Enter; typing your own text still works. Set per sub query in css-admin Chatbot → Suggestion SQL (:rest = typed text, column 1 = value, column 2 = label, up to 20 rows; new POST /api/chatbot/:app/suggest, login required).",
+      "commits": [
+        "a4a5653"
+      ]
+    },
+    {
+      "area": "Other",
+      "app": "css-app",
+      "type": "New",
+      "title": "Chatbot: chart view for results",
+      "detail": "Table answers with numbers get a Table / Bar / Line / Pie switch, in the chat and in the full view. Columns are picked automatically (first text column = labels, number columns = values; days / codes / rates are left out), or set per slot / sub query in css-admin Chatbot → Default view (type, X column, value columns) so an answer can open as a chart. In the full view with Group by on, the chart shows one point per value of the first group column (summed). Pie leaves negative values out and says so; small slices are not labelled. Uses Recharts (already in css-app).",
+      "commits": [
+        "e9de2cb"
+      ]
+    },
+    {
+      "area": "Other",
+      "app": "css-app",
+      "type": "New",
+      "title": "Chatbot: user-wise slot access",
+      "detail": "Each chatbot slot has Slot access in css-admin Chatbot: pick users, user groups and/or user roles of the application (or type a name). Empty = every user, as before. Otherwise only listed users, or members of a listed group / role, see the slot in css-app and can run it — the server filters the config, the query, suggestions and AI insight, so a hidden slot cannot be asked by typing either. App users no longer receive the slots' SQL in the chatbot config; css-admin users still see and edit everything.",
+      "commits": [
+        "aba3b07"
+      ]
+    },
+    {
+      "area": "Dashboard",
+      "app": "css-app",
+      "type": "New",
+      "title": "Dashboard shows the application name",
+      "detail": "The greeting card on the main dashboard (after login) now shows the application the user signed in to (e.g. \"Finance\") as a badge above \"Good afternoon, <user>\". Before, only the app parameter title (e.g. \"Accounts:- <company> <branch>\") was shown, so the app itself was not clear. Long names are cut with … so it fits on phone width."
+    },
+    {
+      "area": "Other",
+      "app": "css-app",
+      "type": "New",
+      "title": "Chatbot full view: Excel and Copy",
+      "detail": "The chatbot full view has ⬇ Excel (downloads the rows as shown — current sort — with numbers as numbers and the Total row) and ⧉ Copy (tab-separated, pastes into Excel / Sheets).",
+      "commits": [
+        "9123bde"
+      ]
+    },
+    {
+      "area": "Other",
+      "app": "css-app",
+      "type": "New",
+      "title": "Chatbot: date periods in questions",
+      "detail": "Questions can name a period: \"as on 31-10-2026\" (or just a date), \"from 01-11-2026 to 15-11-2026\", \"last month\", \"last week\", \"yesterday\", \"last year\", \"oct 2026\". The phrase is taken out of the text and given to the SQL as :to_date (as-on date, default today) and :from_date ('' = the query's own start). The answer shows the period, and options picked from it, drill-downs and asked values keep it. Finance slots use it (balances as on the date, GST / TDS / P&L for the period). Words like \"today\", \"this week\", \"this month\" still pick sub queries.",
+      "commits": [
+        "9123bde"
+      ]
+    },
+    {
+      "area": "Other",
+      "app": "css-app",
+      "type": "New",
+      "title": "Chatbot: row click drill-down",
+      "detail": "A slot or sub query can set Row click opens (css-admin Chatbot → ↳ Row click opens: target query, from slot, value column). Its table rows in css-app become clickable and run that query with the row's value as :rest, keeping the date period — e.g. Payable Party Wise → that party's bills, Trial Balance / Cash & Bank → Ledger Statement, Vouchers → voucher details.",
+      "commits": [
+        "9123bde"
+      ]
+    },
+    {
+      "area": "Other",
+      "app": "css-app",
+      "type": "New",
+      "title": "Chatbot: 📅 date picker",
+      "detail": "A 📅 button next to the chatbot input picks a date: As on date or From – To, with quick Today / This month / Last month / This FY. The chosen period shows as a chip above the input (✕ clears it) and goes with every question until cleared; a date typed in the question still wins, and options / drill-downs keep the answer's period.",
+      "commits": [
+        "4ad2f74"
+      ]
+    },
+    {
+      "area": "Other",
+      "app": "css-app",
+      "type": "New",
+      "title": "Chatbot: Open report with the answer's filters",
+      "detail": "A slot / sub query can set Report parameters (css-admin Chatbot, under Open Page): param = value lines with tokens {to} {from} {rest} {col:Column} and {x|fallback}. Open report then opens the report with those values (party, ledger, as-on / from-to date) and runs it straight away; an already open report tab re-runs. Finance: Payable / Receivable → party + as-on date, Ledger Report → ledger + period, Trial Balance / P&L / GST / TDS / Pending Approval → period.",
+      "commits": [
+        "4ad2f74"
+      ]
+    },
+    {
+      "area": "Other",
+      "app": "css-app",
+      "type": "New",
+      "title": "css-admin Chatbot: ▶ Test for slot / sub query SQL",
+      "detail": "Each slot and sub query SQL in css-admin Chatbot has ▶ Test: give sample :login_company, :login_branch, :from_date, :to_date and :rest (remembered in the browser) and Run — the first 20 rows, row count, time and the params used, or the SQL error. Superadmin only, one SELECT / WITH query (POST /api/chatbot/:app/test).",
+      "commits": [
+        "4ad2f74"
+      ]
+    },
+    {
+      "area": "Other",
+      "app": "css-app",
+      "type": "New",
+      "title": "Chatbot: recent and favourite questions",
+      "detail": "Answered questions (typed, picked options, drill-downs, with their date period) appear as Recent chips above Try:; click to ask again, ☆ to keep it as a favourite (★, always shown first). Kept per application and user in the browser (last 6 recent, 8 favourites).",
+      "commits": [
+        "4ad2f74"
+      ]
+    },
+    {
+      "area": "Other",
+      "app": "css-app",
+      "type": "New",
+      "title": "Chatbot: usage log",
+      "detail": "Every chatbot question is logged per application (csschatbotlog, created automatically; rows older than 90 days are removed): user, question, slot / option, result (answered / no match / options / error), rows, time and period. css-admin Chatbot → 📊 Usage shows totals, the no-match questions (words to add as keywords), the most used options with average time, users and the last 200 questions, for 7 / 30 / 90 days.",
+      "commits": [
+        "a089387"
+      ]
+    },
+    {
+      "area": "Other",
+      "app": "css-app",
+      "type": "New",
+      "title": "css-admin Chatbot: move and duplicate slots",
+      "detail": "Slots can be moved (◀ Move / Move ▶ — the order of the Try: chips and options in css-app) and duplicated (⧉ Duplicate copies the slot with its sub queries and drill-downs, without keywords so it does not take the original's questions). Sub queries can now move down (↓) as well as up.",
+      "commits": [
+        "a089387"
+      ]
+    },
+    {
+      "area": "Other",
+      "app": "css-app",
+      "type": "New",
+      "title": "Chatbot: alert badge",
+      "detail": "A slot or sub query can be marked 🔔 Show in alert badge (label, warning / info). When the chatbot loads (and every 10 minutes / on open) these run for today; the chatbot icon shows how many have rows (red for warnings) and the panel shows chips like \"Payable overdue 8\" that open the answer. Zero-row alerts are hidden; slot access applies. Finance: Payable / Receivable overdue, due this month, vouchers pending approval.",
+      "commits": [
+        "a089387"
+      ]
+    },
+    {
+      "area": "Other",
+      "app": "css-app",
+      "type": "New",
+      "title": "Chatbot: 🎤 voice input",
+      "detail": "Where the browser supports speech recognition (Chrome / Edge), a 🎤 button next to the chatbot input listens and types the spoken question (English, India) into the box; press Enter to ask.",
+      "commits": [
+        "a089387"
+      ]
+    },
+    {
+      "area": "Other",
+      "app": "css-app",
+      "type": "Fix",
+      "title": "Chatbot 🎤: say why voice stopped",
+      "detail": "When voice input cannot start or stops with an error, the chatbot now says why — microphone blocked (allow it via 🔒 in the address bar), no microphone, nothing heard, voice not allowed in this window, or no internet for the browser speech service — instead of the 🎤 button just switching off.",
+      "commits": [
+        "bfa2050"
+      ]
+    },
+    {
+      "area": "Other",
+      "app": "css-app",
+      "type": "New",
+      "title": "Chatbot 🎤: asks as soon as you stop speaking",
+      "detail": "Voice input now sends the question by itself when you stop speaking (no Enter needed). If nothing was recognised or there was an error, the words stay in the box / the reason is shown instead. Works with Question & answer prompts too (e.g. a spoken party name after Party Bills).",
+      "commits": [
+        "bfa2050"
+      ]
+    },
+    {
+      "area": "Other",
+      "app": "css-app",
+      "type": "Fix",
+      "title": "Chatbot: follow-up questions, filler words, better voice guesses",
+      "detail": "A follow-up without the slot word stays in the last answer's slot when it names one of its options — \"party bills\" right after a Payable answer now gives Payable Party Bills instead of \"did not understand\" (unrelated text still gets no match). Filler words in free text (with, show me, the, please, account …) no longer become a search filter — \"ledger balance with bank account\" shows Cash & Bank instead of 0 rows; values picked from options / suggestions / rows are used as they are. Voice input takes up to 5 browser guesses and uses the one with the most chatbot words (\"payable outstanding\" rather than \"enable outstanding\").",
+      "commits": [
+        "82b4a9b"
+      ]
+    },
+    {
+      "area": "Other",
+      "app": "css-app",
+      "type": "New",
+      "title": "Chatbot: \"open\" command for reports (typed or spoken)",
+      "detail": "Typing or saying \"open report\" / \"open it\" opens the last answer's report with its filters; \"open <report name> [name]\" opens that report from the user's own menu (part of the name is enough: \"open trial balance\", \"open profit\"); several matches show buttons to pick. A trailing name fills the report's party / ledger parameter, matched to the exact ledger / party name through the slot's suggestion list (\"open ledger report cash\" → Ledger: Cash), and the 📅 period fills its dates. Only pages in the user's menu open, with the menu permission check.",
+      "commits": [
+        "707a708"
+      ]
+    },
+    {
+      "area": "Other",
+      "app": "css-app",
+      "type": "New",
+      "title": "Chatbot: understands typos",
+      "detail": "Keywords also match with small typos (one letter off for 4–7 letter words, two for longer, same first letter): \"payble party wse\", \"recievable outstandng\", \"ledgr balence\". The typed words are taken out like an exact keyword, so the rest (a party name) still filters; a longer typo match beats a shorter exact one (\"party wise\" over \"party\").",
+      "commits": [
+        "9a2009c"
+      ]
+    },
+    {
+      "area": "Other",
+      "app": "css-app",
+      "type": "New",
+      "title": "Chatbot: compare with the previous period",
+      "detail": "Add \"vs last month\", \"compare with last year\" (or just \"compare\") to a question: the same query runs a month / year earlier (both dates moved back) and the answer shows This period, Previous, Change and Change % — one line per figure for a summary, or per party / ledger (first amount column) for a list — opening as a Bar chart. Works with dates (\"payable as on 31-10-2026 vs last year\") and in Question & answer mode.",
+      "commits": [
+        "9a2009c"
+      ]
+    },
+    {
+      "area": "Other",
+      "app": "css-app",
+      "type": "New",
+      "title": "Chatbot: keyboard shortcuts",
+      "detail": "Ctrl + / opens the chatbot from anywhere in css-app with the cursor in its box; ↑ / ↓ in the box bring back earlier questions; Ctrl + Enter opens the last answer's report; Esc closes the chatbot.",
+      "commits": [
+        "9a2009c"
+      ]
+    },
+    {
+      "area": "Other",
+      "app": "css-app",
+      "type": "Fix",
+      "title": "Chatbot compare: \"last financial year\"",
+      "detail": "\"compare with last financial year\" (also \"fin year\", \"f.y.\", \"fy\") now compares with the same period one year earlier; before, \"last financial year\" was taken as the period itself and both columns showed 0.",
+      "commits": [
+        "f2cc3a8"
+      ]
+    },
+    {
+      "area": "Other",
+      "app": "css-app",
+      "type": "Fix",
+      "title": "Chatbot: spoken names and compare phrasing",
+      "detail": "A ledger / party name that finds nothing as said is tried again by word form and by its single words through the query's name list — \"ledger balance advanced\" finds \"Advance to Staff\" (voice often adds -ed / -s). Stacked phrasing such as \"payable vs compare with last fin year\" is read as a comparison and its leftovers (\"vs\", \"with current fin year\") no longer become a filter. Voice input also prefers guesses with command words (compare, last, month, year, open, report), so \"compare\" beats \"compact\".",
+      "commits": [
+        "b92c901"
+      ]
+    },
+    {
+      "area": "Other",
+      "app": "css-app",
+      "type": "Fix",
+      "title": "Chatbot: typing an option = clicking it",
+      "detail": "Typing an option's name now does what clicking it does. An option that needs a name (Ledger Balance, Ledger Statement, Party Bills, Party TDS …) asks \"Type the … name or code\" with the name suggestions, instead of listing everything or showing the slot's option buttons — e.g. \"ledger balance\" → ask ledger → \"cash\" → Cash balance. Typing the slot's main option (\"trial balance\") runs it directly. A name given in the same question (\"ledger balance cash\") still answers at once.",
+      "commits": [
+        "69b0aa7"
+      ]
+    },
+    {
+      "area": "Other",
+      "app": "css-app",
+      "type": "Feature",
+      "title": "Chatbot: \"load …\" opens a record in its screen",
+      "detail": "\"load APAY/5\", \"load 26-27/APAY/5\" or \"load advance payment record 5\" opens the Advance Payment screen with that voucher loaded. Several matches (\"load record 5\") show choices; each opens its own screen. css-admin → Chatbot → Bot Settings has a new \"Record lookup SQL\" (returns screen, recid, label; binds :rest, :num, :words) with a Test panel. Also works with \"open voucher …\" / \"show record …\".",
+      "commits": [
+        "cc18d3b"
+      ]
+    },
+    {
+      "area": "Other",
+      "app": "css-app",
+      "type": "Fix",
+      "title": "Chatbot load: screen name with a voucher code",
+      "detail": "\"load Expense Journal record PRO/3\" used to say No record found (only \"load PRO/3\" worked). A screen name in the text now limits the lookup to that screen, and a code like PRO/3, 26-27/APAY/5 or BPAY/5 matches the end of the voucher number (BPAY/5 finds BPAY/005; PRO/3 no longer finds PRO/13). \"load expense journal 3\" lists that screen's vouchers numbered 3. A voucher and its TDS entry of the same record show once. New lookup params :code, :codepre, :codenum, :screen.",
+      "commits": [
+        "c5123ac"
+      ]
+    },
+    {
+      "area": "Other",
+      "app": "css-app",
+      "type": "Feature",
+      "title": "Chatbot: voice voucher codes, load last / new entry, voucher links in answers",
+      "detail": "Voice: \"load a pay slash five\" or \"load b pay 5\" finds APAY/5 / BPAY/005 (slash, dash and number words are understood; a code spoken in parts is tried joined when nothing matches). \"load last Expense Journal\" (or \"open last …\") opens that screen's newest entry. \"new Advance Payment\" / \"add Expense Journal entry\" opens the screen for a new entry — a tab showing a loaded record starts afresh, a tab with a new entry is only brought to the front. In answer tables a voucher number (CSS/HO/26-27/PUR/2) is a link that opens the voucher in its screen. Record lookup SQL gets :last = Y (newest first).",
+      "commits": [
+        "8efee1f"
+      ]
+    },
+    {
+      "area": "Other",
+      "app": "css-app",
+      "type": "Feature",
+      "title": "Chatbot: load by party / date / amount, print a voucher, read answers aloud",
+      "detail": "\"load vetri last bill\" opens Vetri Steels' newest voucher; \"load Kaveri Transport expense journal\" lists that party's Expense Journal vouchers. \"load advance payment on 26-11-2026\" / \"… today\" / \"… yesterday\" / \"… last month\" and \"load payment 29700\" / \"load rs 1,06,200\" find vouchers by date or amount (a 4+ digit number is tried as an amount, then as a voucher number). Choice labels show the amount. \"print PRO/3\" opens the voucher and runs the screen's first print (design first, else FastReport); a screen without a print says so. The answer to a spoken question is read aloud (🔊 in the chatbot header turns it off, kept per browser); speaking again stops it. Record lookup SQL gets :date_from, :date_to, :amount. Fix: choices from one screen no longer share a React key.",
+      "commits": [
+        "8f8236f"
+      ]
+    },
+    {
+      "area": "Other",
+      "app": "css-app",
+      "type": "Feature",
+      "title": "Chatbot read-aloud: table totals",
+      "detail": "A table answer to a spoken question now reads its amount totals, not only the row count — e.g. \"41 rows. Total Closing Dr 82,62,865, Closing Cr 82,52,865.\" (up to two amount columns, amount / balance / debit / credit … first; a one-row answer reads its amounts; a TOTAL row in the data is not counted twice).",
+      "commits": [
+        "da5c499"
+      ]
+    },
+    {
+      "area": "Other",
+      "app": "css-app",
+      "type": "Feature",
+      "title": "Chatbot: open dashboards, pages and cViews",
+      "detail": "\"open cview test\", \"open dimension tree view\", \"open payable dashboard\" now open Dashboard, Page (Composite) and cView menu items — exactly as clicking them in the menu (their config is in the menu item, so they were missing from the chatbot's page list). Words like \"dashboard\" / \"view\" are no longer taken as a value (\"Opening Payable for dashboard…\").",
+      "commits": [
+        "cc71063"
+      ]
+    },
+    {
+      "area": "Other",
+      "app": "css-app",
+      "type": "Feature",
+      "title": "Chatbot: record details, it / next / previous, alerts aloud, Tamil voice",
+      "detail": "\"status of APAY/5\" / \"details of PUR/2\" / \"who approved PUR/2\" show the voucher's details (date, type, party, amount, TDS, status, reference, remarks, created / updated by) without opening the screen, with an Open button; spoken as a short summary. The last record is remembered: \"open it\", \"print it\", \"details of it\", \"next\", \"previous\" (the nearest voucher in the same screen). With 🔊 on, the alerts are read once per login when the chatbot opens. New EN / த button by 🎤: in தமிழ் the speech is taken in Tamil and turned into the chatbot's words (செலுத்த வேண்டியது → payable, கடைசி → last, திற → open …, names in English letters, a trailing verb moved first: \"கடைசி அட்வான்ஸ் பேமென்ட் திற\" → open last advance payment); replies are spoken in Tamil when the computer has a Tamil voice, else in Indian English. Record lookup SQL: extra columns = details, :nav / :navid for next / previous.",
+      "commits": [
+        "eacd516"
+      ]
+    },
+    {
+      "area": "Other",
+      "app": "css-app",
+      "type": "Feature",
+      "title": "Chatbot: daily summary, Excel / PDF download, Tamil words in css-admin",
+      "detail": "\"today summary\" / \"daily summary\" / \"good morning\" (or இன்றைய சுருக்கம்) shows one table of the queries marked in css-admin Chatbot → slot / sub query → 📋 Show in daily summary (label; \"Today only\" sets :from_date to today): row count and the totals of up to 2 amount columns each (not days / ids / rates), a chip per line that opens that answer, and it is read aloud when 🔊 is on. Every answer table now has ⬇ Excel / ⬇ PDF buttons (the full view gets ⬇ PDF next to ⬇ Excel), and \"download it\" / \"send to excel\" / \"export pdf\" / \"excel\" / \"pdf\" download the last table (the PDF is A4, landscape above 5 columns, headers repeated per page; Tamil / ₹ text is not drawn in the PDF — use Excel). css-admin Chatbot → Bot Settings → Tamil words: a Tamil → English word table per app, tried before the built-in list for Tamil voice and typed Tamil (typed Tamil is now converted too). New server endpoint POST /api/chatbot/:app/summary; read-aloud limit raised to 600 characters.",
+      "commits": [
+        "cf9cee6"
+      ]
+    },
+    {
+      "area": "Report",
+      "app": "css-app",
+      "type": "Fix",
+      "title": "Card view: an image column's stacked values show on rows without a photo",
+      "detail": "An image column with Stack Columns dropped those values on rows whose image is empty when the stacked columns are hidden (Budget Preparation: rows without a garment image lost the qty and Yarn / Fabric / Accessory / CMT / Overheads lines). They now show without the photo, as in the PDF / export. Stacked columns that are visible in the card still show in their own place.",
+      "commits": [
+        "e921549"
+      ]
+    },
+    {
+      "area": "Other",
+      "app": "css-app",
+      "type": "Fix",
+      "title": "Form scripts: await form.forceSave() / form.save() no longer hang in a button action",
+      "detail": "A save started by an action script (form.forceSave, form.save, form.saveandclear, form.savenew) waited for all pending field events before saving — including the button OnClick action that called it, so the two waited on each other forever: no save, no error, the rest of the script never ran (e.g. Garment Budget Entry → Approval Request). Script saves now skip waiting for field events (SQL expression and auto-generate fields are still settled first); the toolbar Save and Excel import still wait as before.",
+      "commits": [
+        "e5a9923"
+      ]
+    },
+    {
+      "area": "Form",
+      "app": "css-app",
+      "type": "New",
+      "title": "Grid DC on mobile: Row Entry popup always, Mobile Columns",
+      "detail": "On a phone-width screen (< 768px) every grid DC adds and edits rows in the Row Entry popup, whatever its Row Entry mode on desktop: + Add Row opens the popup for a new row, a tap on a row opens it (a read-only row opens read-only), and the grid cells are display only. Previous / Next, validation and Save & Add Row work as before; on mobile the popup takes the full width and ignores the size / place remembered on desktop. New css-dev DC property Row Entry → Mobile Columns (1-4, default 1) sets how many columns the popup fields use on mobile. Applies to the pop grid too. Desktop is unchanged.",
+      "commits": [
+        "422681f"
+      ]
+    },
+    {
+      "area": "Other",
+      "app": "Server",
+      "type": "Security",
+      "title": "AI Agent / AI Form Builder: server checks Build Access, not just login",
+      "detail": "The server now enforces what the screens already hid. GET /api/ai/mappings/:app needs a css-admin superadmin or a css-app / css-dev user of that app with Build Access (cssusers.build = T) — other users get 403 (\"Build Access required for the AI Agent\"); GET /api/ai/mappings no longer works without login, and the css-app AI Agent now sends its token for it. (The same check on POST /api/ai/chat is added together with its login change.) POST / PUT /api/app-users/:app/form (form design save: css-dev designer and AI Agent \"Save\") need Build Access in that same app or a superadmin — a token of another app gets \"App mismatch\", a css-admin non-superadmin and users without Build Access get 403.",
+      "commits": [
+        "2bffa2c"
+      ]
+    },
+    {
+      "area": "Other",
+      "app": "css-app",
+      "type": "Feature",
+      "title": "AI Agent → AI (API) → Report: Claude builds a report from the app's own tables",
+      "detail": "New Form / Report switch in the css-app AI Agent \"AI (API)\" mode. In Report, the user describes a report (e.g. \"Day Book like Tally\"); the new server route POST /api/app-users/:app/ai/report (Build Access or superadmin) sends Claude the app's table list (cssdocuments) and its two closest existing reports as style examples, lets it read real columns (get_columns) and test its SQL read-only (run_sql: one SELECT/WITH, READ ONLY transaction, 15 s timeout, 10 rows), then returns the report in the cssiviews shape with a 20-row preview. The card shows notes, parameters with sample values, the preview grid and the SQL; Save report uses POST /:app/reports (later changes save with PUT). Follow-up messages change the last report; New report starts over. Model: AI_REPORT_MODEL (default claude-opus-5-5), at most AI_REPORT_MAX_ROUNDS (default 10) API rounds; the server logs rounds and token use per request.",
+      "commits": [
+        "2623035"
+      ]
+    },
+    {
+      "area": "Other",
+      "app": "Server",
+      "type": "Security",
+      "title": "Report designs: save / change / delete need Build Access",
+      "detail": "POST /api/app-users/:app/reports, PUT /:app/reports/:iviewId and DELETE /:app/reports/:iviewId used to need only a login, so any app user could change report SQL. They now need Build Access in that app or a css-admin superadmin (same check as form design save); others get 403, a token of another app gets \"App mismatch\". Only css-dev and the AI Agent call these routes.",
+      "commits": [
+        "2623035"
+      ]
+    },
+    {
+      "area": "Other",
+      "app": "css-app",
+      "type": "Feature",
+      "title": "AI Agent → AI (API) → Report: change a saved report",
+      "detail": "The Report tab has \"✏️ Edit saved report…\": pick any saved report of the app, describe the change (e.g. \"add Reference Date column\"), check the preview and Save report — it updates that same report (PUT /:app/reports/:id) instead of creating a new one. The server keeps everything Claude did not change: existing columns keep their format, links, width and other settings (only caption / hidden / total follow the new answer), existing parameters keep their extra settings, and the report options (cards, pivot, titles, tree view, export …) stay as they were. If the report is open in css-dev, Save says who has it open and does not save.",
+      "commits": [
+        "f2f5c87"
+      ]
+    },
+    {
+      "area": "Other",
+      "app": "css-app",
+      "type": "Feature",
+      "title": "AI Agent → AI (API) → Dashboard: Claude builds a cView dashboard from the app's own tables",
+      "detail": "New 📈 Dashboard tab next to Form / Report. Describe the dashboard (e.g. \"receipts and payments, monthly trend, top ledgers\"); Claude reads the app's tables, writes one dataset SQL (it may use only login variables such as :login_company / :login_branch), tests it read-only, and returns KPI cards, charts (bar / line / pie …), a detail table and filters (date range, select …) in the cView shape. The answer shows a preview (KPI values and each chart's top values from the dataset rows) and the SQL; \"change …\" requests edit the same dashboard. Save dashboard stores it in csscviews and adds a cView menu item (pagetype cView, pagedata = viewid); saving again updates the same cView. Server: POST /api/app-users/:app/ai/dashboard and /ai/dashboard/save, both need Build Access (or superadmin) and the token's app. dashboard.js: the cView upsert moved into upsertCView(), shared by PUT /api/dashboard/cviews/:app and the AI save.",
+      "commits": [
+        "f78b3aa"
+      ]
+    },
+    {
+      "area": "Other",
+      "app": "css-app",
+      "type": "Feature",
+      "title": "AI Agent → AI (API) → Dashboard: change a saved dashboard",
+      "detail": "The Dashboard tab has \"✏️ Edit saved dashboard…\": pick a saved cView of the app, describe the change (e.g. \"add a pie of outstanding by ledger group\"), check the preview and Save dashboard — it updates that same cView instead of creating a new one, and does not add a second menu item. The server merges the answer into the saved config: panels that are still there (same title) keep their id, place, size, colour and every css-dev setting, a new panel takes a removed panel's place or goes below, filters keep their settings, and the view's other settings stay. cViews with several sheets, panels inside containers, or panels with their own SQL / metrics / expressions are refused with a message to change them in css-dev. New route GET /api/app-users/:app/ai/dashboard/view/:viewid (Build Access); POST /ai/dashboard takes viewid.",
+      "commits": [
+        "8af367f"
+      ]
+    },
+    {
+      "area": "Other",
+      "app": "css-app",
+      "type": "Feature",
+      "title": "AI Agent → AI (API) → Form: change a saved form (safe changes only)",
+      "detail": "The Form tab has \"✏️ Edit saved form…\": pick a saved form, describe the change, check the list of changes (and 👁 Preview form), then Save form. Claude returns only a list of changes, never a whole form: a field's caption, hide / show, read-only / editable, a new input field (character, numeric, date, datetime, yes/no) placed in a group / after a field, moving a field, the form title. Removing a field, renaming a field name, changing type or size, mandatory, pick-lists, references, calculations and events are refused with a note to use css-dev. Before showing the answer and again right before saving, the server compares the changed form with the physical tables exactly as PUT /:app/form would (table entries merged per table, system and partition columns skipped): if saving would drop a column, change a column type or re-size a column, Save is blocked and the reasons are shown. Save then uses the same PUT /:app/form as css-dev (edit lock respected). PostgreSQL apps only. Server: POST /api/app-users/:app/form/ai-edit and /form/ai-check (Build Access). In Finance, 40 of 43 forms pass the check as they are; exjo and rcoff have numeric sizes in the form smaller than the columns, and rcpt's grid tables have finyeardc2 / finyeardc3 columns that are not in the form — a css-dev save of those forms would change those columns too.",
+      "commits": [
+        "8af367f"
+      ]
+    },
+    {
+      "area": "Other",
+      "app": "css-app",
+      "type": "Feature",
+      "title": "AI Agent → AI (API) → Dashboard: full preview and name / caption before Save",
+      "detail": "The dashboard answer now has Name and Caption boxes (filled with the AI's values, editable; Name = lowercase letters / digits / _ starting with a letter) and a 👁 Preview dashboard button. Preview opens the real cView viewer on the unsaved dashboard in a full-screen dialog — live data, filters, charts and layout exactly as the saved cView will show — before anything is saved. Save uses the Name / Caption from the boxes. cview/index.tsx exports CViewPreview (runs CViewTab under a throw-away viewid and removes that viewid's cached rows / layout from localStorage when the preview closes); AIAgent loads it lazily so the viewer is fetched only when a preview opens.",
+      "commits": [
+        "0a679cf"
+      ]
+    },
+    {
+      "area": "Form",
+      "app": "Server",
+      "type": "Fix",
+      "title": "css-dev form Save: clear message when a field width is smaller than the saved data",
+      "detail": "PUT /api/app-users/:app/form (PostgreSQL) now checks, per table and before changing anything, every existing numeric / character field whose form width is smaller than the column: if saved rows do not fit the new size the save stops with 409 and a message naming each field, its form width and the saved value (e.g. Finance exjo: fcamount 3,2 and exrate 3,4 against 6000.00 / 83.3333). Before, a numeric shrink failed half-way with \"numeric field overflow\" so the form could not be saved at all, and a shorter varchar silently cut existing text (the ALTER casts with ::varchar(n)). Shrinks that the data fits still run as before.",
+      "commits": [
+        "5da89e5"
+      ]
+    },
+    {
+      "area": "Form",
+      "app": "css-dev",
+      "type": "Fix",
+      "title": "css-dev form designer: groups sharing one id are shown mixed up",
+      "detail": "In Finance exjo, Bill Details and Export Details had the same group id (g_53387), so the designer drew Bill Details twice and opened / moved the wrong group. Cause: uid() in types/form.ts restarts at 1 on every page load, so a group added in a later sitting could get an id already used. New groups now get groupId() (time + random, never repeats), and when a form is loaded a group id already used in the same document is replaced with a fresh one, so older forms are repaired on their next save. exjo re-saved: Export Details is now g_mx8kgmzspon6; no other Finance form had a repeated group id. Group ids are only used inside the form JSON.",
+      "commits": [
+        "5da89e5"
+      ]
+    },
+    {
+      "area": "Form",
+      "app": "css-app",
+      "type": "Fix",
+      "title": "Grid SQL fields: Select param sent as id when the compared column only ends in \"id\"",
+      "detail": "Garment Production Receipt (cprec) dc2: after DC Fill, changing C.Party left Qt.Rate (and C.Bud Rate) empty. Qt.Rate SQL has g.partyid = :cparty and C.Bud Rate SQL a.docid = :dcnof; GridDocumentView sqlWantsId treats any compared column ending in \"id\" as an FK id and sent the option value (partymasid / cpissmasid), but partyid / docid are text columns, so PostgreSQL failed with \"character varying = numeric\" and the field was cleared. sqlBindValue now first looks in the Select option row for a column named like the compared column and sends that (option partyid = party name, docid = DC number); the \"…id → id\" rule stays for other cases (e.g. companyid = :ename with no companyid in the option still gets the id). Tested: C.Party SEWING LINE 1 → C.Bud Rate 12, Qt.Rate 10, C.Pro Rate 10.",
+      "commits": [
+        "31ca8b5"
+      ]
+    },
+    {
+      "area": "Form",
+      "app": "css-app",
+      "type": "Fix",
+      "title": "Grid SQL fields: a cell edit no longer re-runs SQL fields that do not use the changed field",
+      "detail": "Garment cprec dc2: changing C.Party also ran the C.Bud Rate SQL, although it uses only :dcnof and :cprocess. setCell / setProgrammaticCell first run the SQL fields that use the changed field, then passed every other SQL field of the row to resolveChainedSqlFields, which ran each one whose params had values. resolveChainedSqlFields now takes the changed fields (the edited field, fields changed with it, Fill targets, fields refreshed in pass 1) and runs a field only when one of its params is in that set; each field it refreshes is added, so real chains (A → B → C) still resolve. Fill / new-row callers pass nothing and resolve every field as before. Tested: C.Party change → only the Qt.Rate query (1 call instead of 2); C.Bud Rate keeps 12, Qt.Rate 10.",
+      "commits": [
+        "504ccb6"
+      ]
+    },
+    {
+      "area": "Form",
+      "app": "css-app",
+      "type": "Fix",
+      "title": "Sub grid: the default row now fires OnRowAdd",
+      "detail": "A pop sub grid with Allow Empty off and Allow New Row on adds one row by itself when it opens with no rows for the parent row. That default row did not fire the OnRowAdd action (event 18) or the DC onRowAdd event, which \"+ Add Row\" fires — Garment Order Registration: action gridgriddc3 (OnRowAdd on dc3, Combo sub grid) ran only for rows added by hand. FieldComponents sub grid dialog: after adding the default row it now sets it active and fires runSchemeActions(18, dc) and fireDCEvent(dc, onRowAdd), the same as addRow. Tested: opening the Combo sub grid logs the action once, + Add Row once more.",
+      "commits": [
+        "8e109c8"
+      ]
+    },
+    {
+      "area": "Form",
+      "app": "css-app",
+      "type": "Fix",
+      "title": "Sub grid: OnFieldValueChange fires once, and for a new row's expression values",
+      "detail": "Garment Order Registration, action gridgriddc3 (OnFieldValueChange on dc3 combo, expression \"color\"). (1) The default sub grid row and a \"+ Add Row\" row get combo from dc2 Pack Combo by expression, but no OnFieldValueChange ran for it: FieldComponents now fires valueChange for each expression field of the new row that came out with a value (sgFireNewRowExprEvents). (2) Changing combo by hand fired the action twice, then twice more: FormService.setGridRows fired it once from the changed-expression-field loop and once for the edited cell (now the loop skips the edited cell), and the sub grid's 600ms final commit repeated the quick commit (setGridRows has a new skipFieldEvent argument; setCell passes it when the stored value already equals the new one). Tested: Pack Combo RED + UOM NOS, open sub grid -> one log RED; change combo to BLUE -> one log; + Add Row -> one log.",
+      "commits": [
+        "8d682a2"
+      ]
+    },
+    {
+      "area": "Form",
+      "app": "css-app",
+      "type": "Fix",
+      "title": "Sub grid: right-click outside the dialog no longer opens the parent row's menu",
+      "detail": "The pop sub grid dialog is a React portal rendered inside the parent grid row, so React bubbled its events up to that row: right-clicking the dark backdrop around the Combo sub grid (Garment Order Registration, dc3) opened dc2 row 1's menu (Insert Row Above / Below, Delete Row 1), and a double-click could open the parent row's Row Entry popup. FieldComponents sub grid dialog root now stops contextmenu and double-click from bubbling; the backdrop itself shows no menu. Tested: backdrop right-click shows nothing; right-click on a sub grid row still shows its own menu (Delete Row 2).",
+      "commits": [
+        "5fd2d40"
+      ]
+    },
+    {
+      "area": "Form",
+      "app": "css-dev",
+      "type": "New",
+      "title": "Map / Post / Action tabs: search in Target Form and field lists, with name and caption",
+      "detail": "css-dev form designer: these lists now have a search box (an app has hundreds of forms; a DC hundreds of fields) — Map tab: Target Form, Field Mappings Source Field / Target Field; Post tab: Target Form, Target Field / Source Field; Action tab: Target Field (Document (Grid) for row events). Typing matches the caption or the name. Field lists show name and caption as the designer field list does (\"phsh - Book Excess\"; the name alone when there is no other caption; Post source keeps its [H] mark for hidden fields); Target Form shows the caption with the form name on the right (Yarn Stock UpDate  ystoc). Up / Down and Enter pick, Esc closes; the list opens above the box when there is no room below. New shared css-dev/src/pages/forms/SearchSel.tsx.",
+      "commits": [
+        "8c98e27"
+      ]
+    },
+    {
+      "area": "Other",
+      "app": "css-app",
+      "type": "New",
+      "title": "Chatbot: filter and sort the last answer table by typing or speaking",
+      "detail": "Follow-ups run in the browser on the last table, with no server call: \"above 1 lakh\", \"below 5000 by debit\", \"5 lakh above\", \"top 5\", \"bottom 3 by balance\", \"first 10\", \"sort by party desc\", \"sort by balance low to high\", \"only kaveri\", and \"show all\" to go back. Filters chain (above 1 lakh, then top 5). Tamil works too (\"1 லட்சத்துக்கு மேல்\", \"காவேரி மட்டும்\"); mel / kil / latcha / kodi / mattum / varisaippaduthu were added to the built-in Tamil words.",
+      "commits": [
+        "e94932f"
+      ]
+    },
+    {
+      "area": "Other",
+      "app": "css-app",
+      "type": "New",
+      "title": "Chatbot: daily summary shows on its own once a day, with change vs yesterday",
+      "detail": "The first time a user opens the chatbot each day (per user, per browser), the daily summary appears without being asked and is read aloud when 🔊 is on. A new \"vs Yesterday\" column shows ▲ / ▼ for the row count and each amount total (\"same\" when nothing changed). Server: POST /api/chatbot/:app/summary with compare: true also runs each query for yesterday and returns prevCount / prevTotals.",
+      "commits": [
+        "e94932f"
+      ]
+    },
+    {
+      "area": "Other",
+      "app": "css-app",
+      "type": "New",
+      "title": "css-admin Chatbot: Test summary button",
+      "detail": "css-admin → Chatbot → \"📋 Test summary\" runs every query marked \"Show in daily summary\" in the config being edited (unsaved changes too, even with the chatbot off). Enter :login_company / :login_branch and other app values as name=value lines (company, finyear …). It shows each line's rows, totals, yesterday's figures, ms and the SQL error. Server: summary accepts test + config for platform admins.",
+      "commits": [
+        "e94932f"
+      ]
+    },
+    {
+      "area": "Other",
+      "app": "css-app",
+      "type": "New",
+      "title": "css-admin Chatbot usage: unknown Tamil words with \"+ Add to Tamil words\"",
+      "detail": "css-app now sends the Tamil words it could not map (typed or spoken) with each question; for questions with no match the server keeps them in csschatbotlog.note (\"ta: காவேரி=kaveri\"). css-admin → Chatbot → Usage lists these words with how often they came up, skipping words already in Tamil words. Type the English word and click \"+ Add to Tamil words\", then Save.",
+      "commits": [
+        "e94932f"
+      ]
+    },
+    {
+      "area": "Other",
+      "app": "css-app",
+      "type": "New",
+      "title": "Chatbot: new entry by voice with party, amount and narration filled",
+      "detail": "\"new advance payment kaveri 25000 for diesel\" (typed or spoken, Tamil too: \"புதிய அட்வான்ஸ் பேமென்ட் வெற்றி 2 லட்சம்\") opens a new entry with the values filled. Words after the screen name: the first number is the amount (25k / 2 lakh / 1 crore work), \"for / towards / narration / remarks …\" starts the narration, the rest is the party. The screen finds its own fields (form/service/voicePrefill.ts): a visible, editable header Select named like party / supplier / customer / ledger (matched against its options: exact, starts with, contains, every word), a numeric amount / value field and a text narration / remarks field. The values are set like user input, so OnFieldValueChange runs. A toast says what was filled and what was not found. Home: lcate \"new\" with __prefill opens the screen with lcate \"open\" (a half-typed entry in an open tab is replaced).",
+      "commits": [
+        "5ca61bf"
+      ]
+    },
+    {
+      "area": "Other",
+      "app": "css-app",
+      "type": "Change",
+      "title": "Chatbot new entry: amount goes into the first grid row when the header has no amount field",
+      "detail": "For screens such as Expense Journal, where amounts are entered in a grid (Expense Details), \"make expense journal kaveri 5000 for diesel\" now fills row 1 Amount of the first visible grid with an amount column (setGridRows with the field and row, so its change events run). The \"for …\" words also pick that row's ledger when the grid ledger dropdown already has its options loaded; otherwise the toast asks the user to pick it in row 1. Party and remarks fill in the header as before.",
+      "commits": [
+        "22af195"
+      ]
+    },
+    {
+      "area": "Other",
+      "app": "css-app",
+      "type": "Change",
+      "title": "Chatbot new entry: spoken words matched to the screen's dropdown options (voucher type, party, grid ledger)",
+      "detail": "\"make expense journal Purchase Voucher type for Kaveri party Bank Charges 1000\" now fills Voucher Type = Purchase, Party Ledger = Kaveri Transport Co, Expense Details row 1 Ledger Name = Bank Charges and Amount = 1,000. The chatbot sends the words after the screen name as text (plus the amount, and a narration only when said with narration / remarks / towards / being). voicePrefill.ts matches word groups (longest first) to the options of every visible editable header Select and row 1 of the amount grid, loading options that are not loaded yet with the field's own SQL. A caption word next to the group (\"… Voucher type\", \"… party\") breaks ties, and fillers such as for / party / type are skipped. Header values are set in screen order, then the grid row. Words nothing matched become the narration (\"for diesel\" → Remarks diesel).",
+      "commits": [
+        "624db0e"
+      ]
+    },
+    {
+      "area": "Other",
+      "app": "css-app",
+      "type": "New",
+      "title": "AI Agent: attach images or PDFs when generating a form",
+      "detail": "css-app → AI Agent → AI (API) → Form has a 📎 button next to \"Describe the form…\". Attach up to 5 PNG / JPG / GIF / WEBP images or PDFs (8 MB each, 18 MB together), or paste an image into the box. A chip shows each file with ✕ to remove it, and a file can be sent without text. Files go to Claude as image / document blocks with the message, and the prompt asks Claude to take the fields, captions and order from them, e.g. a photo of a paper form or a sample voucher. Server: /api/ai/chat accepts a 32 MB body (BODY_LIMIT_AI_CHAT; it was held to the 256 KB default) and allows only text, base64 image and base64 PDF blocks, up to 10 files per request. Report / dashboard / form edit modes are unchanged.",
+      "commits": [
+        "41deebe"
+      ]
+    },
+    {
+      "area": "Form",
+      "app": "css-app",
+      "type": "New",
+      "title": "AI Agent: design a new form with Preview and Save; attach images / PDFs in every mode",
+      "detail": "AI (API) → Form now designs a new form from a description or an attached paper form / PDF: the card lists its sections and fields, Preview opens it in the real form screen, and Save creates the form and its tables (the form code and table names are checked first; an existing form is never overwritten). Later requests in the same chat change the saved form. The 📎 attach button (and paste an image) works in Form, Edit saved form, Report and Dashboard. The message box was restyled: files, text, 📎 and Send in one box, kept clear of the chatbot button.",
+      "commits": [
+        "3b650b3"
+      ]
+    },
+    {
+      "area": "Form",
+      "app": "both",
+      "type": "New",
+      "title": "Fill from invoice: the AI reads a supplier bill PDF / photo and fills the new entry",
+      "detail": "css-dev → Form Properties has a new button switch \"Fill from invoice (AI)\" and an optional \"notes for the AI\" box. On such a screen, a new entry gets a Fill from invoice button in css-app: pick a supplier's bill or invoice (PDF or photo, any layout) and Claude reads it. The header fields are filled as if typed, so events, Fill fields and calculations run. The party is picked by the bill's GSTIN (else by name), short dropdowns from their choices, and the screen's calculations tell the AI what each field means (e.g. taxable value vs grand total). A message lists what was filled and what was not, and warns when the screen total differs from the bill total or the party is not in the master. The bill is added to the entry's attachments when the screen has them. Nothing is saved automatically.",
+      "commits": [
+        "dc63181"
+      ]
+    },
+    {
+      "area": "Form",
+      "app": "css-app",
+      "type": "New",
+      "title": "Fill from invoice: create the missing party from the bill",
+      "detail": "Fill from invoice now also reads the supplier's address, city, state, pincode, PAN, mobile, phone, email and contact person. Action scripts get the result with form.getVariable('aiFill') → { party, document, values, notes, fileName, partyFound }, so a css-dev action button can open the party master with these values, e.g. openScreen('partym', { partyid: form.getVariable('aiFill').party.name, gstin: … }, true). When the bill's party is not in the dropdown, saving the party (in a popup or a tab) reloads the dropdown and picks the new party by its GSTIN, while the entry is still new and the party empty.",
+      "commits": [
+        "47327b8",
+        "66184b5"
+      ]
+    },
+    {
+      "area": "Form",
+      "app": "css-app",
+      "type": "Fix",
+      "title": "Entry: a header DC with its own table is saved, loaded and deleted",
+      "detail": "A header DC (not a grid) whose table differs from the master DC's (Export Invoice Entry: dc4 → shipdet) was silently dropped on save — only the master table was written. Its fields now go to a 1:1 row of that table whose PK (<table>id) is the master record id: inserted on a new save, updated (or created if missing) on edit, read back when the entry opens and deleted with the entry. A DC left completely empty creates no row. The List View and Search dialog read that DC's fields through a LEFT JOIN on the same id — before, they selected them from the master table, so the query failed (\"column t1.delat does not exist\") and the list showed no records at all.",
+      "commits": [
+        "6861dfe"
+      ]
+    },
+    {
+      "area": "Form",
+      "app": "css-app",
+      "type": "Fix",
+      "title": "Opening an entry: a select whose SQL is \"select * from (…)\" shows its name, not the id",
+      "detail": "The label lookup only read the outer SELECT list; with \"select distinct * from (select stylenumid, stylenumber …)\" it found no name column and used the id as the label (Export Invoice Entry → Ponumber → Styleno showed 10000000000686). The field's own column list (sql.fields) now names the label column (SS2601).",
+      "commits": [
+        "d3ee566"
+      ]
+    },
+    {
+      "area": "Form",
+      "app": "css-dev",
+      "type": "New",
+      "title": "Fill from invoice: write the notes for the AI from sample bills",
+      "detail": "css-dev → Form Properties → \"Fill from invoice — notes for the AI\" has a new \"📎 Write notes from sample bills\" button. Attach 1–4 sample bills (PDF or photo) of the screen's suppliers: Claude reads them with the form's header fields and calculations and writes general notes, one \"Caption = …\" line per field (where the value is on such bills, what the field means, which choice to pick, the sign of a round off), with no sample's own numbers. A preview table shows what it read from the first sample, and a warning lists fields the samples do not settle. Replace notes or Append, edit them, and save the form as usual; nothing is saved by the button. Existing notes are sent along, so rules that still hold are kept. Needs Build Access (POST /api/app-users/:app/ai/extract-notes).",
+      "commits": [
+        "fec346b"
+      ]
+    },
+    {
+      "area": "Other",
+      "app": "css-dev",
+      "type": "Fix",
+      "title": "SQL Editor is back in the css-dev menu",
+      "detail": "The Toad / DBeaver style SQL Editor (schema tree, tabbed SQL editors, results / messages / history, Run statement / Run script, CSV) was in the code (pages/sql) but no longer had a route or a menu item, so it could not be opened. css-dev → SQL Editor (after cView) opens it again at /develop/home/sql.",
+      "commits": [
+        "4e52bde"
+      ]
+    },
+    {
+      "area": "Form",
+      "app": "css-app",
+      "type": "Fix",
+      "title": "Grid: Tab from the last cell of a row focuses the first cell of the next row, dropdowns included",
+      "detail": "Tabbing out of the last editable cell of a grid row moved to the next row but focused its first text / number / date input, skipping a dropdown in front of it (Order Registration → Order Details: the focus went to PO Number instead of Style No). The next row's first editable cell is now found with the same rule as the row's Tab order, so a dropdown (a custom select) gets the focus too.",
+      "commits": [
+        "abfbfc7"
+      ]
+    },
+    {
+      "area": "Form",
+      "app": "css-app",
+      "type": "New",
+      "title": "Grid: arrow keys move between cells and rows",
+      "detail": "In an editable grid row the arrow keys only scrolled the page. Now, like Excel: ← / → go to the previous / next cell (in a text box only from its first / last character; a date box keeps them for its day / month / year parts), ↑ / ↓ go to the same column in the row above / below, which becomes the active row. An open dropdown list keeps its arrows, and Enter / Space still open a dropdown. A number box no longer changes its value on ↑ / ↓.",
+      "commits": [
+        "85f9c99"
+      ]
+    },
+    {
+      "area": "Form",
+      "app": "css-app",
+      "type": "Fix",
+      "title": "Saving a form with a required Image field",
+      "detail": "A new entry with a required (mandatory) Image field failed with \"null value in column … violates not-null constraint\": the server left the image column out of the INSERT and saved the picture only after it. The INSERT now puts a short placeholder in the image column, then saves the picture file and writes its path as before.",
+      "commits": [
+        "586b1c1"
+      ]
+    },
+    {
+      "area": "Other",
+      "app": "css-dev",
+      "type": "Fix",
+      "title": "Login page: one light theme",
+      "detail": "The css-dev login page had a light background but dark-theme text, inputs and pills, so the \"Sign in\" heading was invisible and the inputs showed as black boxes. The login page now uses its own light colours (white sign-in panel, light inputs and pills, dark text); the app inside keeps its theme. On narrow screens (phone) only the sign-in panel is shown.",
+      "commits": [
+        "f2155d4"
+      ]
+    },
+    {
+      "area": "Other",
+      "app": "css-dev",
+      "type": "Change",
+      "title": "NexGen logo in css-dev",
+      "detail": "css-dev now shows the NexGen wordmark (the golden-globe G, same as css-app): on the login page under the CSS logo, with \"by Champion Soft Solutions\" and the tagline, and in the side menu header with \"Developer Studio\" and the version, and in the login footer: \"© <year> Champion Soft Solutions · NexGen\" (as on the css-app login).",
+      "commits": [
+        "f2155d4",
+        "91dbe60"
+      ]
+    },
+    {
+      "area": "Form",
+      "app": "css-dev",
+      "type": "Change",
+      "title": "Form designer: cleaner header, unsaved marker, Ctrl+S",
+      "detail": "The form designer header shows the caption, the form name badge and the save state (\"Unsaved changes\" / \"All changes saved\"). Save is the one main button and also works with Ctrl+S. Copy To, Save As, Clear all events and Delete form moved into a \"More\" menu, away from Save. Leaving with unsaved changes (← or closing the browser tab) asks first. The 14 top tabs are grouped as Build · Logic · Output.",
+      "commits": [
+        "0ca2df4"
+      ]
+    },
+    {
+      "area": "Form",
+      "app": "css-dev",
+      "type": "Change",
+      "title": "New Form dialog: suggested name and Header + grid start",
+      "detail": "New Form asks for the caption first and suggests the 6-character form name from it (e.g. \"Supplier Bill Receipt\" → supbr, a digit added when the name is taken); the name can still be typed. \"Start with\" picks Header only or Header + grid — the designer then opens with a grid document (dc2, table <name>1) ready for item rows. The button is \"Create form\".",
+      "commits": [
+        "0ca2df4"
+      ]
+    },
+    {
+      "area": "Form",
+      "app": "css-dev",
+      "type": "New",
+      "title": "Form designer: right-click to add a field",
+      "detail": "In the designer field list, right-click opens the Add Field menu at the mouse. Right-click a field to add the new field right below it; right-click a group row or its empty area to add it at the end of that group.",
+      "commits": [
+        "eca3645"
+      ]
+    },
+    {
+      "area": "Other",
+      "app": "css-dev",
+      "type": "Fix",
+      "title": "css-dev on phones: side menu drawer, one-pane designer",
+      "detail": "On phones the 220px side menu left only about 155px for the page. It is now a drawer: hidden until the menu button (three lines) in the top bar, over the page with a dark backdrop, closed by the backdrop, Esc or choosing a page; the top bar and page padding are smaller. The form designer Fields view shows one pane at a time — the field list, or the selected field with a \"Fields\" back button — and its top bar drops the name badge, the Ctrl S hint and the tab group labels so the caption fits.",
+      "commits": [
+        "3cb3f19"
+      ]
+    },
+    {
+      "area": "Form",
+      "app": "css-dev",
+      "type": "Fix",
+      "title": "Forms list toolbar on phones",
+      "detail": "On phones the Forms page toolbar (Search, New Form, Export, Import, Import Old Version, BSS) ran off the right edge and the page scrolled sideways. It now wraps: \"Screen List\" on its own line, a full-width search, then the buttons. Desktop keeps one row.",
+      "commits": [
+        "48eb5f9"
+      ]
+    },
+    {
+      "area": "Report",
+      "app": "css-dev",
+      "type": "Fix",
+      "title": "Reports on phones: list toolbar and report designer",
+      "detail": "On phones the Report List toolbar wraps (full-width search, then the buttons). In the report designer the tab list is a scrollable strip under the top bar, top-bar buttons show only their icons (Save keeps its word) and Close stays on screen. Inside the tabs (Parameter, Column, Group, Pivot, Action, Task) the list now sits above the editor, the Parameter/Column field grids become one column and the Action event row wraps, so nothing is cut off at 375px. Desktop layout is unchanged.",
+      "commits": [
+        "752df93"
+      ]
+    },
+    {
+      "area": "Form",
+      "app": "both",
+      "type": "New",
+      "title": "Print table column: Merge and No Repeat for same values",
+      "detail": "Form designer → Print → detail table column has a new \"Same values\" option: Repeat (default), Merge (consecutive rows with the same value become one cell, centred vertically) or No Repeat (the value prints on the first row only). Runs nest left to right (e.g. employee → name), and restart at group headers and at each new page with Rows per page. Rows should come sorted by that column.",
+      "commits": [
+        "6bf9c44"
+      ]
+    },
+    {
+      "area": "Form",
+      "app": "both",
+      "type": "New",
+      "title": "Print image: Shape (Rectangle, Rounded, Circle)",
+      "detail": "Form designer → Print → an Image element, and a Field with Format \"Image\" (e.g. SQL q3 → garimage), has a Shape option: Rectangle (default), Rounded (corner radius in mm) or Circle (oval when the box is not square; \"Make square\" fixes it). Fit chooses the whole picture or filling the shape (edges cropped; Circle starts with Fill), and a Border with colour and width draws a line around the shape. The print and the designer canvas both show the shape.",
+      "commits": [
+        "4181596"
+      ]
+    },
+    {
+      "area": "Form",
+      "app": "css-app",
+      "type": "Change",
+      "title": "List field options: SQL no longer sent from the browser",
+      "detail": "When a screen loads the options of a list (Select) field, css-app now sends only formname, fieldname, params and paramTypes (plus a short hash of the SQL) to /query; the server reads the field's SQL from the saved form. If the saved form has no SQL for the field or a different one (unsaved preview, form saved after the screen was opened), the server answers FIELD_SQL_NOT_FOUND / FIELD_SQL_CHANGED and css-app sends the request again with the SQL, so nothing stops working. Other /query callers (reports, fill, expressions) still send SQL.",
+      "commits": [
+        "f6ffe68"
+      ]
+    },
+    {
+      "area": "Form",
+      "app": "both",
+      "type": "Change",
+      "title": "Grid, sub-grid and SQL-expression fields also ask the server by reference (no SQL in the payload)",
+      "detail": "After the list-field change, the other places css-app ran a field's own SQL (grid / sub-grid column options, hidden and related fields, fill-from-field values, SQL-expression fields such as a hidden finyear, the SVR expression query) now send formname + fieldname (or _svrQuery) + sqlhash instead of the SQL. The server accepts the hash of the saved SQL as it is or trimmed without a trailing \";\". The SVR query still sends no fieldname, so PII stays unmasked there as before. Order Registration: all 18 /query calls go by reference (200).",
+      "commits": [
+        "388e100"
+      ]
+    },
+    {
+      "area": "Form",
+      "app": "css-app",
+      "type": "Fix",
+      "title": "Sub-grid popup: column resize follows the mouse",
+      "detail": "In the sub-grid popup (e.g. Fabric Planning → Color Details) dragging a column border did not narrow the column, and widening one squeezed the others: the table used the automatic layout, so the cell contents decided the widths. It now lays out like the main grid (fixed layout, a <colgroup> with each column width, minWidth = sum of the widths); a narrowed column clips its text and the table scrolls when the columns are wider than the popup.",
+      "commits": [
+        "1aa65bf"
+      ]
+    },
+    {
+      "area": "Form",
+      "app": "css-app",
+      "type": "Fix",
+      "title": "Sub-grid popup: a column narrows when dragged; the right border is the resize handle",
+      "detail": "Follow-up to the sub-grid resize fix: narrowing a column still did nothing while the columns were narrower than the popup (the 100% wide table gave the spare width back). On the first drag the widths shown become the column widths and the table is exactly their sum, so a column narrows or widens by what the mouse moved; S No and delete keep their widths. The resize handle is now the column right border, like the main grid (a line on the edge that thickens on hover / drag), and the cells have the same right border.",
+      "commits": [
+        "aa76098"
+      ]
+    },
+    {
+      "area": "Form",
+      "app": "css-app",
+      "type": "New",
+      "title": "User menu: Read-only Field background (Appearance)",
+      "detail": "User menu → Appearance has a \"Read-only Field\" choice: six shades (light grey default, three stronger greys, light yellow, light blue) or any colour from the picker, with a preview. It sets the background of read-only / disabled form fields (text boxes, numbers, dates, selects, the auto-number box) so they stand out from the fields you can type in; the text turns light on a dark colour. Kept in this browser (localStorage css-app-readonly-bg) and applied at start-up as CSS variables --pf-ro-bg / --pf-ro-fg.",
+      "commits": [
+        "e639a64"
+      ]
+    },
+    {
+      "area": "Form",
+      "app": "css-app",
+      "type": "Change",
+      "title": "Grids follow the Read-only Field colour",
+      "detail": "The Read-only Field colour (user menu → Appearance) also applies in grids: in the clicked row the read-only / disabled inputs use it; in the other rows a read-only column is tinted with it once a colour other than the default is chosen (by default grids look as before); in the sub-grid popup read-only cells use it in place of the fixed #e8edf5.",
+      "commits": [
+        "2d85c79"
+      ]
+    },
+    {
+      "area": "Form",
+      "app": "both",
+      "type": "Change",
+      "title": "Auto Generate field: skipped by Tab, Pretty Style available",
+      "detail": "css-app: Tab no longer stops on an Auto Generate (sequence) field — its box and the Regenerate button are tabIndex -1 (the button still works with the mouse). css-dev: the Pretty Style toggle now shows for an Auto Generate field (before only when Readonly was on, which an Auto Generate field does not need); css-app draws it as plain text without border / background, like other pretty fields.",
+      "commits": [
+        "6484535"
+      ]
+    },
+    {
+      "area": "Form",
+      "app": "both",
+      "type": "Fix",
+      "title": "Form delete now drops the form tables and CSS records",
+      "detail": "css-dev designer → More → Delete form called the page-delete route, so a form was never deleted. New DELETE /api/app-users/:app/forms/:name drops the form's data tables (cssdocuments.tablename, no CASCADE) and removes cssdcfields, cssdocuments, cssfilldatas, cssfilldatamaps, cssuseraccess, csstrace, csspages and cssforms rows (cssauditlog kept). If a table cannot be dropped (FK constraint / view from another table, or another form uses the table) nothing is deleted and the reason is shown. PostgreSQL runs in one transaction; Oracle checks outside FKs first.",
+      "commits": [
+        "324ae69"
+      ]
+    },
+    {
+      "area": "Report",
+      "app": "both",
+      "type": "New",
+      "title": "Report: show / hide a parameter from an action or Param Button (setParamHidden)",
+      "detail": "setParamHidden(name | [names], true | false) in report action scripts (Expression / Each Row / Variable commands) and in a Button parameter's Button Action. The parameter header, Filter popup and ⚙ Configure screen follow it; the designer's Hidden is the starting value and the change lasts while the report is open (a designer-hidden parameter can be shown). css-dev: API Helpers → Param Hidden (hide / show per parameter) and a Param Hidden picker with Hide / Show under the Button Action editor.",
+      "commits": [
+        "238041c"
+      ]
+    },
+    {
+      "area": "Other",
+      "app": "both",
+      "type": "Fix",
+      "title": "ESSL Punching Machine: device filter, IST dates, Pull All errors, file upload, device settings",
+      "detail": "com.css.essl plugin. View Attendance with a device chosen failed (\"column reference device_id is ambiguous\"). Dates: the punch date came back as a UTC timestamp, so css-admin and the CSV showed the day before; date filters, Summary and Delete Logs now use the IST punch date (a 02:00 punch stays on its day) and Summary first-in / last-out are IST times. Download from-date starts at 00:00 IST (was 05:30). Pull All returned success when every device failed (Scheduler \"Log Download\" kept saying \"Pulled 0 records\") — now it fails with each device's error; partial failures are named. Upload reads device exports with date and time in one column (attlog.dat / CSV). Edit device: Comm Type, Model, Timeout, Status and Remarks are saved (new remarks column) and the Timeout is used when connecting.",
+      "commits": [
+        "0f32953"
+      ]
+    },
+    {
+      "area": "Other",
+      "app": "both",
+      "type": "Fix",
+      "title": "ESSL download: Punch (In / Out) and Method read from the right place",
+      "detail": "The device log record was read at the wrong offsets: the verify mode was stored as the punch type (every fingerprint punch showed \"Check-Out\", every face punch \"Attendance\"), the real In / Out byte was never read, the Method was always \"Fingerprint\" and user IDs were cut at 9 characters. Checked against a live device capture (1982 records: 970 In, 1011 Out). Downloading again corrects the Punch / Method of rows already stored (only new rows are counted); file upload keeps the verify column. css-admin Method labels follow the device codes (1 = Fingerprint, was \"PIN\"; 0 = Password).",
+      "commits": [
+        "ad40f6f"
+      ]
+    },
+    {
+      "area": "Other",
+      "app": "both",
+      "type": "New",
+      "title": "Punching Machine: Attendance Summary (first in / last out per employee per day)",
+      "detail": "css-admin Punching Machine has a new Attendance Summary card: pick Device / From / To / Employee ID (or Today, Yesterday, This Week, This Month, Last Month) and see one row per employee per IST day with First In, Last Out, punch count, Hours (Last Out − First In; \"Single punch\" when only one) and the devices used. Export CSV saves the list. The ESSL plugin SUMMARY action now also takes device_id.",
+      "commits": [
+        "04b0f3b"
+      ]
+    },
+    {
+      "area": "Other",
+      "app": "both",
+      "type": "Improved",
+      "title": "Punching Machine summary: In→Out pairs, worked and break hours, punch list",
+      "detail": "Attendance Summary for days with more than 2 punches: repeats within 2 minutes are ignored; the punches pair as In→Out by the device In/Out state (in time order when a punch has no state); Worked = sum of the pairs, Break = gaps between them; Missing Out / Missing In badges; the Punches count opens every punch of the day and its pairs. Export CSV adds the new columns. Plugin SUMMARY returns punches, pairs, worked_hours, break_hours (dup_minutes param).",
+      "commits": [
+        "4e281ab"
+      ]
+    },
+    {
+      "area": "Other",
+      "app": "both",
+      "type": "New",
+      "title": "Attendance Summary report in css-app (Accounts)",
+      "detail": "Accounts gets a report Attendance → Attendance Summary (cssiviews attsum): From / To Date, Employee ID, Device; one row per employee per IST day with First In, Last Out, Punches, Repeats, Worked, Break, Status (OK / Missing Out / Missing In / Single punch), In → Out pairs and devices, totals, Excel export; the Punches count opens a Punch List (every punch, device state, repeats). The report SQL and the css-admin summary pair punches the same way: repeats within 2 min of the previous punch are ignored, and the device In/Out state is used only when the day has both an In and an Out state (else time order) — old rows hold the verify byte as their state.",
+      "commits": [
+        "9b84253"
+      ]
+    },
+    {
+      "area": "Other",
+      "app": "both",
+      "type": "Fixed",
+      "title": "Attendance hours from whole minutes (summary and report agree)",
+      "detail": "Worked / Break hours are now worked out from whole minutes (seconds rounded to minutes, then hours) in both the css-admin Attendance Summary and the css-app Attendance Summary report: \"8h 56m\" shows 8.93 hours (was 8.94), and 8h 59m 40s shows 9h 00m — the report showed \"8h 00m\" for such days (27 days in Accounts). The report SQL was updated in the database.",
+      "commits": [
+        "8d2c40f"
+      ]
+    },
+    {
+      "area": "Report",
+      "app": "both",
+      "type": "New",
+      "title": "Sub Report: Show When condition per master row",
+      "detail": "css-dev Report Designer → Sub Report → Shown has a new Show When box: a condition on the master row written like a Conditional Format (e.g. punches > 2). When it is false that row gets no ▸ chip and no detail table in css-app (table and card view, Always under the row, Expand-all actions and child sub reports). It also works with Load on click, where Hide when empty cannot know the row count before the row is opened. Empty = every row, as before. The Accounts Attendance Summary report uses punches > 2 for its Punch List.",
+      "commits": [
+        "830cc4a"
+      ]
+    }
   ]
 }

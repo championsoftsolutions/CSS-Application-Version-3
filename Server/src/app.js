@@ -124,12 +124,16 @@ const UPLOAD_BODY_LIMIT  = process.env.BODY_LIMIT_UPLOAD  || '20mb';  // attachm
 const PLUGIN_BODY_LIMIT  = process.env.BODY_LIMIT_PLUGIN  || '25mb';  // plugin execute (e.g. mail with base64 PDF/HTML attachments)
 
 // Per-prefix body limits — registered BEFORE the global default so they win
+// AI Agent (css-app): requests with images / PDFs as base64 — before the /:app/form parser below
+app.use(['/api/app-users/:app/ai/report', '/api/app-users/:app/ai/dashboard', '/api/app-users/:app/form/ai-edit', '/api/app-users/:app/form/ai-new', '/api/app-users/:app/ai/extract', '/api/app-users/:app/ai/extract-notes'],
+  express.json({ limit: process.env.BODY_LIMIT_AI_CHAT || '32mb' }));
 app.use('/api/app-users/:app/form',    express.json({ limit: FORM_BODY_LIMIT }));
 app.use('/api/app-users/:app/forms',   express.json({ limit: UPLOAD_BODY_LIMIT })); // attachments live here
 app.use('/api/v3/app',                 express.json({ limit: FORM_BODY_LIMIT }));   // designer save
 app.use('/api/dashboard',              express.json({ limit: FORM_BODY_LIMIT }));   // cView / dashboard save
 app.use('/api/plugins',                express.json({ limit: PLUGIN_BODY_LIMIT })); // plugin execute payloads (mail attachments etc.)
 app.use('/api/app-users/:app/html-pdf', express.json({ limit: UPLOAD_BODY_LIMIT })); // print HTML → PDF (images inline as base64)
+app.use('/api/ai/chat', express.json({ limit: process.env.BODY_LIMIT_AI_CHAT || '32mb' })); // AI Agent: images / PDFs as base64
 
 app.use(express.json({ limit: DEFAULT_BODY_LIMIT }));
 app.use(express.urlencoded({ extended: true, limit: DEFAULT_BODY_LIMIT }));
@@ -237,8 +241,24 @@ app.use((req, res, next) => {
 
 // ── Health endpoint ──────────────────────────────────────────────────────────
 
+// ── AI access guard ──────────────────────────────────────────────────────────
+// A css-admin superadmin, or a css-app / css-dev user of that app with Build Access (the AI Agent
+// button needs the same). appOf(req) = the app the request is about.
+const aiAccess = (appOf) => async (req, res, next) => {
+  const auth = require('./middleware/auth')
+  if (auth.isSuperAdminReq(req)) return next()
+  if (req.user?.role != null) return res.status(403).json({ error: 'Only a superadmin can use the AI features.' })
+  const app = appOf(req)
+  if (!app || !req.user?.username || req.user.app !== app) return res.status(403).json({ error: 'App mismatch.' })
+  if (!(await require('./routes/appUsers').userHasBuild(app, req.user.username)))
+    return res.status(403).json({ error: 'Build Access required for the AI Agent.' })
+  next()
+}
+
 // ── AI Mappings — GET /api/ai/mappings/:app ───────────────────────────────────
-app.get('/api/ai/mappings/:app', (req, res) => {
+// Login required: superadmin (css-admin AI Agent page) or a Build Access user of that app.
+app.get('/api/ai/mappings/:app', require('./middleware/auth').authenticate, aiAccess(req => req.params.app), (req, res) => {
+  if (!/^[A-Za-z0-9_-]+$/.test(req.params.app)) return res.status(400).json({ error: 'Invalid app name.' })
   const fs  = require('fs')
   const dir = path.join(staticRoot, 'data', 'ai_mappings')
   const file = path.join(dir, req.params.app + '.json')
@@ -279,13 +299,34 @@ app.get('/api/ai/status', (req, res) => {
 })
 
 // ── POST /api/ai/chat — Anthropic Claude proxy ────────────────────────────────
-app.post('/api/ai/chat', express.json({ limit: '1mb' }), async (req, res) => {
+// A message may carry images / PDFs (css-app AI Agent 📎): content blocks of type text, image (base64 PNG / JPEG /
+// GIF / WEBP) or document (base64 PDF) only — up to 10 files per request; anything else is refused.
+const AI_CHAT_IMG = ['image/png', 'image/jpeg', 'image/gif', 'image/webp']
+function aiChatContentProblem(messages) {
+  let files = 0
+  for (const m of messages) {
+    if (typeof m?.content === 'string') continue
+    if (!Array.isArray(m?.content)) return 'message content must be text or a list of blocks'
+    for (const b of m.content) {
+      if (b?.type === 'text' && typeof b.text === 'string') continue
+      const src = b?.source
+      if (src?.type !== 'base64' || typeof src.data !== 'string') return 'only base64 images / PDFs can be attached'
+      if (b.type === 'image' && AI_CHAT_IMG.includes(src.media_type)) { files++; continue }
+      if (b.type === 'document' && src.media_type === 'application/pdf') { files++; continue }
+      return `attachment type not allowed: ${b?.type} ${src?.media_type || ''}`.trim()
+    }
+  }
+  return files > 10 ? 'up to 10 files per request' : ''
+}
+app.post('/api/ai/chat', express.json({ limit: process.env.BODY_LIMIT_AI_CHAT || '32mb' }), async (req, res) => {
   try {
     const ANTHROPIC_API_KEY = process.env.ANTHROPIC_API_KEY || '';
     if (!ANTHROPIC_API_KEY) {
       return res.status(500).json({ error: 'ANTHROPIC_API_KEY not configured in server .env' });
     }
     const { model, max_tokens, system, messages } = req.body;
+    const contentProblem = Array.isArray(messages) ? aiChatContentProblem(messages) : ''
+    if (contentProblem) return res.status(400).json({ error: contentProblem });
     const response = await fetch('https://api.anthropic.com/v1/messages', {
       method: 'POST',
       headers: {

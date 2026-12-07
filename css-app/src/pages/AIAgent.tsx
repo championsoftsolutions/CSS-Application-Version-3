@@ -1,16 +1,18 @@
-import { useState, useRef, useEffect } from 'react'
+import { useState, useRef, useEffect, lazy, Suspense } from 'react'
 import toast from 'react-hot-toast'
 import { apiInstance } from '../api'
 import FormPreview from '../form/FormPreview'
+// the cView viewer is large — loaded only when a dashboard preview opens
+const CViewPreview = lazy(() => import('./cview').then(m => ({ default: m.CViewPreview })))
 
 interface AIAgentProps { primary?: string; app?: string }
 
 // ── Load admin-configured mappings from server API ────────────────────────────
 async function loadAdminMappings(app: string): Promise<{ mappings: any[]; templates: any[] }> {
   try {
-    const res = await fetch(`/api/ai/mappings/${app}`)
-    const data = await res.json()
-    return { mappings: data.mappings || [], templates: data.templates || [] }
+    // apiInstance sends the login token — the server needs it (Build Access users only)
+    const { data } = await apiInstance.get(`/api/ai/mappings/${app}`)
+    return { mappings: data?.mappings || [], templates: data?.templates || [] }
   } catch {
     return { mappings: [], templates: [] }
   }
@@ -886,6 +888,208 @@ function DesignPanelRight({ sel, patch, setPatch, form, onUpdate, primary }: {
 
 // ── Old unified DesignPanel (unused) ─────────────────────────────────────────
 
+// AI (API) → Report answer: notes, parameters, a preview grid of the dry-run rows, the SQL, Save.
+function AIReportCard({ data, primary, saving, isLatest, onSave }: { data: any; primary: string; saving: boolean; isLatest: boolean; onSave: () => void }) {
+  const rep = data.report || {}
+  const cols = (rep.column || []).filter((c: any) => !c.hidden)
+  const rows: any[] = data.preview?.rows || []
+  const fmt = (v: any, c: any) => {
+    if (v === null || v === undefined || v === '') return ''
+    if (c.dataType === 'date') { const d = new Date(v); return isNaN(d.getTime()) ? String(v) : d.toLocaleDateString('en-GB') }
+    if (c.dataType === 'numeric') { const n = Number(v); return isNaN(n) ? String(v) : n.toLocaleString('en-IN', { minimumFractionDigits: c.colDecimal || 0, maximumFractionDigits: c.colDecimal || 0 }) }
+    return String(v)
+  }
+  const sample = data.sampleParams || {}
+  return (
+    <div style={{display:'flex',flexDirection:'column',gap:8,minWidth:0}}>
+      <div style={{display:'flex',alignItems:'baseline',gap:8,flexWrap:'wrap'}}>
+        <span style={{fontWeight:700,fontSize:14}}>📊 {rep.rcaption}</span>
+        <span style={{fontSize:11,color:'#6b7280',fontFamily:'monospace'}}>{rep.rname}</span>
+      </div>
+      {data.notes&&<div style={{color:'#374151'}}>{data.notes}</div>}
+      <div style={{display:'flex',flexWrap:'wrap',gap:6}}>
+        {(rep.paramData||[]).map((p: any)=>(
+          <span key={p.paramName} title={p.paramExpression?`Default: ${p.paramExpression}`:undefined} style={{background:'#eef2ff',color:'#3730a3',borderRadius:999,padding:'2px 8px',fontSize:11}}>
+            {p.paramCaption}{sample[p.paramName]!==undefined?`: ${sample[p.paramName]}`:''}
+          </span>
+        ))}
+      </div>
+      <div style={{fontSize:11,color:'#6b7280'}}>Preview with the values above — first {rows.length} row{rows.length===1?'':'s'}</div>
+      <div style={{overflow:'auto',maxHeight:320,border:'1px solid #e5e7eb',borderRadius:6}}>
+        <table style={{borderCollapse:'collapse',fontSize:12,width:'100%'}}>
+          <thead><tr>{cols.map((c: any)=><th key={c.cname} style={{position:'sticky',top:0,background:'#f3f4f6',padding:'6px 8px',textAlign:c.alignment==='right'?'right':'left',whiteSpace:'nowrap',borderBottom:'1px solid #e5e7eb',fontWeight:600}}>{c.caption}{c.displayToatl?' Σ':''}</th>)}</tr></thead>
+          <tbody>
+            {rows.length===0&&<tr><td colSpan={cols.length||1} style={{padding:10,color:'#6b7280'}}>No rows for these sample values. The report still works; try other parameter values after saving.</td></tr>}
+            {rows.map((r: any,i: number)=><tr key={i} style={{background:i%2?'#fafafa':'#fff'}}>{cols.map((c: any)=><td key={c.cname} style={{padding:'4px 8px',textAlign:c.alignment==='right'?'right':'left',whiteSpace:'nowrap',borderBottom:'1px solid #f3f4f6'}}>{fmt(r[c.cname],c)}</td>)}</tr>)}
+          </tbody>
+        </table>
+      </div>
+      <details>
+        <summary style={{cursor:'pointer',fontSize:12,color:'#6b7280'}}>SQL</summary>
+        <pre style={{background:'#1e1e2e',color:'#cdd6f4',padding:'8px 10px',borderRadius:6,fontSize:11,overflow:'auto',maxHeight:260,margin:'6px 0 0'}}>{rep.sqlData}</pre>
+      </details>
+      <div style={{display:'flex',gap:8,alignItems:'center',flexWrap:'wrap'}}>
+        <button onClick={onSave} disabled={saving||!isLatest} title={isLatest?undefined:'A newer version is below; save that one.'} style={{border:'none',borderRadius:6,padding:'6px 14px',fontSize:12,fontWeight:600,cursor:saving||!isLatest?'default':'pointer',background:saving||!isLatest?'#e5e7eb':primary,color:saving||!isLatest?'#6b7280':'#fff',fontFamily:'inherit'}}>
+          {saving?'Saving…':'Save report'}
+        </button>
+        {data.usage&&<span style={{fontSize:11,color:'#9ca3af'}}>{data.usage.rounds} AI step{data.usage.rounds===1?'':'s'}</span>}
+      </div>
+    </div>
+  )
+}
+
+// AI (API) → Form (editing a saved form) answer: notes, the list of changes, anything
+// that makes saving unsafe, Preview and Save.
+function AIFormEditCard({ data, primary, saving, isLatest, onSave, onPreview }: { data: any; primary: string; saving: boolean; isLatest: boolean; onSave: () => void; onPreview: () => void }) {
+  const summary: string[] = data.summary || []
+  const problems: string[] = data.problems || []
+  const blocked = saving || !isLatest || problems.length > 0 || summary.length === 0
+  return (
+    <div style={{display:'flex',flexDirection:'column',gap:8,minWidth:0}}>
+      <div style={{display:'flex',alignItems:'baseline',gap:8,flexWrap:'wrap'}}>
+        <span style={{fontWeight:700,fontSize:14}}>📋 {data.form?.caption}</span>
+        <span style={{fontSize:11,color:'#6b7280',fontFamily:'monospace'}}>{String(data.form?.name || '').trim()}</span>
+      </div>
+      {data.notes&&<div style={{color:'#374151'}}>{data.notes}</div>}
+      <div style={{fontSize:12,fontWeight:600,color:'#374151'}}>Changes</div>
+      {summary.length===0
+        ? <div style={{fontSize:12,color:'#6b7280'}}>No change to save.</div>
+        : <ul style={{margin:0,paddingLeft:18,fontSize:12,color:'#111'}}>{summary.map((s,i)=><li key={i}>{s}</li>)}</ul>}
+      {problems.length>0&&<div role="alert" style={{background:'#fef2f2',border:'1px solid #fecaca',borderRadius:6,padding:'6px 10px',fontSize:12,color:'#991b1b'}}>
+        <div style={{fontWeight:600,marginBottom:2}}>Not saved — this form's table does not match the form, so saving would change existing columns:</div>
+        <ul style={{margin:0,paddingLeft:18}}>{problems.map((p,i)=><li key={i}>{p}</li>)}</ul>
+        <div style={{marginTop:2}}>Fix the form in css-dev → Forms first.</div>
+      </div>}
+      <div style={{display:'flex',gap:8,alignItems:'center',flexWrap:'wrap'}}>
+        <button onClick={onPreview} style={{border:'1px solid #d1d5db',borderRadius:6,padding:'6px 12px',fontSize:12,fontWeight:600,cursor:'pointer',background:'#fff',color:'#374151',fontFamily:'inherit'}}>👁 Preview form</button>
+        <button onClick={onSave} disabled={blocked} title={!isLatest?'A newer version is below; save that one.':undefined} style={{border:'none',borderRadius:6,padding:'6px 14px',fontSize:12,fontWeight:600,cursor:blocked?'default':'pointer',background:blocked?'#e5e7eb':primary,color:blocked?'#6b7280':'#fff',fontFamily:'inherit'}}>
+          {saving?'Saving…':'Save form'}
+        </button>
+        {data.usage&&<span style={{fontSize:11,color:'#9ca3af'}}>{data.usage.rounds} AI step{data.usage.rounds===1?'':'s'}</span>}
+      </div>
+    </div>
+  )
+}
+
+// AI (API) → Form (a new form) answer: title and code, notes, its sections and fields, Preview and Save
+// (Save creates the form and its tables, as css-dev does; a code or table that is already used is refused).
+function AIFormNewCard({ data, primary, saving, isLatest, onSave, onPreview }: { data: any; primary: string; saving: boolean; isLatest: boolean; onSave: () => void; onPreview: () => void }) {
+  const docs: any[] = data.form?.documents || []
+  const blocked = saving || !isLatest
+  const kind = (f: any) => f.modeOfEntry === 'Select' ? 'list' : f.fieldType === 'numeric' ? `number${f.fieldDecimal ? ` (${f.fieldDecimal} dec)` : ''}` : f.fieldType === 'date' ? 'date' : f.fieldType === 'binary' ? 'yes / no' : f.multiLine ? 'long text' : 'text'
+  return (
+    <div style={{display:'flex',flexDirection:'column',gap:8,minWidth:0}}>
+      <div style={{display:'flex',alignItems:'baseline',gap:8,flexWrap:'wrap'}}>
+        <span style={{fontWeight:700,fontSize:14}}>📋 {data.form?.caption}</span>
+        <span style={{fontSize:11,color:'#6b7280',fontFamily:'monospace'}}>{data.form?.name}</span>
+        <span style={{fontSize:11,color:'#6b7280'}}>· new form · table{docs.length>1?'s':''} {docs.map(d=>d.tableName).join(', ')}</span>
+      </div>
+      {data.notes&&<div style={{color:'#374151'}}>{data.notes}</div>}
+      {docs.map((d,i)=>(
+        <div key={i} style={{border:'1px solid #e5e7eb',borderRadius:6,overflow:'hidden'}}>
+          <div style={{background:'#f9fafb',padding:'4px 10px',fontSize:12,fontWeight:600,color:'#374151',borderBottom:'1px solid #e5e7eb'}}>{d.caption}{d.asGrid?' — rows':''} <span style={{fontWeight:400,color:'#9ca3af'}}>({d.fields.length} field{d.fields.length===1?'':'s'})</span></div>
+          <div style={{display:'flex',flexWrap:'wrap',gap:6,padding:'6px 10px'}}>
+            {d.fields.map((f: any)=>(
+              <span key={f.key} title={f.modeOfEntry==='Select'?`Choices: ${f.listValue}`:`${f.name}`} style={{fontSize:12,border:'1px solid #e5e7eb',borderRadius:4,padding:'1px 6px',background:'#fff'}}>
+                {f.caption}{f.allowEmpty===false&&<span style={{color:'#dc2626'}}> *</span>} <span style={{color:'#9ca3af',fontSize:11}}>{kind(f)}</span>
+              </span>
+            ))}
+          </div>
+        </div>
+      ))}
+      <div style={{display:'flex',gap:8,alignItems:'center',flexWrap:'wrap'}}>
+        <button onClick={onPreview} style={{border:'1px solid #d1d5db',borderRadius:6,padding:'6px 12px',fontSize:12,fontWeight:600,cursor:'pointer',background:'#fff',color:'#374151',fontFamily:'inherit'}}>👁 Preview form</button>
+        <button onClick={onSave} disabled={blocked} title={!isLatest?'A newer version is below; save that one.':'Creates the form and its tables in this app'} style={{border:'none',borderRadius:6,padding:'6px 14px',fontSize:12,fontWeight:600,cursor:blocked?'default':'pointer',background:blocked?'#e5e7eb':primary,color:blocked?'#6b7280':'#fff',fontFamily:'inherit'}}>
+          {saving?'Saving…':'💾 Save form'}
+        </button>
+        {data.usage&&<span style={{fontSize:11,color:'#9ca3af'}}>{data.usage.rounds} AI step{data.usage.rounds===1?'':'s'}</span>}
+      </div>
+    </div>
+  )
+}
+
+// AI (API) → Dashboard answer: notes, filters, KPI values and each chart's top values
+// (worked out from the dataset rows the way the cView viewer does), the SQL, Save.
+function AIDashCard({ data, primary, saving, isLatest, onSave, onPreview }: { data: any; primary: string; saving: boolean; isLatest: boolean; onSave: (viewname: string, viewcaption: string) => void; onPreview: (viewname: string, viewcaption: string) => void }) {
+  const view = data.view || {}
+  // name / caption are asked before Save; they start with the AI's values
+  const [vname, setVname] = useState<string>(String(view.viewname || ''))
+  const [vcap, setVcap] = useState<string>(String(view.viewcaption || ''))
+  const cleanName = vname.trim().toLowerCase().replace(/[^a-z0-9_]/g, '').slice(0, 30)
+  const nameOk = /^[a-z][a-z0-9_]{1,29}$/.test(cleanName) && vcap.trim().length > 0
+  const filters: any[] = view.viewconfig?.filters || []
+  const preview: any[] = data.preview || []
+  const fmt = (v: any, p: any) => {
+    const n = Number(v); if (v === null || v === undefined || isNaN(n)) return String(v ?? '')
+    const f = p.numFormat || 'auto', a = Math.abs(n)
+    const s = f === 'Cr' || (f === 'auto' && a >= 1e7) ? (n / 1e7).toFixed(2) + ' Cr'
+      : f === 'L' || (f === 'auto' && a >= 1e5) ? (n / 1e5).toFixed(2) + ' L'
+      : f === 'K' ? (n / 1e3).toFixed(1) + ' K' : n.toLocaleString('en-IN', { maximumFractionDigits: 2 })
+    return (p.prefix || '') + s
+  }
+  const kpis = preview.filter(p => p.type === 'kpi')
+  const charts = preview.filter(p => p.type !== 'kpi' && p.type !== 'table')
+  const tables = preview.filter(p => p.type === 'table')
+  const typeName: Record<string, string> = { bar: 'Bar', hbar: 'Bar (horizontal)', line: 'Line', area: 'Area', pie: 'Pie', donut: 'Donut' }
+  return (
+    <div style={{display:'flex',flexDirection:'column',gap:8,minWidth:0}}>
+      <div style={{display:'flex',alignItems:'baseline',gap:8,flexWrap:'wrap'}}>
+        <span style={{fontWeight:700,fontSize:14}}>📈 {view.viewcaption}</span>
+        <span style={{fontSize:11,color:'#6b7280',fontFamily:'monospace'}}>{view.viewname}</span>
+      </div>
+      {data.notes&&<div style={{color:'#374151'}}>{data.notes}</div>}
+      {filters.length>0&&<div style={{display:'flex',flexWrap:'wrap',gap:6,alignItems:'center'}}>
+        <span style={{fontSize:11,color:'#6b7280'}}>Filters:</span>
+        {filters.map((f: any)=><span key={f.id} style={{background:'#eef2ff',color:'#3730a3',borderRadius:999,padding:'2px 8px',fontSize:11}}>{f.label}{f.type==='daterange'?` (${f.defaultPreset||'range'})`:''}</span>)}
+      </div>}
+      <div style={{fontSize:11,color:'#6b7280'}}>Preview from {data.rowCount} row{data.rowCount===1?'':'s'}{data.truncated?' (first 5,000 only)':''}, all dates, before filters</div>
+      {kpis.length>0&&<div style={{display:'grid',gridTemplateColumns:'repeat(auto-fill,minmax(150px,1fr))',gap:8}}>
+        {kpis.map(p=><div key={p.id} style={{border:'1px solid #e5e7eb',borderRadius:8,padding:'8px 10px',background:'#fff'}}>
+          <div style={{fontSize:11,color:'#6b7280'}}>{p.title}</div>
+          <div style={{fontSize:18,fontWeight:700,color:primary}}>{fmt(p.data?.[0]?.value,p)}</div>
+        </div>)}
+      </div>}
+      {charts.length>0&&<div style={{display:'grid',gridTemplateColumns:'repeat(auto-fill,minmax(260px,1fr))',gap:8}}>
+        {charts.map(p=>{ const d: any[] = p.data || []; const max = Math.max(1, ...d.map(x => Math.abs(Number(x.value) || 0)))
+          return <div key={p.id} style={{border:'1px solid #e5e7eb',borderRadius:8,padding:'8px 10px',background:'#fff',minWidth:0}}>
+            <div style={{display:'flex',justifyContent:'space-between',gap:6}}><span style={{fontSize:12,fontWeight:600}}>{p.title}</span><span style={{fontSize:10,color:'#9ca3af'}}>{typeName[p.type]||p.type}</span></div>
+            {d.length===0&&<div style={{fontSize:11,color:'#9ca3af',padding:'6px 0'}}>No data</div>}
+            {d.slice(0,8).map((x: any,i: number)=><div key={i} style={{display:'flex',alignItems:'center',gap:6,fontSize:11,marginTop:4}}>
+              <span style={{width:90,overflow:'hidden',textOverflow:'ellipsis',whiteSpace:'nowrap',color:'#374151'}} title={x.label}>{x.label}</span>
+              <div style={{flex:1,background:'#f3f4f6',borderRadius:3,height:8}}><div style={{width:`${Math.abs(Number(x.value)||0)/max*100}%`,background:primary,height:8,borderRadius:3}}/></div>
+              <span style={{width:70,textAlign:'right',color:'#374151'}}>{fmt(x.value,p)}</span>
+            </div>)}
+          </div> })}
+      </div>}
+      {tables.map(p=>{ const rows: any[] = p.data || []; const cols = rows[0] ? Object.keys(rows[0]) : []
+        return <div key={p.id} style={{border:'1px solid #e5e7eb',borderRadius:8,background:'#fff',minWidth:0}}>
+          <div style={{fontSize:12,fontWeight:600,padding:'6px 10px'}}>{p.title}</div>
+          <div style={{overflow:'auto',maxHeight:200}}><table style={{borderCollapse:'collapse',fontSize:11,width:'100%'}}>
+            <thead><tr>{cols.map(c=><th key={c} style={{background:'#f3f4f6',padding:'4px 8px',textAlign:'left',whiteSpace:'nowrap',fontWeight:600}}>{c}</th>)}</tr></thead>
+            <tbody>{rows.map((r: any,i: number)=><tr key={i}>{cols.map(c=><td key={c} style={{padding:'3px 8px',whiteSpace:'nowrap',borderBottom:'1px solid #f3f4f6'}}>{String(r[c]??'')}</td>)}</tr>)}</tbody>
+          </table></div>
+        </div> })}
+      <details>
+        <summary style={{cursor:'pointer',fontSize:12,color:'#6b7280'}}>Dataset SQL</summary>
+        <pre style={{background:'#1e1e2e',color:'#cdd6f4',padding:'8px 10px',borderRadius:6,fontSize:11,overflow:'auto',maxHeight:260,margin:'6px 0 0'}}>{view.viewconfig?.script}</pre>
+      </details>
+      <div style={{display:'flex',gap:8,alignItems:'center',flexWrap:'wrap'}}>
+        <label style={{display:'flex',flexDirection:'column',gap:2,fontSize:11,color:'#374151',fontWeight:600}}>Name
+          <input value={vname} onChange={(e:any)=>setVname(e.target.value)} disabled={!isLatest||saving} aria-label="Dashboard name" style={{border:'1px solid #d1d5db',borderRadius:6,padding:'5px 8px',fontSize:12,fontFamily:'monospace',width:170}}/>
+        </label>
+        <label style={{display:'flex',flexDirection:'column',gap:2,fontSize:11,color:'#374151',fontWeight:600}}>Caption
+          <input value={vcap} onChange={(e:any)=>setVcap(e.target.value)} disabled={!isLatest||saving} aria-label="Dashboard caption" style={{border:'1px solid #d1d5db',borderRadius:6,padding:'5px 8px',fontSize:12,fontFamily:'inherit',width:240}}/>
+        </label>
+        <button onClick={()=>onPreview(cleanName, vcap.trim())} style={{alignSelf:'flex-end',border:'1px solid #d1d5db',borderRadius:6,padding:'6px 12px',fontSize:12,fontWeight:600,cursor:'pointer',background:'#fff',color:'#374151',fontFamily:'inherit'}}>👁 Preview dashboard</button>
+        <button onClick={()=>onSave(cleanName, vcap.trim())} disabled={saving||!isLatest||!nameOk} title={!isLatest?'A newer version is below; save that one.':!nameOk?'Name: lowercase letters, digits or _ (starting with a letter); Caption is required.':undefined} style={{alignSelf:'flex-end',border:'none',borderRadius:6,padding:'6px 14px',fontSize:12,fontWeight:600,cursor:saving||!isLatest||!nameOk?'default':'pointer',background:saving||!isLatest||!nameOk?'#e5e7eb':primary,color:saving||!isLatest||!nameOk?'#6b7280':'#fff',fontFamily:'inherit'}}>
+          {saving?'Saving…':'Save dashboard'}
+        </button>
+        {data.usage&&<span style={{fontSize:11,color:'#9ca3af'}}>{data.usage.rounds} AI step{data.usage.rounds===1?'':'s'}</span>}
+      </div>
+    </div>
+  )
+}
+
 export default function AIAgent({ primary = '#0747bd', app: appProp = '' }: AIAgentProps) {
   const [mode, setMode] = useState<'template' | 'api'>('template')
   const [category, setCategory] = useState<'form' | 'report'>('form')
@@ -902,12 +1106,52 @@ export default function AIAgent({ primary = '#0747bd', app: appProp = '' }: AIAg
   const [fullscreen, setFullscreen] = useState(false)
 
   // API mode
-  const [messages, setMessages] = useState([{ role: 'assistant', content: 'Describe the form you need.' }])
+  const [messages, setMessages] = useState([{ role: 'assistant', content: 'Describe the form you need, e.g. "Vehicle master with vehicle no, type (car / lorry / van), owner, RC expiry date", or attach a picture / PDF of a paper form. You get a preview, and Save creates the form and its table.' }])
   const [input, setInput] = useState('')
+  // 📎 images / PDFs sent with the form description (a paper form, a screenshot, a sample voucher) — Claude reads them
+  type AttFile = { name: string; media_type: string; data: string; size: number }
+  const [attach, setAttach] = useState<AttFile[]>([])
+  const fileRef = useRef<HTMLInputElement>(null)
+  const ATT_TYPES = ['image/png', 'image/jpeg', 'image/gif', 'image/webp', 'application/pdf']
+  const addFiles = async (list: FileList | File[] | null) => {
+    const files = Array.from(list || [])
+    const next: AttFile[] = []
+    for (const file of files) {
+      if (!ATT_TYPES.includes(file.type)) { toast.error(`${file.name}: only PNG, JPG, GIF, WEBP images or PDF`); continue }
+      if (file.size > 8 * 1024 * 1024) { toast.error(`${file.name}: larger than 8 MB`); continue }
+      const data = await new Promise<string>((res, rej) => { const r = new FileReader(); r.onload = () => res(String(r.result).split(',')[1] || ''); r.onerror = rej; r.readAsDataURL(file) })
+      next.push({ name: file.name || (file.type === 'application/pdf' ? 'document.pdf' : 'image.png'), media_type: file.type, data, size: file.size })
+    }
+    setAttach(prev => {
+      const all = [...prev, ...next].slice(0, 5)
+      if (prev.length + next.length > 5) toast.error('Up to 5 files')
+      if (all.reduce((n, a) => n + a.size, 0) > 18 * 1024 * 1024) { toast.error('Files together must be under 18 MB'); return prev }
+      return all
+    })
+  }
+  // the files to send with a request: name, type and base64 data
+  const filesOut = () => attach.length ? attach.map(a => ({ name: a.name, media_type: a.media_type, data: a.data })) : undefined
   const [loading, setLoading] = useState(false)
   const [previewPage, setPreviewPage] = useState<any>(null)
   const [previewTab, setPreviewTab] = useState<'preview'|'json'>('preview')
   const bottomRef = useRef<any>(null)
+  // API mode → Report: Claude builds a report from this app's own tables (server: /ai/report)
+  const [apiCat, setApiCat] = useState<'form' | 'report' | 'dashboard'>('form')
+  // API mode → Dashboard: Claude builds a cView from this app's tables (server: /ai/dashboard)
+  const [dashMsgs, setDashMsgs] = useState<any[]>([{ role: 'assistant', content: 'Describe the dashboard you need, e.g. "Receipts and payments with monthly trend and top ledgers". The AI reads this application\'s tables, tests the SQL, and shows a preview you can save as a cView in the menu.' }])
+  const [lastDash, setLastDash] = useState<any>(null)   // { spec, view, viewid? } — the one "change …" requests edit
+  const [dashSaving, setDashSaving] = useState(false)
+  const [dashPreview, setDashPreview] = useState<any>(null)   // unsaved view shown in the real cView viewer
+  // API mode → Form → editing a saved form (server: /form/ai-edit); null = the form-JSON chat
+  const [formEdit, setFormEdit] = useState<any>(null)   // { form } — the latest version; "change …" requests build on it
+  const [formSaving, setFormSaving] = useState(false)
+  // API mode → Form → a NEW form (server: /form/ai-new): the latest answer { spec, form }; "change …" requests build on it
+  const [newForm, setNewForm] = useState<any>(null)
+  const [newSaving, setNewSaving] = useState(false)
+  const [rptMsgs, setRptMsgs] = useState<any[]>([{ role: 'assistant', content: 'Describe the report you need, e.g. "Day Book with voucher type filter". The AI reads this application\'s tables, tests the SQL, and shows a preview you can save.' }])
+  const [lastReport, setLastReport] = useState<any>(null)   // { report, iviewid? } — the one "change …" requests edit
+  const [rptSaving, setRptSaving] = useState(false)
+  useEffect(() => { bottomRef.current?.scrollIntoView?.({ behavior: 'smooth', block: 'end' }) }, [rptMsgs, dashMsgs, messages, loading, apiCat])
 
   const copy = (text: string, id: string) => {
     navigator.clipboard.writeText(text).then(() => { setCopied(id); setTimeout(() => setCopied(null), 2000) })
@@ -1276,19 +1520,239 @@ export default function AIAgent({ primary = '#0747bd', app: appProp = '' }: AIAg
     }
   }
 
+  // ── API send: Report ────────────────────────────────────────────────────────
+  const sendReport = async () => {
+    const text = input.trim(), files = filesOut()
+    if ((!text && !files) || loading) return
+    setRptMsgs((prev: any[]) => [...prev, { role: 'user', content: text, ...(files ? { files: attach } : {}) }])
+    setInput(''); setAttach([]); setLoading(true)
+    try {
+      const { data } = await apiInstance.post(`/api/app-users/${appProp}/ai/report`, { prompt: text, files, previous: lastReport?.report || undefined })
+      setLastReport((prev: any) => ({ report: data.report, iviewid: prev?.report?.rname === data.report?.rname ? prev?.iviewid : undefined }))
+      setRptMsgs((prev: any[]) => [...prev, { role: 'assistant', kind: 'report', ...data }])
+    } catch (e: any) {
+      const d = e?.response?.data
+      setRptMsgs((prev: any[]) => [...prev, { role: 'assistant', content: '⚠️ ' + (d?.message || d?.error || 'Could not reach the AI. Please try again.') }])
+    } finally { setLoading(false) }
+  }
+
+  const saveReport = async (report: any) => {
+    if (!report || rptSaving) return
+    setRptSaving(true)
+    try {
+      const sameAsLast = lastReport?.report?.rname === report.rname
+      let id = sameAsLast ? lastReport?.iviewid : undefined
+      const isUpdate = !!id
+      if (id) await apiInstance.put(`/api/app-users/${appProp}/reports/${id}`, report)
+      else {
+        await apiInstance.post(`/api/app-users/${appProp}/reports`, report)
+        const { data } = await apiInstance.get(`/api/app-users/${appProp}/reports`)
+        id = (data?.reports || []).find((r: any) => String(r.rname ?? r.RNAME ?? '').trim() === report.rname)?.iviewid
+        if (sameAsLast) setLastReport((prev: any) => ({ ...prev, iviewid: id }))
+      }
+      setSavedReports(null)   // refresh the "Edit saved report" list next time
+      setRptMsgs((prev: any[]) => [...prev, { role: 'assistant', content: `✅ ${isUpdate ? 'Updated' : 'Saved'} "${report.rcaption}" (${report.rname}). It is in the menu as a report page; give roles access to it and fine-tune it in css-dev → Reports if needed. You can keep asking for changes here and save again.` }])
+    } catch (e: any) {
+      const d = e?.response?.data
+      setRptMsgs((prev: any[]) => [...prev, { role: 'assistant', content: '⚠️ Save failed: ' + (d?.message || d?.error || e?.message || 'unknown error') }])
+    } finally { setRptSaving(false) }
+  }
+
+  const newReport = () => {
+    setLastReport(null)
+    setRptMsgs((prev: any[]) => [...prev, { role: 'assistant', content: 'Starting a new report. Describe it.' }])
+  }
+
+  // Saved reports of this app — pick one to change it with the AI; Save then updates it (PUT)
+  const [savedReports, setSavedReports] = useState<{ iviewid: any; rname: string; rcaption: string }[] | null>(null)
+  const loadSavedReports = async () => {
+    if (savedReports) return
+    try {
+      const { data } = await apiInstance.get(`/api/app-users/${appProp}/reports`)
+      setSavedReports((data?.reports || []).map((r: any) => ({ iviewid: r.iviewid ?? r.IVIEWID, rname: String(r.rname ?? r.RNAME ?? '').trim(), rcaption: String(r.rcaption ?? r.RCAPTION ?? '').trim() })))
+    } catch { setSavedReports([]) }
+  }
+  const editSavedReport = async (iviewid: string) => {
+    if (!iviewid || loading) return
+    try {
+      const { data } = await apiInstance.get(`/api/app-users/${appProp}/reports/${iviewid}`)
+      const raw = data?.data || {}
+      const pj = (v: any, fb: any) => { if (v && typeof v === 'object') return v; try { return v ? JSON.parse(v) : fb } catch { return fb } }
+      const props = pj(raw.props, {})
+      // Same mapping css-dev uses when it opens a report: props keys are top-level body fields
+      const report = {
+        ...props,
+        rname: String(raw.rname ?? '').trim(), rcaption: String(raw.rcaption ?? '').trim(), sqlData: raw.sqldata ?? '',
+        column: pj(raw.columnname, []), paramData: pj(raw.paramdata, []), groups: pj(raw.groupdata, []), actions: pj(raw.actiondata, []),
+        tasks: pj(raw.taskdata, []), summary: pj(raw.summarydata, []),
+        grandTotal: raw.grandtotal === true || raw.grandtotal === 'T', hiddenCBox: raw.hiddencbox === true || raw.hiddencbox === 'T',
+        rowHeight: raw.rowheight, loadFormData: raw.loadformdata ?? '',
+      }
+      setLastReport({ report, iviewid })
+      setRptMsgs((prev: any[]) => [...prev, { role: 'assistant', content: `✏️ Editing saved report "${report.rcaption}" (${report.rname}). Describe the change, e.g. "add Reference Date column". Its other settings stay as they are, and Save report updates this report.` }])
+    } catch (e: any) {
+      const d = e?.response?.data
+      setRptMsgs((prev: any[]) => [...prev, { role: 'assistant', content: '⚠️ Could not open that report: ' + (d?.message || e?.message || 'unknown error') }])
+    }
+  }
+
+  // ── API send: Dashboard ─────────────────────────────────────────────────────
+  const sendDash = async () => {
+    const text = input.trim(), files = filesOut()
+    if ((!text && !files) || loading) return
+    setDashMsgs((prev: any[]) => [...prev, { role: 'user', content: text, ...(files ? { files: attach } : {}) }])
+    setInput(''); setAttach([]); setLoading(true)
+    try {
+      const { data } = await apiInstance.post(`/api/app-users/${appProp}/ai/dashboard`, { prompt: text, files, previous: lastDash?.spec || undefined, viewid: lastDash?.viewid || undefined })
+      // a saved / opened cView keeps its viewid until New dashboard, so Save updates it
+      setLastDash((prev: any) => ({ spec: data.spec, view: data.view, viewid: prev?.viewid }))
+      setDashMsgs((prev: any[]) => [...prev, { role: 'assistant', kind: 'dashboard', ...data }])
+    } catch (e: any) {
+      const d = e?.response?.data
+      setDashMsgs((prev: any[]) => [...prev, { role: 'assistant', content: '⚠️ ' + (d?.message || d?.error || 'Could not reach the AI. Please try again.') }])
+    } finally { setLoading(false) }
+  }
+
+  // Saves as a cView (csscviews) plus a menu item; saving again updates the same cView.
+  const saveDash = async (view0: any, viewname?: string, viewcaption?: string) => {
+    if (!view0 || dashSaving) return
+    setDashSaving(true)
+    const view = { ...view0, viewname: viewname || view0.viewname, viewcaption: viewcaption || view0.viewcaption }
+    try {
+      const sameAsLast = lastDash?.view === view0
+      const viewid = sameAsLast ? lastDash?.viewid : undefined
+      const { data } = await apiInstance.post(`/api/app-users/${appProp}/ai/dashboard/save`, { ...view, viewid })
+      // later "change …" requests keep the name / caption chosen at save
+      if (sameAsLast) setLastDash((prev: any) => ({ ...prev, viewid: data.viewid, spec: prev?.spec ? { ...prev.spec, viewname: view.viewname, viewcaption: view.viewcaption } : prev?.spec }))
+      setSavedViews(null)   // refresh the "Edit saved dashboard" list next time
+      setDashMsgs((prev: any[]) => [...prev, { role: 'assistant', content: `✅ ${viewid ? 'Updated' : 'Saved'} "${view.viewcaption}" (${view.viewname}) as a cView. It is in the menu (reload the page to see it); give roles access to it and fine-tune the layout in css-dev → cView if needed. You can keep asking for changes here and save again.` }])
+    } catch (e: any) {
+      const d = e?.response?.data
+      setDashMsgs((prev: any[]) => [...prev, { role: 'assistant', content: '⚠️ Save failed: ' + (d?.message || d?.error || e?.message || 'unknown error') }])
+    } finally { setDashSaving(false) }
+  }
+
+  // Saved cViews of this app — pick one to change it with the AI; Save then updates it
+  const [savedViews, setSavedViews] = useState<{ viewid: string; viewname: string; viewcaption: string }[] | null>(null)
+  const loadSavedViews = async () => {
+    if (savedViews) return
+    try {
+      const { data } = await apiInstance.get(`/api/dashboard/cviews/${appProp}`)
+      setSavedViews((data?.views || []).map((v: any) => ({ viewid: String(v.viewid), viewname: String(v.viewname || ''), viewcaption: String(v.viewcaption || v.viewname || '') })))
+    } catch { setSavedViews([]) }
+  }
+  const editSavedView = async (viewid: string) => {
+    if (!viewid || loading) return
+    try {
+      const { data } = await apiInstance.get(`/api/app-users/${appProp}/ai/dashboard/view/${encodeURIComponent(viewid)}`)
+      setLastDash({ spec: data.spec, view: data.view, viewid: data.viewid })
+      setDashMsgs((prev: any[]) => [...prev, { role: 'assistant', content: `✏️ Editing saved dashboard "${data.view.viewcaption}" (${data.view.viewname}). Describe the change, e.g. "add a pie by voucher type". Panels you keep stay where they are with their colours and settings, and Save dashboard updates this cView.` }])
+    } catch (e: any) {
+      const d = e?.response?.data
+      setDashMsgs((prev: any[]) => [...prev, { role: 'assistant', content: '⚠️ Could not open that dashboard: ' + (d?.message || e?.message || 'unknown error') }])
+    }
+  }
+
+  const newDash = () => {
+    setLastDash(null)
+    setDashMsgs((prev: any[]) => [...prev, { role: 'assistant', content: 'Starting a new dashboard. Describe it.' }])
+  }
+
+  // ── API: Form → change a saved form (safe changes only) ─────────────────────
+  const [savedForms, setSavedForms] = useState<{ name: string; caption: string }[] | null>(null)
+  const loadSavedForms = async () => {
+    if (savedForms) return
+    try {
+      const { data } = await apiInstance.get(`/api/app-users/${appProp}/forms`)
+      setSavedForms((data?.forms || []).map((f: any) => ({ name: String(f.name || '').trim(), caption: String(f.caption || f.name || '').trim() })).sort((a: any, b: any) => a.caption.localeCompare(b.caption)))
+    } catch { setSavedForms([]) }
+  }
+  const editSavedForm = async (name: string) => {
+    if (!name || loading) return
+    try {
+      const { data } = await apiInstance.get(`/api/app-users/${appProp}/forms/${encodeURIComponent(name)}`)
+      const form = data?.data
+      if (!form?.tscId) throw new Error('Form not found')
+      setFormEdit({ form })
+      setMessages((prev: any) => [...prev, { role: 'assistant', content: `✏️ Editing saved form "${String(form.caption || '').trim()}" (${name}). Describe the change, e.g. "add a Pincode field after City Name" or "change caption of State Name to State". Only safe changes are made here: captions, hide / show, read-only, new fields, moving fields. Removing fields or changing their type stays in css-dev.` }])
+    } catch (e: any) {
+      const d = e?.response?.data
+      setMessages((prev: any) => [...prev, { role: 'assistant', content: '⚠️ Could not open that form: ' + (d?.message || e?.message || 'unknown error') }])
+    }
+  }
+  const sendFormEdit = async () => {
+    const text = input.trim(), files = filesOut()
+    if ((!text && !files) || loading || !formEdit) return
+    setMessages((prev: any) => [...prev, { role: 'user', content: text, ...(files ? { files: attach } : {}) }])
+    setInput(''); setAttach([]); setLoading(true)
+    try {
+      const { data } = await apiInstance.post(`/api/app-users/${appProp}/form/ai-edit`, { prompt: text, files, form: formEdit.form })
+      setFormEdit({ form: data.form })
+      setMessages((prev: any) => [...prev, { role: 'assistant', kind: 'formedit', ...data }])
+    } catch (e: any) {
+      const d = e?.response?.data
+      setMessages((prev: any) => [...prev, { role: 'assistant', content: '⚠️ ' + (d?.message || d?.error || 'Could not reach the AI. Please try again.') }])
+    } finally { setLoading(false) }
+  }
+  // check again on the server, then save exactly as css-dev does (PUT /:app/form)
+  const saveFormEdit = async (form: any) => {
+    if (!form || formSaving) return
+    setFormSaving(true)
+    try {
+      const { data: chk } = await apiInstance.post(`/api/app-users/${appProp}/form/ai-check`, { form })
+      if (!chk?.status) throw new Error((chk?.problems || []).join(' ') || 'Safety check failed')
+      await apiInstance.put(`/api/app-users/${appProp}/form`, form)
+      const { data } = await apiInstance.get(`/api/app-users/${appProp}/forms/${encodeURIComponent(String(form.name).trim())}`)
+      if (data?.data?.tscId) setFormEdit({ form: data.data })
+      setMessages((prev: any) => [...prev, { role: 'assistant', content: `✅ Saved form "${String(form.caption || '').trim()}". Reopen the form to see the change. You can keep asking for changes here and save again.` }])
+    } catch (e: any) {
+      const d = e?.response?.data
+      setMessages((prev: any) => [...prev, { role: 'assistant', content: '⚠️ Save failed: ' + (d?.message || d?.error?.message || d?.error || e?.message || 'unknown error') }])
+    } finally { setFormSaving(false) }
+  }
+  // create the new form: check its code / tables are still free, then save exactly as css-dev does (POST /:app/form)
+  const saveFormNew = async (form: any) => {
+    if (!form || newSaving) return
+    setNewSaving(true)
+    try {
+      const { data: chk } = await apiInstance.post(`/api/app-users/${appProp}/form/ai-new-check`, { form })
+      if (!chk?.status) throw new Error((chk?.problems || []).join(' ') || 'Check failed')
+      const { data: sv } = await apiInstance.post(`/api/app-users/${appProp}/form`, form)
+      if (sv?.status === false) throw new Error(sv?.error?.message || sv?.message || 'Save failed')
+      const name = String(form.name).trim()
+      const { data } = await apiInstance.get(`/api/app-users/${appProp}/forms/${encodeURIComponent(name)}`)
+      setNewForm(null); setSavedForms(null)
+      if (data?.data?.tscId) setFormEdit({ form: data.data })   // further requests change the saved form (safe edits)
+      setMessages((prev: any) => [...prev, { role: 'assistant', content: `✅ Created form "${String(form.caption).trim()}" (${name}) with table${form.tables.length > 1 ? 's' : ''} ${form.tables.map((x: any) => x.tableName).join(', ')}. Add it to the menu and give roles access in css-dev; set lookups, calculations and numbering there too. Changes you ask for here now change this saved form.` }])
+    } catch (e: any) {
+      const d = e?.response?.data
+      setMessages((prev: any) => [...prev, { role: 'assistant', content: '⚠️ Save failed: ' + (d?.message || d?.error?.message || d?.error || e?.message || 'unknown error') }])
+    } finally { setNewSaving(false) }
+  }
+  const previewForm = (form: any) => {
+    const p = JSON.parse(JSON.stringify(form))
+    p.documents?.forEach((d: any) => { if (!d.fields?.length) d.fields = d.groups?.flatMap((g: any) => g.items?.map((it: any) => it.field).filter(Boolean) || []) || [] })
+    setPreviewTab('preview'); setPreviewPage(p)
+  }
+
   // ── API send ────────────────────────────────────────────────────────────────
   const sendAPI = async () => {
-    if (!input.trim() || loading) return
-    const userMsg = { role: 'user' as const, content: input.trim() }
-    setMessages((prev: any) => [...prev, userMsg])
-    setInput(''); setLoading(true)
+    if (apiCat === 'report') return sendReport()
+    if (apiCat === 'dashboard') return sendDash()
+    if (formEdit) return sendFormEdit()
+    const text = input.trim(), files = filesOut()
+    if ((!text && !files) || loading) return
+    setMessages((prev: any) => [...prev, { role: 'user', content: text, ...(files ? { files: attach } : {}) }])
+    setInput(''); setAttach([]); setLoading(true)
     try {
-      const csrf = document.cookie.split(';').map(c=>c.trim()).find(c=>c.startsWith('csrf_token='))?.split('=')[1]||''
-      const res = await fetch('/api/ai/chat', { method:'POST', headers:{'Content-Type':'application/json','X-CSRF-Token':csrf}, body: JSON.stringify({ model:'claude-sonnet-4-6', max_tokens:8000, system:`Generate CSS V3 form JSON. Max 8 fields, one dc1, one group. Wrap JSON in \`\`\`json and SQL in \`\`\`sql blocks.`, messages:[...messages,userMsg].map(m=>({role:m.role,content:m.content})) }) })
-      const data = await res.json()
-      setMessages((prev: any) => [...prev, { role:'assistant', content: data.content?.[0]?.text || data.error || 'No response' }])
-    } catch { setMessages((prev: any) => [...prev, { role:'assistant', content:'Error connecting to AI.' }]) }
-    finally { setLoading(false) }
+      // Claude designs the form; the server builds the form JSON and checks its code / tables are free
+      const { data } = await apiInstance.post(`/api/app-users/${appProp}/form/ai-new`, { prompt: text, files, previous: newForm?.spec || undefined })
+      setNewForm({ spec: data.spec, form: data.form })
+      setMessages((prev: any) => [...prev, { role: 'assistant', kind: 'formnew', ...data }])
+    } catch (e: any) {
+      const d = e?.response?.data
+      setMessages((prev: any) => [...prev, { role: 'assistant', content: '⚠️ ' + (d?.message || d?.error || 'Could not reach the AI. Please try again.') }])
+    } finally { setLoading(false) }
   }
 
   const renderMsg = (content: string) => {
@@ -1542,22 +2006,106 @@ export default function AIAgent({ primary = '#0747bd', app: appProp = '' }: AIAg
   return (
     <div style={{display:'flex',flexDirection:'column',height:'100%',fontFamily:"'Outfit',sans-serif",background:'#f9fafb'}}>
       <Toolbar />
+      <div style={{background:'#fff',borderBottom:'1px solid #e5e7eb',padding:'6px 16px',display:'flex',alignItems:'center',gap:8,flexShrink:0}}>
+        <div role="tablist" aria-label="What to build" style={{display:'flex',background:'#f3f4f6',borderRadius:8,padding:2}}>
+          {(['form','report','dashboard'] as const).map(c=>(
+            <button key={c} role="tab" aria-selected={apiCat===c} onClick={()=>setApiCat(c)} style={{border:'none',borderRadius:6,padding:'4px 14px',fontSize:12,fontWeight:600,cursor:'pointer',fontFamily:'inherit',background:apiCat===c?'#fff':'transparent',color:apiCat===c?primary:'#6b7280',boxShadow:apiCat===c?'0 1px 3px rgba(0,0,0,.1)':'none'}}>
+              {c==='form'?'📋 Form':c==='report'?'📊 Report':'📈 Dashboard'}
+            </button>
+          ))}
+        </div>
+        <span style={{fontSize:12,color:'#6b7280'}}>{apiCat==='form'?(formEdit?`Changing saved form ${String(formEdit.form?.name||'').trim()}`:'Design a new form'):`Build a ${apiCat} from ${appProp || 'this app'}'s tables`}</span>
+        {apiCat==='form'&&<select aria-label="Edit a saved form" value="" disabled={loading} onFocus={loadSavedForms} onMouseDown={loadSavedForms} onChange={(e:any)=>editSavedForm(e.target.value)} style={{marginLeft:'auto',border:'1px solid #d1d5db',borderRadius:6,padding:'4px 8px',fontSize:12,fontFamily:'inherit',background:'#fff',maxWidth:240}}>
+          <option value="">✏️ Edit saved form…</option>
+          {savedForms===null&&<option value="" disabled>Loading…</option>}
+          {(savedForms||[]).map(f=><option key={f.name} value={f.name}>{f.caption} ({f.name})</option>)}
+        </select>}
+        {apiCat==='form'&&(formEdit||newForm)&&<button onClick={()=>{setFormEdit(null);setNewForm(null);setMessages((prev: any)=>[...prev,{role:'assistant',content:'New form: describe the form you need, or attach a picture / PDF of it.'}])}} disabled={loading} style={{border:'1px solid #d1d5db',background:'#fff',borderRadius:6,padding:'4px 10px',fontSize:12,cursor:'pointer',fontFamily:'inherit'}}>New form</button>}
+        {apiCat==='dashboard'&&<select aria-label="Edit a saved dashboard" value="" disabled={loading} onFocus={loadSavedViews} onMouseDown={loadSavedViews} onChange={(e:any)=>editSavedView(e.target.value)} style={{marginLeft:'auto',border:'1px solid #d1d5db',borderRadius:6,padding:'4px 8px',fontSize:12,fontFamily:'inherit',background:'#fff',maxWidth:240}}>
+          <option value="">✏️ Edit saved dashboard…</option>
+          {savedViews===null&&<option value="" disabled>Loading…</option>}
+          {(savedViews||[]).map(v=><option key={v.viewid} value={v.viewid}>{v.viewcaption} ({v.viewname})</option>)}
+        </select>}
+        {apiCat==='dashboard'&&lastDash&&<button onClick={newDash} disabled={loading} style={{border:'1px solid #d1d5db',background:'#fff',borderRadius:6,padding:'4px 10px',fontSize:12,cursor:'pointer',fontFamily:'inherit'}}>New dashboard</button>}
+        {apiCat==='report'&&<select aria-label="Edit a saved report" value="" disabled={loading} onFocus={loadSavedReports} onMouseDown={loadSavedReports} onChange={(e:any)=>editSavedReport(e.target.value)} style={{marginLeft:'auto',border:'1px solid #d1d5db',borderRadius:6,padding:'4px 8px',fontSize:12,fontFamily:'inherit',background:'#fff',maxWidth:240}}>
+          <option value="">✏️ Edit saved report…</option>
+          {savedReports===null&&<option value="" disabled>Loading…</option>}
+          {(savedReports||[]).map(r=><option key={String(r.iviewid)} value={String(r.iviewid)}>{r.rcaption} ({r.rname})</option>)}
+        </select>}
+        {apiCat==='report'&&lastReport&&<button onClick={newReport} disabled={loading} style={{border:'1px solid #d1d5db',background:'#fff',borderRadius:6,padding:'4px 10px',fontSize:12,cursor:'pointer',fontFamily:'inherit'}}>New report</button>}
+      </div>
       <div style={{flex:1,overflowY:'auto',padding:'12px 16px',display:'flex',flexDirection:'column',gap:10}}>
-        {messages.map((msg: any,i: number)=>(
+        {(apiCat==='report'?rptMsgs:apiCat==='dashboard'?dashMsgs:messages).map((msg: any,i: number)=>(
           <div key={i} style={{display:'flex',gap:8,flexDirection:msg.role==='user'?'row-reverse':'row'}}>
             <div style={{width:28,height:28,borderRadius:'50%',flexShrink:0,background:msg.role==='user'?primary:'#6366f1',display:'flex',alignItems:'center',justifyContent:'center',fontSize:12,color:'#fff',fontWeight:700}}>{msg.role==='user'?'U':'🤖'}</div>
-            <div style={{maxWidth:'85%',background:msg.role==='user'?primary:'#fff',color:msg.role==='user'?'#fff':'#111',borderRadius:msg.role==='user'?'10px 3px 10px 10px':'3px 10px 10px 10px',padding:'8px 12px',boxShadow:'0 1px 3px rgba(0,0,0,.08)',border:msg.role==='assistant'?'1px solid #e5e7eb':'none',fontSize:13}}>
-              {msg.role==='assistant'?renderMsg(msg.content):msg.content}
+            <div style={{maxWidth:msg.kind==='report'||msg.kind==='dashboard'||msg.kind==='formedit'||msg.kind==='formnew'?'calc(100% - 36px)':'85%',minWidth:0,background:msg.role==='user'?primary:'#fff',color:msg.role==='user'?'#fff':'#111',borderRadius:msg.role==='user'?'10px 3px 10px 10px':'3px 10px 10px 10px',padding:'8px 12px',boxShadow:'0 1px 3px rgba(0,0,0,.08)',border:msg.role==='assistant'?'1px solid #e5e7eb':'none',fontSize:13}}>
+              {msg.kind==='report'
+                ? <AIReportCard data={msg} primary={primary} saving={rptSaving} isLatest={lastReport?.report===msg.report} onSave={()=>saveReport(msg.report)} />
+                : msg.kind==='formnew'
+                ? <AIFormNewCard data={msg} primary={primary} saving={newSaving} isLatest={newForm?.form===msg.form} onSave={()=>saveFormNew(msg.form)} onPreview={()=>previewForm(msg.form)} />
+                : msg.kind==='formedit'
+                ? <AIFormEditCard data={msg} primary={primary} saving={formSaving} isLatest={formEdit?.form===msg.form} onSave={()=>saveFormEdit(msg.form)} onPreview={()=>previewForm(msg.form)} />
+                : msg.kind==='dashboard'
+                ? <AIDashCard data={msg} primary={primary} saving={dashSaving} isLatest={lastDash?.view===msg.view} onSave={(n,c)=>saveDash(msg.view,n,c)} onPreview={(n,c)=>setDashPreview({ ...msg.view, viewname: n || msg.view.viewname, viewcaption: c || msg.view.viewcaption })} />
+                : msg.role==='assistant'?renderMsg(msg.content):<>{msg.files?.length>0&&<div style={{display:'flex',flexWrap:'wrap',gap:4,marginBottom:msg.content?6:0}}>{msg.files.map((a: any,k: number)=><span key={k} title={a.name} style={{background:'rgba(255,255,255,.2)',borderRadius:4,padding:'1px 6px',fontSize:11,maxWidth:180,overflow:'hidden',textOverflow:'ellipsis',whiteSpace:'nowrap'}}>{a.media_type==='application/pdf'?'📄':'🖼'} {a.name}</span>)}</div>}{msg.content}</>}
             </div>
           </div>
         ))}
         {loading&&<div style={{display:'flex',gap:8}}><div style={{width:28,height:28,borderRadius:'50%',background:'#6366f1',display:'flex',alignItems:'center',justifyContent:'center'}}>🤖</div><div style={{background:'#fff',border:'1px solid #e5e7eb',borderRadius:'3px 10px 10px 10px',padding:'10px 14px'}}><div style={{display:'flex',gap:3}}>{[0,1,2].map(n=><div key={n} style={{width:6,height:6,borderRadius:'50%',background:'#6366f1',animation:`bounce 1.2s ${n*0.2}s ease-in-out infinite`}}/>)}<style>{`@keyframes bounce{0%,80%,100%{transform:scale(0)}40%{transform:scale(1)}}`}</style></div></div></div>}
         <div ref={bottomRef}/>
       </div>
-      <div style={{padding:'10px 16px',background:'#fff',borderTop:'1px solid #e5e7eb',display:'flex',gap:8}}>
-        <textarea value={input} onChange={(e:any)=>setInput(e.target.value)} onKeyDown={(e:any)=>{if(e.key==='Enter'&&!e.shiftKey){e.preventDefault();sendAPI()}}} placeholder="Describe the form..." rows={2} style={{flex:1,border:'1px solid #d1d5db',borderRadius:8,padding:'8px 10px',fontSize:13,fontFamily:'inherit',resize:'none',outline:'none',lineHeight:1.5}}/>
-        <button onClick={sendAPI} disabled={!input.trim()||loading} style={{width:40,height:40,borderRadius:8,border:'none',background:input.trim()&&!loading?primary:'#e5e7eb',color:'#fff',fontSize:16,cursor:input.trim()&&!loading?'pointer':'default',flexShrink:0,alignSelf:'flex-end'}}>{loading?'⏳':'↑'}</button>
+      {/* composer: one box — files, text, then 📎 and Send; right padding keeps Send clear of the floating chatbot button */}
+      <div style={{padding:'10px 88px 12px 16px',background:'#fff',borderTop:'1px solid #e5e7eb'}}>
+        <style>{`.aia-box{border:1px solid #d1d5db;border-radius:10px;background:#fff;transition:border-color .15s,box-shadow .15s}
+.aia-box:focus-within{border-color:${primary};box-shadow:0 0 0 3px ${primary}22}
+.aia-attach{width:32px;height:32px;border-radius:8px;border:none;background:transparent;color:#4b5563;display:inline-flex;align-items:center;justify-content:center;cursor:pointer;flex-shrink:0;transition:background .15s,color .15s}
+.aia-attach:hover:not(:disabled){background:#f3f4f6;color:#111827}
+.aia-attach:disabled{cursor:default;opacity:.5}
+.aia-attach:focus-visible,.aia-send:focus-visible{outline:2px solid ${primary};outline-offset:2px}
+.aia-send{width:32px;height:32px;border-radius:8px;border:none;display:inline-flex;align-items:center;justify-content:center;flex-shrink:0;transition:background .15s}`}</style>
+        <div className="aia-box">
+          {attach.length>0&&(
+            <div style={{padding:'8px 10px 0',display:'flex',flexWrap:'wrap',gap:6}}>
+              {attach.map((a,k)=>(
+                <span key={k} style={{display:'inline-flex',alignItems:'center',gap:4,border:'1px solid #e5e7eb',borderRadius:6,padding:'2px 2px 2px 8px',fontSize:12,background:'#f9fafb',maxWidth:240}}>
+                  <span aria-hidden>{a.media_type==='application/pdf'?'📄':'🖼'}</span>
+                  <span style={{overflow:'hidden',textOverflow:'ellipsis',whiteSpace:'nowrap'}} title={a.name}>{a.name}</span>
+                  <span style={{color:'#6b7280',fontSize:11,flexShrink:0}}>{a.size>=1048576?(a.size/1048576).toFixed(1)+' MB':Math.max(1,Math.round(a.size/1024))+' KB'}</span>
+                  <button type="button" onClick={()=>setAttach(prev=>prev.filter((_,j)=>j!==k))} aria-label={`Remove ${a.name}`} title="Remove" style={{border:'none',background:'none',cursor:'pointer',color:'#6b7280',fontSize:12,width:22,height:22,borderRadius:4,lineHeight:1}}>✕</button>
+                </span>
+              ))}
+            </div>
+          )}
+          <textarea value={input} onPaste={(e:any)=>{const fl=Array.from(e.clipboardData?.files||[]) as File[];if(fl.length){e.preventDefault();void addFiles(fl)}}} onChange={(e:any)=>setInput(e.target.value)} onKeyDown={(e:any)=>{if(e.key==='Enter'&&!e.shiftKey){e.preventDefault();sendAPI()}}} placeholder={apiCat==='report'?(lastReport?'Ask for a change (e.g. add a Narration column), or describe a new report…':'Describe the report…'):apiCat==='dashboard'?(lastDash?'Ask for a change (e.g. add a pie by voucher type), or describe a new dashboard…':'Describe the dashboard…'):formEdit?'Describe the change (e.g. add a Pincode field after City Name)…':newForm?'Ask for a change (e.g. add a Remarks field), or click New form…':'Describe the form…'} aria-label={apiCat==='report'?'Describe the report':apiCat==='dashboard'?'Describe the dashboard':'Describe the form'} rows={2} style={{display:'block',width:'100%',boxSizing:'border-box',border:'none',background:'transparent',padding:'10px 12px 4px',fontSize:13,fontFamily:'inherit',resize:'none',outline:'none',lineHeight:1.5}}/>
+          <div style={{display:'flex',alignItems:'center',gap:6,padding:'2px 6px 6px'}}>
+            <input ref={fileRef} type="file" accept="image/png,image/jpeg,image/gif,image/webp,application/pdf" multiple hidden onChange={(e:any)=>{void addFiles(e.target.files);e.target.value=''}}/>
+            <button type="button" className="aia-attach" onClick={()=>fileRef.current?.click()} disabled={loading||attach.length>=5} title="Attach an image or PDF (paper form, screenshot, sample document) — or paste an image" aria-label="Attach image or PDF">
+              <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true"><path d="M21.44 11.05l-9.19 9.19a6 6 0 0 1-8.49-8.49l9.19-9.19a4 4 0 0 1 5.66 5.66l-9.2 9.19a2 2 0 0 1-2.83-2.83l8.49-8.48"/></svg>
+            </button>
+            <span style={{fontSize:11,color:'#9ca3af',whiteSpace:'nowrap',overflow:'hidden',textOverflow:'ellipsis'}}>{attach.length?`${attach.length} of 5 files`:'Image or PDF, up to 5 files'} · Enter to send, Shift+Enter for a new line</span>
+            {(()=>{const can=(!!input.trim()||attach.length>0)&&!loading;return(
+            <button onClick={sendAPI} disabled={!can} aria-label="Send" title="Send" className="aia-send" style={{marginLeft:'auto',background:can?primary:'#e5e7eb',color:can?'#fff':'#9ca3af',cursor:can?'pointer':'default'}}>
+              {loading?<span style={{fontSize:13}}>⏳</span>:<svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2.5" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true"><path d="M12 19V5M5 12l7-7 7 7"/></svg>}
+            </button>)})()}
+          </div>
+        </div>
       </div>
+      {dashPreview&&(
+        <div role="dialog" aria-label="Dashboard preview" style={{position:'fixed',inset:0,background:'rgba(0,0,0,0.6)',zIndex:9999,display:'flex',flexDirection:'column'}}>
+          <div style={{background:'#fff',margin:20,borderRadius:12,flex:1,display:'flex',flexDirection:'column',overflow:'hidden',boxShadow:'0 20px 60px rgba(0,0,0,0.3)'}}>
+            <div style={{padding:'8px 16px',borderBottom:'1px solid #e5e7eb',display:'flex',alignItems:'center',gap:10,background:'#f9fafb',flexShrink:0}}>
+              <span style={{fontWeight:700,fontSize:14}}>👁 Preview — {dashPreview.viewcaption}</span>
+              <span style={{fontSize:11,color:'#6b7280'}}>Not saved yet. Live data, filters work.</span>
+              <button onClick={()=>setDashPreview(null)} style={{marginLeft:'auto',background:'#ef4444',border:'none',borderRadius:6,padding:'4px 12px',color:'#fff',fontSize:12,cursor:'pointer',fontWeight:600}}>✕ Close</button>
+            </div>
+            <div style={{flex:1,overflow:'auto',display:'flex',flexDirection:'column',minHeight:0}}>
+              <Suspense fallback={<div style={{padding:20,color:'#6b7280',fontSize:13}}>Loading viewer…</div>}>
+                <CViewPreview view={dashPreview} />
+              </Suspense>
+            </div>
+          </div>
+        </div>
+      )}
       {previewPage&&(
         <div style={{position:'fixed',inset:0,background:'rgba(0,0,0,0.6)',zIndex:9999,display:'flex',flexDirection:'column'}}>
           <div style={{background:'#fff',margin:20,borderRadius:12,flex:1,display:'flex',flexDirection:'column',overflow:'hidden',boxShadow:'0 20px 60px rgba(0,0,0,0.3)'}}>

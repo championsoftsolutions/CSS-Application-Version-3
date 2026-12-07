@@ -2296,6 +2296,114 @@ router.delete('/:app/pages/:name', authenticate, async (req, res, next) => {
   } catch (err) { next(err); }
 });
 
+// ── DELETE /api/app-users/:app/forms/:name — delete a form: drop its tables + CSS records ──
+// Drops the form's data tables (no CASCADE) and then removes the screen's CSS records. If a table cannot be
+// dropped — another table's foreign key / a view depends on it, or another form uses it — NOTHING is deleted
+// and the reason is returned (409), so the form and its data stay as they were.
+const _FORM_DEL_META = [               // [table, column, value builder] — CSS records of one screen
+  ['cssdcfields',     'tscreen',    n => n],
+  ['cssdocuments',    'tscreen',    n => n],
+  ['cssfilldatas',    'tscreen',    n => n],
+  ['cssfilldatamaps', 'tscreen',    n => n],
+  ['cssuseraccess',   'tscreen',    n => n],
+  ['csstrace',        'screenname', n => n],
+]
+router.delete('/:app/forms/:name', authenticate, async (req, res, next) => {
+  const { app } = req.params
+  const name = String(req.params.name ?? '').trim()
+  if (!name || !/^[A-Za-z0-9_]+$/.test(name)) return res.status(400).json({ status: false, message: 'A valid form name is required.' })
+  const isOra = resolveApp(app).dbtype === 'oracle'
+  const fail = (code, message, extra = {}) => res.status(code).json({ status: false, code: 'FORM_DELETE_FAILED', message, ...extra })
+  try {
+    const { rows: frm } = await appQuery(app, `SELECT TRIM(name) AS name FROM cssforms WHERE TRIM(name) = $1`, [name])
+    if (!frm.length) return fail(404, `Form "${name}" not found.`)
+
+    // the form's data tables (never a CSS system table)
+    const { rows: docRows } = await appQuery(app, `SELECT TRIM(name) AS dc, TRIM(tablename) AS tablename FROM cssdocuments WHERE TRIM(tscreen) = $1`, [name])
+    const tables = [...new Set(docRows.map(r => String(r.tablename ?? r.TABLENAME ?? '').trim().toLowerCase())
+      .filter(t => t && /^[a-z0-9_]+$/.test(t) && !t.startsWith('css')))]
+    // a table another form also uses is not this form's to drop
+    if (tables.length) {
+      const { rows: shared } = await appQuery(app,
+        `SELECT DISTINCT TRIM(tscreen) AS tscreen, LOWER(TRIM(tablename)) AS tablename FROM cssdocuments WHERE TRIM(tscreen) <> $1`, [name])
+      const hit = shared.filter(r => tables.includes(String(r.tablename ?? r.TABLENAME ?? '').trim()))
+      if (hit.length) return fail(409, `Form not deleted — table "${String(hit[0].tablename ?? hit[0].TABLENAME).trim()}" is also used by form "${String(hit[0].tscreen ?? hit[0].TSCREEN).trim()}".`, { tables })
+    }
+
+    if (!isOra) {
+      // ── PostgreSQL: one transaction — DROP is transactional, any error rolls everything back ──
+      const client = await getClient(app)
+      try {
+        await client.query('BEGIN')
+        const { rows: ex } = await client.query(`SELECT relname FROM pg_class WHERE relkind IN ('r','p') AND relnamespace = current_schema()::regnamespace AND relname = ANY($1)`, [tables])
+        const existing = ex.map(r => r.relname)
+        if (existing.length) {
+          try {
+            // one statement: FKs between the form's own tables do not block it; anything else does (no CASCADE)
+            await client.query(`DROP TABLE ${existing.map(t => `"${t}"`).join(', ')}`)
+          } catch (e) {
+            await client.query('ROLLBACK').catch(() => {})
+            return fail(409, `Form not deleted — table could not be dropped: ${e.detail ? `${e.message}. ${e.detail}` : e.message}`, { tables: existing })
+          }
+        }
+        const { rows: metaEx } = await client.query(`SELECT relname FROM pg_class WHERE relkind IN ('r','p') AND relnamespace = current_schema()::regnamespace AND relname = ANY($1)`, [_FORM_DEL_META.map(m => m[0])])
+        const have = new Set(metaEx.map(r => r.relname))
+        const removed = {}
+        for (const [tbl, col, val] of _FORM_DEL_META) {
+          if (!have.has(tbl)) continue
+          const r = await client.query(`DELETE FROM "${tbl}" WHERE TRIM(${col}) = $1`, [val(name)])
+          removed[tbl] = r.rowCount
+        }
+        removed.csspages = (await client.query(`DELETE FROM csspages WHERE TRIM(pagecat) = $1 OR TRIM(name) = $2`, [name, `page${name}`])).rowCount
+        removed.cssforms = (await client.query(`DELETE FROM cssforms WHERE TRIM(name) = $1`, [name])).rowCount
+        await client.query('COMMIT')
+        schemaCache.invalidateForm(app, name)
+        _fieldSqlCache.delete(`${app}|${name}`)
+        logger.security('FORM_DELETE', { username: req.user?.username, app, form: name, tables: existing, removed })
+        console.log(`\x1b[33m🗑  Form "${name}" deleted in ${app} — dropped: ${existing.join(', ') || '(none)'}\x1b[0m`)
+        return res.json({ status: true, form: name, droppedTables: existing, removed })
+      } catch (e) {
+        await client.query('ROLLBACK').catch(() => {})
+        throw e
+      } finally { client.release() }
+    }
+
+    // ── Oracle: DDL commits at once — check foreign keys from OTHER tables first ──
+    const up = tables.map(t => t.toUpperCase())
+    if (up.length) {
+      const bind = up.map((_, i) => `:b${i + 1}`).join(',')
+      const { rows: refs } = await appQuery(app,
+        `SELECT c.constraint_name, c.table_name, p.table_name AS parent FROM user_constraints c
+           JOIN user_constraints p ON p.constraint_name = c.r_constraint_name
+          WHERE c.constraint_type = 'R' AND p.table_name IN (${bind}) AND c.table_name NOT IN (${bind})`, up)
+      if (refs.length) {
+        const r = refs[0]
+        return fail(409, `Form not deleted — table "${String(r.PARENT ?? r.parent).toLowerCase()}" is referenced by constraint ${r.CONSTRAINT_NAME ?? r.constraint_name} on table "${String(r.TABLE_NAME ?? r.table_name).toLowerCase()}".`, { tables })
+      }
+    }
+    const dropped = []
+    for (const t of [...up].reverse()) {          // grid tables first, the header table last
+      try {
+        await appQuery(app, `BEGIN EXECUTE IMMEDIATE 'DROP TABLE ${t} CASCADE CONSTRAINTS'; EXCEPTION WHEN OTHERS THEN IF SQLCODE = -942 THEN NULL; ELSE RAISE; END IF; END;`)
+        dropped.push(t.toLowerCase())
+      } catch (e) {
+        return fail(409, `Form not deleted — table "${t.toLowerCase()}" could not be dropped: ${e.message}`
+          + (dropped.length ? ` (already dropped: ${dropped.join(', ')})` : ''), { tables, dropped })
+      }
+    }
+    const removed = {}
+    for (const [tbl, col, val] of _FORM_DEL_META) {
+      removed[tbl] = await appQuery(app, `DELETE FROM ${tbl} WHERE TRIM(${col}) = $1`, [val(name)]).then(r => r.rowCount ?? 0).catch(() => 0)
+    }
+    await appQuery(app, `DELETE FROM csspages WHERE TRIM(pagecat) = $1 OR TRIM(name) = $2`, [name, `page${name}`])
+    await appQuery(app, `DELETE FROM cssforms WHERE TRIM(name) = $1`, [name])
+    schemaCache.invalidateForm(app, name)
+    _fieldSqlCache.delete(`${app}|${name}`)
+    logger.security('FORM_DELETE', { username: req.user?.username, app, form: name, tables: dropped, removed })
+    res.json({ status: true, form: name, droppedTables: dropped, removed })
+  } catch (err) { next(err) }
+})
+
 // ── GET /api/app-users/:app/forms/:name — load single form datafile ────────────
 router.get('/:app/forms/:name', async (req, res, next) => {
   try {
@@ -2913,9 +3021,48 @@ router.post('/:app/execute-batch', async (req, res, next) => {
 // ── POST /api/app-users/:app/activepage — update current page for user ────────
 
 
+// ── Select-field SQL from the saved form ─────────────────────────────────────
+// css-app asks for a list field's options with formname + fieldname instead of the SQL text.
+const _fieldSqlCache = new Map()   // `${app}|${form}` → { map: fieldname(lower) → sql, expires }
+async function formFieldSql(app, formName, fieldName, fresh = false) {
+  const form = String(formName ?? '').trim(), key = `${app}|${form}`
+  let e = fresh ? null : _fieldSqlCache.get(key)
+  if (!e || Date.now() > e.expires) {
+    const isOra = resolveApp(app).dbtype === 'oracle'
+    const { rows } = await appQuery(app, isOra ? 'SELECT datafile FROM cssforms WHERE TRIM(name) = :b1' : 'SELECT datafile FROM cssforms WHERE TRIM(name) = $1', [form])
+    let df = rows[0]?.datafile ?? rows[0]?.DATAFILE
+    try { if (df && typeof df !== 'object') df = JSON.parse(String(df)) } catch { df = null }
+    const map = new Map()
+    for (const d of df?.documents ?? []) for (const f of d?.fields ?? []) {
+      const s = typeof f?.sql === 'string' ? f.sql : f?.sql?.sql
+      const k = String(f?.name ?? '').toLowerCase()
+      if (k && s && String(s).trim() && !map.has(k)) map.set(k, String(s))
+    }
+    e = { map, expires: Date.now() + 60000 }
+    _fieldSqlCache.set(key, e)
+  }
+  return e.map.get(String(fieldName ?? '').toLowerCase()) || ''
+}
+/** Same hash as css-app (api/index.ts sqlHash): FNV-1a of the trimmed SQL. */
+const fieldSqlHash = (s) => { let h = 0x811c9dc5; for (const ch of String(s ?? '').trim()) { h ^= ch.codePointAt(0); h = Math.imul(h, 0x01000193) >>> 0 } return h.toString(16) }
+
 router.post('/:app/query', async (req, res, next) => {
   try {
-    const { sql: _sqlRaw0, params = {}, paramTypes = {}, search, searchCols, limit, fieldname, tsid, _svrQuery } = req.body;
+    const { sql: _sqlBody, params = {}, paramTypes = {}, search, searchCols, limit, fieldname, tsid, _svrQuery, formname, sqlhash } = req.body;
+    // List field options: formname + fieldname (no SQL in the request) → the field's SQL from the saved form
+    let _sqlRaw0 = _sqlBody;
+    const _refField = fieldname || _svrQuery;   // SVR-expression query: the field is named by _svrQuery
+    if ((!_sqlRaw0 || !String(_sqlRaw0).trim()) && formname && _refField) {
+      // the saved SQL as it is, or trimmed without a trailing ";" (how SQL-expression fields send it)
+      const _pick = (s) => !s ? '' : !sqlhash || fieldSqlHash(s) === sqlhash ? s
+        : (() => { const c = String(s).trim().replace(/;+$/, ''); return fieldSqlHash(c) === sqlhash ? c : null })()
+      let _fs = await formFieldSql(req.params.app, formname, _refField);
+      if (_fs && _pick(_fs) === null) _fs = await formFieldSql(req.params.app, formname, _refField, true);  // saved just now?
+      if (!_fs) return res.status(404).json({ status: false, code: 'FIELD_SQL_NOT_FOUND', message: `No SQL for field "${_refField}" in form "${formname}".` });
+      const _use = _pick(_fs);
+      if (_use === null) return res.status(409).json({ status: false, code: 'FIELD_SQL_CHANGED', message: 'This field\'s SQL differs from the saved form.' });
+      _sqlRaw0 = _use;
+    }
     // fieldname  = popup/options display query  → PII columns MASKED for display
     // _svrQuery  = SVR expr field query         → PII columns PLAIN (no mask), ENC-scan enabled
     //   cname exprMode='sql' uses _svrQuery so WHERE mobileno=:plain triggers ENC-column scan
@@ -3248,7 +3395,9 @@ router.post('/:app/query', async (req, res, next) => {
       return r;
     });
 
-    res.json({ status: true, rows: finalRows, rowCount: result.rowCount });
+    // column names too, so a SELECT that returns no rows still tells its columns (print designer SQL test)
+    const fields = (result.fields || result.metaData || []).map(f => (f && (f.name ?? f.NAME)) ?? f).filter(n => typeof n === 'string');
+    res.json({ status: true, rows: finalRows, rowCount: result.rowCount, fields });
   } catch (err) {
     console.error('[query]', err.message);
     res.status(200).json({ status: false, rows: [], message: err.message });
@@ -3332,7 +3481,7 @@ router.get('/:app/reports/:iviewId', async (req, res, next) => {
 // Note: rname AND rcaption have UNIQUE constraints in this schema, so we
 // pre-check both to give a clear 409 instead of letting Postgres throw a
 // less friendly "duplicate key" error.
-router.post('/:app/reports', async (req, res, next) => {
+router.post('/:app/reports', requireFormBuild, async (req, res, next) => {
   try {
     const b = req.body || {};
     const rname    = String(b.rname    ?? '').trim();
@@ -3496,7 +3645,7 @@ router.post('/:app/reports', async (req, res, next) => {
 // See POST above for the full field-to-column mapping. UPDATE here mirrors it.
 // On rename, we still pre-check both UNIQUE columns against OTHER rows to
 // give a clear 409.
-router.put('/:app/reports/:iviewId', async (req, res, next) => {
+router.put('/:app/reports/:iviewId', requireFormBuild, async (req, res, next) => {
   try {
     const app = req.params.app;
     const iviewId = req.params.iviewId;
@@ -3700,7 +3849,7 @@ router.put('/:app/reports/:iviewId', async (req, res, next) => {
 });
 
 // ── DELETE /api/app-users/:app/reports/:iviewId — remove report ───────────────
-router.delete('/:app/reports/:iviewId', async (req, res, next) => {
+router.delete('/:app/reports/:iviewId', requireFormBuild, async (req, res, next) => {
   try {
     const app     = req.params.app;
     const iviewId = req.params.iviewId;
@@ -3733,6 +3882,1368 @@ router.delete('/:app/reports/:iviewId', async (req, res, next) => {
     res.json({ status: true });
   } catch (err) { next(err); }
 });
+
+// ── POST /api/app-users/:app/ai/report — AI Report Builder ────────────────────
+// Claude builds a report for THIS app: it sees the app's tables (cssdocuments),
+// asks for the columns it needs, tests its SQL with a read-only dry run, then
+// hands back a report in the cssiviews shape. Nothing is saved here — the client
+// shows a preview and saves through POST /:app/reports.
+// Body: { prompt, previous? }  (previous = the report body from an earlier answer,
+// so "add a narration column" changes that report instead of starting again).
+// Spends the server's ANTHROPIC_API_KEY, so Build Access (or superadmin) is required.
+const AI_REPORT_MODEL      = process.env.AI_REPORT_MODEL || 'claude-opus-5-5'
+const AI_REPORT_MAX_ROUNDS = parseInt(process.env.AI_REPORT_MAX_ROUNDS || '10', 10) || 10
+
+// Read-only dry run: one SELECT/WITH, first `limit` rows. PG runs inside a
+// READ ONLY transaction with a statement timeout.
+async function _aiReportDryRun(app, sql, params = {}, types = {}, limit = 10) {
+  const raw = String(sql || '').replace(/:([a-zA-Z_][a-zA-Z0-9_]*)\*/g, ':$1').trim().replace(/;+\s*$/, '')
+  const low = raw.toLowerCase()
+  if (!low.startsWith('select') && !low.startsWith('with')) throw new Error('Only SELECT / WITH statements are allowed.')
+  const roErr = _readOnlySqlError(raw)
+  if (roErr) throw new Error(roErr)
+  const refused = sqlRefusal(raw)
+  if (refused) throw new Error('Not allowed: ' + refused)
+  const cfg  = resolveApp(app)
+  const isPg = !cfg.dbtype || cfg.dbtype === 'postgres' || cfg.dbtype === 'pg'
+  if (!isPg) {
+    const q = cfg.dbtype === 'oracle' ? rewriteSqlForOracle(raw) : raw
+    const r = await appQuery(app, q, params)
+    const rows = (r.rows || []).slice(0, limit)
+    return { columns: rows[0] ? Object.keys(rows[0]).map(c => c.toLowerCase()) : [], rows }
+  }
+  const client = await getClient(app)
+  try {
+    await client.query('BEGIN READ ONLY')
+    await client.query("SET LOCAL statement_timeout = '15s'")
+    const { sql: q, values } = buildParamSQL(`SELECT * FROM (\n${raw}\n) __ai LIMIT ${limit}`, params, types)
+    const r = await client.query(q, values)
+    return { columns: (r.fields || []).map(f => f.name), rows: r.rows || [] }
+  } finally {
+    await client.query('ROLLBACK').catch(() => {})
+    client.release()
+  }
+}
+
+const _aiParamType = (t) => ['date', 'numeric', 'character'].includes(String(t).toLowerCase()) ? String(t).toLowerCase() : 'character'
+
+// Claude's short report → the full body css-dev's Save Report sends.
+// prev = the saved report being changed: its column / parameter settings and all its
+// other options (cards, pivot, links, formats …) are kept; only what Claude changed is new.
+function _aiReportBody(rep, resultCols, prev = null) {
+  const cols = Array.isArray(rep.columns) ? rep.columns : []
+  const byName = new Map(cols.map(c => [String(c.cname || '').toLowerCase(), c]))
+  const names  = resultCols.length ? resultCols : cols.map(c => String(c.cname || '').toLowerCase())
+  const column = names.map((cname, i) => {
+    const c   = byName.get(cname) || {}
+    const dt  = _aiParamType(c.dataType)
+    const dec = dt === 'numeric' ? Math.max(0, Math.min(6, Number(c.decimals) || 0)) : 0
+    return {
+      cname, caption: String(c.caption || cname), dataType: dt,
+      colWith: Math.max(40, Math.min(600, Number(c.width) || (dt === 'numeric' ? 120 : dt === 'date' ? 110 : 160))),
+      colDecimal: dec, alignment: dt === 'numeric' ? 'right' : dt === 'date' ? 'center' : 'left',
+      colorPick: '#000000', fontPick: null,
+      colLink: { dymScrCol: null, isdynamic: false, dymValCol: null, lname: '', lcolName: cname, ltype: '', lstrName: '', lcate: 'open', popUp: false, refOnClose: false, mapFields: [] },
+      mapFields: [], colConditional: null, expression: null, colexpression: '', isManual: false,
+      runningTotal: false, displayToatl: dt === 'numeric' && !!c.total, hidden: !!c.hidden,
+      allowSort: false, allowFilter: false, allowResize: true, cindex: i, condFormat: [],
+      format: dt === 'numeric' ? { style: 'decimal', compactDisplay: 'short', currencySign: 'standard', notation: 'standard', signDisplay: 'auto', currency: 'INR', currencyDisplay: 'symbol', useGrouping: 'true', type: 'numeric', minimumFractionDigits: dec } : null,
+      colGroup: '',
+    }
+  })
+  const paramData = (Array.isArray(rep.params) ? rep.params : []).map((p, i) => {
+    const list = Array.isArray(p.list) ? p.list.map(String) : []
+    const isList = list.length > 0
+    return {
+      paramDecimal: 0, paramDefaultValue: String(p.defaultValue ?? ''), paramExpression: String(p.expression ?? ''),
+      paramHidden: !!p.hidden, paramSql: isList ? list.map(v => `select '${v.replace(/'/g, "''")}' v`).join(' union all ') : String(p.sql ?? ''),
+      parent: '', listType: isList ? 'list' : 'sql', paramList: list.join(','), paramType: isList ? 'list' : 'sql',
+      liveSearch: !!p.liveSearch, paramName: String(p.name || '').toLowerCase(), paramCaption: String(p.caption || p.name || ''),
+      paramDataType: _aiParamType(p.dataType), paramWith: Math.max(80, Math.min(300, Number(p.width) || 140)),
+      paramModeOfEntry: (isList || p.sql) ? 'Select' : 'Input', pindex: i,
+    }
+  })
+  if (prev && typeof prev === 'object') {
+    const pc = new Map((Array.isArray(prev.column) ? prev.column : []).map(c => [String(c?.cname || '').toLowerCase(), c]))
+    const pp = new Map((Array.isArray(prev.paramData) ? prev.paramData : []).map(p => [String(p?.paramName || '').toLowerCase(), p]))
+    const mergedCols = column.map((c, i) => {
+      const o = pc.get(c.cname); if (!o) return c
+      const a = byName.get(c.cname) || {}
+      return { ...o, caption: a.caption ? String(a.caption) : o.caption, hidden: a.hidden !== undefined ? !!a.hidden : !!o.hidden, displayToatl: a.total !== undefined ? (c.dataType === 'numeric' && !!a.total) : !!o.displayToatl, cindex: i }
+    })
+    // A saved parameter changes only where Claude gave a different value; the rest
+    // (default value, fixed list, expression, width …) stays as saved.
+    const ap = new Map((Array.isArray(rep.params) ? rep.params : []).map(p => [String(p?.name || '').toLowerCase(), p]))
+    const norm = (v) => String(v ?? '').replace(/\s+/g, ' ').trim().toLowerCase()
+    const mergedParams = paramData.map((p, i) => {
+      const o = pp.get(p.paramName); if (!o) return p
+      const a = ap.get(p.paramName) || {}
+      const m = { ...o, paramCaption: p.paramCaption, paramDataType: p.paramDataType, pindex: i }
+      const srcChanged = Array.isArray(a.list) && a.list.length ? a.list.map(String).join(',') !== String(o.paramList || '')
+        : (a.sql !== undefined && norm(a.sql) !== norm(o.paramSql))
+      if (srcChanged) Object.assign(m, { paramSql: p.paramSql, listType: p.listType, paramList: p.paramList, paramType: p.paramType, paramModeOfEntry: p.paramModeOfEntry })
+      if (String(a.defaultValue ?? '') !== '') m.paramDefaultValue = p.paramDefaultValue
+      if (String(a.expression ?? '') !== '') m.paramExpression = p.paramExpression
+      if (a.hidden !== undefined) m.paramHidden = p.paramHidden
+      if (a.liveSearch !== undefined) m.liveSearch = p.liveSearch
+      if (a.width !== undefined) m.paramWith = p.paramWith
+      return m
+    })
+    const { iviewId, iviewid, ...rest } = prev
+    return {
+      ...rest,
+      rname: String(rep.rname || prev.rname || '').trim().toLowerCase().slice(0, 20), rcaption: String(rep.rcaption || prev.rcaption || '').trim().slice(0, 100),
+      sqlData: String(rep.sql || '').trim(), column: mergedCols, paramData: mergedParams,
+      grandTotal: !!prev.grandTotal || mergedCols.some(c => c.displayToatl),
+      ...(names.includes(String(rep.treeLevelCol || '').toLowerCase()) ? { treeLevelCol: String(rep.treeLevelCol).toLowerCase() } : {}),
+    }
+  }
+  return {
+    rname: String(rep.rname || '').trim().toLowerCase().slice(0, 20), rcaption: String(rep.rcaption || '').trim().slice(0, 100),
+    sqlData: String(rep.sql || '').trim(), column, paramData, groups: [], actions: [], tasks: [], summary: [],
+    grandTotal: column.some(c => c.displayToatl), hiddenCBox: true, rowHeight: 24, loadFormData: '',
+    exportExcel: true, showColumn: true, autoFitColumn: true, filterButton: true, altRowColor: true, exportMenu: true,
+    columnSearch: true, gridLine: true, print: true, defaultView: 'table', viewToggleHidden: false,
+    treeLevelCol: names.includes(String(rep.treeLevelCol || '').toLowerCase()) ? String(rep.treeLevelCol).toLowerCase() : '', treeDefaultLevel: 0,
+  }
+}
+
+const AI_REPORT_TOOLS = [
+  {
+    name: 'get_columns',
+    description: 'Returns the real columns (name and data type) of the given tables of this application database. Call it before you use any table or column in SQL; never guess column names.',
+    input_schema: { type: 'object', properties: { tables: { type: 'array', items: { type: 'string' }, description: 'Table names from the table list (at most 15).' } }, required: ['tables'] },
+  },
+  {
+    name: 'run_sql',
+    description: 'Runs one SELECT (or WITH ... SELECT) read-only and returns its output columns and the first 10 rows, or the database error. Use :name for parameters and give sample values in params (dates as YYYY-MM-DD).',
+    input_schema: { type: 'object', properties: { sql: { type: 'string' }, params: { type: 'object', description: 'Sample value for every :param in the SQL.' } }, required: ['sql', 'params'] },
+  },
+  {
+    name: 'submit_report',
+    description: 'Hands the finished report to the user. Call it exactly once, after run_sql has succeeded with this exact SQL. The server runs the SQL again with sampleParams before showing it.',
+    input_schema: {
+      type: 'object',
+      properties: {
+        rname:    { type: 'string', description: 'Short unique code, lowercase letters/digits, max 10 characters, not one of the existing report codes.' },
+        rcaption: { type: 'string', description: 'Report title shown to users.' },
+        sql:      { type: 'string' },
+        params: {
+          type: 'array', description: 'One entry per :param used in the SQL, in the order users fill them.',
+          items: { type: 'object', properties: {
+            name: { type: 'string' }, caption: { type: 'string' }, dataType: { type: 'string', enum: ['character', 'numeric', 'date'] },
+            sql: { type: 'string', description: 'Pick-list SQL returning one column (optional).' },
+            list: { type: 'array', items: { type: 'string' }, description: 'Fixed choices instead of sql (optional); also give defaultValue.' },
+            expression: { type: 'string', description: 'Default-value expression, e.g. login_company, login_branch, today(), or a JS date expression as in the examples.' },
+            defaultValue: { type: 'string' }, liveSearch: { type: 'boolean' }, hidden: { type: 'boolean' }, width: { type: 'number' },
+          }, required: ['name', 'caption', 'dataType'] },
+        },
+        columns: {
+          type: 'array', description: 'Every output column of the SQL, in the same order.',
+          items: { type: 'object', properties: {
+            cname: { type: 'string', description: 'Output column name exactly as the SQL returns it (lowercase).' },
+            caption: { type: 'string' }, dataType: { type: 'string', enum: ['character', 'numeric', 'date'] },
+            decimals: { type: 'number' }, width: { type: 'number' },
+            total: { type: 'boolean', description: 'Show the sum in the grand-total row (amount columns).' },
+            hidden: { type: 'boolean', description: 'Helper columns (ids, sort keys) the user should not see.' },
+          }, required: ['cname', 'caption', 'dataType'] },
+        },
+        treeLevelCol: { type: 'string', description: 'Optional: a numeric output column holding the row level (1 = main row, 2 = its detail rows) to show the report as an expandable tree, as the Ledger Report example does.' },
+        sampleParams: { type: 'object', description: 'The values run_sql succeeded with.' },
+        notes: { type: 'string', description: 'One or two sentences for the user: what the report shows and any assumption made.' },
+      },
+      required: ['rname', 'rcaption', 'sql', 'params', 'columns', 'sampleParams', 'notes'],
+    },
+  },
+]
+
+// ── AI Agent 📎: images / PDFs sent with a request (report, dashboard, form new / edit) ──
+// files: [{ name, media_type, data (base64) }] → Claude content blocks. PNG / JPEG / GIF / WEBP or PDF,
+// up to 5 files, about 18 MB together (the client checks the same). Throws a message for the user.
+const AI_FILE_IMG = ['image/png', 'image/jpeg', 'image/gif', 'image/webp']
+function _aiFileBlocks(files) {
+  if (files == null) return []
+  if (!Array.isArray(files)) throw new Error('files must be a list.')
+  if (files.length > 5) throw new Error('Up to 5 files.')
+  let total = 0
+  return files.map(f => {
+    const mt = String(f?.media_type || ''), data = typeof f?.data === 'string' ? f.data : ''
+    if (!data || !/^[A-Za-z0-9+/=\r\n]+$/.test(data)) throw new Error(`${f?.name || 'file'}: not a base64 file.`)
+    total += data.length
+    if (total > 25 * 1024 * 1024) throw new Error('Files together must be under 18 MB.')
+    if (AI_FILE_IMG.includes(mt)) return { type: 'image', source: { type: 'base64', media_type: mt, data } }
+    if (mt === 'application/pdf') return { type: 'document', source: { type: 'base64', media_type: mt, data } }
+    throw new Error(`${f?.name || 'file'}: only PNG, JPG, GIF, WEBP images or PDF.`)
+  })
+}
+// the user turn: the files first, then the text (with a word on what the files are for)
+function _aiUserContent(files, text, empty) {
+  if (!files.length) return text
+  return [...files, { type: 'text', text: `(Attached: ${files.length} file${files.length > 1 ? 's' : ''} showing what is wanted — follow its fields / columns / layout.)\n${text || empty}` }]
+}
+
+router.post('/:app/ai/report', requireFormBuild, async (req, res, next) => {
+  try {
+    const app = req.params.app
+    const prompt = String(req.body?.prompt || '').trim()
+    let files
+    try { files = _aiFileBlocks(req.body?.files) } catch (e) { return res.status(400).json({ status: false, message: e.message }) }
+    if (!prompt && !files.length) return res.status(400).json({ status: false, message: 'Describe the report you need.' })
+    if (prompt.length > 4000) return res.status(400).json({ status: false, message: 'Description is too long (max 4000 characters).' })
+    const KEY = process.env.ANTHROPIC_API_KEY || ''
+    if (!KEY) return res.status(500).json({ status: false, message: 'ANTHROPIC_API_KEY not configured in server .env' })
+
+    const cfg = resolveApp(app)
+    const dbtype = (cfg.dbtype || 'postgres').toLowerCase()
+
+    // Tables of this app (from its screens) and its existing reports
+    const { rows: tblRows } = await appQuery(app,
+      `SELECT DISTINCT TRIM(d.tablename) AS tablename, TRIM(d.tscreen) AS tscreen, TRIM(d.caption) AS dccaption, TRIM(f.caption) AS fcaption
+         FROM cssdocuments d LEFT JOIN cssforms f ON TRIM(f.name) = TRIM(d.tscreen)
+        WHERE d.tablename IS NOT NULL`).catch(() => ({ rows: [] }))
+    const lc = (r, k) => r[k] ?? r[k.toUpperCase()]
+    const tables = [...new Map(tblRows.map(r => {
+      const t = String(lc(r, 'tablename') || '').toLowerCase()
+      return [t, `${t} — ${lc(r, 'fcaption') || lc(r, 'tscreen') || ''}${lc(r, 'dccaption') ? ' / ' + lc(r, 'dccaption') : ''}`]
+    }).filter(([t]) => t)).values()].sort()
+    const known = new Set(tables.map(t => t.split(' ')[0]))
+
+    const { rows: rptRows } = await appQuery(app, `SELECT rname, rcaption, sqldata, paramdata FROM cssiviews`).catch(() => ({ rows: [] }))
+    const reports = rptRows.map(r => ({ rname: String(lc(r, 'rname') || '').trim(), rcaption: String(lc(r, 'rcaption') || '').trim(), sql: String(lc(r, 'sqldata') || ''), params: String(lc(r, 'paramdata') || '') }))
+    // Two existing reports closest to the request, as style examples
+    const words = new Set(prompt.toLowerCase().match(/[a-z]{3,}/g) || [])
+    const score = (r) => (r.rcaption.toLowerCase().match(/[a-z]{3,}/g) || []).filter(w => words.has(w)).length + (/login_company/.test(r.params) ? 0.5 : 0)
+    const examples = reports.filter(r => r.sql.trim()).sort((a, b) => score(b) - score(a)).slice(0, 2).map(r => {
+      let ps = []
+      try { ps = JSON.parse(r.params).map(p => ({ name: p.paramName, caption: p.paramCaption, dataType: p.paramDataType, sql: p.paramSql || undefined, list: p.paramList || undefined, expression: p.paramExpression || undefined })) } catch {}
+      return `### ${r.rcaption} (${r.rname})\nParams: ${JSON.stringify(ps)}\nSQL:\n${r.sql.slice(0, 7000)}`
+    })
+
+    const system = [
+      `You build reports for a business application (CSS Platform). Application: ${app}. Database: ${dbtype}.`,
+      `A report is one SELECT statement with :name parameters, plus the parameter list and the column list. Users pick parameter values, the report shows the rows in a grid with a grand-total row for amount columns.`,
+      `How to work:`,
+      `1. Choose tables from the table list below. Call get_columns for them before writing SQL: use only columns it returns.`,
+      `2. Write the SQL in the same style as the example reports: same joins to company/branch/master tables, the same company and branch parameters with expression login_company / login_branch, cancelled rows excluded the same way, the same date-parameter defaults.`,
+      `3. Call run_sql with sample parameter values. If it fails or returns no rows when it should, read the error, fix the SQL and run it again.`,
+      `4. Call submit_report once with the SQL that worked. Captions in plain English. Hide id and sort-key helper columns. Mark amount columns total: true.`,
+      `If the request asks for a familiar report from another product (for example a Tally Day Book or Ledger), build the equivalent from this application's own tables. If the request cannot be met from these tables, still submit the closest useful report and say what is missing in notes.`,
+      `Existing report codes (rname must be different): ${reports.map(r => r.rname).join(', ') || '(none)'}`,
+      `\n## Tables (table — screen / section)\n${tables.join('\n') || '(none found)'}`,
+      examples.length ? `\n## Example reports of this application\n${examples.join('\n\n')}` : '',
+    ].join('\n')
+
+    const prev = req.body?.previous && typeof req.body.previous === 'object' ? req.body.previous : null
+    const userText = prev
+      ? `Current report (change it as asked; keep its rname unless asked):\n${JSON.stringify({ rname: prev.rname, rcaption: prev.rcaption, sql: prev.sqlData, params: (prev.paramData || []).map(p => ({ name: p.paramName, caption: p.paramCaption, dataType: p.paramDataType, ...(p.paramList ? { list: String(p.paramList).split(',') } : { sql: p.paramSql }), expression: p.paramExpression || undefined, defaultValue: p.paramDefaultValue || undefined })), columns: (prev.column || []).map(c => ({ cname: c.cname, caption: c.caption, dataType: c.dataType, total: c.displayToatl, hidden: c.hidden })) }).slice(0, 20000)}\n\nChange request: ${prompt}`
+      : prompt
+    const messages = [{ role: 'user', content: _aiUserContent(files, userText, 'Build it from the attached file.') }]
+
+    const callClaude = async () => {
+      const r = await fetch('https://api.anthropic.com/v1/messages', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', 'x-api-key': KEY, 'anthropic-version': '2023-06-01', 'anthropic-beta': 'server-side-fallback-2026-07-01' },
+        body: JSON.stringify({ model: AI_REPORT_MODEL, max_tokens: 16000, cache_control: { type: 'ephemeral' }, output_config: { effort: 'medium' }, fallbacks: 'default', system, tools: AI_REPORT_TOOLS, tool_choice: { type: 'auto' }, messages }),
+      })
+      const data = await r.json().catch(() => ({}))
+      if (!r.ok) throw Object.assign(new Error(data?.error?.message || `Anthropic API error ${r.status}`), { status: 502 })
+      return data
+    }
+
+    const usage = { input: 0, output: 0, rounds: 0 }
+    let nudged = false
+    for (let round = 0; round < AI_REPORT_MAX_ROUNDS; round++) {
+      const resp = await callClaude()
+      usage.rounds++; usage.input += resp.usage?.input_tokens || 0; usage.output += resp.usage?.output_tokens || 0
+      if (resp.stop_reason === 'refusal') return res.status(422).json({ status: false, message: 'The AI declined this request. Try describing the report differently.' })
+      messages.push({ role: 'assistant', content: resp.content })   // unchanged, thinking blocks included
+      const uses = (resp.content || []).filter(b => b.type === 'tool_use')
+      if (!uses.length) {
+        if (nudged) break
+        nudged = true
+        messages.push({ role: 'user', content: 'Please finish by calling submit_report.' })
+        continue
+      }
+      const results = []
+      let done = null
+      for (const u of uses) {
+        const inp = u.input || {}
+        try {
+          if (u.name === 'get_columns') {
+            const want = (Array.isArray(inp.tables) ? inp.tables : []).map(t => String(t).toLowerCase().trim()).filter(Boolean).slice(0, 15)
+            const ad = require('../services/db').getAdapter(app)
+            const out = {}
+            for (const t of want) {
+              if (!/^[a-z_][a-z0-9_]*$/.test(t)) { out[t] = 'invalid table name'; continue }
+              const cols = await ad.getColumns(t).catch(() => [])
+              out[t] = cols.length ? cols.map(c => `${String(c.column_name ?? c.COLUMN_NAME).toLowerCase()}:${String(c.data_type ?? c.DATA_TYPE ?? '').toLowerCase()}`).join(', ')
+                : (known.has(t) ? 'no columns found' : 'table not found')
+            }
+            results.push({ type: 'tool_result', tool_use_id: u.id, content: JSON.stringify(out) })
+          } else if (u.name === 'run_sql') {
+            const r = await _aiReportDryRun(app, inp.sql, inp.params || {})
+            results.push({ type: 'tool_result', tool_use_id: u.id, content: JSON.stringify({ columns: r.columns, rowCount: r.rows.length, rows: r.rows }).slice(0, 12000) })
+          } else if (u.name === 'submit_report') {
+            const types = Object.fromEntries((inp.params || []).map(p => [String(p.name || '').toLowerCase(), _aiParamType(p.dataType)]))
+            const r = await _aiReportDryRun(app, inp.sql, inp.sampleParams || {}, types, 20)
+            const body = _aiReportBody(inp, r.columns.map(c => String(c).toLowerCase()), prev)
+            if (!body.rname || !body.rcaption) throw new Error('rname and rcaption are required.')
+            if (reports.some(x => x.rname.toLowerCase() === body.rname) && body.rname !== String(prev?.rname || '').toLowerCase())
+              throw new Error(`Report code "${body.rname}" already exists; choose another rname.`)
+            done = { body, preview: r, sampleParams: inp.sampleParams || {}, notes: String(inp.notes || '') }
+            results.push({ type: 'tool_result', tool_use_id: u.id, content: 'Report accepted.' })
+          } else {
+            results.push({ type: 'tool_result', tool_use_id: u.id, content: `Unknown tool ${u.name}`, is_error: true })
+          }
+        } catch (e) {
+          results.push({ type: 'tool_result', tool_use_id: u.id, content: String(e.message || e).slice(0, 2000), is_error: true })
+        }
+      }
+      if (done) {
+        console.log(`[ai/report] ${app} ${req.user?.username || ''} model=${AI_REPORT_MODEL} rounds=${usage.rounds} in=${usage.input} out=${usage.output}`)
+        return res.json({ status: true, report: done.body, preview: done.preview, sampleParams: done.sampleParams, notes: done.notes, usage })
+      }
+      messages.push({ role: 'user', content: results })
+    }
+    console.log(`[ai/report] ${app} gave up after ${usage.rounds} rounds in=${usage.input} out=${usage.output}`)
+    res.status(422).json({ status: false, message: 'The AI could not finish a working report. Try a more specific description (tables, columns, filters).', usage })
+  } catch (err) {
+    if (err.status === 502) return res.status(502).json({ status: false, message: err.message })
+    next(err)
+  }
+})
+
+// ── POST /api/app-users/:app/ai/dashboard — AI Agent → AI (API) → Dashboard ──
+// Claude builds a cView dashboard for THIS app: one dataset SQL (the cView script)
+// plus KPI cards, charts, a table and filters that work on that dataset's rows —
+// the same shape css-dev's cView designer saves, so the css-app cView viewer shows it.
+// Nothing is saved here: the client shows a preview and saves through
+// POST /:app/ai/dashboard/save. Body: { prompt, previous? } (previous = the spec from an
+// earlier answer, so "add a pie by branch" changes that dashboard).
+const AI_DASH_COLORS = ['#0747bd', '#22c55e', '#f59e0b', '#ef4444', '#8b5cf6', '#06b6d4', '#f97316', '#ec4899', '#14b8a6', '#a3e635']
+const AI_DASH_PANEL_TYPES = ['kpi', 'bar', 'hbar', 'line', 'area', 'pie', 'donut', 'table']
+const AI_DASH_FILTER_TYPES = ['select', 'multiselect', 'daterange', 'text']
+const AI_DASH_PRESETS = ['thisMonth', 'lastMonth', 'thisQuarter', 'thisYear', 'lastYear', 'last12Months', 'currentFY', 'lastFY']
+
+// Login variables of the app (css-dev → Application Parameters): a cView script may use
+// them as :name — the viewer fills them from the user's login values.
+function _aiAppVars(app) {
+  try {
+    const p = path.join(process.env.APP_ROOT || process.cwd(), 'Webservicefiles', `${app}_appprops.json`)
+    const j = JSON.parse(fs.readFileSync(p, 'utf8'))
+    const v = j.parameters || j.Variable || []
+    return (Array.isArray(v) ? v : []).map(x => ({ name: String(x.name || x.Name || '').toLowerCase(), caption: String(x.caption || x.Caption || x.name || ''), kind: String(x.type || x.Type || '') }))
+      .filter(x => /^[a-z_][a-z0-9_]*$/.test(x.name))
+  } catch { return [] }
+}
+
+// Panel values the viewer would show, from the dataset rows (preview only).
+function _aiDashPanelData(p, rows) {
+  const num = (v) => { const n = parseFloat(String(v ?? '').replace(/,/g, '')); return isNaN(n) ? NaN : n }
+  const get = (r, c) => r[c] ?? r[String(c).toUpperCase()]
+  const cond = String(p.filterExpr || '').trim()
+  const m = cond.match(/^(\w+)\s*(=|!=)\s*'?([^']*)'?$/)
+  const src = m ? rows.filter(r => (String(get(r, m[1].toLowerCase()) ?? '').toLowerCase() === m[3].toLowerCase()) === (m[2] === '=')) : rows
+  if (p.type === 'kpi') return [{ value: src.reduce((s, r) => { const n = num(get(r, p.valueCol)); return s + (isNaN(n) ? 0 : n) }, 0) }]
+  if (p.type === 'table') return src.slice(0, 8).map(r => Object.fromEntries((p.tableColumns?.length ? p.tableColumns : Object.keys(r)).map(c => [c, get(r, c)])))
+  const agg = p.aggType || 'sum', g = new Map()
+  for (const r of src) {
+    const l = String(get(r, p.labelCol) ?? ''); if (!l) continue
+    if (!g.has(l)) g.set(l, [])
+    const n = agg === 'count' ? 1 : num(get(r, p.valueCol)); if (!isNaN(n)) g.get(l).push(n)
+  }
+  const calc = (a) => !a.length ? 0 : agg === 'count' ? a.length : agg === 'avg' ? a.reduce((x, y) => x + y, 0) / a.length
+    : agg === 'min' ? Math.min(...a) : agg === 'max' ? Math.max(...a) : a.reduce((x, y) => x + y, 0)
+  let out = [...g].map(([label, a]) => ({ label, value: calc(a) }))
+  const isTime = out.slice(0, 5).every(o => /^\d{4}(-\d{2}){0,2}/.test(o.label))
+  out = isTime ? out.sort((a, b) => a.label < b.label ? -1 : 1) : out.sort((a, b) => b.value - a.value)
+  return out.slice(0, isTime ? 24 : 12)
+}
+
+// Claude's short spec → cView viewconfig (filters on top, KPI row, charts two per row, tables full width).
+function _aiDashViewConfig(spec, cols) {
+  const has = new Set(cols)
+  const uid = () => Math.random().toString(36).slice(2, 10)
+  const col = (c) => String(c || '').trim().toLowerCase()
+  const filters = (Array.isArray(spec.filters) ? spec.filters : []).slice(0, 6).map(f => ({ ...f, column: col(f.column) }))
+    .filter(f => has.has(f.column)).map((f, i) => {
+      const type = AI_DASH_FILTER_TYPES.includes(f.type) ? f.type : 'select'
+      return {
+        id: uid(), label: String(f.label || f.column), type, sql: '', paramName: f.column, defaultAll: true, value: null, options: [],
+        width: 2, listboxWidth: 180, listboxHeight: 200, x: (i * 2) % 12, y: Math.floor(i / 6), w: 2, h: 1,
+        ...(type === 'daterange' ? { defaultPreset: AI_DASH_PRESETS.includes(f.defaultPreset) ? f.defaultPreset : 'currentFY' } : {}),
+      }
+    })
+  let y = filters.length ? Math.ceil(filters.length / 6) : 0
+  const panels = []
+  const src = (Array.isArray(spec.panels) ? spec.panels : []).slice(0, 16).map(p => ({ ...p, labelCol: col(p.labelCol), valueCol: col(p.valueCol), seriesCol: col(p.seriesCol) }))
+  const kpis = src.filter(p => p.type === 'kpi' && has.has(p.valueCol))
+  const charts = src.filter(p => p.type !== 'kpi' && p.type !== 'table' && AI_DASH_PANEL_TYPES.includes(p.type) && has.has(p.labelCol) && (p.aggType === 'count' || has.has(p.valueCol)))
+  const tables = src.filter(p => p.type === 'table')
+  const base = (p, i, x, w, h) => ({
+    id: uid(), title: String(p.title || ''), type: p.type, span: w, sql: '', dataSource: 'Dataset',
+    labelCol: p.labelCol || p.valueCol || 'label', valueCol: p.valueCol || p.labelCol || 'value',
+    color: AI_DASH_COLORS[i % AI_DASH_COLORS.length], x, y, w, h,
+    ...(p.prefix ? { prefix: String(p.prefix) } : {}), ...(p.suffix ? { suffix: String(p.suffix) } : {}),
+    ...(['auto', 'full', 'K', 'L', 'Cr'].includes(p.numFormat) ? { numFormat: p.numFormat } : {}),
+    ...(Number.isFinite(p.decimals) ? { decimals: Math.max(0, Math.min(4, p.decimals)) } : {}),
+    ...(p.filterExpr ? { filterExpr: String(p.filterExpr) } : {}),
+  })
+  if (kpis.length) {
+    const w = Math.max(2, Math.floor(12 / Math.min(kpis.length, 6)))
+    kpis.slice(0, 6).forEach((p, i) => panels.push(base(p, i, i * w, w, 2)))
+    y += 2
+  }
+  charts.forEach((p, i) => {
+    const w = charts.length % 2 === 1 && i === charts.length - 1 ? 12 : 6
+    const pn = base(p, panels.length, (i % 2) * 6, w, 8)
+    pn.aggType = ['sum', 'count', 'avg', 'min', 'max'].includes(p.aggType) ? p.aggType : 'sum'
+    if (p.seriesCol && has.has(p.seriesCol) && ['bar', 'hbar', 'line', 'area'].includes(p.type)) pn.seriesCol = p.seriesCol
+    if (['pie', 'donut', 'hbar'].includes(p.type) && Number(p.maxItems) > 0) pn.maxItems = Math.min(50, Number(p.maxItems))
+    panels.push(pn)
+    if (i % 2 === 1 || w === 12) y += 8
+  })
+  tables.forEach((p) => {
+    const pn = base(p, panels.length, 0, 12, 9)
+    const tc = (Array.isArray(p.tableColumns) ? p.tableColumns : []).map(col).filter(c => has.has(c))
+    if (tc.length) pn.tableColumns = tc
+    panels.push(pn); y += 9
+  })
+  return { filters, panels, cols: 12, gap: 16, containers: [], script: String(spec.sql || '').trim() }
+}
+
+// A saved cView → the short spec Claude works on, or why the AI cannot change it.
+// Only views made of one dataset script and flat panels (one sheet, no containers,
+// no per-panel SQL) can be changed here; the rest stay css-dev work.
+function _aiDashSpecFromView(v) {
+  const cfg = v.viewconfig || {}
+  if (!String(cfg.script || '').trim()) return { error: 'This cView has no dataset SQL (script); change it in css-dev → cView.' }
+  if ((cfg.sheets || []).length > 1) return { error: 'This cView has several sheets; change it in css-dev → cView.' }
+  const ctPanels = [...(cfg.containers || []), ...((cfg.sheets || [])[0]?.containers || [])].some(c => (c.rows || []).some(r => (r.panels || []).length) || (c.tabs || []).length)
+  if (ctPanels) return { error: 'This cView keeps panels inside containers; change it in css-dev → cView.' }
+  const panels = cfg.panels || []
+  if (panels.some(p => p.dataSource === 'SQL' || (p.metrics || []).length || p.expr)) return { error: 'This cView has panels with their own SQL, metrics or expressions; change it in css-dev → cView.' }
+  return {
+    spec: {
+      viewname: v.viewname, viewcaption: v.viewcaption, sql: String(cfg.script).trim(),
+      filters: (cfg.filters || []).map(f => ({ label: f.label, column: f.paramName, type: f.type, ...(f.defaultPreset ? { defaultPreset: f.defaultPreset } : {}) })),
+      panels: panels.map(p => Object.fromEntries(Object.entries({
+        title: p.title, type: p.type, valueCol: p.valueCol, labelCol: p.type === 'kpi' ? undefined : p.labelCol, aggType: p.aggType, seriesCol: p.seriesCol,
+        filterExpr: p.filterExpr, tableColumns: p.tableColumns, prefix: p.prefix, suffix: p.suffix, numFormat: p.numFormat, decimals: p.decimals, maxItems: p.maxItems,
+      }).filter(([, x]) => x !== undefined && x !== '' && !(Array.isArray(x) && !x.length)))),
+    },
+  }
+}
+
+async function _aiDashLoadView(app, viewid) {
+  const isOra = resolveDbType(app) === 'oracle'
+  const { rows } = await appQuery(app, isOra ? 'SELECT viewid, viewname, viewcaption, viewconfig FROM csscviews WHERE viewid = :b1' : 'SELECT viewid, viewname, viewcaption, viewconfig FROM csscviews WHERE viewid = $1', [viewid]).catch(() => ({ rows: [] }))
+  const r = rows[0]; if (!r) return null
+  const lc = (k) => r[k] ?? r[k.toUpperCase()]
+  let viewconfig = lc('viewconfig'); if (typeof viewconfig === 'string') { try { viewconfig = JSON.parse(viewconfig) } catch { viewconfig = {} } }
+  return { viewid: String(lc('viewid')), viewname: String(lc('viewname') || '').trim(), viewcaption: String(lc('viewcaption') || '').trim(), viewconfig: viewconfig || {} }
+}
+
+// New viewconfig from Claude merged into the saved one: a panel / filter that is still there
+// (same title, or same column for filters) keeps its id, place, size, colours and every other
+// css-dev setting; only what the spec carries changes; new ones go below; the view's other
+// settings (sheet, cols, gap …) stay.
+function _aiDashMerge(oldCfg, cfg) {
+  const norm = (s) => String(s || '').trim().toLowerCase()
+  const oldPanels = [...(oldCfg.panels || [])]
+  const used = new Set()
+  const take = (p) => {
+    const i = oldPanels.findIndex((o, k) => !used.has(k) && norm(o.title) === norm(p.title))
+    const j = i >= 0 ? i : oldPanels.findIndex((o, k) => !used.has(k) && o.type === p.type && norm(o.labelCol) === norm(p.labelCol) && norm(o.valueCol) === norm(p.valueCol))
+    if (j < 0) return null
+    used.add(j); return oldPanels[j]
+  }
+  const CORE = ['title', 'type', 'labelCol', 'valueCol', 'aggType', 'seriesCol', 'filterExpr', 'tableColumns', 'prefix', 'suffix', 'numFormat', 'decimals', 'maxItems']
+  const kept = [], added = []
+  for (const p of cfg.panels) {
+    const o = take(p)
+    if (!o) { added.push(p); continue }
+    const m = { ...o }
+    for (const k of CORE) if (p[k] !== undefined) m[k] = p[k]
+    if (p.seriesCol === undefined && o.seriesCol) delete m.seriesCol       // series dropped by the change
+    if (p.filterExpr === undefined && o.filterExpr) delete m.filterExpr
+    kept.push(m)
+  }
+  // a new panel takes the place of a removed one of the same kind first
+  const freed = oldPanels.filter((o, k) => !used.has(k))
+  for (const p of [...added]) {
+    const w = p.type === 'kpi' ? 3 : p.type === 'table' ? 12 : 6
+    const k = freed.findIndex(o => (o.type === 'kpi') === (p.type === 'kpi') && (o.type === 'table') === (p.type === 'table') && Number.isFinite(o.x) && Number.isFinite(o.y))
+    if (k < 0) continue
+    const o = freed.splice(k, 1)[0]
+    Object.assign(p, { x: o.x, y: o.y, w: o.w ?? w, h: o.h ?? p.h, span: o.w ?? w })
+    kept.push(p); added.splice(added.indexOf(p), 1)
+  }
+  let y = Math.max(0, ...kept.map(p => (Number(p.y) || 0) + (Number(p.h) || 0)), ...(oldCfg.filters || []).map(f => (Number(f.y) || 0) + (Number(f.h) || 1)))
+  let x = 0, rowH = 0
+  for (const p of added) {
+    const w = p.type === 'kpi' ? 3 : p.type === 'table' ? 12 : 6, h = p.type === 'kpi' ? 2 : p.type === 'table' ? 9 : 8
+    if (x + w > 12) { y += rowH; x = 0; rowH = 0 }
+    Object.assign(p, { x, y, w, h, span: w }); x += w; rowH = Math.max(rowH, h)
+  }
+  const oldF = new Map((oldCfg.filters || []).map(f => [norm(f.paramName), f]))
+  const filters = cfg.filters.map(f => {
+    const o = oldF.get(norm(f.paramName)); if (!o) return f
+    return { ...o, label: f.label, type: f.type, ...(f.type === 'daterange' ? { defaultPreset: f.defaultPreset || o.defaultPreset } : {}) }
+  })
+  const panels = [...kept, ...added]
+  const out = { ...oldCfg, script: cfg.script, filters, panels }
+  if ((oldCfg.sheets || []).length === 1) out.sheets = [{ ...oldCfg.sheets[0], panels }]
+  return out
+}
+
+const AI_DASH_TOOLS = [
+  AI_REPORT_TOOLS[0],
+  AI_REPORT_TOOLS[1],
+  {
+    name: 'submit_dashboard',
+    description: 'Hands the finished dashboard to the user. Call it exactly once, after run_sql has succeeded with this exact dataset SQL. Every column a filter or panel names must be an output column of that SQL.',
+    input_schema: {
+      type: 'object',
+      properties: {
+        viewname:    { type: 'string', description: 'Short unique code, lowercase letters/digits/underscore, max 30 characters, not one of the existing dashboard codes.' },
+        viewcaption: { type: 'string', description: 'Dashboard title shown to users.' },
+        sql: { type: 'string', description: 'The dataset: ONE SELECT returning one row per transaction/line with lowercase output column names. It may use only the login variables listed (as :name); no other parameters. Dates as YYYY-MM-DD text.' },
+        sampleParams: { type: 'object', description: 'The login-variable values run_sql succeeded with.' },
+        filters: {
+          type: 'array', description: 'Up to 6 filters at the top; each filters the dataset rows by one output column.',
+          items: { type: 'object', properties: {
+            label: { type: 'string' }, column: { type: 'string' },
+            type: { type: 'string', enum: AI_DASH_FILTER_TYPES, description: 'select / multiselect: pick values of the column; daterange: from-to on a YYYY-MM-DD column; text: contains.' },
+            defaultPreset: { type: 'string', enum: AI_DASH_PRESETS, description: 'daterange only: the range applied when the dashboard opens (it always applies one).' },
+          }, required: ['label', 'column', 'type'] },
+        },
+        panels: {
+          type: 'array', description: 'In display order: KPI cards first (2-6), then the charts (2-6 for a new dashboard), then optionally one detail table. When changing a dashboard, keep every existing panel (same title) unless the user asks to remove it.',
+          items: { type: 'object', properties: {
+            title: { type: 'string' },
+            type: { type: 'string', enum: AI_DASH_PANEL_TYPES },
+            valueCol: { type: 'string', description: 'Numeric column. kpi = SUM of it over the filtered rows (for a count, add a column 1 AS cnt to the dataset and sum it).' },
+            labelCol: { type: 'string', description: 'Charts: the column to group by (x-axis / slices). For a trend use a YYYY-MM month column.' },
+            aggType: { type: 'string', enum: ['sum', 'count', 'avg', 'min', 'max'], description: 'Charts: how valueCol is combined per label (default sum).' },
+            seriesCol: { type: 'string', description: 'Optional (bar/hbar/line/area): a column whose values become separate series.' },
+            filterExpr: { type: 'string', description: "Optional row condition for this panel only, e.g. drcr = 'Dr'." },
+            tableColumns: { type: 'array', items: { type: 'string' }, description: 'table only: columns to show, in order.' },
+            prefix: { type: 'string', description: 'e.g. ₹ for money.' }, suffix: { type: 'string' },
+            numFormat: { type: 'string', enum: ['auto', 'full', 'K', 'L', 'Cr'], description: 'L = lakhs, Cr = crores.' },
+            decimals: { type: 'number' }, maxItems: { type: 'number', description: 'pie/donut/hbar: top N labels.' },
+          }, required: ['title', 'type'] },
+        },
+        notes: { type: 'string', description: 'One or two sentences for the user: what the dashboard shows and any assumption made.' },
+      },
+      required: ['viewname', 'viewcaption', 'sql', 'sampleParams', 'filters', 'panels', 'notes'],
+    },
+  },
+]
+
+router.post('/:app/ai/dashboard', requireFormBuild, async (req, res, next) => {
+  try {
+    const app = req.params.app
+    const prompt = String(req.body?.prompt || '').trim()
+    let files
+    try { files = _aiFileBlocks(req.body?.files) } catch (e) { return res.status(400).json({ status: false, message: e.message }) }
+    if (!prompt && !files.length) return res.status(400).json({ status: false, message: 'Describe the dashboard you need.' })
+    if (prompt.length > 4000) return res.status(400).json({ status: false, message: 'Description is too long (max 4000 characters).' })
+    const KEY = process.env.ANTHROPIC_API_KEY || ''
+    if (!KEY) return res.status(500).json({ status: false, message: 'ANTHROPIC_API_KEY not configured in server .env' })
+
+    const cfg = resolveApp(app)
+    const dbtype = (cfg.dbtype || 'postgres').toLowerCase()
+    const lc = (r, k) => r[k] ?? r[k.toUpperCase()]
+    const { rows: tblRows } = await appQuery(app,
+      `SELECT DISTINCT TRIM(d.tablename) AS tablename, TRIM(d.tscreen) AS tscreen, TRIM(d.caption) AS dccaption, TRIM(f.caption) AS fcaption
+         FROM cssdocuments d LEFT JOIN cssforms f ON TRIM(f.name) = TRIM(d.tscreen)
+        WHERE d.tablename IS NOT NULL`).catch(() => ({ rows: [] }))
+    const tables = [...new Map(tblRows.map(r => {
+      const t = String(lc(r, 'tablename') || '').toLowerCase()
+      return [t, `${t} — ${lc(r, 'fcaption') || lc(r, 'tscreen') || ''}${lc(r, 'dccaption') ? ' / ' + lc(r, 'dccaption') : ''}`]
+    }).filter(([t]) => t)).values()].sort()
+    const known = new Set(tables.map(t => t.split(' ')[0]))
+    const { rows: cvRows } = await appQuery(app, `SELECT viewid, viewname FROM csscviews`).catch(() => ({ rows: [] }))
+    const views = cvRows.map(r => ({ viewid: String(lc(r, 'viewid') || ''), viewname: String(lc(r, 'viewname') || '').trim() }))
+    // the reports' SQL shows how this app joins its tables, filters company/branch and drops cancelled rows
+    const { rows: rptRows } = await appQuery(app, `SELECT rname, rcaption, sqldata, paramdata FROM cssiviews`).catch(() => ({ rows: [] }))
+    const words = new Set(prompt.toLowerCase().match(/[a-z]{3,}/g) || [])
+    const score = (r) => (String(lc(r, 'rcaption') || '').toLowerCase().match(/[a-z]{3,}/g) || []).filter(w => words.has(w)).length
+    const examples = rptRows.filter(r => String(lc(r, 'sqldata') || '').trim()).sort((a, b) => score(b) - score(a)).slice(0, 2).map(r => {
+      let ps = []
+      try { ps = JSON.parse(lc(r, 'paramdata') || '[]').map(p => ({ name: p.paramName, expression: p.paramExpression || undefined })) } catch {}
+      return `### ${String(lc(r, 'rcaption') || '').trim()}\nParams: ${JSON.stringify(ps)}\nSQL:\n${String(lc(r, 'sqldata')).slice(0, 6000)}`
+    })
+    const vars = _aiAppVars(app)
+
+    const system = [
+      `You build dashboards for a business application (CSS Platform). Application: ${app}. Database: ${dbtype}.`,
+      `A dashboard is ONE dataset SQL plus panels and filters that work on its rows in the browser: a KPI card sums one numeric column, a chart groups the rows by labelCol and combines valueCol (sum/count/avg/min/max), a table lists rows, a filter narrows the rows by one column. So the dataset must be detailed (one row per transaction or line) and carry every column the panels group, sum or filter by — for example date (YYYY-MM-DD text), month (YYYY-MM text), party/ledger name, branch, type, amount columns.`,
+      `How to work:`,
+      `1. Choose tables from the table list. Call get_columns for them before writing SQL: use only columns it returns.`,
+      `2. Join and filter the same way the example reports do (company / branch, cancelled rows excluded). Where they take the company or branch as a parameter whose expression is a login variable, use that login variable directly in the dataset SQL (:login_company etc.). No other parameters are allowed — date ranges are done with a daterange filter, not in SQL.`,
+      `3. Call run_sql with sample values for the login variables you used (find real ones with run_sql, e.g. a company name). If it fails or returns no rows when it should, fix it and run again. Keep the dataset under about 50,000 rows.`,
+      `4. Call submit_dashboard once with that SQL. A new dashboard has 2-6 KPI cards, 2-6 charts (a month trend, a breakdown by party/ledger/type …), optionally one detail table, and the filters a user would expect (a date range on the date column, a select on branch or type …). Titles in plain English. Use prefix ₹ and numFormat L for rupee amounts.`,
+      `A daterange filter always applies its defaultPreset when the dashboard opens: check with run_sql which dates the data has, and pick a preset that shows data (or leave the date filter out).`,
+      `If the request cannot be met from these tables, still submit the closest useful dashboard and say what is missing in notes.`,
+      `Login variables (usable as :name in the dataset SQL): ${vars.map(v => v.name).join(', ') || '(none)'}`,
+      `Existing dashboard codes (viewname must be different): ${views.map(v => v.viewname).join(', ') || '(none)'}`,
+      `\n## Tables (table — screen / section)\n${tables.join('\n') || '(none found)'}`,
+      examples.length ? `\n## Example reports of this application (for joins and filters)\n${examples.join('\n\n')}` : '',
+    ].join('\n')
+
+    // changing a saved cView: its stored config is the base the answer is merged into
+    const editId = String(req.body?.viewid || '').trim()
+    let base = null, prev = req.body?.previous && typeof req.body.previous === 'object' ? req.body.previous : null
+    if (editId) {
+      const v = await _aiDashLoadView(app, editId)
+      if (!v) return res.status(404).json({ status: false, message: 'That cView no longer exists.' })
+      const r = _aiDashSpecFromView(v)
+      if (r.error) return res.status(400).json({ status: false, message: r.error })
+      base = v; if (!prev) prev = r.spec
+    }
+    const userText = prev
+      ? `Current dashboard (change it as asked; keep its viewname unless asked):\n${JSON.stringify(prev).slice(0, 20000)}\n\nChange request: ${prompt}`
+      : prompt
+    const messages = [{ role: 'user', content: _aiUserContent(files, userText, 'Build it from the attached file.') }]
+    const callClaude = async () => {
+      const r = await fetch('https://api.anthropic.com/v1/messages', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', 'x-api-key': KEY, 'anthropic-version': '2023-06-01', 'anthropic-beta': 'server-side-fallback-2026-07-01' },
+        body: JSON.stringify({ model: AI_REPORT_MODEL, max_tokens: 16000, cache_control: { type: 'ephemeral' }, output_config: { effort: 'medium' }, fallbacks: 'default', system, tools: AI_DASH_TOOLS, tool_choice: { type: 'auto' }, messages }),
+      })
+      const data = await r.json().catch(() => ({}))
+      if (!r.ok) throw Object.assign(new Error(data?.error?.message || `Anthropic API error ${r.status}`), { status: 502 })
+      return data
+    }
+
+    const usage = { input: 0, output: 0, rounds: 0 }
+    let nudged = false, colRejects = 0
+    for (let round = 0; round < AI_REPORT_MAX_ROUNDS; round++) {
+      const resp = await callClaude()
+      usage.rounds++; usage.input += resp.usage?.input_tokens || 0; usage.output += resp.usage?.output_tokens || 0
+      if (resp.stop_reason === 'refusal') return res.status(422).json({ status: false, message: 'The AI declined this request. Try describing the dashboard differently.' })
+      messages.push({ role: 'assistant', content: resp.content })
+      const uses = (resp.content || []).filter(b => b.type === 'tool_use')
+      if (!uses.length) {
+        if (nudged) break
+        nudged = true
+        messages.push({ role: 'user', content: 'Please finish by calling submit_dashboard.' })
+        continue
+      }
+      const results = []
+      let done = null
+      for (const u of uses) {
+        const inp = u.input || {}
+        try {
+          if (u.name === 'get_columns') {
+            const want = (Array.isArray(inp.tables) ? inp.tables : []).map(t => String(t).toLowerCase().trim()).filter(Boolean).slice(0, 15)
+            const ad = require('../services/db').getAdapter(app)
+            const out = {}
+            for (const t of want) {
+              if (!/^[a-z_][a-z0-9_]*$/.test(t)) { out[t] = 'invalid table name'; continue }
+              const cols = await ad.getColumns(t).catch(() => [])
+              out[t] = cols.length ? cols.map(c => `${String(c.column_name ?? c.COLUMN_NAME).toLowerCase()}:${String(c.data_type ?? c.DATA_TYPE ?? '').toLowerCase()}`).join(', ')
+                : (known.has(t) ? 'no columns found' : 'table not found')
+            }
+            results.push({ type: 'tool_result', tool_use_id: u.id, content: JSON.stringify(out) })
+          } else if (u.name === 'run_sql') {
+            const r = await _aiReportDryRun(app, inp.sql, inp.params || {})
+            results.push({ type: 'tool_result', tool_use_id: u.id, content: JSON.stringify({ columns: r.columns, rowCount: r.rows.length, rows: r.rows }).slice(0, 12000) })
+          } else if (u.name === 'submit_dashboard') {
+            const viewname = String(inp.viewname || '').trim().toLowerCase().replace(/[^a-z0-9_]/g, '').slice(0, 30)
+            const viewcaption = String(inp.viewcaption || '').trim().slice(0, 100)
+            if (!viewname || !viewcaption) throw new Error('viewname and viewcaption are required.')
+            const prevName = String(prev?.viewname || '').toLowerCase()
+            if (views.some(v => v.viewname.toLowerCase() === viewname) && viewname !== prevName)
+              throw new Error(`Dashboard code "${viewname}" already exists; choose another viewname.`)
+            const used = [...String(inp.sql || '').matchAll(/(?<!:):([a-zA-Z_][a-zA-Z0-9_]*)/g)].map(m => m[1].toLowerCase())
+            const bad = used.filter(n => !vars.some(v => v.name === n))
+            if (bad.length) throw new Error(`Only login variables may be used in the dataset SQL; not allowed: ${[...new Set(bad)].join(', ')}`)
+            const r = await _aiReportDryRun(app, inp.sql, inp.sampleParams || {}, {}, 5000)
+            const cols = r.columns.map(c => String(c).toLowerCase())
+            const rows = r.rows.map(x => Object.fromEntries(Object.entries(x).map(([k, v]) => [k.toLowerCase(), v instanceof Date ? v.toISOString().slice(0, 10) : v])))
+            const built = _aiDashViewConfig(inp, cols)
+            const missing = (inp.panels || []).length - built.panels.length
+            if (!built.panels.length) throw new Error(`No panel matched the dataset columns (${cols.join(', ')}). Use those exact column names.`)
+            if (missing > 0 && colRejects++ === 0) {
+              throw new Error(`${missing} panel(s) name columns the dataset does not return (columns: ${cols.join(', ')}). Fix the column names and submit again.`)
+            }
+            const viewconfig = base ? _aiDashMerge(base.viewconfig || {}, built) : built
+            const preview = viewconfig.panels.map(p => ({ id: p.id, title: p.title, type: p.type, prefix: p.prefix || '', numFormat: p.numFormat || 'auto', data: _aiDashPanelData(p, rows) }))
+            const spec = { viewname, viewcaption, sql: viewconfig.script, filters: inp.filters || [], panels: inp.panels || [] }
+            done = { view: { ...(base ? { viewid: base.viewid } : {}), viewname, viewcaption, viewconfig }, spec, preview, rowCount: rows.length, truncated: rows.length >= 5000, sampleParams: inp.sampleParams || {}, notes: String(inp.notes || '') }
+            results.push({ type: 'tool_result', tool_use_id: u.id, content: 'Dashboard accepted.' })
+          } else {
+            results.push({ type: 'tool_result', tool_use_id: u.id, content: `Unknown tool ${u.name}`, is_error: true })
+          }
+        } catch (e) {
+          results.push({ type: 'tool_result', tool_use_id: u.id, content: String(e.message || e).slice(0, 2000), is_error: true })
+        }
+      }
+      if (done) {
+        console.log(`[ai/dashboard] ${app} ${req.user?.username || ''} model=${AI_REPORT_MODEL} rounds=${usage.rounds} in=${usage.input} out=${usage.output}`)
+        return res.json({ status: true, ...done, usage })
+      }
+      messages.push({ role: 'user', content: results })
+    }
+    console.log(`[ai/dashboard] ${app} gave up after ${usage.rounds} rounds in=${usage.input} out=${usage.output}`)
+    res.status(422).json({ status: false, message: 'The AI could not finish a working dashboard. Try a more specific description (tables, amounts, groupings).', usage })
+  } catch (err) {
+    if (err.status === 502) return res.status(502).json({ status: false, message: err.message })
+    next(err)
+  }
+})
+
+// ── GET /api/app-users/:app/ai/dashboard/view/:viewid — open a saved cView for AI changes ──
+// Returns the short spec Claude edits, or why this cView has to be changed in css-dev.
+router.get('/:app/ai/dashboard/view/:viewid', requireFormBuild, async (req, res, next) => {
+  try {
+    const v = await _aiDashLoadView(req.params.app, String(req.params.viewid))
+    if (!v) return res.status(404).json({ status: false, message: 'That cView no longer exists.' })
+    const r = _aiDashSpecFromView(v)
+    if (r.error) return res.status(400).json({ status: false, message: r.error })
+    res.json({ status: true, viewid: v.viewid, spec: r.spec, view: v })
+  } catch (err) { next(err) }
+})
+
+// ── POST /api/app-users/:app/ai/dashboard/save — save the AI dashboard as a cView ──
+// Body: { viewid?, viewname, viewcaption, viewconfig }. Upserts csscviews (same helper as
+// css-dev's PUT /api/dashboard/cviews) and adds a csspages menu item (pagetype 'cView',
+// pagedata = viewid) so it shows in the css-app menu. Build Access, like the report save.
+router.post('/:app/ai/dashboard/save', requireFormBuild, async (req, res, next) => {
+  try {
+    const app = req.params.app
+    const b = req.body || {}
+    const viewname = String(b.viewname || '').trim().toLowerCase().replace(/[^a-z0-9_]/g, '').slice(0, 30)
+    const viewcaption = String(b.viewcaption || '').trim().slice(0, 100)
+    const viewconfig = b.viewconfig && typeof b.viewconfig === 'object' ? b.viewconfig : null
+    if (!viewname || !viewcaption || !viewconfig) return res.status(400).json({ status: false, message: 'viewname, viewcaption and viewconfig are required.' })
+    const roErr = viewconfig.script ? _readOnlySqlError(String(viewconfig.script)) : 'The dashboard has no dataset SQL.'
+    if (roErr) return res.status(400).json({ status: false, message: roErr })
+    const viewid = String(b.viewid || '').trim() || `ai_${Date.now().toString(36)}${Math.random().toString(36).slice(2, 6)}`
+    if (require('../services/editLocks').blockIfLocked(req, res, app, 'cview', viewid)) return
+    const dash = require('./dashboard')
+    const isOra = resolveDbType(app) === 'oracle'
+    const lc = (r, k) => r[k] ?? r[k.toUpperCase()]
+    const { rows: same } = await appQuery(app, isOra ? `SELECT viewid FROM csscviews WHERE LOWER(TRIM(viewname)) = :b1` : `SELECT viewid FROM csscviews WHERE LOWER(TRIM(viewname)) = $1`, [viewname]).catch(() => ({ rows: [] }))
+    if (same.some(r => String(lc(r, 'viewid')) !== viewid)) return res.status(409).json({ status: false, message: `A dashboard named "${viewname}" already exists.` })
+    const user = req.user?.username || req.user?.email || 'admin'
+    await dash.upsertCView(app, { viewid, viewname, viewcaption, viewconfig }, user)
+    // menu item (a cView already in the menu keeps its own item)
+    if (!isOra) await appQuery(app, `ALTER TABLE csspages ADD COLUMN IF NOT EXISTS pagedata TEXT`).catch(() => {})
+    const { rows: inMenu } = await appQuery(app, `SELECT name, pagedata FROM csspages WHERE pagetype = 'cView'`).catch(() => ({ rows: [] }))
+    const hit = inMenu.find(r => String(lc(r, 'pagedata') || '').split(',').map(x => x.trim()).includes(viewid))
+    if (hit) return res.json({ status: true, viewid, page: String(lc(hit, 'name') || '').trim(), updated: true })
+    const page = `cv${viewname}`.slice(0, 40)
+    const { rows: cnt } = await appQuery(app, `SELECT COUNT(*) AS cnt FROM csspages`)
+    await upsertCssPage(app, page, viewcaption, Number(lc(cnt[0] || {}, 'cnt')) || 0, user, viewname, 'cView')
+    await appQuery(app, isOra ? `UPDATE csspages SET pagedata = :b1 WHERE TRIM(name) = :b2` : `UPDATE csspages SET pagedata = $1 WHERE TRIM(name) = $2`, [viewid, page])
+    res.json({ status: true, viewid, page })
+  } catch (err) { next(err) }
+})
+
+// ── AI Agent → AI (API) → Form: change a saved form, SAFE changes only ─────────
+// Claude never returns a whole form: it returns a short list of changes (caption /
+// hidden / read-only of a field, a new field, a field moved). The server applies them
+// to the form JSON the client loaded (GET /:app/forms/:name, as css-dev does) and checks
+// the result against the physical tables, because PUT /:app/form drops a column that is
+// not in the form and drops + re-adds a column whose type changed. The client saves
+// through PUT /:app/form only after POST /:app/form/ai-check says it is safe.
+// Paths sit under /:app/form so the 4mb form body limit applies (app.js).
+const AI_FORM_ITEM_TYPE = { character: 'text', numeric: 'number', date: 'date', datetime: 'date', binary: 'switch' }
+
+function _aiFormCompact(form) {
+  const lines = [`Form ${String(form.name || '').trim()} "${String(form.caption || '').trim()}"`]
+  for (const doc of form.documents || []) {
+    lines.push(`\n## ${doc.name} "${String(doc.caption || '').trim()}" — ${doc.asGrid ? 'grid (rows)' : 'form section'}, table ${doc.tableName}`)
+    const byKey = new Map((doc.fields || []).map(f => [f.key, f]))
+    const seen = new Set()
+    const row = (f) => `  ${f.name} | ${String(f.caption || '').trim()} | ${f.fieldType}${f.fieldType === 'numeric' ? `(${f.fieldWidth || 18},${f.fieldDecimal || 0})` : f.fieldType === 'character' ? `(${f.fieldWidth || 50})` : ''} | ${f.modeOfEntry || 'Input'}${f.isReference ? ' ref' : ''}${f.hidden ? ' hidden' : ''}${f.readonly ? ' readonly' : ''}${f.allowEmpty === false ? ' mandatory' : ''}`
+    for (const g of doc.groups || []) {
+      lines.push(` group "${g.title || g.id}":`)
+      for (const it of g.items || []) { const f = byKey.get(it.id) || (doc.fields || []).find(x => x.name === it.name); if (f) { seen.add(f.key); lines.push(row(f)) } }
+    }
+    const rest = (doc.fields || []).filter(f => !seen.has(f.key))
+    if (rest.length) { lines.push(' not in a group:'); rest.forEach(f => lines.push(row(f))) }
+  }
+  return lines.join('\n')
+}
+
+// Applies Claude's changes to a copy of the form. Returns { form, summary } or throws
+// a message Claude can act on.
+function _aiFormApply(src, inp) {
+  const form = JSON.parse(JSON.stringify(src))
+  const summary = []
+  const docOf = (dc) => {
+    const d = (form.documents || []).find(x => String(x.name).toLowerCase() === String(dc || '').toLowerCase()) || (!dc && form.documents?.length === 1 ? form.documents[0] : null)
+    if (!d) throw new Error(`Section "${dc}" not found; use one of ${(form.documents || []).map(x => x.name).join(', ')}.`)
+    return d
+  }
+  const tblFields = (doc) => (form.tables || []).find(t => String(t.tableName).toLowerCase() === String(doc.tableName).toLowerCase())?.fields
+  const fieldOf = (doc, name) => {
+    const f = (doc.fields || []).find(x => x.name === String(name || '').toLowerCase())
+    if (!f) throw new Error(`Field "${name}" not found in ${doc.name}.`)
+    return f
+  }
+  const groupOf = (doc, title) => {
+    const gs = doc.groups || []
+    if (!title) return gs.find(g => (g.items || []).length) || gs[0] || null
+    const g = gs.find(x => String(x.title || x.id).trim().toLowerCase() === String(title).trim().toLowerCase())
+    if (!g) throw new Error(`Group "${title}" not found in ${doc.name}; groups: ${gs.map(x => x.title || x.id).join(', ')}.`)
+    return g
+  }
+  const place = (doc, f, groupTitle, after) => {
+    // doc.fields order (grid columns) and the group items (form layout) both follow `after`
+    const arr = doc.fields
+    arr.splice(arr.indexOf(f), 1)
+    const ai = after ? arr.findIndex(x => x.name === String(after).toLowerCase()) : -1
+    arr.splice(ai >= 0 ? ai + 1 : arr.length, 0, f)
+    const g = groupOf(doc, groupTitle)
+    if (!g) return
+    for (const gg of doc.groups || []) gg.items = (gg.items || []).filter(it => it.id !== f.key)
+    const item = { id: f.key, name: f.name, type: AI_FORM_ITEM_TYPE[f.fieldType] || 'text' }
+    const gi = after ? g.items.findIndex(it => it.name === String(after).toLowerCase()) : -1
+    g.items.splice(gi >= 0 ? gi + 1 : g.items.length, 0, item)
+  }
+  if (inp.formCaption && String(inp.formCaption).trim() !== String(form.caption || '').trim()) {
+    form.caption = String(inp.formCaption).trim().slice(0, 100); summary.push(`Form caption → "${form.caption}"`)
+  }
+  for (const ch of Array.isArray(inp.changes) ? inp.changes : []) {
+    const doc = docOf(ch.dc)
+    if (ch.op === 'edit') {
+      const f = fieldOf(doc, ch.field)
+      const tf = (tblFields(doc) || []).find(x => x.name === f.name)
+      const set = (k, v, label) => { if (v === undefined || f[k] === v) return; f[k] = v; if (tf) tf[k] = v; summary.push(`${doc.name}.${f.name}: ${label}`) }
+      if (ch.caption !== undefined) set('caption', String(ch.caption).trim().slice(0, 100), `caption → "${String(ch.caption).trim()}"`)
+      if (ch.hidden !== undefined) set('hidden', !!ch.hidden, ch.hidden ? 'hidden' : 'shown')
+      if (ch.readonly !== undefined) set('readonly', !!ch.readonly, ch.readonly ? 'read-only' : 'editable')
+    } else if (ch.op === 'move') {
+      const f = fieldOf(doc, ch.field)
+      place(doc, f, ch.group, ch.after)
+      summary.push(`${doc.name}.${f.name}: moved${ch.after ? ` after ${ch.after}` : ''}${ch.group ? ` in "${ch.group}"` : ''}`)
+    } else if (ch.op === 'add') {
+      const name = String(ch.name || '').trim().toLowerCase()
+      if (!/^[a-z][a-z0-9_]{1,29}$/.test(name)) throw new Error(`New field name "${ch.name}" must be lowercase letters, digits or _ (2-30 characters, starting with a letter).`)
+      if ((doc.fields || []).some(x => x.name === name)) throw new Error(`Field "${name}" already exists in ${doc.name}.`)
+      const type = ['character', 'numeric', 'date', 'datetime', 'binary'].includes(ch.type) ? ch.type : 'character'
+      const tpl = (doc.fields || []).find(x => x.fieldType === 'character' && !x.isReference && (x.modeOfEntry || 'Input') === 'Input' && x.saveControl !== false) || (doc.fields || [])[0]
+      if (!tpl) throw new Error(`${doc.name} has no field to copy settings from.`)
+      const blank = (o) => Object.fromEntries(Object.entries(o || {}).map(([k, v]) => [k, typeof v === 'string' ? '' : Array.isArray(v) ? [] : v]))
+      const allIds = (form.documents || []).flatMap(d => (d.fields || []).map(x => Number(x.id) || 0))
+      const key = Math.random().toString(36).replace(/[^a-z]/g, '').padEnd(10, 'x').slice(0, 10)
+      const width = type === 'character' ? Math.max(1, Math.min(4000, Number(ch.width) || 100)) : type === 'numeric' ? Math.max(1, Math.min(38, Number(ch.width) || 18)) : tpl.fieldWidth
+      const f = {
+        ...JSON.parse(JSON.stringify(tpl)),
+        key, id: Math.max(0, ...allIds) + 1, name, caption: String(ch.caption || name).trim().slice(0, 100),
+        fieldType: type, fieldWidth: width, fieldDecimal: type === 'numeric' ? Math.max(0, Math.min(6, Number(ch.decimals) || 0)) : 0,
+        modeOfEntry: 'Input', defaultValue: '', hidden: !!ch.hidden, readonly: !!ch.readonly, allowEmpty: true, allowDuplicate: true,
+        validation: '', isNew: true, status: 'new', saveControl: true, isReference: false, relations: [], relatedFields: [], listValue: '',
+        exprMode: 'none', displayTotal: false, fillSource: '', fillTarget: '', setCarry: false, multiLine: false, radioGroupList: [],
+        sql: { ...blank(tpl.sql), popUpheight: tpl.sql?.popUpheight ?? 400, popUpwidth: tpl.sql?.popUpwidth ?? 600, autoSelect: true, autoref: false, allowNull: true },
+        events: blank(tpl.events), popevents: {}, textCase: type === 'character' ? (tpl.textCase || 'none') : tpl.textCase,
+      }
+      doc.fields.push(f)
+      const tf = tblFields(doc); if (tf) tf.push(JSON.parse(JSON.stringify(f)))
+      place(doc, f, ch.group, ch.after)
+      summary.push(`${doc.name}: new ${type} field ${name} "${f.caption}"${ch.after ? ` after ${ch.after}` : ''}`)
+    } else {
+      throw new Error(`Unknown change "${ch.op}". Allowed: edit, add, move.`)
+    }
+  }
+  return { form, summary }
+}
+
+// Would PUT /:app/form lose data with this form? Compares every table with its physical
+// columns exactly as PUT does (system / partition columns skipped). PostgreSQL apps only.
+async function _aiFormSafetyCheck(app, form) {
+  const problems = []
+  if (!['postgres', 'pg', 'postgresql'].includes(resolveDbType(app))) return ['AI form changes are only checked for PostgreSQL apps; change this form in css-dev.']
+  // same master table and the same merge of table entries that share a table as PUT does
+  const mDoc = (form.documents || []).find(d => !d.asGrid) || (form.documents || [])[0]
+  const master = String(mDoc?.tableName || form.name || '').trim().toLowerCase()
+  const merged = new Map()
+  for (const t of form.tables || []) {
+    const k = (t.tableName || form.name) + '|' + !!t.isGrid
+    if (!merged.has(k)) { merged.set(k, { ...t, fields: [...(t.fields || [])] }); continue }
+    const m = merged.get(k), fm = new Map(m.fields.map(x => [x.name, x])); for (const x of t.fields || []) fm.set(x.name, x); m.fields = [...fm.values()]
+  }
+  for (const t of merged.values()) {
+    const tbl = String(t.tableName || '').toLowerCase(); if (!tbl) continue
+    const { rows } = await appQuery(app, `SELECT column_name, data_type, character_maximum_length, numeric_precision, numeric_scale FROM information_schema.columns WHERE table_schema = current_schema() AND table_name = $1`, [tbl])
+    if (!rows.length) continue                      // table not created yet — PUT creates it, nothing to lose
+    const phys = new Map(rows.map(r => [r.column_name, r]))
+    const sys = new Set([`${tbl}id`, `${master}id`, 'sourcedetid', 'table_row', 'srcdc', ...(!t.isGrid ? ['tsid', 'cancel', 'sourceid', 'mapname', 'postname', 'username', 'createdby', 'createdon', 'updateby', 'updateon'] : [])])
+    for (const c of await partitionKeyCols(app, tbl).catch(() => [])) sys.add(c)
+    const fields = (t.fields || []).filter(f => f.saveControl !== false && f.name !== 'recid')
+    const names = new Set(fields.map(f => f.name))
+    const dropped = [...phys.keys()].filter(c => !sys.has(c) && !names.has(c))
+    if (dropped.length) problems.push(`${tbl}: saving would DROP column(s) ${dropped.join(', ')} (in the table but not in this form).`)
+    for (const f of fields) {
+      const p = phys.get(f.name); if (!p) continue   // new column → ADD COLUMN only
+      const fam = f.isReference && f.sql?.sourceField ? 'bigint' : f.fieldType === 'numeric' ? 'numeric' : f.fieldType === 'date' ? 'date'
+        : f.fieldType === 'datetime' ? 'timestamp without time zone' : f.fieldType === 'binary' ? 'boolean' : 'character varying'
+      if (fam !== p.data_type) { problems.push(`${tbl}.${f.name}: form type ${f.fieldType} ≠ column type ${p.data_type}; saving would drop and re-add the column.`); continue }
+      const noLen = (f.isReference && f.sql?.sourceField) || ['binary', 'date', 'datetime'].includes(f.fieldType)
+      if (noLen) continue
+      const len = p.character_maximum_length || p.numeric_precision || 0, sc = p.numeric_scale || 0
+      const cur = f.fieldWidth || (f.fieldType === 'numeric' ? 18 : 50), cs = f.fieldDecimal || 0
+      if (len !== cur || sc !== cs) problems.push(`${tbl}.${f.name}: form size ${cur}${f.fieldType === 'numeric' ? ',' + cs : ''} ≠ column size ${len}${f.fieldType === 'numeric' ? ',' + sc : ''}; saving would re-size the column.`)
+    }
+  }
+  return problems
+}
+
+const AI_FORM_TOOLS = [{
+  name: 'submit_changes',
+  description: 'Hands the list of form changes to the user. Call it exactly once.',
+  input_schema: {
+    type: 'object',
+    properties: {
+      formCaption: { type: 'string', description: 'Only to rename the form title.' },
+      changes: {
+        type: 'array',
+        items: { type: 'object', properties: {
+          op: { type: 'string', enum: ['edit', 'add', 'move'] },
+          dc: { type: 'string', description: 'Section name, e.g. dc1.' },
+          field: { type: 'string', description: 'edit / move: existing field name.' },
+          caption: { type: 'string' }, hidden: { type: 'boolean' }, readonly: { type: 'boolean' },
+          name: { type: 'string', description: 'add: new field (column) name, lowercase, not used in the section.' },
+          type: { type: 'string', enum: ['character', 'numeric', 'date', 'datetime', 'binary'], description: 'add: binary = yes/no switch.' },
+          width: { type: 'number', description: 'add: characters (character) or total digits (numeric).' },
+          decimals: { type: 'number', description: 'add: numeric only.' },
+          group: { type: 'string', description: 'add / move: group title to put the field in (default: the first group).' },
+          after: { type: 'string', description: 'add / move: put it after this field (default: at the end).' },
+        }, required: ['op', 'dc'] },
+      },
+      notes: { type: 'string', description: 'One or two sentences for the user: what changes, and anything asked for that is not allowed here (to be done in css-dev).' },
+    },
+    required: ['changes', 'notes'],
+  },
+}]
+
+router.post('/:app/form/ai-edit', requireFormBuild, async (req, res, next) => {
+  try {
+    const app = req.params.app
+    const prompt = String(req.body?.prompt || '').trim()
+    const base = req.body?.form
+    let files
+    try { files = _aiFileBlocks(req.body?.files) } catch (e) { return res.status(400).json({ status: false, message: e.message }) }
+    if (!prompt && !files.length) return res.status(400).json({ status: false, message: 'Describe the change.' })
+    if (prompt.length > 4000) return res.status(400).json({ status: false, message: 'Description is too long (max 4000 characters).' })
+    if (!base || typeof base !== 'object' || !Array.isArray(base.documents) || !base.tscId) return res.status(400).json({ status: false, message: 'Open a saved form first.' })
+    const KEY = process.env.ANTHROPIC_API_KEY || ''
+    if (!KEY) return res.status(500).json({ status: false, message: 'ANTHROPIC_API_KEY not configured in server .env' })
+    const system = [
+      `You change a saved data-entry form of a business application (CSS Platform), application ${app}. The form's sections, groups and fields are below.`,
+      `Allowed changes ONLY: change a field's caption, hide / show it, make it read-only / editable, add a NEW input field (character, numeric, date, datetime or binary yes/no) to a section, move a field (another group or after another field), rename the form title.`,
+      `NOT allowed here (the database column would be dropped or re-built): removing a field, renaming a field name, changing a field type or size, making a field mandatory, pick-lists / references / calculations / fill rules / events. If the user asks for those, do the allowed part and say in notes that the rest must be done in css-dev → Forms.`,
+      `Call submit_changes once with the changes. Field and section names exactly as listed.`,
+      `\n${_aiFormCompact(base).slice(0, 60000)}`,
+    ].join('\n')
+    const messages = [{ role: 'user', content: _aiUserContent(files, prompt, 'Change the form as the attached file shows.') }]
+    const usage = { input: 0, output: 0, rounds: 0 }
+    for (let round = 0; round < 4; round++) {
+      const r = await fetch('https://api.anthropic.com/v1/messages', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', 'x-api-key': KEY, 'anthropic-version': '2023-06-01', 'anthropic-beta': 'server-side-fallback-2026-07-01' },
+        body: JSON.stringify({ model: AI_REPORT_MODEL, max_tokens: 8000, cache_control: { type: 'ephemeral' }, output_config: { effort: 'medium' }, fallbacks: 'default', system, tools: AI_FORM_TOOLS, tool_choice: { type: 'auto' }, messages }),
+      })
+      const resp = await r.json().catch(() => ({}))
+      if (!r.ok) return res.status(502).json({ status: false, message: resp?.error?.message || `Anthropic API error ${r.status}` })
+      usage.rounds++; usage.input += resp.usage?.input_tokens || 0; usage.output += resp.usage?.output_tokens || 0
+      if (resp.stop_reason === 'refusal') return res.status(422).json({ status: false, message: 'The AI declined this request. Try describing the change differently.' })
+      messages.push({ role: 'assistant', content: resp.content })
+      const u = (resp.content || []).find(b => b.type === 'tool_use' && b.name === 'submit_changes')
+      if (!u) { messages.push({ role: 'user', content: 'Please answer by calling submit_changes.' }); continue }
+      try {
+        const { form, summary } = _aiFormApply(base, u.input || {})
+        const problems = await _aiFormSafetyCheck(app, form)
+        console.log(`[ai/form-edit] ${app} ${String(base.name).trim()} ${req.user?.username || ''} rounds=${usage.rounds} in=${usage.input} out=${usage.output} changes=${summary.length} problems=${problems.length}`)
+        return res.json({ status: true, form, summary, problems, notes: String(u.input?.notes || ''), usage })
+      } catch (e) {
+        messages.push({ role: 'user', content: [{ type: 'tool_result', tool_use_id: u.id, content: String(e.message || e).slice(0, 1500), is_error: true }] })
+      }
+    }
+    res.status(422).json({ status: false, message: 'The AI could not produce valid changes. Try a more specific description (field names, section).', usage })
+  } catch (err) { next(err) }
+})
+
+// Last check right before the client saves the changed form with PUT /:app/form.
+router.post('/:app/form/ai-check', requireFormBuild, async (req, res, next) => {
+  try {
+    const form = req.body?.form
+    if (!form || !Array.isArray(form.tables)) return res.status(400).json({ status: false, message: 'form is required.' })
+    const problems = await _aiFormSafetyCheck(req.params.app, form)
+    res.json({ status: !problems.length, problems })
+  } catch (err) { next(err) }
+})
+
+// ── AI Agent → AI (API) → Form: a NEW form ──────────────────────────────────────
+// Claude returns a short spec (sections and fields); the server builds the form JSON the way
+// the css-dev designer does (types/form.ts defaults, table names: header = form code, other
+// sections = code + section index) and checks the code and table names are free. The client
+// previews it and saves it with POST /:app/form after POST /:app/form/ai-new-check.
+const AI_NEW_TYPES = ['text', 'number', 'date', 'yesno', 'list', 'textarea']
+const AI_NEW_RESERVED = new Set(('id recid tsid cancel sourceid mapname postname username createdby createdon updateby updateon sourcedetid table_row srcdc ' +
+  'all and any array as asc between both case cast check collate column constraint create current_date current_time current_timestamp current_user ' +
+  'default desc distinct do else end except false fetch for foreign from grant group having in index inner into is join key leading left like limit ' +
+  'natural not null offset on only or order outer primary references returning right select session_user some table then to trailing true union ' +
+  'unique user using when where window with level number size comment uid rowid rownum mode file access audit date').split(' '))
+const AI_FORM_NEW_TOOLS = [{
+  name: 'submit_form',
+  description: 'Hands the new form to the user. Call it exactly once.',
+  input_schema: {
+    type: 'object',
+    properties: {
+      name: { type: 'string', description: 'Form code: 2-6 lowercase letters or digits, starting with a letter, not an existing code. It is also the main table name.' },
+      caption: { type: 'string', description: 'Form title.' },
+      sections: {
+        type: 'array',
+        items: { type: 'object', properties: {
+          caption: { type: 'string' },
+          grid: { type: 'boolean', description: 'true = rows of line items. The first section is the header (false).' },
+          fields: { type: 'array', items: { type: 'object', properties: {
+            name: { type: 'string', description: 'Column name: lowercase letters, digits or _, unique in the whole form.' },
+            caption: { type: 'string' },
+            type: { type: 'string', enum: AI_NEW_TYPES },
+            width: { type: 'number', description: 'text / list / textarea: max characters; number: total digits.' },
+            decimals: { type: 'number', description: 'number only, e.g. 2 for money.' },
+            mandatory: { type: 'boolean' },
+            options: { type: 'array', items: { type: 'string' }, description: 'list only: the choices.' },
+            total: { type: 'boolean', description: 'grid number column: show its total.' },
+          }, required: ['name', 'caption', 'type'] } },
+        }, required: ['caption', 'grid', 'fields'] },
+      },
+      notes: { type: 'string', description: 'One or two sentences for the user: what the form has, and what to finish in css-dev (lookups to masters, calculations, numbering).' },
+    },
+    required: ['name', 'caption', 'sections', 'notes'],
+  },
+}]
+
+// spec → form JSON (same shape as a css-dev designer save). Throws a message Claude can act on.
+function _aiFormNewBuild(inp) {
+  const name = String(inp.name || '').trim().toLowerCase()
+  if (!/^[a-z][a-z0-9]{1,5}$/.test(name)) throw new Error(`Form code "${inp.name}" must be 2-6 lowercase letters or digits, starting with a letter.`)
+  const caption = String(inp.caption || '').trim().slice(0, 100)
+  if (!caption) throw new Error('caption is required.')
+  const secs = Array.isArray(inp.sections) ? inp.sections : []
+  if (!secs.length) throw new Error('Give at least one section.')
+  if (secs.length > 4) throw new Error('At most 4 sections.')
+  if (secs[0]?.grid) throw new Error('The first section must be the header (grid: false).')
+  const rnd = () => Math.random().toString(36).replace(/[^a-z0-9]/g, '').padEnd(10, 'x').slice(0, 10)
+  const num = (v, def, min, max) => Math.max(min, Math.min(max, Math.round(Number(v) || def)))
+  const seen = new Set(), summary = []
+  let fid = 0
+  const itemType = f => f.modeOfEntry === 'Select' ? 'select' : f.fieldType === 'date' ? 'date' : f.fieldType === 'numeric' ? 'number' : f.fieldType === 'binary' ? 'switch' : f.multiLine ? 'textarea' : 'text'
+  const documents = secs.map((s, i) => {
+    const dc = 'dc' + (i + 1), grid = !!s.grid, tableName = i === 0 ? name : `${name}${i}`
+    const list = Array.isArray(s.fields) ? s.fields : []
+    const sc = String(s.caption || '').trim().slice(0, 100) || (grid ? 'Details' : caption)
+    if (!list.length) throw new Error(`Section "${sc}" has no fields.`)
+    if (list.length > 60) throw new Error(`Section "${sc}" has more than 60 fields.`)
+    const fields = list.map(x => {
+      const fn = String(x?.name || '').trim().toLowerCase()
+      if (!/^[a-z][a-z0-9_]{1,29}$/.test(fn)) throw new Error(`Field name "${x?.name}" must be lowercase letters, digits or _ (2-30 characters, starting with a letter).`)
+      if (AI_NEW_RESERVED.has(fn) || fn === `${tableName}id` || fn === `${name}id`) throw new Error(`Field name "${fn}" is reserved; use another, e.g. ${fn}_${grid ? 'line' : 'no'}.`)
+      if (seen.has(fn)) throw new Error(`Field name "${fn}" is used twice; names must be unique in the whole form.`)
+      seen.add(fn)
+      const t = AI_NEW_TYPES.includes(x.type) ? x.type : 'text'
+      const opts = t === 'list' ? (Array.isArray(x.options) ? x.options : []).map(o => String(o).replace(/,/g, ' ').trim()).filter(Boolean).slice(0, 50) : []
+      if (t === 'list' && !opts.length) throw new Error(`List field "${fn}" needs options.`)
+      fid++
+      return {
+        key: 'f_' + rnd(), id: fid, name: fn, caption: String(x.caption || fn).trim().slice(0, 100),
+        fieldType: t === 'number' ? 'numeric' : t === 'date' ? 'date' : t === 'yesno' ? 'binary' : 'character',
+        fieldWidth: t === 'number' ? num(x.width, 14, 1, 38) : t === 'date' ? 10 : t === 'yesno' ? 3 : t === 'textarea' ? num(x.width, 250, 1, 4000) : num(x.width, t === 'list' ? 30 : 50, 1, 4000),
+        fieldDecimal: t === 'number' ? num(x.decimals, 0, 0, 6) : 0,
+        modeOfEntry: t === 'list' ? 'Select' : 'Input',
+        defaultValue: t === 'number' ? 0 : '', hidden: false, readonly: false,
+        allowEmpty: !x.mandatory, allowDuplicate: true, allowPos: false, validation: '', isNew: true,
+        multiLine: t === 'textarea', wrap: t === 'textarea', camera: false, imgUpload: false, liveDate: false, liveSearch: false,
+        radioGroupList: [], tableName, dcname: dc, tScreen: name, saveControl: true, selectMode: 'list',
+        relations: [], relatedFields: [],
+        sql: { sql: '', sourceField: '', sourceFieldTSID: '', dispalyCaption: '', popUpheight: 400, popUpwidth: 600, sourceTable: '', searchFields: [], displayField: [], fields: [], autoSelect: false, params: [], autoref: false, allowNull: true },
+        events: {}, popevents: {}, status: 'new', colWith: grid ? 10 : 1,
+        ...(t === 'list' ? { listValue: opts.join(',') } : {}),
+        ...(t === 'yesno' ? { trueCaption: 'Yes', falseCaption: 'No' } : {}),
+        ...(t === 'date' ? { dateMode: 'date' } : {}),
+        ...(grid && t === 'number' && x.total ? { displayTotal: true } : {}),
+      }
+    })
+    summary.push(`${sc}${grid ? ' (rows)' : ''}: ${fields.map(f => f.caption).join(', ')}`)
+    return {
+      id: i + 1, rowControl: '', deleteControl: '', popOpenControl: '', popOkControl: '', popFooter: '',
+      name: dc, caption: sc, tScreen: name, tableName, dcNo: i + 1,
+      allowChanges: true, allowDelRow: true, allowEmpty: i > 0, allowNewRow: true, asGrid: grid, asPopGrid: false, asAutoOpen: false, popSRCDC: '',
+      fields, noofCol: 2, readonly: false, hidden: false, height: 400, showTitle: true, showTotal: grid && fields.some(f => f.displayTotal),
+      groups: [{ id: `g_${Date.now().toString(36)}${i}`, title: sc, showTitle: true, collapsible: true, type: 'group', cols: grid ? 2 : fields.length > 6 ? 3 : 2,
+        items: fields.map(f => ({ id: f.key, name: f.name, type: itemType(f) })) }],
+      dbTriggers: [],
+    }
+  })
+  const form = {
+    name, caption, version: '1.7.0', layout: 'default', viewMode: 'page', filterData: '', mparent: '', isSaveAs: false, advancedMode: false,
+    documents, tables: documents.map(d => ({ tableName: d.tableName, fields: d.fields.map(f => ({ ...f })), isGrid: d.asGrid })),
+    relations: [], action: [], sdPost: [], sdMap: [], fillData: [], dcfillData: [],
+    buttons: { showNew: true, showSave: true, showPrint: false, showDelete: true, showAttachment: false, showTask: false, showSearch: true, showListView: true },
+    variables: [], prints: [], events: {},
+  }
+  return { form, summary }
+}
+
+// Is the form code free, and are its tables not in the database yet? (POST /:app/form overwrites a form with the same code.)
+async function _aiFormNewTaken(app, form) {
+  const out = []
+  const name = String(form?.name || '').trim().toLowerCase()
+  if (!/^[a-z][a-z0-9]{1,5}$/.test(name)) return [`Form code "${form?.name}" is not valid.`]
+  const ora = resolveDbType(app) === 'oracle'
+  const { rows } = await appQuery(app, `SELECT 1 FROM cssforms WHERE LOWER(TRIM(name)) = ${ora ? ':b1' : '$1'}`, [name])
+  if (rows.length) out.push(`Form code "${name}" is already used by another form.`)
+  for (const t of (form.tables || []).map(x => String(x.tableName || '').toLowerCase())) {
+    if (!/^[a-z][a-z0-9_]{1,29}$/.test(t)) { out.push(`Table name "${t}" is not valid.`); continue }
+    const exists = await appQuery(app, `SELECT 1 FROM ${t} WHERE 1 = 0`).then(() => true, () => false)
+    if (exists) out.push(`Table "${t}" already exists in the database.`)
+  }
+  return out
+}
+
+router.post('/:app/form/ai-new', requireFormBuild, async (req, res, next) => {
+  try {
+    const app = req.params.app
+    const prompt = String(req.body?.prompt || '').trim()
+    let files
+    try { files = _aiFileBlocks(req.body?.files) } catch (e) { return res.status(400).json({ status: false, message: e.message }) }
+    if (!prompt && !files.length) return res.status(400).json({ status: false, message: 'Describe the form you need, or attach a picture / PDF of it.' })
+    if (prompt.length > 4000) return res.status(400).json({ status: false, message: 'Description is too long (max 4000 characters).' })
+    const KEY = process.env.ANTHROPIC_API_KEY || ''
+    if (!KEY) return res.status(500).json({ status: false, message: 'ANTHROPIC_API_KEY not configured in server .env' })
+    const lc = (r, k) => r[k] ?? r[k.toUpperCase()]
+    const { rows: fr } = await appQuery(app, `SELECT TRIM(name) AS name FROM cssforms`).catch(() => ({ rows: [] }))
+    const codes = fr.map(r => String(lc(r, 'name') || '').trim().toLowerCase()).filter(Boolean)
+    const prev = req.body?.previous && typeof req.body.previous === 'object' ? req.body.previous : null
+    const system = [
+      `You design a NEW data-entry form for a business application (CSS Platform), application ${app}.`,
+      `A form has a header section (one record; its fields are laid out in a few columns) and, when needed, grid sections (rows of line items, e.g. the items of an invoice). Keep it practical: the fields a user really fills, in a sensible order, captions in plain English.`,
+      `Field types: text, number (amounts, quantities; decimals 2 for money), date, yesno (a switch), list (a fixed list of choices: give options), textarea (long notes).`,
+      `Lookups to other masters (picking a party or an item from another screen), calculations, auto-numbering and events are set later in css-dev → Forms: use a text field for them and say so in notes.`,
+      `When a picture or PDF is attached (a paper form, a printed voucher, a screenshot), take the sections, fields, captions and their order from it.`,
+      `Call submit_form once. Existing form codes (name must be different): ${codes.join(', ') || '(none)'}`,
+    ].join('\n')
+    const text = prev
+      ? `Current form (change it as asked; keep its name unless asked):\n${JSON.stringify(prev).slice(0, 20000)}\n\nChange request: ${prompt || '(see the attached file)'}`
+      : prompt
+    const messages = [{ role: 'user', content: _aiUserContent(files, text, 'Make a form from the attached file.') }]
+    const usage = { input: 0, output: 0, rounds: 0 }
+    for (let round = 0; round < 4; round++) {
+      const r = await fetch('https://api.anthropic.com/v1/messages', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', 'x-api-key': KEY, 'anthropic-version': '2023-06-01', 'anthropic-beta': 'server-side-fallback-2026-07-01' },
+        body: JSON.stringify({ model: AI_REPORT_MODEL, max_tokens: 8000, cache_control: { type: 'ephemeral' }, output_config: { effort: 'medium' }, fallbacks: 'default', system, tools: AI_FORM_NEW_TOOLS, tool_choice: { type: 'auto' }, messages }),
+      })
+      const resp = await r.json().catch(() => ({}))
+      if (!r.ok) return res.status(502).json({ status: false, message: resp?.error?.message || `Anthropic API error ${r.status}` })
+      usage.rounds++; usage.input += resp.usage?.input_tokens || 0; usage.output += resp.usage?.output_tokens || 0
+      if (resp.stop_reason === 'refusal') return res.status(422).json({ status: false, message: 'The AI declined this request. Try describing the form differently.' })
+      messages.push({ role: 'assistant', content: resp.content })
+      const u = (resp.content || []).find(b => b.type === 'tool_use' && b.name === 'submit_form')
+      if (!u) { messages.push({ role: 'user', content: 'Please answer by calling submit_form.' }); continue }
+      try {
+        const { form, summary } = _aiFormNewBuild(u.input || {})
+        const taken = await _aiFormNewTaken(app, form)
+        if (taken.length) throw new Error(taken.join(' ') + ' Choose another form code.')
+        console.log(`[ai/form-new] ${app} ${form.name} ${req.user?.username || ''} rounds=${usage.rounds} in=${usage.input} out=${usage.output} files=${files.length}`)
+        return res.json({ status: true, form, spec: u.input, summary, notes: String(u.input?.notes || ''), usage })
+      } catch (e) {
+        messages.push({ role: 'user', content: [{ type: 'tool_result', tool_use_id: u.id, content: String(e.message || e).slice(0, 1500), is_error: true }] })
+      }
+    }
+    res.status(422).json({ status: false, message: 'The AI could not produce a valid form. Try a more specific description.', usage })
+  } catch (err) { next(err) }
+})
+
+// Last check right before the client creates the form with POST /:app/form.
+router.post('/:app/form/ai-new-check', requireFormBuild, async (req, res, next) => {
+  try {
+    const form = req.body?.form
+    if (!form || !Array.isArray(form.tables) || !Array.isArray(form.documents)) return res.status(400).json({ status: false, message: 'form is required.' })
+    const problems = await _aiFormNewTaken(req.params.app, form)
+    res.json({ status: !problems.length, problems })
+  } catch (err) { next(err) }
+})
+
+// ── Form screens (css-app): 📄 Fill from invoice — Claude reads a bill / invoice PDF or photo ──
+// The client sends the screen's editable header fields (name, caption, type, the choices of short lists) and
+// the file. Claude finds each value wherever this supplier's format prints it and returns a value per field,
+// plus the issuing party (name, GSTIN) and the bill's numbers, which the client uses to pick the party from a
+// long dropdown (by GSTIN) and to check the total. Nothing is saved here: the user checks the entry and saves.
+// Any logged-in user of the app (no Build Access); the screen shows the button when its Form Properties have
+// "Fill from invoice (AI)" on.
+router.post('/:app/ai/extract', async (req, res, next) => {
+  try {
+    const app = req.params.app
+    if (!isSuperAdminReq(req) && req.user?.app !== app) return res.status(403).json({ status: false, message: 'App mismatch.' })
+    let files
+    try { files = _aiFileBlocks(req.body?.files) } catch (e) { return res.status(400).json({ status: false, message: e.message }) }
+    if (!files.length) return res.status(400).json({ status: false, message: 'Attach the bill / invoice (PDF or photo).' })
+    const fields = (Array.isArray(req.body?.fields) ? req.body.fields.slice(0, 80) : []).map(f => ({
+      name: String(f?.name || '').trim(),
+      caption: String(f?.caption || '').replace(/\s+/g, ' ').trim().slice(0, 80),
+      type: ['text', 'number', 'date'].includes(f?.type) ? f.type : 'text',
+      options: Array.isArray(f?.options) && f.options.length ? f.options.slice(0, 60).map(o => String(o).slice(0, 80)) : undefined,
+      party: !!f?.party,
+    })).filter(f => /^[A-Za-z_][A-Za-z0-9_]{0,40}$/.test(f.name))
+    if (!fields.length) return res.status(400).json({ status: false, message: 'This screen has no fields to fill.' })
+    const KEY = process.env.ANTHROPIC_API_KEY || ''
+    if (!KEY) return res.status(500).json({ status: false, message: 'ANTHROPIC_API_KEY not configured in server .env' })
+    const screen = String(req.body?.caption || '').trim().slice(0, 100)
+    const company = String(req.body?.company || '').trim().slice(0, 150)
+    const hint = String(req.body?.hint || '').trim().slice(0, 2000)
+    const props = {}
+    for (const f of fields) {
+      props[f.name] = f.type === 'number' && !f.options ? { type: 'number', description: f.caption } : { type: 'string', description: f.caption + (f.type === 'date' ? ' (YYYY-MM-DD)' : '') }
+    }
+    const tools = [{
+      name: 'submit_values',
+      description: 'Hands the values read from the document to the screen. Call it exactly once.',
+      input_schema: {
+        type: 'object',
+        properties: {
+          party: { type: 'object', description: 'The party that issued the document (the supplier), not the buyer — as printed, for creating it in the party master when it is new.', properties: {
+            name: { type: 'string' }, gstin: { type: 'string' }, pan: { type: 'string' },
+            address1: { type: 'string', description: 'door no / street' }, address2: { type: 'string', description: 'area / locality' }, address3: { type: 'string', description: 'rest of the address, if any' },
+            city: { type: 'string' }, state: { type: 'string' }, pincode: { type: 'string' },
+            mobile: { type: 'string' }, phone: { type: 'string' }, email: { type: 'string' }, contact: { type: 'string', description: 'contact person' },
+          } },
+          document: { type: 'object', properties: {
+            number: { type: 'string' }, date: { type: 'string', description: 'YYYY-MM-DD' },
+            taxable: { type: 'number', description: 'taxable value (before GST)' }, cgst: { type: 'number' }, sgst: { type: 'number' }, igst: { type: 'number' }, tcs: { type: 'number' },
+            other: { type: 'number', description: 'round off, freight and other charges' }, total: { type: 'number', description: 'grand total payable' },
+            summary: { type: 'string', description: 'what was billed, in a few words (e.g. "Cotton yarn 40s, 500 kg")' },
+          } },
+          values: { type: 'object', description: 'A value for each screen field the document shows. Leave out fields it does not show.', properties: props },
+          notes: { type: 'string', description: 'Anything unclear or missing, in one sentence.' },
+        },
+        required: ['party', 'document', 'values'],
+      },
+    }]
+    const system = [
+      `You read a bill / invoice (a PDF or a photo) and fill a data-entry screen of a business application (CSS Platform), application ${app}${screen ? `, screen "${screen}"` : ''}.`,
+      `Every supplier prints its bill differently: find each value wherever it is on the page.`,
+      `The party is the supplier who issued the bill, not the buyer${company ? ` (the buyer is the user's own company, ${company})` : ''}.`,
+      `Today is ${new Date().toISOString().slice(0, 10)}. Dates as YYYY-MM-DD. Amounts as plain numbers, no commas or currency. For a field with choices, give one of the choices exactly, or leave it out.`,
+      `A plain "Amount" / "Bill Amount" / "Invoice Amount" field is the bill's grand total, unless the screen's calculations or the notes below say otherwise.`,
+      `Leave out what the document does not show; never invent numbers. Call submit_values once.`,
+      hint ? `\nNotes for this screen:\n${hint}` : '',
+    ].join('\n')
+    const list = fields.map(f => `${f.name} | ${f.caption} | ${f.type}${f.party ? ' | the party (supplier)' : ''}${f.options ? ` | choices: ${f.options.join(' / ')}` : ''}`).join('\n')
+    // the screen's calculated fields show what the fields mean (Total = accvalue + cgst + … → accvalue is the taxable value)
+    const calc = (Array.isArray(req.body?.calc) ? req.body.calc.slice(0, 30) : [])
+      .map(c => `${String(c?.caption || '').trim().slice(0, 80)} (${String(c?.name || '').trim().slice(0, 40)}) = ${String(c?.expression || '').replace(/\s+/g, ' ').trim().slice(0, 300)}`)
+    const text = `Fill these fields from the attached document (name | caption | type):\n${list}` +
+      (calc.length ? `\n\nCalculated on the screen from those fields (do not fill these; they show what each field means, e.g. a total that adds the taxes to a field makes that field the taxable value):\n${calc.join('\n')}` : '')
+    const messages = [{ role: 'user', content: [...files, { type: 'text', text }] }]
+    const usage = { input: 0, output: 0, rounds: 0 }
+    for (let round = 0; round < 2; round++) {
+      const r = await fetch('https://api.anthropic.com/v1/messages', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', 'x-api-key': KEY, 'anthropic-version': '2023-06-01', 'anthropic-beta': 'server-side-fallback-2026-07-01' },
+        body: JSON.stringify({ model: AI_REPORT_MODEL, max_tokens: 4000, output_config: { effort: 'low' }, fallbacks: 'default', system, tools, tool_choice: { type: 'auto' }, messages }),
+      })
+      const resp = await r.json().catch(() => ({}))
+      if (!r.ok) return res.status(502).json({ status: false, message: resp?.error?.message || `Anthropic API error ${r.status}` })
+      usage.rounds++; usage.input += resp.usage?.input_tokens || 0; usage.output += resp.usage?.output_tokens || 0
+      if (resp.stop_reason === 'refusal') return res.status(422).json({ status: false, message: 'The AI could not read this document.' })
+      const u = (resp.content || []).find(b => b.type === 'tool_use' && b.name === 'submit_values')
+      if (!u) { messages.push({ role: 'assistant', content: resp.content }, { role: 'user', content: 'Please answer by calling submit_values.' }); continue }
+      const inp = u.input || {}
+      const known = new Set(fields.map(f => f.name))
+      const values = Object.fromEntries(Object.entries(inp.values || {}).filter(([k, v]) => known.has(k) && v !== null && v !== ''))
+      console.log(`[ai/extract] ${app} ${screen} ${req.user?.username || ''} files=${files.length} in=${usage.input} out=${usage.output} values=${Object.keys(values).length}`)
+      return res.json({ status: true, party: inp.party || {}, document: inp.document || {}, values, notes: String(inp.notes || ''), usage })
+    }
+    res.status(422).json({ status: false, message: 'The AI could not read values from this document.', usage })
+  } catch (err) { next(err) }
+})
+
+// ── css-dev Form Properties: 📄 Fill from invoice — write the "notes for the AI" from sample bills ──
+// The designer attaches one or more sample bills (PDF / photo) of this screen's suppliers; Claude reads them with
+// the screen's fields and calculations and writes general notes (where each value is on such bills, what a field
+// means, which choice to pick), plus the values it read from the samples, as a preview of the mapping. The
+// designer edits the notes and saves the form as usual (form.aiFillHint); css-app Fill from invoice sends them.
+router.post('/:app/ai/extract-notes', requireFormBuild, async (req, res, next) => {
+  try {
+    const app = req.params.app
+    let files
+    try { files = _aiFileBlocks(req.body?.files) } catch (e) { return res.status(400).json({ status: false, message: e.message }) }
+    if (!files.length) return res.status(400).json({ status: false, message: 'Attach one or more sample bills (PDF or photo).' })
+    const fields = (Array.isArray(req.body?.fields) ? req.body.fields.slice(0, 80) : []).map(f => ({
+      name: String(f?.name || '').trim(),
+      caption: String(f?.caption || '').replace(/\s+/g, ' ').trim().slice(0, 80),
+      type: ['text', 'number', 'date', 'select'].includes(f?.type) ? f.type : 'text',
+      options: Array.isArray(f?.options) && f.options.length ? f.options.slice(0, 60).map(o => String(o).slice(0, 80)) : undefined,
+      source: String(f?.source || '').replace(/\s+/g, ' ').trim().slice(0, 200),
+    })).filter(f => /^[A-Za-z_][A-Za-z0-9_]{0,40}$/.test(f.name))
+    if (!fields.length) return res.status(400).json({ status: false, message: 'This form has no header fields to fill.' })
+    const KEY = process.env.ANTHROPIC_API_KEY || ''
+    if (!KEY) return res.status(500).json({ status: false, message: 'ANTHROPIC_API_KEY not configured in server .env' })
+    const screen = String(req.body?.caption || '').trim().slice(0, 100)
+    const current = String(req.body?.hint || '').trim().slice(0, 4000)
+    const calc = (Array.isArray(req.body?.calc) ? req.body.calc.slice(0, 30) : [])
+      .map(c => `${String(c?.caption || '').trim().slice(0, 80)} (${String(c?.name || '').trim().slice(0, 40)}) = ${String(c?.expression || '').replace(/\s+/g, ' ').trim().slice(0, 300)}`)
+    const props = {}
+    for (const f of fields) props[f.name] = { type: 'string', description: f.caption }
+    const tools = [{
+      name: 'submit_notes',
+      description: 'Hands the notes and the values read from the samples to the form designer. Call it exactly once.',
+      input_schema: {
+        type: 'object',
+        properties: {
+          notes: { type: 'string', description: 'The notes for the AI that fills this screen from a bill: one short line per field that needs one, as "Caption = …".' },
+          values: { type: 'object', description: 'What the notes would fill from the first sample bill, per field (as text). Leave out fields it does not show.', properties: props },
+          unclear: { type: 'string', description: 'Fields the samples do not show or that stay ambiguous, in one or two sentences.' },
+        },
+        required: ['notes', 'values'],
+      },
+    }]
+    const system = [
+      `You set up "Fill from invoice" for a data-entry screen of a business application (CSS Platform), application ${app}${screen ? `, screen "${screen}"` : ''}.`,
+      `On that screen a user picks a supplier's bill (PDF or photo); another AI reads it and fills the screen's header fields. It gets each field's caption and the notes you write now.`,
+      `Read the attached sample bills and the screen's fields, then write the notes: what each field means and where its value is found on bills like these, with the words bills use for it (e.g. "Acc Values = taxable value (Taxable Value / Assessable Value / Sub Total before GST); freight and transport charges are included").`,
+      `Notes must hold for any supplier's layout, not only these samples: never write a sample's own numbers, names or dates as the rule. Give a rule for a choice list (which choice for which kind of bill), the sign of a round off, what to do when the bill does not show a value, and how totals relate when the calculations show it.`,
+      `Skip fields whose caption already says everything (a plain "Invoice No"), fields the user fills (Prepared By, Remarks unless the bill gives them), and the supplier party, which the screen picks by GSTIN.`,
+      `Keep the notes short: one line per field, at most about 20 lines, in plain English, "Caption = …".`,
+      current ? `Current notes (keep what still holds, correct what the samples contradict):\n${current}` : '',
+      `Call submit_notes once.`,
+    ].filter(Boolean).join('\n')
+    const list = fields.map(f => `${f.name} | ${f.caption} | ${f.type}${f.options ? ` | choices: ${f.options.join(' / ')}` : ''}${f.source ? ` | ${f.source}` : ''}`).join('\n')
+    const text = `Screen fields (name | caption | type):\n${list}` +
+      (calc.length ? `\n\nCalculated on the screen from those fields:\n${calc.join('\n')}` : '') +
+      `\n\n${files.length} sample bill${files.length > 1 ? 's' : ''} attached.`
+    const messages = [{ role: 'user', content: [...files, { type: 'text', text }] }]
+    const usage = { input: 0, output: 0, rounds: 0 }
+    for (let round = 0; round < 2; round++) {
+      const r = await fetch('https://api.anthropic.com/v1/messages', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', 'x-api-key': KEY, 'anthropic-version': '2023-06-01', 'anthropic-beta': 'server-side-fallback-2026-07-01' },
+        body: JSON.stringify({ model: AI_REPORT_MODEL, max_tokens: 6000, output_config: { effort: 'medium' }, fallbacks: 'default', system, tools, tool_choice: { type: 'auto' }, messages }),
+      })
+      const resp = await r.json().catch(() => ({}))
+      if (!r.ok) return res.status(502).json({ status: false, message: resp?.error?.message || `Anthropic API error ${r.status}` })
+      usage.rounds++; usage.input += resp.usage?.input_tokens || 0; usage.output += resp.usage?.output_tokens || 0
+      if (resp.stop_reason === 'refusal') return res.status(422).json({ status: false, message: 'The AI could not read these documents.' })
+      const u = (resp.content || []).find(b => b.type === 'tool_use' && b.name === 'submit_notes')
+      if (!u) { messages.push({ role: 'assistant', content: resp.content }, { role: 'user', content: 'Please answer by calling submit_notes.' }); continue }
+      const inp = u.input || {}
+      const known = new Set(fields.map(f => f.name))
+      const values = Object.fromEntries(Object.entries(inp.values || {}).filter(([k, v]) => known.has(k) && v !== null && v !== '').map(([k, v]) => [k, String(v).slice(0, 300)]))
+      console.log(`[ai/extract-notes] ${app} ${screen} ${req.user?.username || ''} files=${files.length} in=${usage.input} out=${usage.output}`)
+      return res.json({ status: true, notes: String(inp.notes || '').trim().slice(0, 4000), values, unclear: String(inp.unclear || ''), usage })
+    }
+    res.status(422).json({ status: false, message: 'The AI could not write notes from these documents.', usage })
+  } catch (err) { next(err) }
+})
 
 // ── POST /api/app-users/:app/selectparam — execute SELECT with :named params ──
 // Response shape: { Data: [ rows[], metaData[] ] }
@@ -3964,7 +5475,18 @@ function safeTriggerBody(body, ops) {
   return String(body).replace(/RETURN\s+NEW\s*;/gi, 'RETURN COALESCE(NEW, OLD);');
 }
 
-router.post('/:app/form', async (req, res, next) => {
+// Form definition save (css-dev designer, css-app AI Agent): only a user with Build Access in THIS app
+// (cssusers.build = 'T'), or a css-admin superadmin. Creates tables / triggers, so a plain login is not enough.
+async function requireFormBuild(req, res, next) {
+  const deny = (message) => res.status(403).json({ status: false, message, error: { message, errMessage: message } });
+  if (isSuperAdminReq(req)) return next();
+  if (req.user?.role != null) return deny('Only a superadmin can change form or report designs.');
+  if (!req.user?.username || req.user.app !== req.params.app) return deny('App mismatch.');
+  if (!(await userHasBuild(req.params.app, req.user.username))) return deny('Build Access required to change form or report designs.');
+  next();
+}
+
+router.post('/:app/form', requireFormBuild, async (req, res, next) => {
   // Declare name and app before try so the catch cleanup block can reference them
   let name = '';
   let app  = req.params.app;
@@ -4637,7 +6159,7 @@ router.post('/:app/form', async (req, res, next) => {
 //   • ALTER TABLE for existing tables, CREATE TABLE for new grid tables
 //   • re-inserts cssdocuments + cssdcfields after DELETE
 //   • updates csspages caption / updateby
-router.put('/:app/form', async (req, res, next) => {
+router.put('/:app/form', requireFormBuild, async (req, res, next) => {
   try {
     const frmData = req.body;
     if (!frmData || Object.keys(frmData).length === 0)
@@ -5105,6 +6627,40 @@ router.put('/:app/form', async (req, res, next) => {
       const origFields = Object.keys(physMap)
         .filter(col => !systemCols.has(col))
         .map(col => ({ name: col, ...(metaMap[col] || {}) }));
+
+      // ── Shrink guard (PostgreSQL) — before any change to this table ──────
+      // A smaller numeric width than the saved values need fails mid-save with
+      // "numeric field overflow"; a shorter varchar would silently cut text
+      // (USING col::text::varchar(n) truncates). Refuse with a clear reason.
+      if (_appDbtype !== 'oracle') {
+        const tooSmall = [];
+        for (const f of dbFields) {
+          const phys = physMap[f.name];
+          if (!phys || partKeys.has(String(f.name).toLowerCase())) continue;
+          if (f.isReference && f.sql?.sourceField) continue;
+          const w = f.fieldWidth || (f.fieldType === 'numeric' ? 18 : 50);
+          const d = f.fieldDecimal || 0;
+          const label = `${f.caption || f.name} (${tblName}.${f.name})`;
+          if (f.fieldType === 'numeric' && phys.data_type === 'numeric') {
+            const pw = phys.numeric_precision || 0, pd = phys.numeric_scale || 0;
+            if (!pw || w - d >= pw - pd) continue;          // integer digits not reduced
+            const { rows } = await appQuery(app, `SELECT max(abs("${f.name}")) AS m FROM "${tblName}"`);
+            const m = rows[0]?.m;
+            if (m != null && Number(m) >= 10 ** (w - d) - 0.5 * 10 ** -d) {
+              tooSmall.push(`${label}: width ${w}, decimals ${d} cannot hold the saved value ${m} (column is ${pw},${pd})`);
+            }
+          } else if ((!f.fieldType || f.fieldType === 'character') && phys.data_type === 'character varying') {
+            const pl = phys.character_maximum_length || 0;
+            if (!pl || w >= pl) continue;
+            const { rows } = await appQuery(app, `SELECT max(length("${f.name}")) AS m FROM "${tblName}"`);
+            const m = Number(rows[0]?.m || 0);
+            if (m > w) tooSmall.push(`${label}: width ${w} is shorter than saved text of ${m} characters (column is ${pl})`);
+          }
+        }
+        if (tooSmall.length) {
+          throw new Error(`Form not saved — field width is smaller than the data already saved:\n• ${tooSmall.join('\n• ')}\nIncrease the width in the field's properties and save again.`);
+        }
+      }
 
       // ── Fields deleted in designer → DROP COLUMN ─────────────────────────
       const delFields = origFields.filter(
@@ -6588,6 +8144,76 @@ async function stampRecord(client, app, tableName, pkCol, id, username, isNew) {
   catch { await client.query('ROLLBACK TO SAVEPOINT css_stamp') }
 }
 
+// ── Extra header tables ──────────────────────────────────────────────────────
+// A header DC (asGrid false) may keep its fields in a table other than the master's
+// (einve: dc1/dc6/dc9 → invmas, dc4 → shipdet). That table is a 1:1 extension of the
+// master row: its own PK column (<table>id) holds the MASTER record id, so no extra
+// link column is needed. Returns [{ table, fields:Set(lowercase names) }].
+async function extraHeaderTables(app, formName, masterTable, q) {
+  let df = {};
+  try {
+    const r = await (q || ((s, p) => appQuery(app, s, p)))('SELECT datafile FROM cssforms WHERE TRIM(name) = $1', [String(formName).trim()]);
+    const raw = r.rows[0]?.datafile ?? r.rows[0]?.DATAFILE;
+    df = typeof raw === 'string' ? JSON.parse(raw || '{}') : (raw || {});
+  } catch (e) { console.warn('[extraHeader] scheme read:', e.message); return []; }
+  const byTable = new Map();
+  for (const d of df.documents || []) {
+    if (!d || d.asGrid || d.asPopGrid) continue;
+    const t = String(d.tableName || '').trim();
+    if (!t || t.toLowerCase() === String(masterTable).toLowerCase()) continue;
+    if (!byTable.has(t)) byTable.set(t, new Set());
+    for (const f of d.fields || []) {
+      if (f?.name && f.saveControl !== false && f.name !== 'recid') byTable.get(t).add(String(f.name).toLowerCase());
+    }
+  }
+  return [...byTable].filter(([, f]) => f.size).map(([table, fields]) => ({ table, fields }));
+}
+
+/** Insert / update the extra header tables of a record (inside the save transaction). */
+async function saveExtraHeaderTables(app, client, formName, masterTable, id, data, isNew, schemaFields, user) {
+  const extras = await extraHeaderTables(app, formName, masterTable, (s, p) => client.query(s, p));
+  if (!extras.length) return;
+  const dbt = (resolveApp(app).dbtype || 'postgres').toLowerCase();
+  const now = dbt === 'oracle' ? 'SYSDATE' : 'NOW()';
+  const pii = new Set((schemaFields || []).filter(f => (f.isPII === true || f.isPII === 'true') && !(f.isReference && f.sql?.sourceTable)).map(f => String(f.name).toLowerCase()));
+  const img = new Set((schemaFields || []).filter(f => f.modeOfEntry === 'Image').map(f => String(f.name).toLowerCase()));
+  const dataKey = new Map(Object.keys(data).filter(k => !Array.isArray(data[k])).map(k => [k.toLowerCase(), k]));
+  for (const { table, fields } of extras) {
+    const phys = await getPhysicalColumns(app, table);
+    if (!phys.size) { console.warn(`[extraHeader] table "${table}" does not exist — save the form in css-dev first`); continue; }
+    const pk = `${table}id`;
+    const SKIP = new Set([pk, 'recid', 'tsid', 'createdon', 'updateon', 'createdby', 'updateby', 'username']);
+    const cols = [...fields].filter(c => dataKey.has(c) && phys.has(c) && !SKIP.has(c) && !img.has(c));
+    const vals = cols.map(c => {
+      const raw = data[dataKey.get(c)] ?? null;
+      if (pii.has(c) && raw !== null && raw !== '') return encryptPII(String(raw));
+      const t = phys.types?.get(c);
+      return t ? coerceForColumn(raw, t, dbt) : raw;
+    });
+    const exists = !isNew && (await client.query(`SELECT 1 FROM "${table}" WHERE "${pk}" = $1`, [id])).rows.length > 0;
+    if (exists) {
+      const set = cols.map((c, i) => `"${c}" = $${i + 2}`);
+      const p = [id, ...vals];
+      if (phys.has('updateby')) { p.push(String(user || '').slice(0, 60)); set.push(`updateby = $${p.length}`); }
+      if (phys.has('updateon')) set.push(`updateon = ${now}`);
+      if (!set.length) continue;
+      await client.query(`UPDATE "${table}" SET ${set.join(', ')} WHERE "${pk}" = $1`, p);
+      console.log(`[extraHeader] UPDATE ${table} ${pk}=${id} (${cols.length} field(s))`);
+    } else {
+      // nothing entered in this DC (e.g. it is hidden) → no row; it is created on the first save with values
+      if (!vals.some(v => v !== null && v !== undefined && v !== '')) continue;
+      const names = [`"${pk}"`, ...cols.map(c => `"${c}"`)], p = [id, ...vals];
+      const ph = p.map((_, i) => `$${i + 1}`);
+      if (phys.has('tsid')) { p.push(String(formName).trim().slice(0, 6)); names.push('"tsid"'); ph.push(`$${p.length}`); }
+      const u = String(user || '').slice(0, 60);
+      for (const c of ['username', 'createdby', 'updateby']) if (phys.has(c)) { p.push(c === 'username' ? u.slice(0, 25) : u); names.push(c); ph.push(`$${p.length}`); }
+      for (const c of ['createdon', 'updateon']) if (phys.has(c)) { names.push(c); ph.push(now); }
+      await client.query(`INSERT INTO "${table}" (${names.join(', ')}) VALUES (${ph.join(', ')})`, p);
+      console.log(`[extraHeader] INSERT ${table} ${pk}=${id} (${cols.length} field(s))`);
+    }
+  }
+}
+
 // ── POST /api/app-users/:app/form/:name — create master + grid rows ───────────
 router.post('/:app/form/:name', async (req, res, next) => {
   const { app, name } = req.params;
@@ -6605,8 +8231,9 @@ router.post('/:app/form/:name', async (req, res, next) => {
     physCols.dbtype = (resolveApp(app).dbtype || 'postgres').toLowerCase();
 
     // tsid is always set server-side to the form name — never trust the client value
-    // Image-mode fields (base64 data-URLs) are EXCLUDED from INSERT — varchar(255) would overflow.
-    // They are saved to disk after INSERT and written back via a separate UPDATE.
+    // Image-mode fields (base64 data-URLs) go into the INSERT as a short placeholder — varchar(255) would
+    // overflow, and leaving the column out breaks a required (NOT NULL) image column. The file is saved to
+    // disk after the INSERT and its path written back via a separate UPDATE.
     const schemaFields = await getSchemaFields(app, name);
     const imageFieldNames = new Set(
       schemaFields.filter(f => f.modeOfEntry === 'Image').map(f => f.name.toLowerCase())
@@ -6655,7 +8282,6 @@ router.post('/:app/form/:name', async (req, res, next) => {
       !Array.isArray(data[k]) &&
       physCols.has(k.toLowerCase()) &&
       !SKIP.has(k.toLowerCase()) &&
-      !imageFieldNames.has(k.toLowerCase()) &&   // ← exclude image fields from INSERT
       data[k] !== undefined
     );
 
@@ -6666,6 +8292,8 @@ router.post('/:app/form/:name', async (req, res, next) => {
     }
 
     const colValues = scalarCols.map(c => {
+      // new image (base64): placeholder until processImageFields below writes its file path
+      if (imageFieldNames.has(c.toLowerCase()) && getImageInfo(data[c]).sourceType === 'data-url') return '_pending_';
       const raw      = data[c] ?? null;
       const dataType = physCols.types?.get(c.toLowerCase());
       // For PII fields: encrypt as string (column already widened to VARCHAR above if needed)
@@ -6750,6 +8378,8 @@ router.post('/:app/form/:name', async (req, res, next) => {
     for (const gridTable of gridKeys) {
       await saveGridRows(app, gridTable, pkCol, id, data[gridTable], client, name);
     }
+    // header DCs kept in another table (1:1 with the master row)
+    await saveExtraHeaderTables(app, client, name, tableName, id, data, true, schemaFields, user);
 
     // ── sdPost: all posts run atomically — any failure rolls back EVERYTHING ────
     // executeSDPostsInTx manages cross-app clients; same-app posts reuse `client`
@@ -7033,6 +8663,8 @@ router.put('/:app/form/:name', async (req, res, next) => {
     for (const gridTable of gridKeys) {
       await saveGridRows(app, gridTable, pkCol, recid, data[gridTable], client, name);
     }
+    // header DCs kept in another table (1:1 with the master row) — row is created if missing
+    await saveExtraHeaderTables(app, client, name, tableName, recid, data, false, putSchemaFields, req.user?.username || req.user?.email || 'user');
 
     // ── sdPost UPDATE: all posts run atomically — any failure rolls back EVERYTHING ─
     // executeSDPostsUpdateInTx handles UPDATE/DELETE of existing target records
@@ -7343,6 +8975,15 @@ router.get('/:app/form/:name/:id', async (req, res, next) => {
       ).catch(() => ({ rows: [] }));
       record[gridTable] = gridRows;
     }
+    // header DCs kept in another table: its row shares the master id as its PK
+    for (const { table, fields } of await extraHeaderTables(app, name, tableName)) {
+      const { rows: xr } = await appQuery(app, `SELECT * FROM "${table}" WHERE "${table}id" = $1`, [id]).catch(() => ({ rows: [] }));
+      const x = xr[0];
+      for (const k of Object.keys(x || {})) {
+        if (!fields.has(k.toLowerCase())) continue;
+        record[k.toLowerCase()] = getPiiNames.has(k.toLowerCase()) ? decryptPII(x[k]) : x[k];
+      }
+    }
 
     // ── Resolve Select+isReference FK fields from cssforms datafile JSON ──
     try {
@@ -7430,7 +9071,12 @@ router.get('/:app/form/:name/:id', async (req, res, next) => {
                 const t = c.trim().split(/\s+/)[0]
                 const d = t.indexOf('.'); return (d !== -1 ? t.slice(d+1) : t).replace(/[^a-zA-Z0-9_]/g, '')
               }).filter(c => c && /^\w+$/.test(c))
-              const labelCol = selCols.find(c => c.toUpperCase() !== sourceField.toUpperCase()) ?? selCols[0] ?? sourceField
+              // "select distinct * from (select id, name …)" leaves no column name in the outer
+              // list — then the field's own column list (sql.fields: [id, label]) names the label
+              const fdCols = (Array.isArray(fd?.sql?.fields) ? fd.sql.fields : []).map(c => String(c || '').trim()).filter(c => /^\w+$/.test(c))
+              const labelCol = selCols.find(c => c.toUpperCase() !== sourceField.toUpperCase())
+                ?? fdCols.find(c => c.toUpperCase() !== sourceField.toUpperCase())
+                ?? selCols[0] ?? sourceField
               console.log('[FK param SQL labelCol]', sourceField, 'srcTbl=', srcTbl, 'labelCol=', labelCol)
 
               const inlineVal = typeof raw === 'number' || (typeof raw === 'string' && /^\d+$/.test(raw))
@@ -7798,6 +9444,21 @@ router.delete('/:app/form/:name/:id', async (req, res, next) => {
         }
       }
       if (!found) break;
+    }
+
+    // header DCs kept in another table: its row shares the master id as its PK
+    for (const { table } of await extraHeaderTables(app, name, tableName, (s, p) => client.query(s, p))) {
+      await client.query('SAVEPOINT css_delextra');
+      try {
+        const { rowCount: n } = await client.query(`DELETE FROM "${table}" WHERE "${table}id" = $1`, [id]);
+        await client.query('RELEASE SAVEPOINT css_delextra');
+        console.log(`${_tag}   DELETE FROM ${table} (header DC) WHERE ${table}id = ${id} → ${n} row(s)`);
+      } catch (e) {
+        await client.query('ROLLBACK TO SAVEPOINT css_delextra');
+        if (_missingChild(e, table, table)) { console.warn(`\x1b[33m${_tag}   SKIP ${table}: ${e.message}\x1b[0m`); continue; }
+        e.message = `Cannot delete row of "${table}": ${e.message}`;
+        throw e;
+      }
     }
 
     // Now delete the master record
@@ -10266,6 +11927,7 @@ module.exports = router;
 module.exports.closeAllPools = closeAllPools;
 module.exports.getPool = getPool;
 module.exports.appQuery = appQuery;
+module.exports.userHasBuild = userHasBuild;
 module.exports.resolveDbType = resolveDbType;
 module.exports._readOnlySqlError = _readOnlySqlError;
-module.exports._replaceInCode = _replaceInCode;
+module.exports._replaceInCode = _replaceInCode;

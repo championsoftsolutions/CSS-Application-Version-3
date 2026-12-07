@@ -1,6 +1,7 @@
 import React, { useState, useEffect } from 'react'
 import { IFormBase, PostObject, IDocumentData, uid } from '../../types/form'
 import { useAuthStore } from '../../store/auth'
+import { SearchSel, nameCaption } from './SearchSel'
 
 const inp: React.CSSProperties = {
   width: '100%', padding: '7px 10px', border: '1px solid #d1d5db', borderRadius: 6,
@@ -303,11 +304,8 @@ function PostEditor({ post, docs, onChange }: {
         </div>
         <div>
           <Lbl>Target Form {loadingPages ? '(loading...)' : ''}</Lbl>
-          <Sel value={post.targetPage || ''} disabled={!targetApp || loadingPages}
-            onChange={v => onChange({ targetPage: v })}>
-            <option value="">— Select Form —</option>
-            {pageList.map(p => <option key={p.value} value={p.value}>{p.label}</option>)}
-          </Sel>
+          <SearchSel value={post.targetPage || ''} disabled={!targetApp || loadingPages} placeholder="— Select Form —"
+            options={pageList} onChange={v => onChange({ targetPage: v })} />
         </div>
         <div>
           <Lbl>
@@ -426,24 +424,14 @@ function FieldMappingTable({ fields, targetFields, sourceFields, onChange }: {
         {fields.map((row, i) => (
           <tr key={i} style={{ borderBottom: '1px solid #f3f4f6' }}>
             <td style={{ padding: '4px 8px' }}>
-              <div style={{ position: 'relative' }}>
-                <select style={{ ...sel, fontSize: 12 }} value={row.targetField ?? ''}
-                  onChange={e => { const n = [...fields]; n[i] = { ...n[i], targetField: e.target.value }; onChange(n) }}>
-                  <option value="">—</option>
-                  {targetFields.map(f => <option key={f.name} value={f.name}>{f.caption ? `${f.caption} (${f.name})` : f.name}</option>)}
-                </select>
-                <span style={{ position:'absolute',right:4,top:'50%',transform:'translateY(-50%)',pointerEvents:'none',fontSize:8,color:'#9ca3af' }}>▼</span>
-              </div>
+              <SearchSel small value={row.targetField ?? ''}
+                options={targetFields.map(f => ({ value: f.name, label: nameCaption(f.name, f.caption) }))}
+                onChange={v => { const n = [...fields]; n[i] = { ...n[i], targetField: v }; onChange(n) }} />
             </td>
             <td style={{ padding: '4px 8px' }}>
-              <div style={{ position: 'relative' }}>
-                <select style={{ ...sel, fontSize: 12 }} value={row.sourceField ?? ''}
-                  onChange={e => { const n = [...fields]; n[i] = { ...n[i], sourceField: e.target.value || '' }; onChange(n) }}>
-                  <option value="">— (use default) —</option>
-                  {srcList.map((f: { name: string; caption: string; hidden?: boolean }) => <option key={f.name} value={f.name}>{f.hidden ? `[H] ` : ''}{f.caption ? `${f.caption} (${f.name})` : f.name}</option>)}
-                </select>
-                <span style={{ position:'absolute',right:4,top:'50%',transform:'translateY(-50%)',pointerEvents:'none',fontSize:8,color:'#9ca3af' }}>▼</span>
-              </div>
+              <SearchSel small value={row.sourceField ?? ''} placeholder="— (use default) —"
+                options={srcList.map((f: { name: string; caption: string; hidden?: boolean }) => ({ value: f.name, label: (f.hidden ? '[H] ' : '') + nameCaption(f.name, f.caption) }))}
+                onChange={v => { const n = [...fields]; n[i] = { ...n[i], sourceField: v || '' }; onChange(n) }} />
             </td>
             <td style={{ padding: '4px 8px' }}>
               <input style={{ ...inp, fontSize: 12 }} value={row.defaultValue ?? ''}

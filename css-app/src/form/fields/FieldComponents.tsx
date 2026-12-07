@@ -17,12 +17,12 @@ import React, { useState, useEffect, useRef, useCallback, useMemo, useContext } 
 import { createPortal } from 'react-dom'
 import { IField, IDocument, EXPR_BUILTINS as FS_EXPR_BUILTINS, optLabelCol, resolveFillColVal, localYmd } from '../service/FormService'
 import { appService } from '../../services/AppService'
-import { queryData, apiInstance } from '../../api'
+import { queryData, apiInstance, fieldSqlRef } from '../../api'
 import { useFormState, FormServiceContext } from '../service/FormContext'
 import toast from 'react-hot-toast'
 import { isPasteDownKey, gridCellOf, pasteTargets, copyCellValue, applyFillFields } from '../layout/gridPaste'
 import { ensureReadable } from '../layout/themeTokens'
-import { RowEntryPopup, closeInlineDropdowns, isEmptyRowValue, topLayerZ } from '../layout/RowEntryPopup'
+import { RowEntryPopup, closeInlineDropdowns, isEmptyRowValue, topLayerZ, useIsMobileView, rowEntryColsOf } from '../layout/RowEntryPopup'
 import FormPreview from '../FormPreview'
 import jsQR from 'jsqr'
 
@@ -103,8 +103,9 @@ const borderlessSty: React.CSSProperties = {
   borderRadius: 0, background: 'transparent',
 }
 
+// --pf-ro-bg / --pf-ro-fg: read-only field background chosen in the user menu (utils/readonlyBg)
 const readonlySty: React.CSSProperties = {
-  background: '#f1f5f9', color: '#334155', cursor: 'default', fontWeight: 500,
+  background: 'var(--pf-ro-bg, #f1f5f9)', color: 'var(--pf-ro-fg, #334155)', cursor: 'default', fontWeight: 500,
   overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap',
 }
 
@@ -552,6 +553,8 @@ export function useFieldOptions(
   const [liveLoadedTerm, setLiveLoadedTerm] = useState('')  // term that produced current options
 
   const sqlStr = field.sql?.sql ?? ''
+  // List options by reference: the server reads this field's SQL from the saved form — the SQL is not sent
+  const sqlRef = ctx?.schema?.name ? { formname: String(ctx.schema.name).trim(), fieldname: field.name } : {}
 
   // Server-side live search: when field.liveSearch is on for a SQL select, options
   // are fetched from the server per keystroke (ILIKE) instead of loaded all at once.
@@ -1000,8 +1003,8 @@ export function useFieldOptions(
           // is empty), fall back to a plain queryData with no search option so the inner
           // SQL runs as-is.
           const liveExtra = searchColsFor.length > 0
-            ? { search: '', searchCols: searchColsFor, limit: 200 }
-            : undefined
+            ? { search: '', searchCols: searchColsFor, limit: 200, ...sqlRef }
+            : sqlRef
 
           queryData(appName, sqlStr, fetchParams, fetchParamTypes, liveExtra)
             .then(res => {
@@ -1025,8 +1028,8 @@ export function useFieldOptions(
                 const retrySearch = pendingStr
                 queryData(appName, sqlStr, fetchParams, fetchParamTypes,
                   searchColsFor.length > 0
-                    ? { search: retrySearch, searchCols: searchColsFor, limit: 200 }
-                    : undefined
+                    ? { search: retrySearch, searchCols: searchColsFor, limit: 200, ...sqlRef }
+                    : sqlRef
                 ).then(res2 => {
                   const rows2 = mapRows(res2.data?.rows ?? [])
                   const matched2 = rows2.find((o: any) =>
@@ -1442,7 +1445,7 @@ export function useFieldOptions(
       const doFetch = _useCtxFetch
         ? ctx.fetchFieldOptions(field.name, sqlStr, resolvedParams, paramTypes)
             .then((rows: any[]) => ({ data: { rows } }))
-        : queryData(appName, sqlStr, resolvedParams, paramTypes, { ...(liveExtra ?? {}), fieldname: field.name })
+        : queryData(appName, sqlStr, resolvedParams, paramTypes, { ...(liveExtra ?? {}), ...sqlRef, fieldname: field.name })
 
       doFetch
         .then(res => {
@@ -1545,7 +1548,7 @@ export function useFieldOptions(
     setLoading(true)
     try {
       const { params, paramTypes } = liveParamsRef.current
-      const res = await queryData(appName, sqlStr, params, paramTypes, { search: term, searchCols: searchColsFor, limit: 50 })
+      const res = await queryData(appName, sqlStr, params, paramTypes, { search: term, searchCols: searchColsFor, limit: 50, ...sqlRef })
       setOptions(mapRows(res.data?.rows ?? []))
       setLiveLoadedTerm(term)  // mark options as valid for this term
     } catch { /* keep empty on error */ }
@@ -1965,7 +1968,7 @@ export function DateInput({ field, value, onChange, disabled, readOnly, borderle
   const isRO = readOnly || disabled // field.readonly handled via disabled by SmartField
   const dateSty: React.CSSProperties = (type === 'date' || type === 'datetime-local')
     ? { padding: '0 6px', height: 'var(--css-field-height, 32px)', boxSizing: 'border-box' as const } : {}
-  const sty  = { ...base(), ...(isRO ? readonlySty : {}), ...(error ? errorSty : {}), ...(borderless ? borderlessSty : {}), ...dateSty, ...(controlStyles ?? {}), ...(isRO ? { background: '#f1f5f9', opacity: 1, color: '#334155', WebkitTextFillColor: '#334155' } : {}) }   // same as every read-only field
+  const sty  = { ...base(), ...(isRO ? readonlySty : {}), ...(error ? errorSty : {}), ...(borderless ? borderlessSty : {}), ...dateSty, ...(controlStyles ?? {}), ...(isRO ? { background: 'var(--pf-ro-bg, #f1f5f9)', opacity: 1, color: 'var(--pf-ro-fg, #334155)', WebkitTextFillColor: 'var(--pf-ro-fg, #334155)' } : {}) }   // same as every read-only field
 
   return (
     <>
@@ -2240,6 +2243,28 @@ const sgColWidthPx = (colWith?: number) => {
   return Math.min(400, Math.max(60, colWith * 30 + 30))           // span-based: 1→60, 3→120, 6→210
 }
 
+/** Sub-grid popup column resize: the column's right border is the handle (as in the main grid) —
+ *  a 7px hit zone centred on the edge; the line thickens on hover / drag. */
+function SgResizeHandle({ onStart }: { onStart: (clientX: number, th: HTMLElement | null) => void }) {
+  const [active, setActive] = useState(false)
+  return (
+    <div
+      style={{ position: 'absolute', right: 0, top: 0, bottom: 0, width: 7, marginRight: -3, cursor: 'col-resize', zIndex: 3, display: 'flex', justifyContent: 'center' }}
+      onMouseEnter={() => setActive(true)}
+      onMouseLeave={() => setActive(false)}
+      onMouseDown={e => {
+        e.preventDefault(); e.stopPropagation()
+        setActive(true)
+        onStart(e.clientX, (e.currentTarget as HTMLElement).closest('th'))
+        const onUp = () => { setActive(false); window.removeEventListener('mouseup', onUp) }
+        window.addEventListener('mouseup', onUp)
+      }}
+    >
+      <div style={{ width: active ? 2 : 1, height: '100%', background: active ? '#fff' : 'rgba(255,255,255,0.45)', transition: 'background-color 0.1s, width 0.1s' }} />
+    </div>
+  )
+}
+
 const makeSgTh = (primary: string): React.CSSProperties => ({
   padding: '6px 8px', textAlign: 'left', fontSize: 11, fontWeight: 700,
   color: '#fff', textTransform: 'uppercase' as const, letterSpacing: '0.04em',
@@ -2373,6 +2398,19 @@ function sgUnwrapScope(scope: Record<string, any>): Record<string, any> {
     }
   }
   return out
+}
+
+// A new sub-grid row (default row or "+ Add Row") gets its expression values (combo = color)
+// in one setGridRows without a changed field, so no OnFieldValueChange ran for them — fire it
+// for each expression field that came out with a value. rowIdx = the row's index within its
+// parent's rows, as the sub grid's own cell edits pass it.
+function sgFireNewRowExprEvents(svc: any, doc: any, row: any, rowIdx: number) {
+  for (const f of (doc?.fields ?? []) as any[]) {
+    if (f.exprMode !== 'expr' || !String(f.expression ?? '').trim()) continue
+    const v = row?.[f.name]
+    if (v === null || v === undefined || v === '' || v === (f.defaultValue ?? null)) continue
+    void svc.fireFieldEvent?.(f.name, 'valueChange', rowIdx)
+  }
 }
 
 function sgApplyRowExpressions(
@@ -2582,7 +2620,7 @@ function useSubGridSelectOptions(doc: IDocument, appName: string) {
     fields.forEach(async f => {
       if (ctx._loadDsInFlight) ctx._loadDsInFlight.add(f.name)
       try {
-        const res = await queryData(appName, f.sql!.sql, {})
+        const res = await queryData(appName, f.sql!.sql, {}, undefined, fieldSqlRef(ctx?.schema?.name, f))
         const rows: any[] = res.data?.rows ?? res.data?.data ?? []
         if (!rows.length) return
         const cols = Object.keys(rows[0])
@@ -2690,7 +2728,9 @@ function SubGridDialog({ open, onClose, onDone, onSetback, onRefresh, onClear, o
   const [activeRow, setActiveRow] = useState<number | null>(null)
   // Row Entry (css-dev DC property) — 'popup': Add / Edit open the row as a form popup, the grid only
   // displays; 'both': inline editing stays and Add / Edit use the popup too. ri = this parent's row index.
-  const sgRowEntry = String((doc as any)?.rowEntry || 'grid')
+  // Mobile view (< 768px): always 'popup' — tap a row to edit it, no inline cell editing.
+  const sgMobile = useIsMobileView()
+  const sgRowEntry = sgMobile ? 'popup' : String((doc as any)?.rowEntry || 'grid')
   const sgUsePopup = sgRowEntry === 'popup' || sgRowEntry === 'both'
   const sgPopupOnly = sgRowEntry === 'popup'
   // above whatever window is open when it opens (a popup form window, the Row Entry popup …)
@@ -2805,7 +2845,7 @@ function SubGridDialog({ open, onClose, onDone, onSetback, onRefresh, onClear, o
             types[n] = typeOf(n)
           }
           try {
-            const res: any = await queryData((svc as any).appName, sf.sql.sql, params, types)
+            const res: any = await queryData((svc as any).appName, sf.sql.sql, params, types, fieldSqlRef((svc as any).schema?.name, sf))
             const r0 = (res?.data?.rows ?? [])[0]
             upd[sf.name] = r0 ? (Object.values(r0)[0] ?? null) : null
           } catch { upd[sf.name] = null }
@@ -2838,7 +2878,14 @@ function SubGridDialog({ open, onClose, onDone, onSetback, onRefresh, onClear, o
   // ── Column resize ─────────────────────────────────────────────────────────
   const [sgColWidths, setSgColWidths] = useState<Record<string, number>>({})
   const getSgColWidth = (f: IField): number => sgColWidths[f.name] ?? sgColWidthPx(f.colWith)
-  const onSgColResizeStart = (fieldName: string, startX: number, startW: number) => {
+  const onSgColResizeStart = (fieldName: string, startX: number, startW: number, th?: HTMLElement | null) => {
+    // first drag: the widths shown (the 100% table spreads spare width over the columns) become the
+    // column widths, and from then on the table is exactly their sum — so narrowing really narrows
+    if (th && !Object.keys(sgColWidths).length) {
+      const shown: Record<string, number> = {}
+      th.parentElement?.querySelectorAll<HTMLElement>('th[data-sgcol]').forEach(h => { shown[h.dataset.sgcol!] = Math.round(h.getBoundingClientRect().width) })
+      if (shown[fieldName]) { startW = shown[fieldName]; setSgColWidths(shown) }
+    }
     const onMove = (e: MouseEvent) => {
       const newW = Math.max(50, startW + (e.clientX - startX))
       setSgColWidths(prev => ({ ...prev, [fieldName]: newW }))
@@ -2935,6 +2982,13 @@ function SubGridDialog({ open, onClose, onDone, onSetback, onRefresh, onClear, o
         const parentScope = { ...(svc.appVars ?? {}), ...svc.values, ...(rowDataRef.current ?? {}) }
         const initialised = sgApplyRowExpressions(newRow, doc.fields, { ...parentScope, ...svc.rowPositionVars(dcName, newRow, ((svc.values[doc.tableName] as any[]) ?? []).indexOf(newRow)) }, true, new Set(), 0, undefined, dcName)
         svc.setGridRows(tbl, [...allRows, initialised])
+        // The default row is an added row like "+ Add Row": fire OnRowAdd (action event 18)
+        // and the DC's onRowAdd event for it too — they never ran for this row before
+        // (Order Registration: action gridgriddc3 on dc3 did not fire on the first row).
+        svc.setActiveRowIndex(doc.name, 0)
+        svc.runSchemeActions(18, doc.name)                      // OnRowAdd
+        ;(svc as any).fireDCEvent?.(doc.name, 'onRowAdd')
+        sgFireNewRowExprEvents(svc, doc, initialised, 0)        // OnFieldValueChange of expr-filled cells
       }
     }
 
@@ -3260,6 +3314,11 @@ function SubGridDialog({ open, onClose, onDone, onSetback, onRefresh, onClear, o
     const targetRow = rows[rowIdx]
     const absIdx = allPopRows.findIndex(r => r === targetRow)
     if (absIdx < 0) return
+    // The 600ms final commit repeats the quick commit's value: its OnFieldValueChange already fired
+    const storedVal = ((svc.values[doc.tableName] as any[]) ?? [])[absIdx]?.[fieldName]
+    const alreadyCommitted = isFinal && (storedVal === val ||
+      (storedVal != null && val != null && typeof storedVal === 'object' && typeof val === 'object' &&
+        JSON.stringify(storedVal) === JSON.stringify(val)))
 
     // Track user modification for isCalculated=false logic
     if (!(svc as any)._isOpenForm) {
@@ -3352,7 +3411,7 @@ function SubGridDialog({ open, onClose, onDone, onSetback, onRefresh, onClear, o
       })
     }
 
-    svc.setGridRows(doc.tableName, next, fieldName, rowIdx, true)  // skipExprEval: already evaluated in sgApplyRowExpressions
+    svc.setGridRows(doc.tableName, next, fieldName, rowIdx, true, alreadyCommitted)  // skipExprEval: already evaluated in sgApplyRowExpressions
     // SQL-expression fields of the edited row (a param may have changed)
     if (isFinal) {
       const edited = ((svc.values[doc.tableName] as any[]) ?? [])[absIdx]
@@ -3418,6 +3477,7 @@ function SubGridDialog({ open, onClose, onDone, onSetback, onRefresh, onClear, o
     svc.setActiveRowIndex(doc.name, localIdx)
     svc.runSchemeActions(18, doc.name)                      // OnRowAdd
     ;(svc as any).fireDCEvent?.(doc.name, 'onRowAdd')
+    sgFireNewRowExprEvents(svc, doc, initialised, localIdx) // OnFieldValueChange of expr-filled cells
     // Apply Fill fields for the new row (modeOfEntry=Fill fillSource→fillTarget)
     // e.g. combo expr=color → chkfild/test1 fillSource=combo fillTarget=CHK
     void (svc as any)._applyRowFillFields?.(doc.name, doc.tableName, _newRowIdx)
@@ -3523,6 +3583,11 @@ function SubGridDialog({ open, onClose, onDone, onSetback, onRefresh, onClear, o
 
   return (
     <div data-subgrid-dialog={dcName}
+      // The dialog is a portal inside the parent grid's row: React bubbles its events up to that
+      // <tr> — a right-click on the backdrop opened the parent row's menu (Delete Row 1), a
+      // double-click its Row Entry popup. Keep them inside; the backdrop itself shows no menu.
+      onContextMenu={e => { e.stopPropagation(); if (e.target === e.currentTarget) e.preventDefault() }}
+      onDoubleClick={e => e.stopPropagation()}
       onKeyDown={e => {
         e.stopPropagation()
         // Alt+O or Ctrl+Enter → Done (this dialog; a nested one handles its own keys first)
@@ -3589,7 +3654,7 @@ function SubGridDialog({ open, onClose, onDone, onSetback, onRefresh, onClear, o
             title={`${resolvedCaption} — ${sgRowForm.isNew ? 'New Row' : `Row ${ri + 1}`}`}
             fields={visibleFields as any}
             captionOf={(f: any) => String(f.caption || f.name).replace(/~/g, ' ')}
-            cols={Math.min(4, Math.max(1, Number((doc as any).rowEntryCols) || 2))}
+            cols={rowEntryColsOf(doc, sgMobile)}
             width={Math.max(360, Number((doc as any).rowEntryWidth) || 720)}
             storeKey={`css-rowform:${svc.schema?.name ?? ''}:${doc.name}`}
             primary={primary}
@@ -3696,14 +3761,24 @@ function SubGridDialog({ open, onClose, onDone, onSetback, onRefresh, onClear, o
 
         {/* ── Table (mirrors GridDocumentView table) ── */}
         <div style={{ flex: 1, overflowY: 'auto', overflowX: 'auto', maxHeight: (doc as any)?.height && (doc as any).height > 50 ? (doc as any).height : undefined }}>
-          <table style={{ width: '100%', borderCollapse: 'collapse', minWidth: visibleFields.length * 120 }}>
+          {/* fixed layout + colgroup (like the main grid) so a dragged column width is the width shown */}
+          <table style={{ borderCollapse: 'collapse', tableLayout: 'fixed',
+            ...(() => {
+              const sum = [sgColWidths.__sno ?? 36, ...visibleFields.map(f => getSgColWidth(f)), !isDisabled && doc.allowDelRow ? (sgColWidths.__del ?? 36) : 0].reduce((a, b) => a + b, 0)
+              return Object.keys(sgColWidths).length ? { width: sum, minWidth: sum } : { width: '100%', minWidth: sum }
+            })() }}>
+            <colgroup>
+              <col style={{ width: sgColWidths.__sno ?? 36 }} />
+              {visibleFields.map(f => <col key={f.name} style={{ width: getSgColWidth(f) }} />)}
+              {!isDisabled && doc.allowDelRow && <col style={{ width: sgColWidths.__del ?? 36 }} />}
+            </colgroup>
             <thead style={{ position: 'sticky', top: 0, zIndex: 2 }}>
               <tr>
-                <th style={{ ...makeSgTh(primary), width: 36, minWidth: 36, textAlign: 'center' }}>S No</th>
+                <th data-sgcol="__sno" style={{ ...makeSgTh(primary), width: 36, minWidth: 36, textAlign: 'center' }}>S No</th>
                 {visibleFields.map(f => {
                   const cw = getSgColWidth(f)
                   return (
-                  <th key={f.name} style={{
+                  <th key={f.name} data-sgcol={f.name} style={{
                     ...makeSgTh(primary),
                     width: cw, minWidth: cw,
                     textAlign: f.fieldType === 'numeric' ? 'right' : 'left',
@@ -3711,17 +3786,12 @@ function SubGridDialog({ open, onClose, onDone, onSetback, onRefresh, onClear, o
                   }}>
                     {ctx?.fieldOverrides?.[f.name]?.caption ?? f.caption ?? f.name}
                     {!f.allowEmpty && <span style={{ color: '#fde68a', marginLeft: 2 }}>*</span>}
-                    <div
-                      style={{ position: 'absolute', right: 0, top: 0, bottom: 0, width: 7, cursor: 'col-resize', zIndex: 2, display: 'flex', alignItems: 'center', justifyContent: 'center' }}
-                      onMouseDown={e => { e.preventDefault(); e.stopPropagation(); onSgColResizeStart(f.name, e.clientX, cw) }}
-                    >
-                      <div style={{ width: 1, height: '100%', background: 'rgba(255,255,255,0.25)' }} />
-                    </div>
+                    <SgResizeHandle onStart={(x, th) => onSgColResizeStart(f.name, x, cw, th)} />
                   </th>
                   )
                 })}
                 {!isDisabled && doc.allowDelRow && (
-                  <th style={{ ...makeSgTh(primary), width: 36, minWidth: 36, textAlign: 'center' }} />
+                  <th data-sgcol="__del" style={{ ...makeSgTh(primary), width: 36, minWidth: 36, textAlign: 'center' }} />
                 )}
               </tr>
             </thead>
@@ -3740,7 +3810,11 @@ function SubGridDialog({ open, onClose, onDone, onSetback, onRefresh, onClear, o
                 const rowStyle    = rowOverride?.style ?? {}
                 return (
                   <tr key={ri} data-rowindex={ri}
-                    onClick={() => { if (!rowReadonly) { setActiveRow(ri); svc.setActiveRowIndex(doc.name, ri) } }}
+                    onClick={e => {
+                      if (!rowReadonly) { setActiveRow(ri); svc.setActiveRowIndex(doc.name, ri) }
+                      // mobile view: a tap opens the row in the Row Entry popup (read-only row → read-only view)
+                      if (sgMobile && !(e.target as HTMLElement).closest?.('button, a, input, select, textarea')) openSgRowForm(ri)
+                    }}
                     onDoubleClick={() => { if (sgUsePopup) openSgRowForm(ri) }}   // a read-only row opens read-only
                     onContextMenu={e => {
                       // nothing this grid allows → keep the browser's own menu (Row Entry popup → View Row)
@@ -3790,7 +3864,7 @@ function SubGridDialog({ open, onClose, onDone, onSetback, onRefresh, onClear, o
                   >
                     <td style={{ padding: '2px 8px', textAlign: 'center', fontSize: 11,
                       color: '#6b7280', fontFamily: 'var(--mono)',
-                      width: 12, minWidth: 12 }}>
+                      width: 12, minWidth: 12, borderRight: '1px solid #e5e7eb' }}>
                       {sgUsePopup
                         ? <button type="button" title={rowReadonly ? 'View row — read only (double-click the row)' : 'Edit row (double-click the row)'}
                             aria-label={rowReadonly ? `View row ${ri + 1} (read only)` : `Edit row ${ri + 1}`}
@@ -3803,7 +3877,7 @@ function SubGridDialog({ open, onClose, onDone, onSetback, onRefresh, onClear, o
                     </td>
 
                     {visibleFields.map(f => (
-                      <td key={f.name} data-field={f.name} style={{ padding: '2px 4px', overflow: (f as any).allowSubButton ? 'visible' : undefined }}>
+                      <td key={f.name} data-field={f.name} style={{ padding: '2px 4px', borderRight: '1px solid #e5e7eb', overflow: (f as any).allowSubButton ? 'visible' : 'hidden' }}>
                         {/* sub-button fields (e.g. fplan dc5 "Yarn Dye / LF" → dc7) always keep their ▦ icon —
                             same rule as the main grid, so a read-only form can still open the nested grid */}
                         {!(f as any).allowSubButton && (rowReadonly || activeRow !== ri || sgPopupOnly) ? (
@@ -3814,9 +3888,9 @@ function SubGridDialog({ open, onClose, onDone, onSetback, onRefresh, onClear, o
                             style={{
                               padding: '4px 8px', fontSize: 12, display: 'block',
                               width: '100%', boxSizing: 'border-box' as any,
-                              color: (f.readonly || rowReadonly || !!(rowOverride?.fieldOverrides?.[f.name]?.readonly) || (f.exprMode === 'expr' && f.isCalculated !== false)) ? '#374151' : '#111',
+                              color: (f.readonly || rowReadonly || !!(rowOverride?.fieldOverrides?.[f.name]?.readonly) || (f.exprMode === 'expr' && f.isCalculated !== false)) ? 'var(--pf-ro-fg, #374151)' : '#111',
                               fontWeight: (f.readonly || rowReadonly || !!(rowOverride?.fieldOverrides?.[f.name]?.readonly) || (f.exprMode === 'expr' && f.isCalculated !== false)) ? 500 : 400,
-                              background: (f.readonly || rowReadonly || !!(rowOverride?.fieldOverrides?.[f.name]?.readonly) || (f.exprMode === 'expr' && f.isCalculated !== false)) ? '#e8edf5' : 'transparent',
+                              background: (f.readonly || rowReadonly || !!(rowOverride?.fieldOverrides?.[f.name]?.readonly) || (f.exprMode === 'expr' && f.isCalculated !== false)) ? 'var(--pf-ro-bg, #e8edf5)' : 'transparent',
                               textAlign: f.fieldType === 'numeric' ? 'right' : 'left',
                               minHeight: 28, lineHeight: '20px',
                               overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap',
@@ -4805,6 +4879,8 @@ export function CSSSelect({ field, value, onChange, disabled, readOnly, subReado
       {/* ── Trigger ── */}
       <div
         tabIndex={isRO ? -1 : 0}
+        aria-haspopup="listbox"
+        aria-expanded={open}   // a grid row's arrow keys leave an open list alone (GridDocumentView)
         onKeyDown={handleKeyDown}
         onClick={() => {
           if (isRO) return
@@ -5323,13 +5399,17 @@ export const AutoGenerateInput = React.memo(function AutoGenerateInput(
   // Hide regenerate button for loaded records: value exists AND recid > 0 means saved record
   const recid = Number(formValues?.recid ?? 0)
   const isLoadedRecord = isReady && recid > 0
+  // Pretty Style (designer): plain text like other pretty fields — no border / background
+  const pretty = !!(field as any).prettyStyle
 
   return (
     <div style={{ display: 'flex', gap: 4 }}>
+      {/* tabIndex -1: the system makes this value, so Tab / Enter go past it */}
       <input
         type="text"
         value={display}
         readOnly
+        tabIndex={-1}
         disabled={disabled}
         placeholder={isReady ? undefined : '(auto)'}
         style={{
@@ -5338,11 +5418,14 @@ export const AutoGenerateInput = React.memo(function AutoGenerateInput(
           color: isReady ? '#1a2a3a' : '#9ca3af',
           fontStyle: isReady ? 'normal' : 'italic',
           cursor: 'default',
-          background: '#f5f7fa',
+          background: 'var(--pf-ro-bg, #f5f7fa)',
+          ...(pretty ? { borderTop: 'none', borderRight: 'none', borderBottom: 'none', borderLeft: 'none', background: 'transparent', padding: '4px 0', boxShadow: 'none', fontWeight: 600 } : {}),
           ...(controlStyles ?? {}),
         }}
       />
       {!isLoadedRecord && <button
+        type="button"
+        tabIndex={-1}
         onClick={refresh}
         disabled={disabled || loading}
         title="Regenerate sequence"

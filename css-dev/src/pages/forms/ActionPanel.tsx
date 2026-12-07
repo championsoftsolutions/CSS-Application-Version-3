@@ -2,6 +2,7 @@ import React, { useState, useEffect, useCallback, useRef } from 'react'
 import { IDocumentData, IFormAction, IFormBase, uid } from '../../types/form'
 import { getPlugins, frxList } from '../../api'
 import { useAuthStore } from '../../store/auth'
+import { SearchSel, nameCaption } from './SearchSel'
 import MonacoEditor from '@monaco-editor/react'
 
 /** Keys for actions / commands. The shared uid() counter restarts at 1 on every page load, so its
@@ -1941,23 +1942,24 @@ export default function ActionPanel({ form, onFormChange, docs }: Props) {
             </div>
             <div>
               <Lbl>{isRowEvent(selectedAction.event as number) ? 'Document (Grid)' : 'Target Field'}</Lbl>
-              <div style={{ position: 'relative' }}>
-                <select style={{ ...sel, opacity: (isFieldEvent(selectedAction.event as number) || isRowEvent(selectedAction.event as number)) ? 1 : 0.4 }}
-                  value={selectedAction.targetField || ''}
-                  disabled={!isFieldEvent(selectedAction.event as number) && !isRowEvent(selectedAction.event as number)}
-                  onChange={e => patchAction({ targetField: e.target.value })}>
-                  <option value="">— Any —</option>
-                  {isRowEvent(selectedAction.event as number)
-                    ? docs.filter(d => d.asGrid).map(d => <option key={d.name} value={d.name}>{d.name}</option>)
-                    : isQREvent(selectedAction.event as number)
-                      ? docs.flatMap(d => d.fields).filter(f => f.isQRReader).map(f => <option key={f.name} value={f.name}>{f.name} {f.caption ? `(${f.caption})` : ''}</option>)
-                      : selectedAction.event === 25
-                        ? docs.flatMap(d => d.fields).filter(f => f.modeOfEntry === 'Select' || f.modeOfEntry === 'MutiSelect').map(f => <option key={f.name} value={f.name}>{f.name} {f.caption ? `(${f.caption})` : ''}</option>)
-                        : docs.flatMap(d => d.fields).map(f => <option key={f.name} value={f.name}>{f.name} {f.caption ? `(${f.caption})` : ''}</option>)
-                  }
-                </select>
-                <span style={{ position:'absolute',right:8,top:'50%',transform:'translateY(-50%)',pointerEvents:'none',fontSize:9,color:'#9ca3af' }}>▼</span>
-              </div>
+              {(() => {
+                const ev = selectedAction.event as number
+                const fieldOpts = (list: any[]) => {
+                  const seen = new Set<string>()
+                  return list.filter(f => f?.name && !seen.has(f.name) && !!seen.add(f.name)).map(f => ({ value: f.name, label: nameCaption(f.name, f.caption) }))
+                }
+                const all = docs.flatMap(d => d.fields)
+                const options = isRowEvent(ev)
+                  ? docs.filter(d => d.asGrid).map(d => ({ value: d.name, label: nameCaption(d.name, d.caption) }))
+                  : isQREvent(ev) ? fieldOpts(all.filter(f => f.isQRReader))
+                  : ev === 25 ? fieldOpts(all.filter(f => f.modeOfEntry === 'Select' || f.modeOfEntry === 'MutiSelect'))
+                  : fieldOpts(all)
+                return (
+                  <SearchSel value={selectedAction.targetField || ''} placeholder="— Any —" options={options}
+                    disabled={!isFieldEvent(ev) && !isRowEvent(ev)}
+                    onChange={v => patchAction({ targetField: v })} />
+                )
+              })()}
             </div>
           </div>
 

@@ -149,12 +149,12 @@ function decodeZKTime(t) {
 // ── Attendance record parser ───────────────────────────────────────────────────
 // Confirmed layout from live packet capture (79164 bytes total):
 //   4-byte device header → skip (detected when buf.length % 40 === 4)
-//   Each record = 40 bytes:
-//     [0:2]   uid        uint16 LE (internal device index, not the employee ID)
-//     [2:11]  user_id    null-terminated ASCII, 9 bytes
-//     [11]    verify_mode (0=FP,1=PIN,15=Face)
-//     [26]    punch_type  (0=In,1=Out,2=Break-Out,3=Break-In,4=OT-In,5=OT-Out)
-//     [31:35] timestamp   uint32 LE, ZK-encoded via decodeZKTime()
+//   Each record = 40 bytes (pyzk '<H24sB4sB8s'; checked on raw_att.bin — byte 26 ∈ {1,15,3}, byte 31 ∈ {0,1,4}):
+//     [0:2]   uid         uint16 LE (internal device index, not the employee ID)
+//     [2:26]  user_id     null-terminated ASCII, 24 bytes
+//     [26]    verify_mode (1=Fingerprint, 15=Face, 0/3=Password, 2/4=Card)
+//     [27:31] timestamp   uint32 LE, ZK-encoded via decodeZKTime()
+//     [31]    punch_type  (0=In,1=Out,2=Break-Out,3=Break-In,4=OT-In,5=OT-Out)
 //
 // Verified: decodeZKTime(0x329ff92d) → 2026-06-04T09:06:53Z ✓
 function parseAttendanceBuffer(buf) {
@@ -167,18 +167,18 @@ function parseAttendanceBuffer(buf) {
   while (offset + RECORD_SIZE <= buf.length) {
     const s = buf.slice(offset, offset + RECORD_SIZE);
 
-    // user_id: null-terminated ASCII at bytes 2–10
+    // user_id: null-terminated ASCII at bytes 2–25
     let end = 2;
-    while (end < 11 && s[end] !== 0) end++;
+    while (end < 26 && s[end] !== 0) end++;
     const userId = s.slice(2, end).toString('ascii').trim();
 
     // timestamp: uint32 LE at bytes 27–30, ZK-encoded (confirmed offset 27 from packet capture)
     const zkTs      = s.readUInt32LE(27);
     const punchTime = decodeZKTime(zkTs);
 
-    // punch_type at byte 26, verify_mode at byte 11
-    const punchType  = s.readUInt8(26);
-    const verifyMode = s.readUInt8(11);
+    // verify_mode at byte 26, punch_type (In / Out …) at byte 31
+    const verifyMode = s.readUInt8(26);
+    const punchType  = s.readUInt8(31);
 
     if (userId && zkTs > 0 && punchTime && punchTime.getFullYear() >= 2000) {
       records.push({
@@ -345,11 +345,13 @@ function parseFileContent(text) {
   for (const line of lines) {
     if (line.startsWith('#') || line.startsWith('//')) continue;
     if (/^[a-zA-Z].*Date/i.test(line)) continue;
-    let userId, dateStr, timeStr, punchType = 0;
-    if (line.includes('\t')) {
-      const p = line.split('\t'); [userId, dateStr, timeStr] = p; punchType = parseInt(p[3]||'0',10)||0;
-    } else if (line.includes(',')) {
-      const p = line.split(','); [userId, dateStr, timeStr] = p; punchType = parseInt(p[3]||'0',10)||0;
+    let userId, dateStr, timeStr, punchType = 0, verifyMode = 0;
+    if (line.includes('\t') || line.includes(',')) {
+      const p = line.split(line.includes('\t') ? '\t' : ',').map(x => x.trim());
+      // device export (attlog.dat): id, "YYYY-MM-DD HH:MM:SS", state, verify, …  — date and time in one column
+      const dt = /^(\S+)\s+(\d{1,2}:\d{2}(?::\d{2})?)$/.exec(p[1] || '');
+      if (dt) { userId = p[0]; dateStr = dt[1]; timeStr = dt[2]; punchType = parseInt(p[2]||'0',10)||0; verifyMode = parseInt(p[3]||'0',10)||0; }
+      else    { [userId, dateStr, timeStr] = p; punchType = parseInt(p[3]||'0',10)||0; }
     } else {
       const p = line.split(/\s+/); if (p.length < 3) continue;
       userId = p[0];
@@ -363,7 +365,7 @@ function parseFileContent(text) {
     const isoDate = (dp.length===3 && dp[2].length===4) ? `${dp[2]}-${dp[1].padStart(2,'0')}-${dp[0].padStart(2,'0')}` : cd;
     const punchTime = new Date(`${isoDate}T${(timeStr||'').trim()}`);
     if (!isNaN(punchTime.getTime())) {
-      records.push({ user_id: userId, punch_time: punchTime.toISOString(), punch_type: punchType, verify_mode: 0 });
+      records.push({ user_id: userId, punch_time: punchTime.toISOString(), punch_type: punchType, verify_mode: verifyMode });
     }
   }
   return records;

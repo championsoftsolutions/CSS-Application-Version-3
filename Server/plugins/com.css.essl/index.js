@@ -71,7 +71,26 @@ const INIT_TABLES_SQL = [
   // Migration: add punchdate/punchtime to existing tables
   `ALTER TABLE essl_attendance ADD COLUMN IF NOT EXISTS punchdate DATE`,
   `ALTER TABLE essl_attendance ADD COLUMN IF NOT EXISTS punchtime VARCHAR(8)`,
+  // device settings from the admin screen (comm type, model, timeout, status, remarks) as JSON
+  `ALTER TABLE essl_devices ADD COLUMN IF NOT EXISTS remarks TEXT`,
 ];
+
+// punch_time is stored as UTC (TIMESTAMP without zone); punchdate / punchtime hold the IST date / time.
+// IST punch date — punchdate, or worked out from punch_time for rows saved before punchdate existed.
+const IST_DATE = (a = '') => `COALESCE(${a}punchdate, ((${a}punch_time AT TIME ZONE 'UTC') AT TIME ZONE 'Asia/Kolkata')::date)`;
+const IST_TS   = (a = '') => `((${a}punch_time AT TIME ZONE 'UTC') AT TIME ZONE 'Asia/Kolkata')`;
+// Pull date range as IST day bounds: from 00:00:00 IST to 23:59:59.999 IST
+function filterByIstDates(records, fromDate, toDate) {
+  let out = records;
+  const ok = d => /^\d{4}-\d{2}-\d{2}$/.test(String(d || '').slice(0, 10));
+  if (fromDate && ok(fromDate)) { const from = new Date(`${String(fromDate).slice(0, 10)}T00:00:00+05:30`); out = out.filter(r => new Date(r.punch_time) >= from); }
+  if (toDate && ok(toDate))     { const to = new Date(`${String(toDate).slice(0, 10)}T23:59:59.999+05:30`); out = out.filter(r => new Date(r.punch_time) <= to); }
+  return out;
+}
+// remarks JSON of a device → its settings
+function devSettings(dev) {
+  try { const j = JSON.parse(dev?.remarks || '{}'); return j && typeof j === 'object' ? j : {}; } catch { return {}; }
+}
 
 // ── Helper: resolve appQuery ──────────────────────────────────────────────────
 
@@ -150,12 +169,17 @@ class EsslPlugin {
         );
         return `($${base+1}, $${base+2}, $${base+3}, $${base+4}, $${base+5}, $${base+6}, $${base+7})`;
       }).join(', ');
+      // A row already stored gets the Punch / Verify of this download (rows saved before the record-layout
+      // fix had the verify mode as punch_type); only new rows are counted (xmax = 0 → inserted).
       const sql = `
         INSERT INTO essl_attendance (device_id, user_id, punch_time, punch_type, verify_mode, punchdate, punchtime)
         VALUES ${placeholders}
-        ON CONFLICT (device_id, user_id, punch_time) DO NOTHING`;
+        ON CONFLICT (device_id, user_id, punch_time) DO UPDATE
+          SET punch_type = EXCLUDED.punch_type, verify_mode = EXCLUDED.verify_mode
+          WHERE (essl_attendance.punch_type, essl_attendance.verify_mode) IS DISTINCT FROM (EXCLUDED.punch_type, EXCLUDED.verify_mode)
+        RETURNING (xmax = 0) AS ins`;
       const res = await query(sql, values);
-      inserted += res.rowCount || 0;
+      inserted += (res.rows || []).filter(r => r.ins === true || r.ins === 't' || r.INS === 1).length;
     }
     return inserted;
   }
@@ -182,12 +206,15 @@ class EsslPlugin {
       if (a === 'ESSL.DEVICE_ADD') {
         const { device_id, name, location = '', ip = '', port = 4370, comm_key = 0, pull_mode = false } = param;
         if (!device_id || !name) return { status: false, message: 'device_id and name are required' };
+        await query(`ALTER TABLE essl_devices ADD COLUMN IF NOT EXISTS remarks TEXT`).catch(() => {});
+        // remarks: the admin screen's other settings as JSON (comm_type, model, timeout, status, remarks)
+        const remarks = param.remarks == null ? null : (typeof param.remarks === 'string' ? param.remarks : JSON.stringify(param.remarks));
         await query(
-          `INSERT INTO essl_devices (device_id, name, location, ip, port, comm_key, pull_mode)
-           VALUES ($1,$2,$3,$4,$5,$6,$7)
+          `INSERT INTO essl_devices (device_id, name, location, ip, port, comm_key, pull_mode, remarks)
+           VALUES ($1,$2,$3,$4,$5,$6,$7,$8)
            ON CONFLICT (device_id) DO UPDATE
-             SET name=$2, location=$3, ip=$4, port=$5, comm_key=$6, pull_mode=$7`,
-          [device_id, name, location, ip, parseInt(port, 10) || 4370, parseInt(comm_key, 10) || 0, !!pull_mode]
+             SET name=$2, location=$3, ip=$4, port=$5, comm_key=$6, pull_mode=$7, remarks=COALESCE($8, essl_devices.remarks)`,
+          [device_id, name, location, ip, parseInt(port, 10) || 4370, parseInt(comm_key, 10) || 0, !!pull_mode, remarks]
         );
         return { status: true, message: `Device "${name}" (${device_id}) registered` };
       }
@@ -195,7 +222,12 @@ class EsslPlugin {
       // ── DEVICE_LIST ───────────────────────────────────────────────────────
       if (a === 'ESSL.DEVICE_LIST') {
         const { rows } = await query(`SELECT * FROM essl_devices ORDER BY name`);
-        return { status: true, data: rows };
+        // settings saved in remarks come back as fields (comm_type, model, timeout, status, remarks text)
+        const data = rows.map(r => {
+          const s = devSettings(r);
+          return { ...r, comm_type: s.comm_type, model: s.model, timeout: s.timeout, status: s.status, remarks: s.remarks ?? '' };
+        });
+        return { status: true, data };
       }
 
       // ── DEVICE_DELETE ─────────────────────────────────────────────────────
@@ -226,22 +258,14 @@ class EsslPlugin {
             ip:      dev.ip,
             port:    dev.port,
             commKey: dev.comm_key,
+            timeout: devSettings(dev).timeout,
           });
         } catch (e) {
           return { status: false, message: `Device connection failed: ${e.message}` };
         }
 
-        // Filter by date if provided
-        let filtered = records;
-        if (param.from_date) {
-          const from = new Date(param.from_date);
-          filtered = filtered.filter(r => new Date(r.punch_time) >= from);
-        }
-        if (param.to_date) {
-          const to = new Date(param.to_date);
-          to.setHours(23, 59, 59, 999);
-          filtered = filtered.filter(r => new Date(r.punch_time) <= to);
-        }
+        // Filter by date (IST days) if provided
+        const filtered = filterByIstDates(records, param.from_date, param.to_date);
 
         const inserted = await this._storeRecords(query, device_id, filtered);
 
@@ -268,16 +292,8 @@ class EsslPlugin {
         const results = [];
         for (const dev of devs) {
           try {
-            let records = await pullFromDevice({ ip: dev.ip, port: dev.port, commKey: dev.comm_key });
-            if (param.from_date) {
-              const from = new Date(param.from_date);
-              records = records.filter(r => new Date(r.punch_time) >= from);
-            }
-            if (param.to_date) {
-              const to = new Date(param.to_date);
-              to.setHours(23, 59, 59, 999);
-              records = records.filter(r => new Date(r.punch_time) <= to);
-            }
+            let records = await pullFromDevice({ ip: dev.ip, port: dev.port, commKey: dev.comm_key, timeout: devSettings(dev).timeout });
+            records = filterByIstDates(records, param.from_date, param.to_date);
             const inserted = await this._storeRecords(query, dev.device_id, records);
             await query(
               `UPDATE essl_devices SET last_pulled=NOW(), last_count=$1 WHERE device_id=$2`,
@@ -290,7 +306,14 @@ class EsslPlugin {
             console.warn(`[essl] pull_all: ${dev.device_id} failed: ${e.message}`);
           }
         }
-        return { status: true, data: results, message: `Pulled from ${devs.length} device(s)` };
+        // every device failed → not a success (the scheduler / screen show the reason)
+        const failed = results.filter(r => r.status === 'error');
+        const why = failed.map(r => `${r.device_id}: ${r.message}`).join('; ');
+        if (failed.length === results.length) {
+          return { status: false, data: results, message: `Could not pull from ${failed.length === 1 ? 'the device' : `any of ${failed.length} devices`} — ${why}` };
+        }
+        return { status: true, data: results,
+          message: `Pulled from ${results.length - failed.length} of ${results.length} device(s)` + (failed.length ? ` — failed: ${why}` : '') };
       }
 
       // ── UPLOAD (file import) ───────────────────────────────────────────────
@@ -348,21 +371,22 @@ class EsslPlugin {
         const conditions = [];
         const values     = [];
 
-        if (from_date) { values.push(from_date); conditions.push(`punch_time AT TIME ZONE 'Asia/Kolkata' >= $${values.length}::date`); }
-        if (to_date)   { values.push(to_date);   conditions.push(`punch_time AT TIME ZONE 'Asia/Kolkata' <= ($${values.length}::date + interval '1 day' - interval '1 second')`); }
-        if (emp_id)    { values.push(emp_id);     conditions.push(`(user_id=$${values.length} OR emp_code=$${values.length})`); }
-        if (device_id) { values.push(device_id);  conditions.push(`device_id=$${values.length}`); }
+        // a. — the query joins essl_devices (which has device_id too); dates are IST punch dates
+        if (from_date) { values.push(from_date); conditions.push(`${IST_DATE('a.')} >= $${values.length}::date`); }
+        if (to_date)   { values.push(to_date);   conditions.push(`${IST_DATE('a.')} <= $${values.length}::date`); }
+        if (emp_id)    { values.push(emp_id);     conditions.push(`(a.user_id=$${values.length} OR a.emp_code=$${values.length})`); }
+        if (device_id) { values.push(device_id);  conditions.push(`a.device_id=$${values.length}`); }
 
         const where  = conditions.length ? `WHERE ${conditions.join(' AND ')}` : '';
         const offset = (parseInt(page, 10) - 1) * parseInt(page_size, 10);
         values.push(parseInt(page_size, 10), offset);
 
         const { rows } = await query(
-          `SELECT a.*, d.name AS device_name
+          `SELECT a.*, ${IST_DATE('a.')}::text AS punchdate, d.name AS device_name
            FROM essl_attendance a
            LEFT JOIN essl_devices d ON d.device_id = a.device_id
            ${where}
-           ORDER BY punch_time DESC
+           ORDER BY a.punch_time DESC
            LIMIT $${values.length - 1} OFFSET $${values.length}`,
           values
         );
@@ -370,7 +394,7 @@ class EsslPlugin {
         // Total count
         const countVals = values.slice(0, -2);
         const { rows: cnt } = await query(
-          `SELECT COUNT(*) AS total FROM essl_attendance ${where}`, countVals);
+          `SELECT COUNT(*) AS total FROM essl_attendance a ${where}`, countVals);
 
         return {
           status: true,
@@ -383,32 +407,83 @@ class EsslPlugin {
 
       // ── SUMMARY (first-in / last-out per employee per day) ────────────────
       if (a === 'ESSL.SUMMARY') {
-        const { from_date, to_date, emp_id = '' } = param;
+        const { from_date, to_date, emp_id = '', device_id = '' } = param;
         const conditions = [];
         const values     = [];
+        // a punch this close to the previous punch is a repeat (same person pressing again)
+        const dupSec = Math.max(0, Number(param.dup_minutes ?? 2) || 0) * 60;
 
-        if (from_date) { values.push(from_date); conditions.push(`punch_time AT TIME ZONE 'Asia/Kolkata' >= $${values.length}::date`); }
-        if (to_date)   { values.push(to_date);   conditions.push(`punch_time AT TIME ZONE 'Asia/Kolkata' <= ($${values.length}::date + interval '1 day' - interval '1 second')`); }
+        // IST days: a punch at 02:00 IST belongs to that day (not the day before, as UTC dates gave)
+        if (from_date) { values.push(from_date); conditions.push(`${IST_DATE()} >= $${values.length}::date`); }
+        if (to_date)   { values.push(to_date);   conditions.push(`${IST_DATE()} <= $${values.length}::date`); }
         if (emp_id)    { values.push(emp_id);     conditions.push(`(user_id=$${values.length} OR emp_code=$${values.length})`); }
+        if (device_id) { values.push(device_id);  conditions.push(`device_id=$${values.length}`); }
 
         const where = conditions.length ? `WHERE ${conditions.join(' AND ')}` : '';
 
         const { rows } = await query(`
           SELECT
             COALESCE(emp_code, user_id)       AS emp_id,
-            punch_time::date                  AS punch_date,
-            MIN(punch_time)                   AS first_in,
-            MAX(punch_time)                   AS last_out,
+            ${IST_DATE()}::text              AS punch_date,
+            to_char(MIN(${IST_TS()}), 'YYYY-MM-DD HH24:MI:SS') AS first_in,    -- IST
+            to_char(MAX(${IST_TS()}), 'YYYY-MM-DD HH24:MI:SS') AS last_out,    -- IST
             COUNT(*)                          AS total_punches,
             ROUND(EXTRACT(EPOCH FROM (MAX(punch_time) - MIN(punch_time))) / 3600.0, 2) AS hours_present,
-            STRING_AGG(device_id, ',' ORDER BY punch_time) AS devices
+            STRING_AGG(device_id, ',' ORDER BY punch_time) AS devices,
+            STRING_AGG(to_char(${IST_TS()}, 'HH24:MI:SS'), ',' ORDER BY punch_time) AS punch_times,  -- IST, every punch
+            STRING_AGG(COALESCE(punch_type, -1)::text, ',' ORDER BY punch_time) AS punch_types
           FROM essl_attendance
           ${where}
-          GROUP BY COALESCE(emp_code, user_id), punch_time::date
+          GROUP BY COALESCE(emp_code, user_id), ${IST_DATE()}
           ORDER BY punch_date DESC, emp_id
         `, values);
 
-        return { status: true, data: rows };
+        // In/Out pairs per day, repeats (within dup_minutes of the previous punch) dropped:
+        //  - 'status': every kept punch has a device In/Out state and the day has both kinds (0 Check-In, 3 Break-In, 4 OT-In = In;
+        //    1 Check-Out, 2 Break-Out, 5 OT-Out = Out) → an In opens a pair (a 2nd In while open is ignored),
+        //    an Out closes it (an Out with nothing open = pair with no In)
+        //  - 'order': otherwise (state missing / unknown, or all In / all Out) → 1st→2nd, 3rd→4th, … ; an odd last punch has no Out
+        const IN = new Set([0, 3, 4]), OUT = new Set([1, 2, 5]);
+        const sec = t => { const [h, m, s] = String(t).split(':').map(Number); return h * 3600 + m * 60 + (s || 0); };
+        const r2  = n => Math.round(n * 100) / 100;
+        const hrs = s => r2(Math.round(s / 60) / 60);   // seconds → whole minutes → hours (8h 56m = 8.93)
+        const data = rows.map(r => {
+          const times = String(r.punch_times || '').split(',').filter(Boolean);
+          const types = String(r.punch_types || '').split(',').map(Number);
+          const punches = []; let last = null;
+          times.forEach((t, i) => {
+            const type = Number.isFinite(types[i]) ? types[i] : -1;
+            const io   = IN.has(type) ? 'in' : OUT.has(type) ? 'out' : null;
+            const dup  = last !== null && sec(t) - sec(last) < dupSec;
+            punches.push({ t, type, io, dup });
+            last = t;
+          });
+          const kept  = punches.filter(p => !p.dup);
+          const mode  = kept.length && kept.every(p => p.io) && kept.some(p => p.io === 'in') && kept.some(p => p.io === 'out') ? 'status' : 'order';
+          const pairs = [];
+          if (mode === 'status') {
+            let open = null;
+            for (const p of kept) {
+              if (p.io === 'in') { if (!open) open = { in: p.t, out: null }; continue; }
+              if (open) { open.out = p.t; pairs.push(open); open = null; } else pairs.push({ in: null, out: p.t });
+            }
+            if (open) pairs.push(open);
+          } else {
+            for (let i = 0; i < kept.length; i += 2) pairs.push({ in: kept[i].t, out: kept[i + 1]?.t ?? null });
+          }
+          let worked = 0, brk = 0, prevOut = null;
+          for (const p of pairs) {
+            p.hours = p.in && p.out ? hrs(sec(p.out) - sec(p.in)) : 0;
+            if (p.in && p.out) worked += sec(p.out) - sec(p.in);
+            if (p.in && prevOut) brk += Math.max(0, sec(p.in) - sec(prevOut));
+            prevOut = p.out || null;
+          }
+          return { ...r, punches, pairs, pair_mode: mode, valid_punches: kept.length, dup_count: punches.length - kept.length,
+                   worked_hours: hrs(worked), break_hours: hrs(brk),
+                   missing_out: pairs.some(p => p.in && !p.out), missing_in: pairs.some(p => !p.in && p.out) };
+        });
+
+        return { status: true, data };
       }
 
       // ── DELETE_LOGS ───────────────────────────────────────────────────────
@@ -417,8 +492,8 @@ class EsslPlugin {
         const conditions = [];
         const values     = [];
 
-        if (from_date) { values.push(from_date); conditions.push(`punch_time AT TIME ZONE 'Asia/Kolkata' >= $${values.length}::date`); }
-        if (to_date)   { values.push(to_date);   conditions.push(`punch_time < ($${values.length}::date + interval '1 day')`); }
+        if (from_date) { values.push(from_date); conditions.push(`${IST_DATE()} >= $${values.length}::date`); }
+        if (to_date)   { values.push(to_date);   conditions.push(`${IST_DATE()} <= $${values.length}::date`); }
         if (device_id) { values.push(device_id);  conditions.push(`device_id = $${values.length}`); }
 
         if (!conditions.length) return { status: false, message: 'Provide at least from_date or device_id to avoid bulk delete' };

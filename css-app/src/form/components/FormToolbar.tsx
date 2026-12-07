@@ -16,6 +16,7 @@ import DPDPAuditPanel from '../../components/DPDPAuditPanel'
 import { dpdpService } from '../../services/DPDPService'
 import { createPortal } from 'react-dom'
 import { readableThemeText } from '../layout/themeTokens'
+import { fillFromInvoice } from '../service/invoiceFill'
 
 function getPrimary() {
   const cssVar = getComputedStyle(document.documentElement).getPropertyValue('--css-primary').trim()
@@ -32,6 +33,7 @@ function BtnIcon({ name, color, size = 13 }: { name: string; color: string; size
     case 'search': return <svg viewBox="0 0 24 24" style={s} {...p}><circle cx="11" cy="11" r="8"/><line x1="21" y1="21" x2="16.65" y2="16.65"/></svg>
     case 'save': return <svg viewBox="0 0 24 24" style={s} {...p}><path d="M19 21H5a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h11l5 5v11a2 2 0 0 1-2 2z"/><polyline points="17 21 17 13 7 13 7 21"/><polyline points="7 3 7 8 15 8"/></svg>
     case 'savenew': return <svg viewBox="0 0 24 24" style={s} {...p}><path d="M19 21H5a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h11l5 5v11a2 2 0 0 1-2 2z"/><polyline points="17 21 17 13 7 13 7 21"/><line x1="12" y1="3" x2="12" y2="8"/><line x1="9.5" y1="5.5" x2="14.5" y2="5.5"/></svg>
+    case 'aifill': return <svg viewBox="0 0 24 24" style={s} {...p}><path d="M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8z"/><polyline points="14 2 14 8 20 8"/><path d="M9 13l2 2 4-4"/></svg>
     case 'attach': return <svg viewBox="0 0 24 24" style={s} {...p}><path d="M21.44 11.05l-9.19 9.19a6 6 0 0 1-8.49-8.49l9.19-9.19a4 4 0 0 1 5.66 5.66l-9.2 9.19a2 2 0 0 1-2.83-2.83l8.49-8.48"/></svg>
     case 'delete': return <svg viewBox="0 0 24 24" style={s} {...p}><polyline points="3 6 5 6 21 6"/><path d="M19 6l-1 14H6L5 6"/><path d="M10 11v6"/><path d="M14 11v6"/><path d="M9 6V4h6v2"/></svg>
     case 'audit': return <svg viewBox="0 0 24 24" style={s} {...p}><path d="M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8z"/><polyline points="14 2 14 8 20 8"/><line x1="16" y1="13" x2="8" y2="13"/><line x1="16" y1="17" x2="8" y2="17"/><polyline points="10 9 9 9 8 9"/></svg>
@@ -233,7 +235,23 @@ export default function FormToolbar({
         setPrintReports(items)
       })
       .catch(() => { /* silently ignore — print button won't appear */ })
+      .finally(() => setPrintsLoaded(true))
   }, [svc.appName, svc.schema?.name])
+  const [printsLoaded, setPrintsLoaded] = useState(false)
+
+  // chatbot "print APAY/5": the chatbot opens the record and leaves window.__cssPrintNext = { screen, recid, at };
+  // once that record is loaded here, its first print (design first, else FastReport) runs — same as the Print menu
+  useEffect(() => {
+    const w = window as any, p = w.__cssPrintNext
+    if (!p || svc.recid <= 0 || !printsLoaded) return
+    if (Date.now() - p.at > 60000) { delete w.__cssPrintNext; return }
+    if (String(p.recid) !== String(svc.recid) || String(p.screen).toLowerCase() !== (svc.schema?.name ?? '').trim().toLowerCase()) return
+    delete w.__cssPrintNext
+    const first = getPrintDesigns(svc).map(d => `${DESIGN_PREFIX}${d.id}`)[0] ?? (svc.enablePrint ? printReports[0]?.path : undefined)
+    if (!first) { toast.error('No print is set up for this screen.'); return }
+    void handlePrint(first)
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [svc.recid, printsLoaded, printReports])
 
   // ── Attachment state ──────────────────────────────────────────────────────
   const [attachOpen,    setAttachOpen]    = useState(false)
@@ -456,6 +474,27 @@ export default function FormToolbar({
   const attachBase = () => {
     const name = svc.schema?.name?.trim() ?? ''
     return `/api/app-users/${svc.appName}/forms/${name}/${svc.recid}/attachments`
+  }
+
+  // ── 📄 Fill from invoice: Claude reads the picked bill / invoice and fills this new entry (form/service/invoiceFill.ts) ──
+  const aiFileRef = useRef<HTMLInputElement>(null)
+  const [aiFilling, setAiFilling] = useState(false)
+  const handleAiFill = async (file?: File | null) => {
+    if (!file || aiFilling) return
+    if (!['application/pdf', 'image/png', 'image/jpeg', 'image/webp', 'image/gif'].includes(file.type)) { toast.error('Pick a PDF or a photo (PNG, JPG, WEBP)'); return }
+    if (file.size > 8 * 1024 * 1024) { toast.error('The file is larger than 8 MB'); return }
+    setAiFilling(true)
+    const tid = toast.loading(`Reading ${file.name}…`)
+    try {
+      const r = await fillFromInvoice(svc, file)
+      toast.dismiss(tid)
+      toast.success(`Filled from ${file.name} — check and save:\n${r.filled.join('\n') || 'nothing found'}`, { duration: 9000, style: { whiteSpace: 'pre-line', maxWidth: 460 } })
+      const warn = [...r.warnings, ...r.missed.map(m => 'Not filled — ' + m), ...(r.notes ? [r.notes] : [])]
+      if (warn.length) toast.error(warn.join('\n'), { duration: 12000, style: { whiteSpace: 'pre-line', maxWidth: 460 } })
+    } catch (e: any) {
+      toast.dismiss(tid)
+      toast.error('Could not read the invoice: ' + (e?.response?.data?.message || e?.message || 'unknown error'))
+    } finally { setAiFilling(false) }
   }
 
   const handleAttachmentOpen = async () => {
@@ -806,6 +845,15 @@ export default function FormToolbar({
                 active={!lockedByOther && !!(svc.modified && svc.canSave)}
               />
             )}
+          </>
+        )}
+
+        {(schema.buttons as any).showAiFill && svc.isNew && svc.permCanNew && (
+          <>
+            <input ref={aiFileRef} type="file" accept="application/pdf,image/png,image/jpeg,image/webp,image/gif" hidden
+              onChange={e => { const f = e.target.files?.[0]; e.target.value = ''; void handleAiFill(f) }} />
+            <Btn icon="aifill" label={aiFilling ? 'Reading…' : 'Fill from invoice'} onClick={() => aiFileRef.current?.click()}
+              disabled={aiFilling || !!lockedByOther} title="Pick a supplier's bill / invoice (PDF or photo); the AI fills this entry for you to check and save" />
           </>
         )}
 

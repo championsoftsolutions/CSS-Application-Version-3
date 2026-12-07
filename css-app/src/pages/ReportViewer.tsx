@@ -152,6 +152,16 @@ const isFeedPair = (p: { sub?: string }) => p?.sub?.[0] === ':'
 const subChipWorthy = (v: any) => !(v === null || v === undefined || String(v).trim() === '' || parseNum(v) === 0)
 const isLazySub = (d: { loadOnClick?: boolean; sourceReport?: string }) =>
   !!d.loadOnClick || !!d.sourceReport?.trim()
+/**
+ * Sub Report "Show When": a condition on the master row (Conditional Format syntax, e.g. `punches > 2`).
+ * False → no chip and no detail for that row. Empty, or a condition that does not compile → every row.
+ */
+const subShowFor = (d: { showWhen?: string }, row: any): boolean => {
+  const c = String(d?.showWhen ?? '').trim()
+  if (!c || !row) return true
+  if (!compileCond(c)) return true
+  try { return condMatch(c, row) } catch { return true }
+}
 
 interface SubReportDef {
   /** Identifies this sub report; a column points at it by this name. */
@@ -188,6 +198,11 @@ interface SubReportDef {
   collapsed?: boolean
   /** Hide the whole block for a master row with no detail rows. */
   hideEmpty?: boolean
+  /**
+   * Show When — condition on the master row (e.g. `punches > 2`). False: the row gets no chip and no
+   * detail. Works with Load on click too, where the detail count is unknown until the row is opened.
+   */
+  showWhen?: string
   /** false hides the detail table's column header row. Absent = shown. */
   showHeader?: boolean
   /**
@@ -284,6 +299,7 @@ function SubTable({ cols, rows, themeColor, def, onClose, indent = 22, ctx, leve
   // children no column opens get their chips in the first cell
   const orphanKids = kidDefs.filter(k => !cols.some(c => c.subReport === k.name))
   const KidChip = ({ ri, k, row }: { ri: number; k: SubReportDef; row: any }) => {
+    if (!subShowFor(k, row)) return null          // Show When is false for this row
     const open = kidOpen.has(kidKey(ri, k))
     const st = kidData[kidKey(ri, k)]
     const n = st && !st.busy ? st.rows.length : -1
@@ -2516,8 +2532,10 @@ function ParamDateInput({ iso, baseStyle, onCommit }: {
   )
 }
 
-function ParamField({ p, value, onChange, app, allValues, appVars, onParamChange, onApplyParams, fed }: {
+function ParamField({ p, value, onChange, app, allValues, appVars, onParamChange, onApplyParams, onParamHidden, fed }: {
   p: ParamDef; value: any; onChange: (v: any) => void; app: string
+  /** setParamHidden(name | [names], hidden) for the Button Action script */
+  onParamHidden?: (names: string | string[], hidden?: boolean) => void
   fed?: boolean   // value passed in by a link / report action (feedParams) — keep it when the list has it
   allValues?: Record<string, any>
   appVars?: Record<string, any>
@@ -2975,10 +2993,12 @@ function ParamField({ p, value, onChange, app, allValues, appVars, onParamChange
       const applyParams = () => {
         onApplyParams?.(updates)
       }
+      // show / hide parameters: setParamHidden('name', true) · setParamHidden(['a', 'b'], false)
+      const setParamHidden = (names: string | string[], hidden: boolean = true) => onParamHidden?.(names, hidden)
       try {
         // eslint-disable-next-line no-new-func
-        const fn = new Function('setParamValue', 'getParamValue', 'applyParams', p.paramButtonAction)
-        await fn(setParamValue, getParamValue, applyParams)
+        const fn = new Function('setParamValue', 'getParamValue', 'applyParams', 'setParamHidden', p.paramButtonAction)
+        await fn(setParamValue, getParamValue, applyParams, setParamHidden)
       } catch (e) { console.warn('[ParamButton] action error', e) }
     }
     // Colours: background = a colour or 'theme' (the user's theme colour, live); empty = #0747bd.
@@ -3112,8 +3132,9 @@ function ConfigModal({ params, values, onApply, onCancel, app, appVars }: {
   )
 }
 
-function ParamModal({ params, values, onChange, onApply, onCancel, cols = 1, appVars, fedNames }: {
+function ParamModal({ params, values, onChange, onApply, onCancel, cols = 1, appVars, fedNames, onParamHidden }: {
   fedNames?: Set<string>
+  onParamHidden?: (names: string | string[], hidden?: boolean) => void
   params: ParamDef[]; values: Record<string,any>
   onChange: (k:string,v:any)=>void; onApply:()=>void; onCancel:()=>void
   cols?: 1 | 2 | 3 | 4
@@ -3209,7 +3230,7 @@ function ParamModal({ params, values, onChange, onApply, onCancel, cols = 1, app
                   <span style={{ color:'#ca0c45', marginRight:3 }}>*</span>{liveCaption(p.paramCaption, values, appVars)||p.paramName}
                 </label>
               )}
-              <ParamField p={p} value={values[p.paramName]} onChange={v=>onChange(p.paramName,v)} app={app!} allValues={values} appVars={appVars} fed={fedNames?.has(String(p.paramName).toLowerCase())} onParamChange={(name, val) => onChange(name, val)} onApplyParams={(overrides) => { if (overrides) Object.entries(overrides).forEach(([k,v]) => onChange(k,v)); onApply() }} />
+              <ParamField p={p} value={values[p.paramName]} onChange={v=>onChange(p.paramName,v)} app={app!} allValues={values} appVars={appVars} fed={fedNames?.has(String(p.paramName).toLowerCase())} onParamChange={(name, val) => onChange(name, val)} onParamHidden={onParamHidden} onApplyParams={(overrides) => { if (overrides) Object.entries(overrides).forEach(([k,v]) => onChange(k,v)); onApply() }} />
             </div>
           ))}
         </div>
@@ -4071,6 +4092,12 @@ function ReportViewerInner({ report = {} as ReportData, onLinkClick, refreshSign
     return base
   }, [report?.column])
   const [hiddenCols, setHiddenCols] = useState<Set<number>>(new Set())
+  // parameters shown / hidden at run time by setParamHidden() — name → hidden (overrides the designer's Hidden)
+  const [paramHiddenOv, setParamHiddenOv] = useState<Record<string, boolean>>({})
+  const setParamHidden = useCallback((names: string | string[], hidden: boolean = true) => {
+    const list = (Array.isArray(names) ? names : [names]).map(n => String(n ?? '').trim()).filter(Boolean)
+    if (list.length) setParamHiddenOv(prev => { const n = { ...prev }; list.forEach(k => { n[k] = hidden !== false }); return n })
+  }, [])
   // ref to autoFitAll — set after the function is defined below; used by setColumnHidden
   const autoFitAllRef = React.useRef<(() => void) | null>(null)
   // ── Column reorder (runtime, viewer-only) — cnames in display order; null = designer order
@@ -4721,6 +4748,8 @@ function ReportViewerInner({ report = {} as ReportData, onLinkClick, refreshSign
         safeSetParamValues(prev => ({ ...prev, [paramName]: value }))
         setAppliedParams(prev => ({ ...prev, [paramName]: value }))
       },
+      // setParamHidden('name', true) / setParamHidden(['a', 'b'], false) — show / hide parameters
+      setParamHidden,
       setVariable: (paramName: string, value: any) => {
         liveParams[paramName] = value   // lightweight — does NOT update param UI state
       },
@@ -6217,11 +6246,13 @@ function ReportViewerInner({ report = {} as ReportData, onLinkClick, refreshSign
   }
   useEffect(() => () => cancelAutoRun(), [])
 
+  // Hidden: the designer's setting, unless setParamHidden() changed it while the report is open
+  const isParamHidden = (p: ParamDef) => paramHiddenOv[p.paramName] ?? !!p.paramHidden
   const visibleParams = (report?.paramData ?? []).filter(p =>
-    !p.paramHidden && !p.paramConfig && (report?.paraminheader || p.paramModeOfEntry !== 'Button')
+    !isParamHidden(p) && !p.paramConfig && (report?.paraminheader || p.paramModeOfEntry !== 'Button')
   )
   // ⚙ Configure screen (Tally F12): the parameters marked Config Screen
-  const configParams = (report?.paramData ?? []).filter(p => p.paramConfig && p.paramModeOfEntry?.toLowerCase() !== 'button')
+  const configParams = (report?.paramData ?? []).filter(p => p.paramConfig && paramHiddenOv[p.paramName] !== true && p.paramModeOfEntry?.toLowerCase() !== 'button')
   const [configOpen, setConfigOpen] = useState(false)
 
   /**
@@ -6383,6 +6414,7 @@ function ReportViewerInner({ report = {} as ReportData, onLinkClick, refreshSign
     `${sortedRowsRef.current[origIdx]?.__rid ?? `i${origIdx}`}:${d.name}`
   /** Is this row's sub report showing? All Rows wins unless the row was closed by hand. */
   const subIsOpen = useCallback((origIdx: number, d: SubReportDef) => {
+    if (!subShowFor(d, sortedRowsRef.current[origIdx])) return false   // Show When is false for this row
     const k = subOpenKey(origIdx, d)
     return subOpenAll.has(d.name!) ? !subClosed.has(k) : subOpen.has(k)
   }, [subOpen, subOpenAll, subClosed])
@@ -7238,6 +7270,78 @@ function ReportViewerInner({ report = {} as ReportData, onLinkClick, refreshSign
     }
     return result
   }, [treeRows, annotatedRows, groupDataIndices, usePagination, eachPageCall, currentPage, pageSize])
+
+  // ── Keyboard: ↑ ↓ ← → move the selected cell (and the current row) instead of scrolling the page ──
+  // Works on the rows as shown (sort, filters, collapsed groups), once the table was clicked — so a
+  // second report on the same page does not move along. Shift + arrows extend the selection like
+  // Shift+click; PageUp / PageDown jump 10 rows. The cell is kept in view below the sticky header and
+  // right of frozen columns. The current row follows (as on click) so a linked panel updates.
+  const kbOnRef = useRef(false)
+  const kbCursorRef = useRef<{ r: number; c: number } | null>(null)
+  const kbRowSelTimer = useRef<number | undefined>(undefined)
+  useEffect(() => {
+    const onDown = (e: MouseEvent) => { kbOnRef.current = !!scrollContainerRef.current?.contains(e.target as Node) }
+    document.addEventListener('mousedown', onDown, true)
+    return () => document.removeEventListener('mousedown', onDown, true)
+  }, [])
+  useEffect(() => {
+    const onKey = (e: KeyboardEvent) => {
+      const dirs: Record<string, [number, number]> = { ArrowUp: [-1, 0], ArrowDown: [1, 0], ArrowLeft: [0, -1], ArrowRight: [0, 1], PageUp: [-10, 0], PageDown: [10, 0] }
+      const d = dirs[e.key]
+      if (!d || e.ctrlKey || e.metaKey || e.altKey || !kbOnRef.current) return
+      const t = e.target as HTMLElement
+      if (t && (t.tagName === 'INPUT' || t.tagName === 'TEXTAREA' || t.tagName === 'SELECT' || t.isContentEditable)) return
+      const box = scrollContainerRef.current
+      if (!box || box.offsetParent === null) return                       // hidden tab / card view
+      const cells = [...box.querySelectorAll<HTMLElement>('td[data-cell-r][data-cell-c]')]
+      if (!cells.length) return
+      // rows in screen order (a merged / rowSpan cell belongs to its first row)
+      const order: number[] = []
+      for (const td of cells) { const r = Number(td.dataset.cellR); if (!order.includes(r)) order.push(r) }
+      const nCols = visCols.length
+      const anchor = selAnchorRef.current
+      const cur = (e.shiftKey ? kbCursorRef.current : null) ?? anchor ?? { r: order[0], c: 0 }
+      e.preventDefault()
+      const pos = Math.max(0, order.indexOf(cur.r))
+      const r = order[Math.max(0, Math.min(order.length - 1, pos + d[0]))]
+      const c = Math.max(0, Math.min(nCols - 1, cur.c + d[1]))
+      if (e.shiftKey && anchor) {
+        // range from the anchor to the moved cursor (rows in screen order)
+        const a = order.indexOf(anchor.r), b = order.indexOf(r)
+        const [r1, r2] = a <= b ? [a, b] : [b, a], [c1, c2] = anchor.c <= c ? [anchor.c, c] : [c, anchor.c]
+        const next = new Set<string>()
+        for (let i = r1; i <= r2; i++) for (let cc = c1; cc <= c2; cc++) next.add(`${order[i]}:${cc}`)
+        kbCursorRef.current = { r, c }
+        setSelectedCells(next)
+      } else {
+        selAnchorRef.current = { r, c }; kbCursorRef.current = null
+        setSelectedCells(new Set([`${r}:${c}`]))
+      }
+      // the current row follows; a linked panel (onRowSelect) is told once the key stops repeating
+      const row = pagedGroupedRows.find((x: any) => !x.__group && !x.__groupTotal && (x.__originalIndex ?? -1) === r) ?? sortedData[r]
+      if (row && r !== cur.r) {
+        setCurRowRid(ridOf(row, r))
+        window.clearTimeout(kbRowSelTimer.current)
+        kbRowSelTimer.current = window.setTimeout(() => onRowSelect?.(row), 180)
+      }
+      // keep the cell in view: below the sticky header, right of the frozen columns
+      const el = box.querySelector<HTMLElement>(`td[data-cell-r="${r}"][data-cell-c="${c}"]`)
+        ?? box.querySelector<HTMLElement>(`td[data-cell-r="${r}"]`)
+      if (el) {
+        const br = box.getBoundingClientRect(), er = el.getBoundingClientRect()
+        const headH = box.querySelector('thead')?.getBoundingClientRect().height ?? 0
+        if (er.top < br.top + headH) box.scrollTop -= (br.top + headH - er.top)
+        else if (er.bottom > br.bottom) box.scrollTop += (er.bottom - br.bottom)
+        const frozenW = [...box.querySelectorAll<HTMLElement>(`td[data-cell-r="${r}"]`)].filter(td => getComputedStyle(td).position === 'sticky' && td !== el)
+          .reduce((s, td) => s + td.getBoundingClientRect().width, 0) + (showCheckbox ? 50 : 0)
+        const isFrozen = getComputedStyle(el).position === 'sticky'
+        if (!isFrozen && er.left < br.left + frozenW) box.scrollLeft -= (br.left + frozenW - er.left)
+        else if (er.right > br.right) box.scrollLeft += (er.right - br.right)
+      }
+    }
+    window.addEventListener('keydown', onKey)
+    return () => { window.removeEventListener('keydown', onKey); window.clearTimeout(kbRowSelTimer.current) }
+  })
 
   // Card Merge Rows: runs of consecutive records with the same merge key (rowNo = 1, 2, 3 … in screen order);
   // runs: leader index → its records · skip: the merged records after the leader (no card of their own)
@@ -9342,7 +9446,7 @@ thead th{border-color:rgba(255,255,255,.4)}
                   <span style={{ fontSize: isTop ? 11 : 12, fontWeight:600, color:'#374151', whiteSpace:'nowrap' }}>{liveCaption(p.paramCaption, paramValues, svc?.variables) || p.paramName}</span>
                 )}
                 <div style={{ minWidth: p.paramDataType === 'date' ? 150 : p.paramModeOfEntry?.toLowerCase() === 'button' ? 'auto' : 130, maxWidth: p.paramModeOfEntry?.toLowerCase() === 'button' ? 'none' : 220 }}>
-                  <ParamField p={p} value={paramValues[p.paramName] ?? ''} onChange={v => onParamChange(p.paramName, v)} appVars={svc?.variables ?? {}} fed={fedNames.has(String(p.paramName).toLowerCase())} app={app ?? ''} allValues={paramValues} onParamChange={onParamChange} onApplyParams={(overrides) => handleApply(overrides)} />
+                  <ParamField p={p} value={paramValues[p.paramName] ?? ''} onChange={v => onParamChange(p.paramName, v)} appVars={svc?.variables ?? {}} fed={fedNames.has(String(p.paramName).toLowerCase())} app={app ?? ''} allValues={paramValues} onParamChange={onParamChange} onParamHidden={setParamHidden} onApplyParams={(overrides) => handleApply(overrides)} />
                 </div>
               </div>
             ))}
@@ -9561,6 +9665,7 @@ thead th{border-color:rgba(255,255,255,.4)}
                 if (c.dataType === 'numeric' && !subChipWorthy(cellValueFor(c, row, origIdx, origIdx))) return null   // 0 / empty: nothing to break down
                 const d = subDefs.find(x => x.name === c.subReport)
                 if (!d || !d.collapsed) return null
+                if (!subShowFor(d, row)) return null   // Show When is false for this row
                 const open = subIsOpen(origIdx, d)
                 const lz = isLazySub(d) ? subRowData[subRowKey(row, d)] : undefined
                 const cnt = isLazySub(d)
@@ -9580,6 +9685,7 @@ thead th{border-color:rgba(255,255,255,.4)}
               const cardSubs = (row: any, origIdx: number) => {
                 if (!subOn) return null
                 const items = subDefs.map(d => {
+                  if (!subShowFor(d, row)) return null
                   if (d.collapsed && !subIsOpen(origIdx, d)) return null
                   const st = isLazySub(d) ? subRowData[subRowKey(row, d)] : subData[d.name!]
                   const kids = isLazySub(d)
@@ -9896,7 +10002,11 @@ thead th{border-color:rgba(255,255,255,.4)}
                     const empty = isBlank(rawVal) || (c.dataType !== 'image' && formatValue(rawVal, c) === '')
                     const editable = !!c.editableCell
                     if (imgStacked.has(c.cname)) return null                       // shown beside the photo
-                    if (c.dataType === 'image' && (c.stackCols ?? []).length && !imgList(rawVal).length) return null   // no photo here
+                    // no photo here: the stacked fields show in their own place — but only the ones that ARE in the
+                    // card. Hidden stacked columns (Budget Preparation: ordqty, uom, ystatus1 … all hidden) would then
+                    // show nowhere, so the image column keeps listing them (without the photo), like the PDF / export.
+                    if (c.dataType === 'image' && (c.stackCols ?? []).length && !imgList(rawVal).length
+                      && (c.stackCols ?? []).every(sc => (visCols as ColDef[]).some(vc => vc.cname === sc))) return null
                     // "Card: Hide Empty Fields" (default on): a field with no value is not shown at all
                     if (empty && !editable && (report as any)?.cardHideEmpty !== false && !(c.stackCols ?? []).some(sc => !isBlank(row[sc]))) return null
                     if (cardClosedNow) { if (cardShownOne) return null; cardShownOne = true }
@@ -10744,6 +10854,7 @@ thead th{border-color:rgba(255,255,255,.4)}
                           {subOn && c.subReport && (() => {
                             const d = subDefs.find(x => x.name === c.subReport)
                             if (!d || !d.collapsed) return null
+                            if (!subShowFor(d, row)) return null   // Show When is false for this row
                             // a number cell that is 0 / empty has nothing to break down (Ageing bucket 0.00) → no chip
                             if (c.dataType === 'numeric' && !subChipWorthy(rawVal)) return null
                             const open = subIsOpen(origIdx, d)
@@ -10903,7 +11014,7 @@ thead th{border-color:rgba(255,255,255,.4)}
                     // several sub reports open under this row → side by side when they fit
                     // (wrapping when not); one sub report renders exactly as before
                     const items = subDefs.map(d => {
-                    const shown = !d.collapsed || subIsOpen(origIdx, d)
+                    const shown = subShowFor(d, row) && (!d.collapsed || subIsOpen(origIdx, d))
                     if (!shown) return null
                     // Load On Click reads its own per-row result; the others
                     // take their bucket out of the one page-level query.
@@ -11412,7 +11523,7 @@ thead th{border-color:rgba(255,255,255,.4)}
           onApply={() => handleApply()}
           onCancel={()=>{ setParamModalOpen(false); if(!executed) safeSetParamValues(initParams()) }}
           cols={(report.paramColumn || 1) as 1|2|3|4}
-          appVars={svc?.variables ?? {}} fedNames={fedNames}
+          appVars={svc?.variables ?? {}} fedNames={fedNames} onParamHidden={setParamHidden}
         />
       )}
     </div>

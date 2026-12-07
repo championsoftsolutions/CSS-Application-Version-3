@@ -2,7 +2,7 @@
 // Pure React/TS form state manager — no Formily, no @bss/* dependencies.
 // Mirrors the FormService.tsx API surface from the full BSS platform.
 
-import { apiInstance, queryData, executeSQL } from '../../api'
+import { apiInstance, queryData, executeSQL, fieldSqlRef } from '../../api'
 import { findPrintDesign, DESIGN_PREFIX } from '../print/designPrint'
 export type PrintMode = 'preview' | 'tab' | 'silent'
 import { emit } from '../../services/eventBus'
@@ -85,6 +85,7 @@ export interface IDocument {
   rowEntry?: 'grid' | 'popup' | 'both'
   rowEntryCols?: number    // popup form columns (1-4, default 2)
   rowEntryWidth?: number   // popup width in px (default 720)
+  mobileCols?: number      // mobile view (< 768px): Row Entry popup columns (1-4, default 1)
   rowControl?: string; deleteControl?: string
   allowNewRow: boolean; allowDelRow: boolean; allowEmpty: boolean
   allowChanges: boolean; events?: Record<string, string>
@@ -131,6 +132,8 @@ export interface IFormMeta {
   partition?: { enabled?: boolean; method?: 'list' | 'range'; field?: string; interval?: 'month' | 'year'; filterVar?: string }
   /** Form Properties → Cancel: opened records get a Cancel button (marks cancel = 'T') */
   allowCancel?: boolean
+  /** Form Properties → notes for the AI that reads a bill on 📄 Fill from invoice (form/service/invoiceFill.ts) */
+  aiFillHint?: string
   /** From the server: tables that really are partitioned → { field, cols: { table: partition column } } */
   partitionActive?: { field: string; cols: Record<string, string> }
   mobileLayout?: string; tabletLayout?: string
@@ -154,7 +157,7 @@ export interface IFormMeta {
   events: Record<string, string>
   buttons: {
     showNew: boolean; showSave: boolean; showDelete: boolean; showSearch: boolean
-    showListView: boolean; showPrint: boolean; showAttachment: boolean; showTask: boolean
+    showListView: boolean; showPrint: boolean; showAttachment: boolean; showTask: boolean; showAiFill?: boolean
     showAudit?: boolean
   }
   functions?: { exports: string[]; code: string }
@@ -1677,7 +1680,7 @@ async function runActionCommand(
                 else currentVals[pn] = v ?? null
               })
               try {
-                const res = await queryData(svc.appName, fs.sql.sql, currentVals)
+                const res = await queryData(svc.appName, fs.sql.sql, currentVals, undefined, fieldSqlRef(svc.schema?.name, fs))
                 const rows: any[] = res.data?.rows ?? res.data?.data ?? []
                 if (!rows.length) return                         // keep whatever was there
                 const srcField = fs.sql.sourceField?.toUpperCase() ?? ''
@@ -2329,7 +2332,7 @@ async function runActionCommand(
                         const ck = `${fs.name}|${JSON.stringify(prm)}`
                         if (!rowOptsCache[ck]) {
                           try {
-                            const res = await queryData(svc.appName, fs.sql.sql, prm, {}, { noCache: true })
+                            const res = await queryData(svc.appName, fs.sql.sql, prm, {}, { noCache: true, ...fieldSqlRef(svc.schema?.name, fs) })
                             rowOptsCache[ck] = optsFromRows(fs, res.data?.rows ?? res.data?.data ?? [])
                           } catch (e) {
                             rowOptsCache[ck] = []
@@ -2871,7 +2874,7 @@ export class FormService {
           let val: any = null
           if (!missing) {
             try {
-              const res: any = await queryData(this.appName, String(f.sql.sql).trim().replace(/;+$/, ''), params)
+              const res: any = await queryData(this.appName, String(f.sql.sql).trim().replace(/;+$/, ''), params, undefined, fieldSqlRef(this.schema?.name, f))
               const r0 = (res?.data?.rows ?? [])[0]
               val = r0 ? (Object.values(r0)[0] ?? null) : null
             } catch { continue }
@@ -2899,15 +2902,17 @@ export class FormService {
    * in-flight field event / SQL-expression / AutoGenerate update. Without this, changing
    * the branch and pressing Ctrl+S at once saved the OLD prefix and document number.
    */
-  async _settlePendingCalcs(): Promise<void> {
+  // waitEvents = false for a save started by a script: the script is itself a pending field event
+  // (a button's OnClick action), so waiting for the field events would wait for the script → deadlock
+  async _settlePendingCalcs(waitEvents = true): Promise<void> {
     try {
-      await this.flushFieldEvents()
+      if (waitEvents) await this.flushFieldEvents()
       if (this._sqlExprTimer) {
         clearTimeout(this._sqlExprTimer); this._sqlExprTimer = null
         const changed = await this.resolveSQLExprFields()
         await this.resolveAutoGenerateFields(changed ?? [])
       }
-      await this.flushFieldEvents()
+      if (waitEvents) await this.flushFieldEvents()
     } catch (e: any) { console.warn('[save] pending calculations:', e?.message) }
   }
 
@@ -3375,7 +3380,8 @@ export class FormService {
       if (existing) return existing
     }
     this._loadDsInFlight.add(fieldName)
-    const promise = queryData(this.appName, sql, params, paramTypes, { fieldname: fieldName } as any)
+    // formname: the server takes this field's SQL from the saved form — the SQL is not sent
+    const promise = queryData(this.appName, sql, params, paramTypes, { fieldname: fieldName, formname: String(this.schema?.name ?? '').trim() || undefined } as any)
       .then(res => res.data?.rows ?? res.data?.data ?? [])
       .catch(e => { this._loadDsInFlight.delete(fieldName); this._inflightPromises.delete(fieldName); throw e })
       .finally(() => {
@@ -3647,7 +3653,7 @@ export class FormService {
         })
 
         this._loadDsInFlight.add(f.name)  // mark in-flight (blocks loadDatasource & useFieldOptions too)
-        const res = await queryData(this.appName, f.sql.sql, boundParams)
+        const res = await queryData(this.appName, f.sql.sql, boundParams, undefined, fieldSqlRef(this.schema?.name, f))
         const rows: any[] = res.data?.rows ?? res.data?.data ?? []
         if (!rows.length) { if (!this._isOpenForm) this._loadDsInFlight.delete(f.name); continue }
 
@@ -5218,7 +5224,7 @@ export class FormService {
         const liveExtra = (isLiveField && searchColsForDs.length > 0 && !sqlHasSearch)
           ? { search: '', searchCols: searchColsForDs, limit: 200 }
           : undefined
-        const res = await queryData(svc.appName, fs.sql.sql, snap, {}, liveExtra)
+        const res = await queryData(svc.appName, fs.sql.sql, snap, {}, { ...(liveExtra ?? {}), ...fieldSqlRef(svc.schema?.name, fs) })
         const rows: any[] = res.data?.rows ?? res.data?.data ?? []
         const srcField = (fs.sql.sourceField ?? '').toLowerCase()
         const opts = rows.map((row: any) => {
@@ -6130,7 +6136,7 @@ export class FormService {
               }
               if (hasMissing) continue
               try {
-                const res = await queryData(svc.appName, sf.sql.sql, bindParams)
+                const res = await queryData(svc.appName, sf.sql.sql, bindParams, undefined, fieldSqlRef(svc.schema?.name, sf))
                 const rows2: any[] = res.data?.rows ?? []
                 if (rows2.length > 0) {
                   passResolved[sf.name] = Object.values(rows2[0])[0] ?? null
@@ -6349,23 +6355,23 @@ export class FormService {
       // are uploaded once the record id is known — BEFORE newForm() wipes them — and the
       // promise is returned so `await form.save()` really waits.
       save() {
-        return svc.saveForm().then(() => svc._uploadStagedAttachments(Number(svc.values.recid ?? 0)))
+        return svc.saveForm({ fromScript: true }).then(() => svc._uploadStagedAttachments(Number(svc.values.recid ?? 0)))
       },
       saveandclear() {
-        return svc.saveForm()
+        return svc.saveForm({ fromScript: true })
           .then(() => svc._uploadStagedAttachments(Number(svc.values.recid ?? 0)))
           .then(() => svc.newForm())
           .catch((e: any) => { console.warn('[form.saveandclear]', e?.message) })
       },
       savenew() {
-        return svc.saveForm()
+        return svc.saveForm({ fromScript: true })
           .then(() => svc._uploadStagedAttachments(Number(svc.values.recid ?? 0)))
           .then(() => svc.newForm())
           .catch((e: any) => { console.warn('[form.savenew]', e?.message) })
       },
       clear() { svc.newForm() },
       new() { svc.newForm() },
-      forceSave: () => svc.forceSave(),
+      forceSave: () => svc.forceSave({ fromScript: true }),
       refresh() { svc.notify() },
       alert(msg: string) { alert(msg) },
       confirm(msg: string) { return window.confirm(msg) },
@@ -7067,7 +7073,7 @@ export class FormService {
         getValue: () => this.values[name],
         setValue: (v: any) => this.setFieldValue(name, v),
       }),
-      save: () => this.saveForm(),
+      save: () => this.saveForm({ fromScript: true }),
       refresh: () => this.notify(),
       alert: (msg: string) => alert(msg),
       setVariable: (name: string, value: any) => { (this.appVars as any)[name] = value },
@@ -7238,7 +7244,7 @@ export class FormService {
         getValue: () => this.values[name],
         setValue: (v: any) => this.setFieldValue(name, v),
       }),
-      save: () => this.saveForm(),
+      save: () => this.saveForm({ fromScript: true }),
       refresh: () => this.notify(),
       alert: (msg: string) => alert(msg),
       setVariable: (name: string, value: any) => { (this.appVars as any)[name] = value },
@@ -7982,7 +7988,7 @@ export class FormService {
       }
       console.debug('[FormService][CrossDC SVR] field:', f.name, 'boundParams:', boundParams)
       try {
-        const res = await queryData(this.appName, f.sql.sql, boundParams)
+        const res = await queryData(this.appName, f.sql.sql, boundParams, undefined, fieldSqlRef(this.schema?.name, f))
         const rows: any[] = (res as any)?.data?.rows ?? (res as any)?.data?.data ?? []
         console.debug('[FormService][CrossDC SVR] rows:', rows.length, 'for', f.name)
         if (rows.length > 0) {
@@ -8325,7 +8331,7 @@ export class FormService {
           // - skips PII masking (returns plain decrypted values for cname, etc.)
           // - triggers ENC-column scan when plain-text param doesn't match encrypted DB column
           // NOTE: we do NOT pass fieldname here — fieldname=popup display query → masked
-          const res = await queryData(this.appName, f.sql.sql, boundParams, boundParamTypes, { _svrQuery: f.name } as any)
+          const res = await queryData(this.appName, f.sql.sql, boundParams, boundParamTypes, { _svrQuery: f.name, formname: fieldSqlRef(this.schema?.name, f).formname } as any)
           const rows: any[] = res.data?.rows ?? res.data?.data ?? []
           if (rows.length > 0) {
             const firstRow = rows[0]
@@ -8622,7 +8628,7 @@ export class FormService {
         if (!opts) {
           let fetched: any[] = []
           try {
-            const res = await queryData(this.appName, f.sql.sql.trim().replace(/;+$/, ''), boundParams, boundTypes)
+            const res = await queryData(this.appName, f.sql.sql.trim().replace(/;+$/, ''), boundParams, boundTypes, fieldSqlRef(this.schema?.name, f))
             fetched = res.data?.rows ?? res.data?.data ?? []
           } catch (e) {
             console.warn(`[LinkGrid] ${key} lookup failed:`, e)
@@ -8744,7 +8750,7 @@ export class FormService {
             : (raw === true ? 'Yes' : raw === false ? 'No' : raw)
         }
         try {
-          const res = await queryData(this.appName, srcSchema.sql.sql, bind)
+          const res = await queryData(this.appName, srcSchema.sql.sql, bind, undefined, fieldSqlRef(this.schema?.name, srcSchema))
           const rows: any[] = res.data?.rows ?? res.data?.data ?? []
           const srcField = String(srcSchema.sql.sourceField ?? '').toUpperCase()
           opts = rows.map((r: any) => {
@@ -8831,7 +8837,7 @@ export class FormService {
       if (missingParam) continue
 
       try {
-        const res = await queryData(this.appName, f.sql.sql.trim().replace(/;+$/, ''), boundParams, boundParamTypes)
+        const res = await queryData(this.appName, f.sql.sql.trim().replace(/;+$/, ''), boundParams, boundParamTypes, fieldSqlRef(this.schema?.name, f))
         const qrows: any[] = res.data?.rows ?? []
         if (!qrows.length) continue
 
@@ -8964,7 +8970,7 @@ export class FormService {
         }
         if (!paramsOk) continue
         try {
-          const res = await queryData(this.appName, hf.sql.sql.trim().replace(/;+$/, ''), hParams)
+          const res = await queryData(this.appName, hf.sql.sql.trim().replace(/;+$/, ''), hParams, undefined, fieldSqlRef(this.schema?.name, hf))
           const rows: any[] = res.data?.rows ?? res.data?.data ?? []
           if (!rows.length) continue
           const cols = Object.keys(rows[0])
@@ -9104,7 +9110,7 @@ export class FormService {
             if (sf?.fieldType) ptypes[p] = sf.fieldType
           }
           try {
-          const res = await queryData(this.appName, field.sql.sql.trim().replace(/;+$/, ''), params, ptypes)
+          const res = await queryData(this.appName, field.sql.sql.trim().replace(/;+$/, ''), params, ptypes, fieldSqlRef(this.schema?.name, field))
             const opts: any[] = res.data?.rows ?? res.data?.data ?? []
             if (!opts.length) continue
 
@@ -9400,7 +9406,7 @@ export class FormService {
             boundParams[p] = pVal
           }
 
-          const res = await queryData(this.appName, f.sql.sql.trim().replace(/;+$/, ''), boundParams, boundParamTypes)
+          const res = await queryData(this.appName, f.sql.sql.trim().replace(/;+$/, ''), boundParams, boundParamTypes, fieldSqlRef(this.schema?.name, f))
           const rows: any[] = res.data?.rows ?? res.data?.data ?? []
 
           // Resolution strategy:
@@ -9608,7 +9614,7 @@ export class FormService {
           if (missingParam) continue
 
           try {
-            const res = await queryData(this.appName, f.sql.sql.trim().replace(/;+$/, ''), boundParams, boundParamTypes)
+            const res = await queryData(this.appName, f.sql.sql.trim().replace(/;+$/, ''), boundParams, boundParamTypes, fieldSqlRef(this.schema?.name, f))
             const qrows: any[] = res.data?.rows ?? []
             if (!qrows.length) continue
 
@@ -10560,7 +10566,7 @@ export class FormService {
 
   // ── setGridRows ───────────────────────────────────────────────────────────
 
-  setGridRows(tableName: string, rows: any[], changedFieldName?: string, changedRowIdx?: number, skipExprEval = false) {
+  setGridRows(tableName: string, rows: any[], changedFieldName?: string, changedRowIdx?: number, skipExprEval = false, skipFieldEvent = false) {
     const gridDoc = this.schema.documents.find(d => (d.asGrid || d.asPopGrid) && d.tableName === tableName)
     if (!gridDoc) return
     // fillData rules triggered while resolving rows below — applied together after the
@@ -11068,10 +11074,21 @@ export class FormService {
       // actual pre-change state captured before this setGridRows call mutated anything.
       const compareBase = _preChangeRows ?? rows
       const changedGridExprFields: string[] = []
-      for (let i = 0; i < Math.min(compareBase.length, updatedRows.length); i++) {
+      // The edited cell itself fires below (changedFieldName / changedRowIdx) — an expr field the
+      // user changed (Order Registration dc3 combo, expression "color") fired its OnFieldValueChange
+      // twice. A pop sub grid passes its LOCAL row index, so when only one row's value of the edited
+      // field changed, that row is the edited cell; otherwise match the index.
+      const nRows = Math.min(compareBase.length, updatedRows.length)
+      const editedFieldRows: number[] = []
+      if (changedRowIdx !== undefined && rowExprFields.some(f => f.name === changedFieldName)) {
+        for (let i = 0; i < nRows; i++) if (updatedRows[i][changedFieldName] !== compareBase[i]?.[changedFieldName]) editedFieldRows.push(i)
+      }
+      for (let i = 0; i < nRows; i++) {
         for (const f of rowExprFields) {
           if (updatedRows[i][f.name] !== compareBase[i]?.[f.name]) {
-            void this.fireFieldEvent(f.name, 'valueChange', i)
+            const firedBelow = f.name === changedFieldName && changedRowIdx !== undefined &&
+              (editedFieldRows.length === 1 || i === changedRowIdx)
+            if (!firedBelow) void this.fireFieldEvent(f.name, 'valueChange', i)
             if (!changedGridExprFields.includes(f.name)) changedGridExprFields.push(f.name)
           }
         }
@@ -11281,7 +11298,9 @@ export class FormService {
         this._applyGridFillData(gridDoc.name, changedFieldName, changedVal, changedRowIdx)
       }
       // fireFieldEvent fires scheme actions + API calls for the changed field with row context
-      this.fireFieldEvent(changedFieldName, 'valueChange', changedRowIdx, _capturedOldValue)
+      // (skipFieldEvent: the caller already fired it for this same value — e.g. the pop sub grid's
+      //  600ms "final" commit after the quick commit)
+      if (!skipFieldEvent) this.fireFieldEvent(changedFieldName, 'valueChange', changedRowIdx, _capturedOldValue)
     }
 
     // ── Cross-DC expr re-evaluation ──────────────────────────────────────────
@@ -11995,13 +12014,14 @@ export class FormService {
 
   // ── saveForm ──────────────────────────────────────────────────────────────
   // forceSave — bypasses modified check, used by OnDataLoad to save recalculated values
-  async forceSave() {
+  async forceSave(opts: { fromScript?: boolean } = {}) {
     if (this.isSaving) return
     this.modified = true   // mark modified so canSave passes
-    try { await this.saveForm() } catch(e) { this.modified = false; throw e }
+    try { await this.saveForm(opts) } catch(e) { this.modified = false; throw e }
   }
 
-  async saveForm() {
+  /** fromScript: called by an action script (form.save / form.forceSave …) — do not wait for field events */
+  async saveForm(opts: { fromScript?: boolean } = {}) {
     if (this.readonly) throw new Error('Form is read-only')
     if (!this.canSave) throw new Error('Save not allowed')
     if (this.isSaving) throw new Error('Already saving')
@@ -12020,7 +12040,7 @@ export class FormService {
       }
     }
 
-    await this._settlePendingCalcs()   // the values validated and saved are the settled ones
+    await this._settlePendingCalcs(!opts.fromScript)   // the values validated and saved are the settled ones
     await this.onBeforeSave()
 
     this.isSaving = true

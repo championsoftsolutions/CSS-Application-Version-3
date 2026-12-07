@@ -1,7 +1,7 @@
 import { useState, useEffect, useCallback, useRef } from 'react'
 import FormDesigner from './designer'
 import { useAuthStore } from '../../store/auth'
-import { getForms, createForm, saveFormFull, getFormData, deletePage, getTableNames } from '../../api'
+import { getForms, createForm, saveFormFull, getFormData, deleteForm, getTableNames } from '../../api'
 import api from '../../api'
 import toast from 'react-hot-toast'
 import { convertOldSchemas } from './convertOldSchema'
@@ -21,6 +21,29 @@ interface ImportOldResult {
 }
 
 const PAGE_SIZE = 10
+
+// New Form: suggest a 6-char form name from the caption — 3 letters of the first word + the first letter of
+// the next words ("Supplier Bill Receipt" → supbr); a digit at the end when the name is taken
+function suggestFormName(caption: string, taken: string[]): string {
+  const words = caption.toLowerCase().replace(/[^a-z0-9 ]/g, ' ').split(/\s+/).filter(Boolean)
+  if (!words.length) return ''
+  let base = words.length === 1 ? words[0].slice(0, 6) : (words[0].slice(0, 3) + words.slice(1).map(w => w[0]).join('')).slice(0, 6)
+  if (/^[0-9]/.test(base)) base = ('f' + base).slice(0, 6)
+  const used = new Set(taken.map(n => String(n).trim().toLowerCase()))
+  if (!used.has(base)) return base
+  for (let i = 1; i <= 9; i++) {
+    const n = base.slice(0, 5) + i
+    if (!used.has(n)) return n
+  }
+  return base
+}
+const nfLabel: React.CSSProperties = { display: 'block', fontSize: 11, fontWeight: 700, color: '#374151', marginBottom: 6, letterSpacing: '0.05em', textTransform: 'uppercase' }
+const nfInput = (err: boolean): React.CSSProperties => ({
+  width: '100%', padding: '10px 12px', borderRadius: 8, fontSize: 14, outline: 'none', boxSizing: 'border-box',
+  fontFamily: "'Outfit', sans-serif", border: `1.5px solid ${err ? '#ca0c45' : '#d9dee8'}`, color: '#111', background: '#fff', transition: 'border-color .15s',
+})
+const nfError: React.CSSProperties = { color: '#ca0c45', fontSize: 11.5, marginTop: 5 }
+const nfHint: React.CSSProperties = { fontSize: 11.5, color: '#6b7280', marginTop: 5 }
 const LAYOUTS   = ['single', 'grid', 'tab', 'wizard', 'master-detail']
 
 export default function FormsPage() {
@@ -37,13 +60,15 @@ export default function FormsPage() {
   const [formName, setFormName]     = useState('')
   const [formCaption, setFormCaption] = useState('')
   const [formLayout, setFormLayout] = useState('single')
+  const [formTemplate, setFormTemplate] = useState<'header' | 'grid'>('header')
+  const [nameTouched, setNameTouched] = useState(false)   // the developer typed the name → stop suggesting
   const [saving, setSaving]         = useState(false)
   const [nameError, setNameError]   = useState('')
   const [captionError, setCaptionError] = useState('')
 
   // Designer
   const [designerOpen, setDesignerOpen]   = useState(false)
-  const [designerForm, setDesignerForm]   = useState<{name:string;caption:string} | null>(null)
+  const [designerForm, setDesignerForm]   = useState<{name:string;caption:string;template?:'grid'} | null>(null)
   const [designerData, setDesignerData]   = useState<any | null>(null)
   const [loadingDesigner, setLoadingDesigner] = useState(false)
 
@@ -223,6 +248,7 @@ export default function FormsPage() {
     if (!selectedApp) { toast.error('Select an application first'); return }
     setFormName(''); setFormCaption('')
     setNameError(''); setCaptionError('')
+    setNameTouched(false); setFormTemplate('header')
     setModalOpen(true)
   }
 
@@ -262,7 +288,7 @@ export default function FormsPage() {
     } catch { /* table check unavailable — let the designer catch it on save */ }
 
     setModalOpen(false)
-    setDesignerForm({ name, caption })
+    setDesignerForm({ name, caption, template: formTemplate === 'grid' ? 'grid' : undefined })
     setDesignerOpen(true)
   }
 
@@ -454,10 +480,10 @@ export default function FormsPage() {
     <div style={{ display: 'flex', flexDirection: 'column', height: '100%', fontFamily: "'Outfit', sans-serif" }}>
 
       {/* ── Toolbar ── */}
-      <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', marginBottom: 16 }}>
-        <h2 style={{ fontWeight: 700, fontSize: 20, color: '#111827', margin: 0 }}>Screen List</h2>
-        <div style={{ display: 'flex', gap: 8, alignItems: 'center' }}>
-          <div style={{ position: 'relative' }}>
+      <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', flexWrap: 'wrap', gap: 10, marginBottom: 16 }}>
+        <h2 style={{ fontWeight: 700, fontSize: 20, color: '#111827', margin: 0, whiteSpace: 'nowrap' }}>Screen List</h2>
+        <div className="forms-tb" style={{ display: 'flex', gap: 8, alignItems: 'center', flexWrap: 'wrap' }}>
+          <div className="forms-tb-search" style={{ position: 'relative' }}>
             <span style={{ position: 'absolute', left: 10, top: '50%', transform: 'translateY(-50%)', color: '#9ca3af', fontSize: 13 }}>🔍</span>
             <input value={searchInput} onChange={e => setSearchInput(e.target.value)}
               onKeyDown={e => { if (e.key === 'Enter') { setSearch(searchInput); setPage(1) } }}
@@ -573,135 +599,154 @@ export default function FormsPage() {
         )}
       </div>
 
-      {/* ── New Form Modal ── */}
+      {/* ── New Form Modal: caption → suggested name → starting layout ── */}
       {modalOpen && (
         <div style={{
           position: 'fixed', inset: 0, zIndex: 1000,
-          background: 'rgba(0,0,0,.45)', backdropFilter: 'blur(3px)',
-          display: 'flex', alignItems: 'center', justifyContent: 'center',
-        }} onClick={e => e.target === e.currentTarget && setModalOpen(false)}>
-          <div style={{
-            background: '#fff', borderRadius: 12, width: 400,
-            boxShadow: '0 20px 60px rgba(0,0,0,.2)',
-            overflow: 'hidden', animation: 'popIn .18s ease',
+          background: 'rgba(15,23,42,.45)', backdropFilter: 'blur(3px)',
+          display: 'flex', alignItems: 'center', justifyContent: 'center', padding: 16,
+        }} onMouseDown={e => e.target === e.currentTarget && setModalOpen(false)}
+           onKeyDown={e => { if (e.key === 'Escape') setModalOpen(false) }}>
+          <div role="dialog" aria-modal="true" aria-labelledby="nf-title" style={{
+            background: '#fff', borderRadius: 14, width: 480, maxWidth: '100%',
+            boxShadow: '0 24px 64px rgba(15,23,42,.22)', overflow: 'hidden', animation: 'popIn .18s ease',
           }}>
-            <div style={{
-              display: 'flex', alignItems: 'center', justifyContent: 'space-between',
-              padding: '14px 20px', borderBottom: '1px solid #e5e7eb', background: '#f9fafb',
-            }}>
-              <div style={{ display: 'flex', alignItems: 'center', gap: 10 }}>
+            <div style={{ display: 'flex', alignItems: 'flex-start', justifyContent: 'space-between', padding: '18px 22px 14px', borderBottom: '1px solid #eef0f4' }}>
+              <div style={{ display: 'flex', alignItems: 'center', gap: 12 }}>
                 <div style={{
-                  width: 30, height: 30, borderRadius: 7,
-                  background: 'rgba(7,71,189,.1)', border: '1px solid rgba(7,71,189,.2)',
-                  display: 'flex', alignItems: 'center', justifyContent: 'center',
-                  color: '#0747bd', fontSize: 14,
-                }}>▦</div>
-                <span style={{ fontWeight: 700, fontSize: 14, color: '#111827' }}>New Form</span>
+                  width: 36, height: 36, borderRadius: 9, background: '#eff4ff', border: '1px solid #dbe6ff',
+                  display: 'flex', alignItems: 'center', justifyContent: 'center', color: '#0747bd',
+                }}>
+                  <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
+                    <rect x="3" y="3" width="18" height="18" rx="2" /><path d="M3 9h18M9 21V9" /><path d="M15 13v6M12 16h6" />
+                  </svg>
+                </div>
+                <div>
+                  <div id="nf-title" style={{ fontWeight: 700, fontSize: 15, color: '#111827' }}>Create a new form</div>
+                  <div style={{ fontSize: 12, color: '#6b7280', marginTop: 2 }}>in <b style={{ color: '#374151' }}>{selectedApp}</b> · you design the fields next</div>
+                </div>
               </div>
-              <button onClick={() => setModalOpen(false)} style={{
-                background: 'none', border: 'none', cursor: 'pointer',
-                color: '#9ca3af', fontSize: 17, padding: 4, borderRadius: 4,
+              <button type="button" aria-label="Close" onClick={() => setModalOpen(false)} style={{
+                background: 'none', border: 'none', cursor: 'pointer', color: '#9ca3af', padding: 4, borderRadius: 6, display: 'flex',
               }}
                 onMouseEnter={e => e.currentTarget.style.color = '#374151'}
                 onMouseLeave={e => e.currentTarget.style.color = '#9ca3af'}
-              >✕</button>
+              >
+                <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" aria-hidden="true"><path d="M18 6L6 18M6 6l12 12" /></svg>
+              </button>
             </div>
-            <form onSubmit={handleCreateForm} style={{ padding: '22px 20px 20px' }}>
+
+            <form onSubmit={handleCreateForm} style={{ padding: '18px 22px 20px' }}>
+              {/* Caption first — the name is suggested from it */}
               <div style={{ marginBottom: 16 }}>
-                <label style={{
-                  display: 'flex', alignItems: 'center', justifyContent: 'space-between',
-                  fontSize: 11, fontWeight: 600, color: '#374151',
-                  marginBottom: 6, letterSpacing: '0.05em', textTransform: 'uppercase',
-                }}>
-                  <span>Form Name <span style={{ color: '#ca0c45' }}>*</span></span>
+                <label htmlFor="nf-caption" style={nfLabel}>Caption <span style={{ color: '#ca0c45' }}>*</span></label>
+                <input
+                  id="nf-caption"
+                  value={formCaption}
+                  autoFocus
+                  onChange={e => {
+                    const v = e.target.value
+                    setFormCaption(v); setCaptionError('')
+                    if (!nameTouched) { setFormName(suggestFormName(v, forms.map(f => f.name))); setNameError('') }
+                  }}
+                  placeholder="e.g. Supplier Bill Receipt"
+                  style={nfInput(!!captionError)}
+                  onFocus={e => { if (!captionError) e.currentTarget.style.borderColor = '#0747bd' }}
+                  onBlur={e => { if (!captionError) e.currentTarget.style.borderColor = '#d9dee8' }}
+                />
+                {captionError
+                  ? <div style={nfError}>{captionError}</div>
+                  : <div style={nfHint}>The title users see on the screen and in the menu</div>}
+              </div>
+
+              <div style={{ marginBottom: 18 }}>
+                <label htmlFor="nf-name" style={{ ...nfLabel, display: 'flex', justifyContent: 'space-between' }}>
+                  <span>Form name <span style={{ color: '#ca0c45' }}>*</span></span>
                   <span style={{
-                    fontSize: 10, fontWeight: 500,
-                    color: formName.length > 6 ? '#ca0c45' : formName.length >= 4 ? '#f59e0b' : '#9ca3af',
-                    fontFamily: "'JetBrains Mono', monospace",
-                  }}>
-                    {formName.length}/6
-                  </span>
+                    fontSize: 10.5, fontWeight: 500, textTransform: 'none', letterSpacing: 0,
+                    color: formName.length > 6 ? '#ca0c45' : '#9ca3af', fontFamily: "'JetBrains Mono', monospace",
+                  }}>{formName.length}/6</span>
                 </label>
                 <input
+                  id="nf-name"
                   value={formName}
                   maxLength={6}
                   onChange={e => {
-                    const v = e.target.value.replace(/[^a-z0-9_]/g, '').slice(0, 6)
-                    setFormName(v); setNameError('')
+                    const v = e.target.value.toLowerCase().replace(/[^a-z0-9_]/g, '').slice(0, 6)
+                    setFormName(v); setNameError(''); setNameTouched(v !== '')
                   }}
-                  placeholder="e.g. expjo"
-                  autoFocus
-                  style={{
-                    width: '100%', padding: '10px 14px', borderRadius: 8,
-                    fontSize: 14, outline: 'none', boxSizing: 'border-box',
-                    fontFamily: "'JetBrains Mono', monospace",
-                    border: `1.5px solid ${nameError ? '#ca0c45' : '#e5e7eb'}`,
-                    color: '#111', background: '#fff', transition: 'border-color .15s',
-                  }}
+                  placeholder="e.g. supbr"
+                  style={{ ...nfInput(!!nameError), fontFamily: "'JetBrains Mono', monospace" }}
                   onFocus={e => { if (!nameError) e.currentTarget.style.borderColor = '#0747bd' }}
-                  onBlur={e => { if (!nameError) e.currentTarget.style.borderColor = '#e5e7eb' }}
+                  onBlur={e => { if (!nameError) e.currentTarget.style.borderColor = '#d9dee8' }}
                 />
                 {nameError
-                  ? <div style={{ color: '#ca0c45', fontSize: 11, marginTop: 5, display: 'flex', alignItems: 'center', gap: 4 }}>
-                      <span>⚠</span> {nameError}
-                    </div>
-                  : <div style={{ fontSize: 11, color: '#9ca3af', marginTop: 5 }}>
-                      Lowercase letters, digits, _ only · max 6 chars
-                    </div>
-                }
+                  ? <div style={nfError}>{nameError}</div>
+                  : formName && forms.some(f => f.name.toLowerCase() === formName)
+                    ? <div style={nfError}>"{formName}" is already used by another form — change it</div>
+                    : <div style={nfHint}>{nameTouched ? '' : 'Suggested from the caption · '}Lowercase letters, digits, _ · up to 6 · also the header table name</div>}
               </div>
+
+              {/* Starting layout */}
               <div style={{ marginBottom: 22 }}>
-                <label style={{
-                  display: 'block', fontSize: 11, fontWeight: 600, color: '#374151',
-                  marginBottom: 6, letterSpacing: '0.05em', textTransform: 'uppercase',
-                }}>
-                  Caption <span style={{ color: '#ca0c45' }}>*</span>
-                </label>
-                <input
-                  value={formCaption}
-                  onChange={e => { setFormCaption(e.target.value); setCaptionError('') }}
-                  placeholder="e.g. Expense Journal"
-                  style={{
-                    width: '100%', padding: '10px 14px', borderRadius: 8,
-                    fontSize: 14, outline: 'none', boxSizing: 'border-box',
-                    fontFamily: "'Outfit', sans-serif",
-                    border: `1.5px solid ${captionError ? '#ca0c45' : '#e5e7eb'}`,
-                    color: '#111', background: '#fff', transition: 'border-color .15s',
-                  }}
-                  onFocus={e => { if (!captionError) e.currentTarget.style.borderColor = '#0747bd' }}
-                  onBlur={e => { if (!captionError) e.currentTarget.style.borderColor = '#e5e7eb' }}
-                />
-                {captionError && (
-                  <div style={{ color: '#ca0c45', fontSize: 11, marginTop: 5, display: 'flex', alignItems: 'center', gap: 4 }}>
-                    <span>⚠</span> {captionError}
-                  </div>
-                )}
+                <div style={nfLabel}>Start with</div>
+                <div role="radiogroup" aria-label="Start with" style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: 10 }}>
+                  {([
+                    { id: 'header', title: 'Header only', desc: 'Masters and simple entry screens' },
+                    { id: 'grid',   title: 'Header + grid', desc: 'Bills, orders — a header and item rows' },
+                  ] as const).map(o => {
+                    const on = formTemplate === o.id
+                    return (
+                      <button key={o.id} type="button" role="radio" aria-checked={on} onClick={() => setFormTemplate(o.id)} style={{
+                        textAlign: 'left', padding: 12, borderRadius: 10, cursor: 'pointer', fontFamily: 'inherit',
+                        border: `1.5px solid ${on ? '#0747bd' : '#e5e7eb'}`, background: on ? '#f5f8ff' : '#fff',
+                        boxShadow: on ? '0 0 0 3px rgba(7,71,189,.10)' : 'none', transition: 'border-color .15s, background .15s',
+                      }}>
+                        {/* mini preview */}
+                        <div aria-hidden="true" style={{ height: 46, borderRadius: 6, background: '#fff', border: '1px solid #e5e7eb', padding: 6, marginBottom: 9, display: 'flex', flexDirection: 'column', gap: 4 }}>
+                          <div style={{ display: 'flex', gap: 4 }}>
+                            <span style={{ flex: 1, height: 6, borderRadius: 2, background: on ? '#c7d7fb' : '#e5e7eb' }} />
+                            <span style={{ flex: 1, height: 6, borderRadius: 2, background: on ? '#c7d7fb' : '#e5e7eb' }} />
+                          </div>
+                          {o.id === 'header' ? (
+                            <div style={{ display: 'flex', gap: 4 }}>
+                              <span style={{ flex: 1, height: 6, borderRadius: 2, background: on ? '#c7d7fb' : '#e5e7eb' }} />
+                              <span style={{ flex: 1, height: 6, borderRadius: 2, background: on ? '#c7d7fb' : '#e5e7eb' }} />
+                            </div>
+                          ) : (
+                            <div style={{ flex: 1, borderRadius: 3, border: `1px solid ${on ? '#c7d7fb' : '#e5e7eb'}`, backgroundImage: `repeating-linear-gradient(180deg, transparent 0 6px, ${on ? '#dbe6ff' : '#eef0f4'} 6px 7px)` }} />
+                          )}
+                        </div>
+                        <div style={{ fontSize: 13, fontWeight: 700, color: on ? '#0747bd' : '#111827' }}>{o.title}</div>
+                        <div style={{ fontSize: 11.5, color: '#6b7280', marginTop: 2, lineHeight: 1.35 }}>{o.desc}</div>
+                      </button>
+                    )
+                  })}
+                </div>
               </div>
+
               <div style={{ display: 'flex', gap: 10, justifyContent: 'flex-end' }}>
                 <button type="button" onClick={() => setModalOpen(false)} style={{
-                  padding: '9px 22px', borderRadius: 8, border: '1px solid #e5e7eb',
-                  background: '#fff', color: '#374151', fontSize: 13, fontWeight: 500,
-                  cursor: 'pointer', fontFamily: "'Outfit', sans-serif", transition: 'background .15s',
+                  padding: '9px 20px', borderRadius: 8, border: '1px solid #d9dee8',
+                  background: '#fff', color: '#374151', fontSize: 13, fontWeight: 600,
+                  cursor: 'pointer', fontFamily: "'Outfit', sans-serif",
                 }}
                   onMouseEnter={e => e.currentTarget.style.background = '#f9fafb'}
                   onMouseLeave={e => e.currentTarget.style.background = '#fff'}
                 >Cancel</button>
                 <button type="submit" disabled={saving} style={{
-                  padding: '9px 28px', borderRadius: 8, border: 'none',
-                  background: saving ? '#6b9fef' : '#0747bd',
-                  color: '#fff', fontSize: 13, fontWeight: 700,
-                  cursor: saving ? 'wait' : 'pointer',
-                  fontFamily: "'Outfit', sans-serif",
+                  padding: '9px 22px', borderRadius: 8, border: 'none',
+                  background: saving ? '#6b9fef' : '#0747bd', color: '#fff', fontSize: 13, fontWeight: 700,
+                  cursor: saving ? 'wait' : 'pointer', fontFamily: "'Outfit', sans-serif",
                   boxShadow: saving ? 'none' : '0 2px 8px rgba(7,71,189,.3)',
-                  transition: 'all .15s',
                   display: 'flex', alignItems: 'center', gap: 7,
                 }}>
                   {saving ? (
                     <>
                       <span style={{ display: 'inline-block', width: 12, height: 12, border: '2px solid rgba(255,255,255,.3)', borderTopColor: '#fff', borderRadius: '50%', animation: 'spin .6s linear infinite' }} />
-                      Checking...
+                      Checking…
                     </>
-                  ) : 'OK'}
+                  ) : 'Create form'}
                 </button>
               </div>
             </form>
@@ -1091,6 +1136,7 @@ export default function FormsPage() {
         <FormDesigner
           formName={designerForm.name}
           formCaption={designerForm.caption}
+          template={designerForm.template}
           initialData={designerData}
           onClose={() => { setDesignerOpen(false); setDesignerData(null) }}
           onSave={async (data) => {
@@ -1098,15 +1144,17 @@ export default function FormsPage() {
               const { data: result } = await saveFormFull(selectedApp, data)
               if (result?.status === false) {
                 toast.error(result?.error?.message || 'Failed to save form')
-                return
+                return false
               }
               toast.success(`Form "${data.caption}" saved!`)
               loadForms(selectedApp)
+              return true
             } catch (err: any) {
               const msg = err.response?.data?.error?.message
                        || err.response?.data?.message
                        || 'Failed to save form'
               toast.error(msg)
+              return false
             }
           }}
           onOpenForm={(name: string, caption: string, data?: any) => {
@@ -1122,14 +1170,16 @@ export default function FormsPage() {
           }}
           onDelete={async () => {
             try {
-              await deletePage(selectedApp, designerForm.name)
-              toast.success(`Form "${designerForm.caption || designerForm.name}" deleted`)
+              const { data: dr } = await deleteForm(selectedApp, designerForm.name)
+              const dropped: string[] = dr?.droppedTables ?? []
+              toast.success(`Form "${designerForm.caption || designerForm.name}" deleted${dropped.length ? ` — tables dropped: ${dropped.join(', ')}` : ''}`)
               setDesignerOpen(false)
               setDesignerData(null)
               loadForms(selectedApp)
             } catch (err: any) {
-              const msg = err.response?.data?.message || 'Failed to delete form'
-              toast.error(msg)
+              // e.g. "Form not deleted — table could not be dropped: … constraint …" — the form stays open
+              const msg = err.response?.data?.message || err.response?.data?.error?.message || 'Failed to delete form'
+              toast.error(msg, { duration: 10000 })
             }
           }}
         />
@@ -1139,6 +1189,12 @@ export default function FormsPage() {
         @keyframes popIn { from { opacity:0; transform:scale(.95) translateY(-8px) } to { opacity:1; transform:scale(1) translateY(0) } }
         @keyframes spin   { to { transform: rotate(360deg) } }
         select option { background:#fff; color:#111; }
+        /* phones: toolbar wraps — full-width search, then the buttons */
+        @media (max-width: 767px) {
+          .forms-tb { width: 100%; }
+          .forms-tb-search { flex: 1 1 100%; }
+          .forms-tb-search input { width: 100% !important; box-sizing: border-box; }
+        }
       `}</style>
     </div>
   )

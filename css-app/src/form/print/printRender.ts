@@ -11,7 +11,7 @@
  * NOTE: duplicated in css-app/src/form/print/printRender.ts — keep identical.
  */
 import type { IPrintDesign, IPrintElement, IPrintBand, IPrintStyle, IPrintTable, IPrintColumn, IGridElement, ValueFormat, ICrossTab, CrossAgg } from './printTypes'
-import { pageDims, normalizeDesign, tableRows, labelGrid, isVerticalLine, fitGrid } from './printTypes'
+import { pageDims, normalizeDesign, tableRows, labelGrid, isVerticalLine, fitGrid, imageRadius } from './printTypes'
 import { qrSvg, barcodeSvg } from './printCodes'
 
 export interface PrintData {
@@ -148,7 +148,10 @@ export function evalExpr(src: string, get: (name: string) => any, sumOf?: (rowEx
 function fmtDate(v: any): string {
   const s = String(plainValue(v) ?? '').trim()
   if (!s) return ''
-  const m = /^(\d{4})-(\d{2})-(\d{2})/.exec(s)
+  // A timestamp with a zone ("2026-01-14T18:30:00.000Z" — how a DB date of 15 Jan reaches the browser
+  // from a server in IST) is shown in LOCAL time; taking its YYYY-MM-DD printed the day before
+  const zoned = /^\d{4}-\d{2}-\d{2}[T ]\d{2}:\d{2}.*(Z|[+-]\d{2}:?\d{2})$/i.test(s)
+  const m = zoned ? null : /^(\d{4})-(\d{2})-(\d{2})/.exec(s)
   if (m) return `${m[3]}-${m[2]}-${m[1]}`
   const d = new Date(s)
   if (isNaN(d.getTime())) return s
@@ -167,7 +170,8 @@ function below1000(n: number): string {
 }
 /** Indian system: 1,23,45,678.50 → "Rupees One Crore Twenty Three Lakh … and Fifty Paise Only" */
 export function amountInWordsIN(v: any): string {
-  const num = Math.abs(toNum(v))
+  // rounded to paise FIRST: 1234.996 used to give "… Thirty Four and One Hundred Paise"
+  const num = Math.round(Math.abs(toNum(v)) * 100) / 100
   let rupees = Math.floor(num)
   const paise = Math.round((num - rupees) * 100)
   if (!rupees && !paise) return 'Rupees Zero Only'
@@ -234,6 +238,8 @@ const esc = (s: any) => String(s ?? '')
  *   {{sum:dc3.col}}      sum of a column of a specific table DC
  *   {{count}}            rows of the first table     {{count:dc3}}  rows of table dc3
  *   {{today}}            current date (dd-mm-yyyy)
+ *   {{datetime}}         current date and time (dd-mm-yyyy hh:mm)
+ *   {{time}}             current time (hh:mm, 24-hour)
  */
 /** dd-mm-yyyy hh:mm (local time) */
 export function nowStamp(d = new Date()): string {
@@ -248,7 +254,9 @@ export function nowStamp(d = new Date()): string {
 function pageStampCss(design: IPrintDesign, data: PrintData): string {
   const ps = design.pageStamp
   if (!ps?.enabled) return ''
-  const cssStr = (s: string) => `"${s.replace(/\\/g, '\\\\').replace(/"/g, '\\"').replace(/\n/g, ' ')}"`
+  // < > as CSS escapes too: this text sits inside <style>, so a value with "</style>…" closed it and
+  // whatever followed was parsed as page markup
+  const cssStr = (s: string) => `"${s.replace(/\\/g, '\\\\').replace(/"/g, '\\"').replace(/\n/g, ' ').replace(/</g, '\\3C ').replace(/>/g, '\\3E ')}"`
   const content = (tpl: string) => {
     if (!tpl?.trim()) return ''
     // keep {{page}} / {{pages}} for the counters, fill every other placeholder
@@ -294,12 +302,20 @@ export function fillTemplate(text: string, data: PrintData): string {
   return String(text ?? '').replace(/\{\{\s*([^}|]+?)\s*(?:\|\s*([a-z0-9]+)\s*)?\}\}/gi, (_m, key: string, fmt?: string) => {
     const f = (fmt || 'text') as ValueFormat
     const k = key.trim()
-    if (k === 'today') return fmtDate(new Date().toISOString())
+    if (k === 'today') {
+      // local date (toISOString is UTC: in IST a print before 05:30 showed yesterday)
+      const d = new Date(), p = (n: number) => String(n).padStart(2, '0')
+      return `${p(d.getDate())}-${p(d.getMonth() + 1)}-${d.getFullYear()}`
+    }
+    if (k === 'datetime') return nowStamp()                     // dd-mm-yyyy hh:mm, local
+    if (k === 'time') return nowStamp().slice(11)               // hh:mm, local
     // {{= qty * rate | number2}} → calculated from header fields
     if (k.startsWith('=')) { const v = evalHeaderExpr(k.slice(1), data); return v === null ? '' : formatValue(v, fmt ? f : 'number2') }
     if (k === 'printedAt' || k === 'now') return data.meta?.printedAt || nowStamp()
     if (k === 'printedBy') return data.meta?.printedBy ?? ''
-    const rowsOf = (dc?: string) => (dc && data.tables?.[dc]) || data.rows || []
+    // a named DC that was not loaded counts / sums nothing (it fell back to the FIRST table's rows:
+    // {{count:dc3}} printed another table's row count)
+    const rowsOf = (dc?: string) => (dc && data.tables ? (data.tables[dc] ?? []) : data.rows || [])
     if (k === 'count') return String(rowsOf().length)
     if (k.startsWith('count:')) return String(rowsOf(k.slice(6).trim()).length)
     if (k.startsWith('sum:')) {
@@ -359,6 +375,15 @@ function gridTableHtml(gIn: IGridElement, data: PrintData, rowH?: number): strin
   return `<table class="lg" style="${tblB}${rowH ? ';height:auto' : ''}"><colgroup>${g.colWidths.map(w => `<col style="width:${(w / sumW * 100).toFixed(4)}%">`).join('')}</colgroup>${head}${body}</table>`
 }
 
+/** Picture of an image element / image-format field: shape (rounded / circle), fit and border. */
+function shapedImg(pos: string, src: string, el: { shape?: string; radius?: number; fit?: string; style?: IPrintStyle }): string {
+  if (!src) return ''
+  const rad = imageRadius(el), st = el.style || {}
+  const shape = rad ? `;border-radius:${rad === '50%' ? rad : `${rad}mm`};overflow:hidden` : ''
+  const bord = st.border ? `;border:${st.borderWidth ?? 1}px solid ${esc(st.borderColor || st.color || '#000')};box-sizing:border-box` : ''
+  return `<div class="el" style="${pos}${shape}${bord}"><img src="${esc(src)}" style="width:100%;height:100%;object-fit:${el.fit === 'cover' ? 'cover' : 'contain'};display:block" alt=""></div>`
+}
+
 function renderElement(el: IPrintElement, data: PrintData, baseFont: number, bandW = 0): string {
   // In a page band, x / width are % of the band width, so the band can shrink to the
   // printable width (print dialog margins) without cutting elements off. Heights stay mm.
@@ -393,14 +418,12 @@ function renderElement(el: IPrintElement, data: PrintData, baseFont: number, ban
     }
     case 'image': {
       const src = el.srcField ? imageUrl(resolveHeader(data.header, el.srcField)) : el.src
-      return src
-        ? `<div class="el" style="${pos}"><img src="${esc(src)}" style="width:100%;height:100%;object-fit:contain" alt=""></div>`
-        : ''
+      return shapedImg(pos, src, el)
     }
     case 'grid': {
       const st = el.style || {}
       const font = [`font-size:${st.fontSize ?? baseFont}pt`, st.bold ? 'font-weight:700' : '', st.italic ? 'font-style:italic' : '', st.color ? `color:${esc(st.color)}` : ''].filter(Boolean).join(';')
-      return `<div class="el" style="${pos};${font};overflow:visible">${gridTableHtml(el, data)}</div>`
+      return `<div class="el" style="${pos};${font};overflow:visible">${gridTableHtml(el, data, el.rowHeight && el.rowHeight > 0 ? el.rowHeight : undefined)}</div>`
     }
     case 'text': {
       // {{q1.garimage|image}} → the picture (path / URL / data:) instead of text
@@ -415,8 +438,7 @@ function renderElement(el: IPrintElement, data: PrintData, baseFont: number, ban
     }
     case 'field': {
       if (el.format === 'image' && el.expr === undefined) {
-        const src = imageUrl(resolveHeader(data.header, el.field))
-        return src ? `<div class="el" style="${pos}"><img src="${esc(src)}" style="width:100%;height:100%;object-fit:contain" alt=""></div>` : ''
+        return shapedImg(pos, imageUrl(resolveHeader(data.header, el.field)), el)
       }
       const val = el.expr !== undefined
         ? (() => { const v = evalHeaderExpr(el.expr, data); return v === null ? '' : esc(formatValue(v, el.format === 'text' ? 'number2' : el.format)) })()
@@ -523,8 +545,10 @@ function renderCrossTab(design: IPrintDesign, t: IPrintTable, x: ICrossTab, rows
     bodyRows.push(`<tr>${lead}${cap}${cells}${tot}</tr>`)
   }))
   const grand = x.colTotals ? vals.map((v, vi) => {
-    const lead = vi === 0 ? `<td colspan="${Math.max(1, x.rowFields.length)}" ${nv > 1 ? `rowspan="${nv}"` : ''} style="${th}">${esc(x.grandCaption || 'Grand Total')}</td>` : ''
-    const cap = capW ? `<td style="${th}">${esc(v.caption)}</td>` : ''
+    // no row fields → no lead column in the header / body: a lead cell here moved every total one column right
+    const gCap = x.grandCaption || 'Grand Total'
+    const lead = vi === 0 && x.rowFields.length ? `<td colspan="${x.rowFields.length}" ${nv > 1 ? `rowspan="${nv}"` : ''} style="${th}">${esc(gCap)}</td>` : ''
+    const cap = capW ? `<td style="${th}">${esc(x.rowFields.length ? v.caption : `${gCap} – ${v.caption}`)}</td>` : ''
     const cells = cols.map(c => `<td style="${th};text-align:right;white-space:nowrap">${fmt(cellOf(rows, v, c), v)}</td>`).join('')
     const tot = x.rowTotals ? `<td style="${th};text-align:right;white-space:nowrap">${fmt(cellOf(rows, v), v)}</td>` : ''
     return `<tr>${lead}${cap}${cells}${tot}</tr>`
@@ -637,10 +661,21 @@ function renderTable(design: IPrintDesign, t: IPrintTable, data: PrintData, cont
     const lines = [...parts.map(esc), ...subs.map(v => `<span class="stk">${esc(v)}</span>`)]
     return lines.join('<br>')
   }
+  // Same values (Merge / No Repeat): span[c][i] = rows the cell covers (0 = covered by the cell above),
+  // blankRep[c][i] = repeated value left empty. Filled below, once group / page breaks are known.
+  const span: Record<number, number[]> = {}, blankRep: Record<number, boolean[]> = {}
+  const cellTd = (r: any, c: IPrintColumn, ci: number, i: number) => {
+    const sp = span[ci]?.[i]
+    if (sp === 0) return ''
+    const rs = sp && sp > 1 ? ` rowspan="${sp}"` : ''
+    const st = `${td};text-align:${c.align}${rs ? ';vertical-align:middle' : ''}`
+    if (blankRep[ci]?.[i]) return `<td style="${st}"></td>`
+    return c.format === 'image'
+      ? `<td${rs} style="${st}">${imageUrl(r?.[c.field]) ? `<img src="${esc(imageUrl(r?.[c.field]))}" style="max-width:100%;max-height:${Math.max(4, (t.rowHeight || 6) - 1)}mm;object-fit:contain" alt="">` : ''}</td>`
+      : `<td${rs} style="${st}">${cellHtml(r, c)}</td>`
+  }
   const rowHtml = (r: any, i: number) => `<tr>${t.showSerial ? `<td style="${td};text-align:center">${i + 1}</td>` : ''}${
-    cols.map(c => c.format === 'image'
-      ? `<td style="${td};text-align:${c.align}">${imageUrl(r?.[c.field]) ? `<img src="${esc(imageUrl(r?.[c.field]))}" style="max-width:100%;max-height:${Math.max(4, (t.rowHeight || 6) - 1)}mm;object-fit:contain" alt="">` : ''}</td>`
-      : `<td style="${td};text-align:${c.align}">${cellHtml(r, c)}</td>`).join('')}</tr>`
+    cols.map((c, ci) => cellTd(r, c, ci, i)).join('')}</tr>`
   // Blank filler rows: column lines only (default), all lines, or no lines. The last one
   // closes the table with a bottom line (except 'none').
   const blankLines = t.blankRowLines ?? 'columns'
@@ -667,6 +702,12 @@ function renderTable(design: IPrintDesign, t: IPrintTable, data: PrintData, cont
       const sum = Math.round(subset.reduce((s, r) => s + toNum(r?.[c.field]), 0) * 1e6) / 1e6
       cells.push(`<td style="${th};text-align:${c.align}">${esc(formatValue(sum, c.format === 'text' ? 'number2' : c.format))}</td>`)
     })
+    // the first column is a total column and there is no S No: no room for the label on the totals
+    // line, so it gets a line of its own (it used to vanish: "Total", "Page Total", group totals)
+    if (labelSpan === 0) {
+      const n = cols.length + (t.showSerial ? 1 : 0)
+      return `<tr><td colspan="${n}" style="${th};text-align:left">${esc(label)}</td></tr><tr>${cells.join('')}</tr>`
+    }
     return `<tr>${cells.join('')}</tr>`
   }
   // table-row-group (not footer-group) → totals printed once, after the last row
@@ -706,6 +747,23 @@ function renderTable(design: IPrintDesign, t: IPrintTable, data: PrintData, cont
 
   // Fixed rows per page: one table per page, page break before each following one
   const perPage = Math.max(0, Math.floor(t.rowsPerPage || 0))
+  // Same values: a run starts at row 0, a new group, a new page chunk, a changed value, or where a
+  // Merge / No Repeat column on the left starts a run (nested: employee → name → designation)
+  if (cols.some(c => c.sameValue)) {
+    const brk = rows.map((_, i) => i === 0 || (gk ? !!gStart[i] : false) || (perPage > 0 && i % perPage === 0))
+    const val = (r: any, c: IPrintColumn) => String(plainValue(r?.[c.field]) ?? '').trim()
+    cols.forEach((c, ci) => {
+      if (!c.sameValue) return
+      const starts = rows.map((r, i) => brk[i] || val(r, c) !== val(rows[i - 1], c))
+      if (c.sameValue === 'merge') {
+        const sp = new Array(rows.length).fill(0)
+        let s = 0
+        for (let i = 1; i <= rows.length; i++) if (i === rows.length || starts[i]) { sp[s] = i - s; s = i }
+        span[ci] = sp
+      } else blankRep[ci] = starts.map(x => !x)
+      starts.forEach((x, i) => { if (x) brk[i] = true })
+    })
+  }
   const chunks: any[][] = []
   if (perPage > 0) { for (let i = 0; i < rows.length; i += perPage) chunks.push(rows.slice(i, i + perPage)); if (!chunks.length) chunks.push([]) }
   // Closing line at the bottom of EVERY page the table spans: a <tfoot> repeats at the
@@ -835,13 +893,22 @@ export function renderPrintHtml(designIn: IPrintDesign, data: PrintData, opts: R
     const out = (() => {
     const widthOf = (t: IPrintTable) => Math.min(contentW, Math.max(10, t.width || contentW))
     const pct = (mm: number) => `${(mm / contentW * 100).toFixed(4)}%`
-    if (row.length === 1) return renderTable(design, row[0].t, data, widthOf(row[0].t), row[0].i, false, pct(widthOf(row[0].t)))
+    // X: the row's first table can start right of the left margin (never pushed off the page)
+    const xOf = (t: IPrintTable) => Math.max(0, Math.min(t.x ?? 0, contentW - widthOf(t)))
+    if (row.length === 1) {
+      const t = row[0].t, w = widthOf(t), x = xOf(t)
+      if (!x) return renderTable(design, t, data, w, row[0].i, false, pct(w))
+      // the wrapper is (content − x) wide, so the table's % width is taken of that
+      const html = renderTable(design, t, data, w, row[0].i, false, `${(w / (contentW - x) * 100).toFixed(4)}%`)
+      return html ? `<div style="margin-left:${pct(x)}">${html}</div>` : ''
+    }
     const first = row[0]
     // side by side: a hidden (empty) table leaves no gap; the others keep their place
     const cellHtml = row.map(({ t, i }) => ({ t, html: renderTable(design, t, data, widthOf(t), i, true, '100%') }))
     if (cellHtml.every(c => !c.html)) return ''
+    const lead = xOf(first.t)
     const cells = cellHtml.filter(c => c.html).map(({ t, html }, k) =>
-      `<div style="flex:0 1 ${pct(widthOf(t))};${k ? `margin-left:${pct(t.gapLeft ?? 4)};` : ''}min-width:0">${html}</div>`).join('')
+      `<div style="flex:0 1 ${pct(widthOf(t))};${k ? `margin-left:${pct(t.gapLeft ?? 4)};` : lead ? `margin-left:${pct(lead)};` : ''}min-width:0">${html}</div>`).join('')
     return `<div class="trow" style="display:flex;align-items:flex-start;margin-top:${first.t.gapBefore ?? (first.i === 0 ? 1 : 4)}mm">${cells}</div>`
     })()
     // "Page break before" — a body table that starts a new page (never before the very first table)

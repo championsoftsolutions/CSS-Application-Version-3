@@ -79,6 +79,8 @@ export const getPlugins = ()                           => api.get(`/api/plugins`
 export const getPages   = (app: string)               => api.get(`/api/app-users/${app}/pages`)
 export const savePage   = (app: string, data: any)    => api.post(`/api/app-users/${app}/pages`, data)
 export const deletePage = (app: string, name: string) => api.delete(`/api/app-users/${app}/pages/${encodeURIComponent(name)}`)
+/** Delete a form: drops its data tables and removes its CSS records — refused (409 + message) when a table cannot be dropped */
+export const deleteForm = (app: string, name: string) => api.delete(`/api/app-users/${app}/forms/${encodeURIComponent(name)}`)
 export const getFormData = (app: string, name: string) => api.get(`/api/app-users/${app}/forms/${name}`)
 export const getReports     = (app: string)                      => api.get(`/api/app-users/${app}/reports`)
 export const getReportData  = (app: string, iviewId: number)     => api.get(`/api/app-users/${app}/reports/${iviewId}`)

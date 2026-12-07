@@ -57,6 +57,7 @@ export function RowEntryPopup({ title, fields, captionOf, cols, width, storeKey,
 }) {
   const wrapRef = useRef<HTMLDivElement>(null)
   const boxRef = useRef<HTMLDivElement>(null)
+  const mobile = useIsMobileView()
   const [z] = useState(() => topLayerZ(zIndex))
   const fit = (b: Box): Box => {
     const w = Math.min(Math.max(360, b.w), window.innerWidth - 16)
@@ -71,7 +72,7 @@ export function RowEntryPopup({ title, fields, captionOf, cols, width, storeKey,
   }
   /** mode 'move' (title bar) or a resize edge: 'e' 's' 'se' 'w' 'n' … */
   const startDrag = (e: React.MouseEvent, mode: string) => {
-    if (e.button !== 0 || !boxRef.current) return
+    if (e.button !== 0 || !boxRef.current || mobile) return
     e.preventDefault(); e.stopPropagation()
     const r = boxRef.current.getBoundingClientRect()
     const start = { mx: e.clientX, my: e.clientY, x: r.left, y: r.top, w: r.width, h: r.height }
@@ -134,9 +135,9 @@ export function RowEntryPopup({ title, fields, captionOf, cols, width, storeKey,
       style={{ position: 'fixed', inset: 0, zIndex: z, background: 'rgba(15,23,42,.45)', display: 'flex', alignItems: 'center', justifyContent: 'center', padding: 12 }}>
       <div ref={boxRef}
         style={{
-          ...(box
+          ...(box && !mobile
             ? { position: 'fixed', left: box.x, top: box.y, width: box.w, height: box.h }
-            : { position: 'relative', width: Math.min(window.innerWidth - 24, width), maxHeight: 'calc(100vh - 24px)' }),
+            : { position: 'relative', width: mobile ? '100%' : Math.min(window.innerWidth - 24, width), maxHeight: 'calc(100vh - 24px)' }),
           background: '#fff', borderRadius: 10, boxShadow: '0 24px 64px rgba(0,0,0,.28)',
           display: 'flex', flexDirection: 'column', overflow: 'hidden', fontFamily: 'var(--pf-font)' }}>
         {/* resize handles — edges and corners */}
@@ -218,6 +219,23 @@ export function RowEntryPopup({ title, fields, captionOf, cols, width, storeKey,
 /** z-index for a window opened now: above whatever window is already open (a form opened as a
  *  popup window sits at 2000+, the Row Entry popup above it …), but below the dropdown lists
  *  (9999) and the row menu (10000), so a Select inside it still shows. Read once, on open. */
+/** Mobile view (phone width, < 768px): grid DCs always add / edit rows in the Row Entry popup */
+export const MOBILE_VIEW_MAX = 767
+export function useIsMobileView(): boolean {
+  const [m, setM] = useState(() => typeof window !== 'undefined' && window.innerWidth <= MOBILE_VIEW_MAX)
+  useEffect(() => {
+    const on = () => setM(window.innerWidth <= MOBILE_VIEW_MAX)
+    window.addEventListener('resize', on)
+    return () => window.removeEventListener('resize', on)
+  }, [])
+  return m
+}
+/** Row Entry popup columns: mobile view → the DC's Mobile Columns (default 1), else Columns (default 2) */
+export function rowEntryColsOf(doc: any, mobile: boolean): number {
+  const n = mobile ? Number(doc?.mobileCols) || 1 : Number(doc?.rowEntryCols) || 2
+  return Math.min(4, Math.max(1, n))
+}
+
 export function topLayerZ(min: number): number {
   let top = min
   document.body.querySelectorAll<HTMLElement>('*').forEach(el => {

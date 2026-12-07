@@ -13,6 +13,7 @@ import PagesPage from './pages/pages'
 import ParametersPage from './pages/parameters/ndex'
 import CViewPage from './pages/cview'
 import ReleaseNotesPage from './pages/release-notes'
+import SqlEditorPage from './pages/sql'
 
 
 function RequireAuth({ children }: { children: React.ReactNode }) {
@@ -42,6 +43,7 @@ export default function App() {
           <Route path="pages"     element={<PagesPage />} />
           <Route path="parameters" element={<ParametersPage />} />
           <Route path="cview"      element={<CViewPage />} />
+          <Route path="sql"        element={<SqlEditorPage />} />
           <Route path="release-notes" element={<ReleaseNotesPage />} />
         </Route>
         <Route path="*" element={<Navigate to="/login" replace />} />

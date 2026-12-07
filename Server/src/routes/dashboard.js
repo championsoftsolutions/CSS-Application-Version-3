@@ -564,6 +564,48 @@ router.get('/cviews/:app', async (req, res) => {
   }
 })
 
+// Upsert one cView row — shared by PUT /cviews/:app and the AI Agent's dashboard save
+// (appUsers.js POST /:app/ai/dashboard/save).
+async function upsertCView(app, { viewid, viewname, viewcaption, viewconfig }, user) {
+  await ensureCViewTable(app)
+  const cfg = JSON.stringify(viewconfig || {})
+  const dt  = resolveDbType(app)
+
+  if (dt === 'oracle') {
+    // Use __oraClob marker so the oracle adapter binds viewconfig as a CLOB,
+    // avoiding ORA-03146 (invalid buffer length for TTC field) on large JSON.
+    const cfgClob = { __oraClob: cfg }
+    await appQuery(app, `MERGE INTO csscviews t
+      USING (SELECT :b1 AS viewid FROM DUAL) s ON (t.viewid = s.viewid)
+      WHEN MATCHED THEN UPDATE SET viewname=:b2, viewcaption=:b3, viewconfig=:b4, updateby=:b5, updateon=SYSDATE
+      WHEN NOT MATCHED THEN INSERT (viewid,viewname,viewcaption,viewconfig,createdby,updateby)
+        VALUES (:b6,:b7,:b8,:b9,:b10,:b11)`,
+      [viewid, viewname, viewcaption || viewname, cfgClob, user,
+       viewid, viewname, viewcaption || viewname, cfgClob, user, user])
+  } else if (dt === 'mssql') {
+    await appQuery(app,
+      `IF EXISTS (SELECT 1 FROM csscviews WHERE viewid=@p1)
+        UPDATE csscviews SET viewname=@p2,viewcaption=@p3,viewconfig=@p4,updateby=@p5,updateon=GETDATE() WHERE viewid=@p1
+       ELSE INSERT INTO csscviews(viewid,viewname,viewcaption,viewconfig,createdby,updateby) VALUES(@p1,@p2,@p3,@p4,@p5,@p5)`,
+      [viewid, viewname, viewcaption || viewname, cfg, user])
+  } else if (dt === 'mysql') {
+    await appQuery(app,
+      `INSERT INTO csscviews(viewid,viewname,viewcaption,viewconfig,createdby,updateby,updateon)
+       VALUES(?,?,?,?,?,?,NOW())
+       ON DUPLICATE KEY UPDATE viewname=VALUES(viewname),viewcaption=VALUES(viewcaption),
+         viewconfig=VALUES(viewconfig),updateby=VALUES(updateby),updateon=NOW()`,
+      [viewid, viewname, viewcaption || viewname, cfg, user, user])
+  } else {
+    await appQuery(app,
+      `INSERT INTO csscviews(viewid,viewname,viewcaption,viewconfig,createdby,updateby,updateon)
+       VALUES($1,$2,$3,$4,$5,$5,NOW())
+       ON CONFLICT(viewid) DO UPDATE SET
+         viewname=$2,viewcaption=$3,viewconfig=$4,updateby=$5,updateon=NOW()`,
+      [viewid, viewname, viewcaption || viewname, cfg, user])
+  }
+}
+module.exports.upsertCView = upsertCView
+
 // PUT /api/dashboard/cviews/:app — save (upsert) a cView
 router.put('/cviews/:app', async (req, res) => {
   try {
@@ -572,42 +614,7 @@ router.put('/cviews/:app', async (req, res) => {
     const user = req.user?.username || req.user?.email || 'admin'
     if (!viewid || !viewname) return res.json({ status: false, message: 'viewid and viewname required' })
     if (require('../services/editLocks').blockIfLocked(req, res, app, 'cview', String(viewid))) return
-    await ensureCViewTable(app)
-    const cfg = JSON.stringify(viewconfig || {})
-    const dt  = resolveDbType(app)
-
-    if (dt === 'oracle') {
-      // Use __oraClob marker so the oracle adapter binds viewconfig as a CLOB,
-      // avoiding ORA-03146 (invalid buffer length for TTC field) on large JSON.
-      const cfgClob = { __oraClob: cfg }
-      await appQuery(app, `MERGE INTO csscviews t
-        USING (SELECT :b1 AS viewid FROM DUAL) s ON (t.viewid = s.viewid)
-        WHEN MATCHED THEN UPDATE SET viewname=:b2, viewcaption=:b3, viewconfig=:b4, updateby=:b5, updateon=SYSDATE
-        WHEN NOT MATCHED THEN INSERT (viewid,viewname,viewcaption,viewconfig,createdby,updateby)
-          VALUES (:b6,:b7,:b8,:b9,:b10,:b11)`,
-        [viewid, viewname, viewcaption || viewname, cfgClob, user,
-         viewid, viewname, viewcaption || viewname, cfgClob, user, user])
-    } else if (dt === 'mssql') {
-      await appQuery(app,
-        `IF EXISTS (SELECT 1 FROM csscviews WHERE viewid=@p1)
-          UPDATE csscviews SET viewname=@p2,viewcaption=@p3,viewconfig=@p4,updateby=@p5,updateon=GETDATE() WHERE viewid=@p1
-         ELSE INSERT INTO csscviews(viewid,viewname,viewcaption,viewconfig,createdby,updateby) VALUES(@p1,@p2,@p3,@p4,@p5,@p5)`,
-        [viewid, viewname, viewcaption || viewname, cfg, user])
-    } else if (dt === 'mysql') {
-      await appQuery(app,
-        `INSERT INTO csscviews(viewid,viewname,viewcaption,viewconfig,createdby,updateby,updateon)
-         VALUES(?,?,?,?,?,?,NOW())
-         ON DUPLICATE KEY UPDATE viewname=VALUES(viewname),viewcaption=VALUES(viewcaption),
-           viewconfig=VALUES(viewconfig),updateby=VALUES(updateby),updateon=NOW()`,
-        [viewid, viewname, viewcaption || viewname, cfg, user, user])
-    } else {
-      await appQuery(app,
-        `INSERT INTO csscviews(viewid,viewname,viewcaption,viewconfig,createdby,updateby,updateon)
-         VALUES($1,$2,$3,$4,$5,$5,NOW())
-         ON CONFLICT(viewid) DO UPDATE SET
-           viewname=$2,viewcaption=$3,viewconfig=$4,updateby=$5,updateon=NOW()`,
-        [viewid, viewname, viewcaption || viewname, cfg, user])
-    }
+    await upsertCView(app, { viewid, viewname, viewcaption, viewconfig }, user)
     res.json({ status: true, message: 'Saved' })
   } catch (e) {
     res.json({ status: false, message: e.message })

@@ -43,7 +43,8 @@ async function ensureChatbotTable(app) {
 }
 
 // ── GET /api/chatbot/:app/config ──────────────────────────────────────────────
-router.get('/:app/config', async (req, res) => {
+// logged-in users only (css-app, css-admin): the config holds every slot's SQL
+router.get('/:app/config', authenticate, async (req, res) => {
   const app = req.params.app
   try {
     await ensureChatbotTable(app)
@@ -55,11 +56,37 @@ router.get('/:app/config', async (req, res) => {
     const row = r.rows[0]
     const configRaw = row?.config ?? row?.CONFIG ?? null
     const config = configRaw ? JSON.parse(typeof configRaw === 'object' && configRaw.getData ? await configRaw.getData() : String(configRaw)) : null
-    res.json({ status: true, config })
+    // css-admin gets the whole config to edit; an app user only the slots they may use, without the SQL
+    res.json({ status: true, config: config && !isPlatformAdmin(req.user) ? forAppUser(config, req.user) : config })
   } catch (e) {
     res.json({ status: false, message: e.message })
   }
 })
+
+// ── Slot access ────────────────────────────────────────────────────────────────
+// slot.access = { users: [], groups: [], roles: [] } — all empty (or missing) = every user of the app.
+// Otherwise the user must be listed by username, user group or user role (matched case-insensitively).
+// css-admin users (platform role superadmin / admin) configure the chatbot and always see every slot.
+const isPlatformAdmin = u => ['superadmin', 'admin'].includes(String(u?.role || '').toLowerCase())
+const lc = v => String(v ?? '').trim().toLowerCase()
+function canUseSlot(slot, user) {
+  if (isPlatformAdmin(user)) return true
+  const a = slot?.access || {}
+  const users = (a.users || []).map(lc).filter(Boolean)
+  const groups = (a.groups || []).map(lc).filter(Boolean)
+  const roles = (a.roles || []).map(lc).filter(Boolean)
+  if (!users.length && !groups.length && !roles.length) return true
+  return users.includes(lc(user?.username || user?.uname))
+    || (!!lc(user?.usergroup) && groups.includes(lc(user.usergroup)))
+    || (!!lc(user?.userrole) && roles.includes(lc(user.userrole)))
+}
+// app user's copy: allowed slots only, SQL and access lists removed (the browser never needs them)
+function forAppUser(config, user) {
+  const strip = ({ sql, suggestSql, access, ...rest }) => rest
+  return { ...config, recordLookup: config.recordLookup?.sql ? { on: true } : undefined,
+    slots: (config.slots || []).filter(s => canUseSlot(s, user))
+    .map(s => ({ ...strip(s), subs: (s.subs || []).map(strip) })) }
+}
 
 // ── PUT /api/chatbot/:app/config ──────────────────────────────────────────────
 router.put('/:app/config', authenticate, requireSuperAdmin, async (req, res) => {
@@ -92,61 +119,321 @@ router.put('/:app/config', authenticate, requireSuperAdmin, async (req, res) => 
   }
 })
 
-// ── POST /api/chatbot/:app/query ──────────────────────────────────────────────
-router.post('/:app/query', async (req, res) => {
-  const app = req.params.app
-  try {
-    const { keyword = '', params = {}, slotId = null } = req.body
+// ── Date phrases in a question ─────────────────────────────────────────────────
+// "payable as on 31-10-2026", "gst last month", "voucher from 01-11-2026 to 15-11-2026", "tds oct 2026" →
+// the phrase is taken out of the text and becomes :from_date / :to_date (YYYY-MM-DD; :to_date defaults to today,
+// :from_date to '' = the query's own start, e.g. the financial year). "today / this week / this month" stay words
+// (they are sub-query keywords such as "due today").
+const iso = d => `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}-${String(d.getDate()).padStart(2, '0')}`
+const dmy = s => s ? `${s.slice(8, 10)}-${s.slice(5, 7)}-${s.slice(0, 4)}` : ''
+const MONTHS = ['jan', 'feb', 'mar', 'apr', 'may', 'jun', 'jul', 'aug', 'sep', 'oct', 'nov', 'dec']
+function parseDates(text, now = new Date()) {
+  let t = ` ${String(text || '')} `
+  let from = '', to = ''
+  const D = String.raw`(\d{1,2})[-/.](\d{1,2})[-/.](\d{4})|(\d{4})-(\d{2})-(\d{2})`
+  const toIso = m => {   // m = match groups of D (offset 0)
+    const [d, mo, y] = m[0] ? [+m[0], +m[1], +m[2]] : [+m[5], +m[4], +m[3]]
+    const dt = new Date(y, mo - 1, d)
+    return dt.getMonth() === mo - 1 && dt.getDate() === d ? iso(dt) : ''
+  }
+  const take = re => { const m = re.exec(t); if (m) t = t.slice(0, m.index) + ' ' + t.slice(m.index + m[0].length); return m }
+  let m
+  if ((m = take(new RegExp(String.raw`\s(?:from|between)\s+(?:${D})\s+(?:to|and|till|-)\s+(?:${D})\s`, 'i')))) {
+    from = toIso(m.slice(1, 7)); to = toIso(m.slice(7, 13))
+  } else if ((m = take(new RegExp(String.raw`\s(?:as\s+on|as\s+of|upto|up\s+to|till|until|on)?\s*(?:${D})\s`, 'i')))) {
+    to = toIso(m.slice(1, 7))
+  } else if ((m = take(/\s(?:last|previous|prev)\s+month\s/i))) {
+    const a = new Date(now.getFullYear(), now.getMonth() - 1, 1), b = new Date(now.getFullYear(), now.getMonth(), 0)
+    from = iso(a); to = iso(b)
+  } else if ((m = take(/\s(?:last|previous|prev)\s+week\s/i))) {
+    const day = (now.getDay() + 6) % 7                        // Monday = 0
+    const mon = new Date(now.getFullYear(), now.getMonth(), now.getDate() - day - 7)
+    from = iso(mon); to = iso(new Date(mon.getFullYear(), mon.getMonth(), mon.getDate() + 6))
+  } else if ((m = take(/\syesterday\s/i))) {
+    from = to = iso(new Date(now.getFullYear(), now.getMonth(), now.getDate() - 1))
+  } else if ((m = take(/\s(?:last|previous|prev)\s+(?:year|fy|financial\s+year)\s/i))) {
+    const fyStartYear = now.getMonth() < 3 ? now.getFullYear() - 1 : now.getFullYear()   // April–March
+    from = `${fyStartYear - 1}-04-01`; to = `${fyStartYear}-03-31`
+  } else if ((m = take(new RegExp(String.raw`\s(${MONTHS.join('|')})[a-z]*[\s-]+(\d{4})\s`, 'i')))) {
+    const mo = MONTHS.indexOf(m[1].toLowerCase().slice(0, 3)), y = +m[2]
+    from = iso(new Date(y, mo, 1)); to = iso(new Date(y, mo + 1, 0))
+  }
+  const today = iso(now)
+  if (to && to > today && !from) to = today                 // an "as on" in the future is today
+  const label = from && to ? (from === to ? `on ${dmy(to)}` : `${dmy(from)} to ${dmy(to)}`) : to ? `as on ${dmy(to)}` : ''
+  return { text: t.replace(/\s+/g, ' ').trim(), from, to: to || today, label }
+}
+
+// ── Resolve the slot / sub query for the typed text and run its SQL ─────────────
+// Shared by /query and /insight. Returns { json } to send as-is (not configured, no match, not SELECT)
+// or { config, slot, sub, rest, keyword, rows }.
+async function runChat(app, req) {
+    // subId: an option picked from a guided answer ('__main__' = the slot's own SQL, else a sub query id)
+    // contextSlotId: the slot of the previous answer — a follow-up like "party bills" (no slot word) stays in it
+    const { keyword: kwRaw = '', params = {}, slotId = null, subId = null, dates = null, contextSlotId = null } = req.body || {}
+    // date phrase out of the text → :from_date / :to_date; `dates` = a period carried over from an earlier answer
+    // (a guided option or a row drill-down), used when the text itself has none
+    // "… vs last month" / "compare with last year" / "… compare": answer with this period next to the previous one.
+    // Taken out before the date phrases so "last month" here is not read as the period itself.
+    let textIn = String(kwRaw ?? ''), compare = null
+    // ("financial year" / "fin year" / "f.y." count as year — "compare with last financial year" was read as the period)
+    // (spoken phrasing may stack the words: "vs compare with last fin year", "compared to previous year")
+    const cmp = /\s*\b(?:vs\.?|versus|compared?|against)(?:\s+(?:vs\.?|versus|compared?|with|to))*\s+(?:the\s+)?(?:last|previous|prev)\s+(month|financial\s+year|fin(?:\.|ancial)?\s*year|year|f\.?\s?y\.?)(?=\s|$)/i.exec(textIn)
+      || /\s*\bcompare\b/i.exec(textIn)
+    if (cmp) {
+      compare = /year|f\.?\s?y/i.test(cmp[1] || '') ? 'year' : 'month'
+      textIn = (textIn.slice(0, cmp.index) + ' ' + textIn.slice(cmp.index + cmp[0].length))
+        // leftovers of the phrase must not become a name filter: "vs", "with current fin year", "with this month"
+        .replace(/\b(?:vs\.?|versus)(?=\s|$)/gi, ' ')
+        .replace(/\b(?:with|to)\s+(?:the\s+)?(?:current|this)\s+(?:financial\s+year|fin(?:\.|ancial)?\s*year|year|f\.?\s?y\.?|month)(?=\s|$)/gi, ' ')
+        .replace(/\s+/g, ' ').trim()
+    }
+    const pd = parseDates(textIn)
+    const okDate = s => /^\d{4}-\d{2}-\d{2}$/.test(String(s || ''))
+    if (!pd.label && dates && (okDate(dates.to) || okDate(dates.from))) {
+      pd.from = okDate(dates.from) ? dates.from : ''; pd.to = okDate(dates.to) ? dates.to : pd.to
+      pd.label = pd.from && pd.to ? (pd.from === pd.to ? `on ${dmy(pd.to)}` : `${dmy(pd.from)} to ${dmy(pd.to)}`) : `as on ${dmy(pd.to)}`
+    }
+    const period = pd.label ? { from: pd.from, to: pd.to, label: pd.label } : null
+    const keyword = pd.text
     const dt = resolveDbType(app)
 
     const cfgSql = dt === 'oracle'
       ? `SELECT config FROM csschatbot WHERE appname = :b1 AND ROWNUM <= 1`
       : `SELECT config FROM csschatbot WHERE appname = $1 LIMIT 1`
     const cfgRow = await appQuery(app, cfgSql, [app])
-    if (!(cfgRow.rows||[]).length) return res.json({ status: false, message: 'Chatbot not configured' })
+    if (!(cfgRow.rows||[]).length) return { json: { status: false, message: 'Chatbot not configured' } }
 
     const row = cfgRow.rows[0]
     const rawCfg = row?.config ?? row?.CONFIG ?? '{}'
     const config = JSON.parse(typeof rawCfg === 'object' && rawCfg.getData ? await rawCfg.getData() : String(rawCfg))
-    if (!config.enabled) return res.json({ status: false, message: 'Chatbot not enabled' })
+    if (!config.enabled) return { json: { status: false, message: 'Chatbot not enabled' } }
 
-    const slots = config.slots || []
-    const slot = slotId
-      ? slots.find(s => s.id === slotId)
-      : slots.find(s => {
-          const kw = keyword.toLowerCase().trim()
-          const terms = [...(s.keywords||[]), s.label||'', s.hint||''].filter(Boolean).map(t => t.toLowerCase().trim())
-          return terms.some(t => t && (kw.includes(t) || t.includes(kw)))
-        })
+    // only the slots this user may use (Slot access) take part in matching
+    const slots = (config.slots || []).filter(s => canUseSlot(s, req.user))
+    // Best match: a keyword typed exactly, then one contained in the text, then the text being part of a
+    // keyword / label / hint (3+ letters). Within a level the longer keyword wins, so "payable due today"
+    // picks the "payable due" slot over "payable". An empty text matches nothing — it used to pick the first slot.
+    const norm = t => String(t ?? '').toLowerCase().replace(/\s+/g, ' ').trim()
+    const kw = norm(keyword)
+    // best term of a list for `text` → { score, term, whole } (whole: the term was typed exactly / inside the text)
+    // Typos ("payble", "recievable", "outstandng"): a keyword whose every word is close to a word of the text
+    // (1 letter off for 4–7 letters, 2 for longer; short words must match) counts below an exact / contained match.
+    const near = (a, b) => {
+      if (a === b) return true
+      const max = b.length >= 8 ? 2 : b.length >= 4 ? 1 : 0
+      if (!max || Math.abs(a.length - b.length) > max || a[0] !== b[0]) return false   // first letter must agree
+      let prev = Array.from({ length: b.length + 1 }, (_, j) => j)
+      for (let i = 1; i <= a.length; i++) {
+        const cur = [i]
+        for (let j = 1; j <= b.length; j++) cur[j] = Math.min(prev[j] + 1, cur[j - 1] + 1, prev[j - 1] + (a[i - 1] === b[j - 1] ? 0 : 1))
+        prev = cur
+      }
+      return prev[b.length] <= max
+    }
+    const fuzzy = (t, text) => {       // → the text words that matched every word of the keyword, else null
+      const tw = t.split(' ').filter(Boolean), xw = text.split(' ').filter(Boolean), used = []
+      for (const w of tw) { const hit = xw.find(x => !used.includes(x) && near(x, w)); if (!hit) return null; used.push(hit) }
+      return used
+    }
+    const bestTerm = (terms, text, allowPartial = true) => {
+      let best = { score: 0, term: '', whole: false, words: null }
+      for (const t of terms.map(norm).filter(Boolean)) {
+        let sc = 0, words = null
+        if (text === t) sc = 3000 + t.length
+        else if (t.length >= 2 && (` ${text} `).includes(` ${t} `)) sc = 2000 + t.length + 1   // whole words
+        else if (t.length >= 2 && text.includes(t)) sc = 2000 + t.length
+        // typo match: ranks with the contained matches (just below an exact one of the same length), so the longer
+        // "party wise" for "party wse" beats the shorter exact "party" — else "wse" would be left as a filter
+        else if (t.length >= 4 && (words = fuzzy(t, text))) sc = 2000 + t.length - 1
+        else if (allowPartial && text.length >= 3 && t.includes(text)) sc = 1000 - t.length
+        if (sc > best.score) best = { score: sc, term: t, whole: sc >= 2000 && !words, words: words || null }
+      }
+      return best
+    }
+    const slotTerms = s => [...(s.keywords||[]), s.label||'', s.hint||'']
+    // text left after taking out the matched keyword (e.g. "payable vetri" − "payable" → "vetri"; a typo match takes
+    // out the words actually typed: "payble vetri" − "payble" → "vetri")
+    const without = (text, m) => m.whole ? text.replace(m.term, ' ').replace(/\s+/g, ' ').trim()
+      : m.words ? text.split(' ').filter(w => !m.words.includes(w)).join(' ') : ''
 
-    if (!slot) return res.json({ status: true, matched: false, message: config.noMatchMsg || 'Sorry, I did not understand that.' })
+    let slot = slotId ? slots.find(s => s.id === slotId) : null
+    let slotHit = slot ? bestTerm(slotTerms(slot), kw) : { score: 0, term: '', whole: false }
+    if (!slot && !slotId && kw) {
+      for (const s of slots) { const m = bestTerm(slotTerms(s), kw); if (m.score > slotHit.score) { slotHit = m; slot = s } }
+    }
 
-    if (/^\s*(INSERT|UPDATE|DELETE|DROP|TRUNCATE|ALTER|CREATE)\b/i.test(slot.sql)) {
-      return res.json({ status: false, message: 'Only SELECT queries are allowed.' })
+    // Follow-up without a slot word ("party bills" after a Payable answer): use the previous answer's slot, but only
+    // when one of its sub-query keywords is in the text — so unrelated text ("hey google …") still gets "no match"
+    if (!slot && !slotId && kw && contextSlotId) {
+      const cs = slots.find(s => s.id === contextSlotId)
+      if (cs && (cs.subs || []).some(x => x?.sql && bestTerm([...(x.keywords || []), x.label || ''], kw, false).score >= 2000)) slot = cs
+    }
+
+    if (!slot) return { json: { status: true, matched: false, message: config.noMatchMsg || 'Sorry, I did not understand that.' } }
+
+    // Sub queries: the slot keyword picks the slot ("payable"), the rest of the text picks a sub query by its
+    // keywords ("party wise", "today"); text no sub keyword matches goes to the sub marked `fallback` as :rest
+    // (e.g. a party name). Nothing left → the slot's own SQL.
+    // Filler words ("show me the …", "with", "please") are dropped from the leftover text, so "ledger balance with bank"
+    // does not search for a ledger called "with".
+    const FILLER = new Set(['with', 'of', 'for', 'the', 'a', 'an', 'show', 'me', 'please', 'what', 'whats', 'is', 'are', 'give', 'list',
+      'tell', 'my', 'about', 'on', 'in', 'to', 'and', 'get', 'find', 'all', 'details', 'detail', 'report', 'can', 'you', 'i', 'want', 'need', 'see',
+      'account', 'accounts'])
+    const unfill = t => t.split(' ').filter(w => w && !FILLER.has(w)).join(' ')
+    // (only for free text: a value from a picked option / suggestion / row click is used as it is — "Bank of India")
+    let rest = slotHit.score ? without(kw, slotHit) : kw
+    if (!subId) rest = unfill(rest)
+    let sub = null
+    const subs = Array.isArray(slot.subs) ? slot.subs.filter(x => x && x.sql) : []
+    if (subId) {
+      // an option picked from a guided answer: run exactly that one; the typed text (e.g. a party name) is :rest
+      if (subId !== '__main__') {
+        sub = subs.find(x => x.id === subId) || null
+        if (!sub) return { json: { status: false, message: 'That option is no longer available — ask again.' } }
+      }
+    } else {
+      if (subs.length && rest) {
+        let top = { score: 0 }
+        for (const x of subs) { const m = bestTerm([...(x.keywords||[]), x.label||''], rest, false); if (m.score > top.score) { top = m; sub = x } }
+        if (sub) rest = unfill(without(rest, top))
+        else sub = subs.find(x => x.fallback) || null
+      }
+      // Typing an option's own name = clicking it: "ledger balance" (also a slot keyword) → the Ledger Balance option,
+      // "trial balance" (the slot's main option) → its own SQL, instead of the slot's option buttons
+      let mainPicked = false
+      if (!sub && !rest && kw) {
+        const named = subs.map(x => ({ x, l: norm(x.label) })).filter(o => o.l && (` ${kw} `).includes(` ${o.l} `))
+          .sort((a, b) => b.l.length - a.l.length)[0]
+        if (named) sub = named.x
+        else if (slot.mainLabel && (` ${kw} `).includes(` ${norm(slot.mainLabel)} `)) mainPicked = true
+      }
+      // An option that needs a name (Ledger Balance, Ledger Statement, Party Bills …) with no name given → ask for it,
+      // like clicking the option, instead of listing everything
+      if (sub && !rest && (sub.fallback || sub.needsText) && !compare) {
+        return { json: { status: true, matched: true, askFor: { slotId: slot.id, slotLabel: slot.label, subId: sub.id, label: sub.label || 'value',
+          ask: sub.askText || `Type the ${sub.label || 'value'} to search (name or code)`, suggest: !!String(sub.suggestSql || '').trim(),
+          period }, slot: slot.label, slotId: slot.id, period } }
+      }
+      // Guided mode ("question → choose an answer"): only the slot keyword was typed ("payable") → reply with
+      // the slot's options as buttons instead of running a query. Typing the full phrase still answers directly.
+      const mode = slot.mode || config.mode || 'direct'
+      if (mode === 'guided' && !sub && !rest && subs.length && !compare && !mainPicked) {
+        return { json: { status: true, matched: true, guided: true, slot: slot.label, slotId: slot.id, period,
+          message: slot.guideText || `${slot.label} — what would you like to see?`,
+          choices: [
+            ...(slot.sql ? [{ id: '__main__', label: slot.mainLabel || 'Summary' }] : []),
+            // needsText: the option asks for a name / code first (the "Other text" sub, or one marked Ask for text)
+            ...subs.map(x => ({ id: x.id, label: x.label || x.keywords?.[0] || 'Option', needsText: !!(x.fallback || x.needsText),
+              ask: (x.fallback || x.needsText) ? (x.askText || `Type the ${x.label || 'value'} to search (name or code)`) : undefined,
+              suggest: !!(x.fallback || x.needsText) && !!String(x.suggestSql || '').trim() })),
+          ] } }
+      }
+    }
+    const runSql = sub ? sub.sql : slot.sql
+    if (!runSql) return { json: { status: true, matched: false, message: config.noMatchMsg || 'Sorry, I did not understand that.' } }
+
+    if (/^\s*(INSERT|UPDATE|DELETE|DROP|TRUNCATE|ALTER|CREATE)\b/i.test(runSql)) {
+      return { json: { status: false, message: 'Only SELECT queries are allowed.' } }
     }
 
     const tokens    = keyword.trim().split(/\s+/)
     const searchKw  = tokens[0] || keyword.trim()
     const searchVal = tokens.slice(1).join(' ') || keyword.trim()
-    const mergedParams = { ...params, search: searchKw, search1: searchVal }
+    // :username / :uname are the logged-in user from the token — never what the browser sends
+    const me = req.user?.username || req.user?.uname || ''
+    // :rest = text left after the slot / sub keyword (a party name, code …)
+    const mergedParams = { ...params, search: searchKw, search1: searchVal, rest,
+      from_date: pd.from || '', to_date: pd.to,              // :from_date '' = the query's own start
+      ...(me ? { username: me, uname: me } : {}) }
+
+    // A name that finds nothing as typed / spoken ("advanced", "vetri steel pvt limited") is tried again by word form
+    // and by its single words, through the query's own name list (Suggestion SQL): "advanced" → "advance" finds
+    // "Advance to Staff". Only when the query has a name list; otherwise :rest is used as it is.
+    const sSql = String(sub?.suggestSql || '').trim()
+    if (rest && sSql && /^\s*(SELECT|WITH)\b/i.test(sSql)) {
+      const stem = w => w.length > 4 ? w.replace(/(?:ing|ed|es|s|d)$/, '') : w
+      const words = rest.split(' ').filter(Boolean)
+      const tries = [...new Set([rest, words.map(stem).join(' '),
+        ...[...words].sort((a, b) => b.length - a.length).flatMap(w => [w, stem(w)]).filter(w => w.length >= 3)])]
+      for (const t of tries) {
+        try {
+          const sb = bindSql(dt, sSql, { ...mergedParams, rest: t })
+          if (((await appQuery(app, sb.sql, sb.values)).rows || []).length) { if (t !== rest) { rest = t; mergedParams.rest = t } break }
+        } catch { break }
+      }
+    }
 
     // Build SQL with DB-type-aware params
+    const { sql, values } = bindSql(dt, runSql, mergedParams)
+    const result = await appQuery(app, sql, values)
+    if (!compare) return { config, slot, sub, rest, keyword, period, rows: result.rows || [] }
+
+    // Compare: the same query a month / year earlier (both dates moved back), set side by side
+    const back = s => {
+      if (!s) return ''
+      const [y, m, d] = s.split('-').map(Number)
+      const t = compare === 'year' ? new Date(y - 1, m - 1, 1) : new Date(y, m - 2, 1)
+      const last = new Date(t.getFullYear(), t.getMonth() + 1, 0).getDate()
+      return iso(new Date(t.getFullYear(), t.getMonth(), Math.min(d, last)))
+    }
+    const prevFrom = back(pd.from || ''), prevTo = back(pd.to)
+    const pb = bindSql(dt, runSql, { ...mergedParams, from_date: prevFrom, to_date: prevTo })
+    const prev = (await appQuery(app, pb.sql, pb.values)).rows || []
+    const lab = (f, t) => f ? `${dmy(f)} to ${dmy(t)}` : `as on ${dmy(t)}`
+    const cmpPeriod = { from: pd.from || '', to: pd.to,
+      label: `${lab(pd.from, pd.to)} vs ${lab(prevFrom, prevTo)}`, compare, prevFrom, prevTo }
+    return { config, slot, sub, rest, keyword, period: cmpPeriod, compare: true, rows: compareRows(result.rows || [], prev) }
+}
+
+// this-period / previous-period rows → one comparison table (numbers as text "46,52,070.00" are read as numbers)
+function compareRows(cur, prev) {
+  const isNum = v => typeof v === 'number' || /^[-+]?\d[\d,]*(\.\d+)?$/.test(String(v ?? '').trim())
+  const num = v => Number(String(v ?? '').replace(/,/g, '')) || 0
+  const fmt = n => n.toLocaleString('en-IN', { minimumFractionDigits: 2, maximumFractionDigits: 2 })
+  const pct = (a, b) => b ? `${(((a - b) / Math.abs(b)) * 100).toFixed(1)}%` : (a ? 'new' : '')
+  const base = cur.length ? cur : prev
+  if (!base.length) return []
+  const hdrs = Object.keys(base[0])
+  const all = [...cur, ...prev]
+  const nums = hdrs.filter(h => all.some(r => String(r[h] ?? '').trim() !== '') && all.every(r => String(r[h] ?? '').trim() === '' || isNum(r[h]))
+    && !/day|code|id\b|rate|%|year|no\b|no\./i.test(h))
+  // counts (no decimals in the data) stay whole numbers: "12", not "12.00"
+  const decOf = h => all.some(r => /\.\d/.test(String(r[h] ?? '')))
+  const fmtN = (n, dec) => dec ? fmt(n) : Math.round(n).toLocaleString('en-IN')
+  const line = (label, a, b, dec = true) => ({ ...label, 'This period': fmtN(a, dec), 'Previous': fmtN(b, dec), 'Change': fmtN(a - b, dec), 'Change %': pct(a, b) })
+  if (cur.length <= 1 && prev.length <= 1) {         // a summary row → one line per figure
+    return nums.map(h => line({ Item: h }, num(cur[0]?.[h]), num(prev[0]?.[h]), decOf(h)))
+  }
+  // a list → one line per first-column value, for its first amount column
+  // the first amount column (has decimals, e.g. Outstanding) rather than a count (Bills)
+  const key = hdrs.find(h => !nums.includes(h)) || hdrs[0], val = nums.find(h => decOf(h)) || nums[0]
+  if (!val) return cur
+  const m = new Map()
+  for (const r of cur) { const k = String(r[key] ?? ''); m.set(k, [(m.get(k)?.[0] || 0) + num(r[val]), m.get(k)?.[1] || 0]) }
+  for (const r of prev) { const k = String(r[key] ?? ''); m.set(k, [m.get(k)?.[0] || 0, (m.get(k)?.[1] || 0) + num(r[val])]) }
+  return [...m.entries()].map(([k, [a, b]]) => line({ [key]: k, Measure: val }, a, b, decOf(val)))
+}
+
+// :name params → DB placeholders ($n / :bN) with their values
+function bindSql(dt, rawSql, mergedParams) {
     const values = []
     let i = 1
-    let sql = slot.sql
-
+    let sql = rawSql
     if (dt === 'oracle') {
       // Convert :param → :bN for Oracle (skip ::type casts)
       sql = sql.replace(/(?<!:):([a-zA-Z_][a-zA-Z0-9_]*)/g, (_, name) => {
         values.push(mergedParams[name] ?? '')
         return `:b${i++}`
       })
-      // Convert LIMIT N → ROWNUM <= N
-      sql = sql.replace(/\bLIMIT\s+(\d+)/gi, (_, n) => `AND ROWNUM <= ${n}`)
-      // Wrap with WHERE ROWNUM if no WHERE
-      if (/ROWNUM/i.test(sql) && !/WHERE/i.test(sql)) {
-        sql = sql.replace(/\bLIMIT\s+(\d+)/gi, '')
-        sql = `SELECT * FROM (${sql}) WHERE ROWNUM <= ${_n || 100}`
+      // LIMIT N → ROWNUM <= N: as an extra condition when the SQL has a WHERE, else by wrapping it
+      // (the old wrap used an undefined `_n` and left "AND ROWNUM" without a WHERE — a crash / bad SQL)
+      const lim = /\bLIMIT\s+(\d+)/i.exec(sql)
+      if (lim) {
+        const n = lim[1]
+        sql = /\bWHERE\b/i.test(sql)
+          ? sql.replace(/\bLIMIT\s+\d+/gi, `AND ROWNUM <= ${n}`)
+          : `SELECT * FROM (${sql.replace(/\bLIMIT\s+\d+/gi, '')}) WHERE ROWNUM <= ${n}`
       }
     } else {
       sql = sql.replace(/(?<!:):([a-zA-Z_][a-zA-Z0-9_]*)/g, (_, name) => {
@@ -154,28 +441,467 @@ router.post('/:app/query', async (req, res) => {
         return `$${i++}`
       })
     }
+    return { sql, values }
+}
 
-    const result = await appQuery(app, sql, values)
+// ── POST /api/chatbot/:app/lookup ─────────────────────────────────────────────
+// "load advance payment 5" / "load APAY/5" in css-app: finds the record(s) to open in their screen with the bot's
+// Record lookup SQL (config.recordLookup.sql). Columns: screen (page name), recid (record id), label (shown).
+// Params: :rest = the text as given, :num = its last plain number ("5"), :code = its last token with a digit
+// ("PRO/3", "26-27/APAY/5", "5") split into :codepre ("PRO/") + :codenum ("3"), :words = the other words
+// ("advance payment"), :screen = the screen the user named (css-app matches a menu caption: "Expense Journal" → expjo).
+// Rows of another screen are dropped when :screen is given.
+// :last = "Y" for "load last …" — the first row is opened, so order the newest first. :date_from / :date_to (yyyy-mm-dd) from
+// "today" / "yesterday" / a date / a period, :amount from "rs 25000" / "25,000" / a 4+ digit number ('' when not given).
+// :nav = next | prev with :navid (a recid) = the nearest record after / before it. Columns other than screen, recid,
+// label are returned as the record's details ("status of APAY/5", named as in the SQL).
+router.post('/:app/lookup', authenticate, async (req, res) => {
+  const app = req.params.app
+  try {
+    const dt = resolveDbType(app)
+    const cfgSql = dt === 'oracle' ? `SELECT config FROM csschatbot WHERE appname = :b1 AND ROWNUM <= 1` : `SELECT config FROM csschatbot WHERE appname = $1 LIMIT 1`
+    const raw = (await appQuery(app, cfgSql, [app])).rows?.[0]
+    const cfgRaw = raw?.config ?? raw?.CONFIG
+    const config = cfgRaw ? JSON.parse(typeof cfgRaw === 'object' && cfgRaw.getData ? await cfgRaw.getData() : String(cfgRaw)) : null
+    const lSql = String(config?.recordLookup?.sql || '').trim()
+    if (!config?.enabled || !lSql) return res.json({ status: false, message: 'Loading records is not set up for this application.' })
+    if (!/^\s*(SELECT|WITH)\b/i.test(lSql)) return res.json({ status: false, message: 'Only SELECT queries are allowed.' })
+    // spoken forms: "a pay slash five" → "a pay/5"
+    const NUMW = { zero: 0, one: 1, two: 2, three: 3, four: 4, five: 5, six: 6, seven: 7, eight: 8, nine: 9, ten: 10, eleven: 11, twelve: 12,
+      thirteen: 13, fourteen: 14, fifteen: 15, sixteen: 16, seventeen: 17, eighteen: 18, nineteen: 19, twenty: 20 }
+    let text = String(req.body?.text || '').replace(/\b(slash|stroke|oblique)\b/gi, '/').replace(/\b(dash|hyphen)\b/gi, '-')
+      .replace(/\b[a-z]+\b/gi, w => NUMW[w.toLowerCase()] != null ? String(NUMW[w.toLowerCase()]) : w)
+      .replace(/\s*([/-])\s*/g, '$1').replace(/\s+/g, ' ').trim().slice(0, 100)
+    // a date / period → :date_from / :date_to ("today", "yesterday", "20-11-2026", "last month", "nov 2026")
+    let dateFrom = '', dateTo = ''
+    if (/\btoday\b/i.test(text)) { dateFrom = dateTo = iso(new Date()); text = text.replace(/\btoday\b/i, ' ').replace(/\s+/g, ' ').trim() }
+    else { const pd = parseDates(text); if (pd.label) { dateTo = pd.to; dateFrom = pd.from || pd.to; text = pd.text } }
+    // an amount → :amount ("rs 25000", "25,000", "29700.00", "25000 rupees"; a bare number of 4+ digits is tried as an amount first)
+    let amount = '', amountBare = false, textNoAmt = text
+    const am = /(?:^|\s)(?:rs\.?|inr|₹|amount|amt)\s*([\d,]+(?:\.\d+)?)(?=\s|$)/i.exec(text)
+      || /(?:^|\s)([\d,]+(?:\.\d+)?)\s*(?:rs|rupees|\/-)(?=\s|$)/i.exec(text)
+      || /(?:^|\s)(\d{1,3}(?:,\d{2,3})+(?:\.\d+)?|\d+\.\d{1,2}|\d{4,})(?=\s|$)/.exec(text)
+    if (am) {
+      amount = am[1].replace(/,/g, ''); amountBare = /^\d{4,}$/.test(am[1])
+      textNoAmt = (text.slice(0, am.index) + ' ' + text.slice(am.index + am[0].length)).replace(/\s+/g, ' ').trim()
+    }
+    const screen = String(req.body?.screen || '').trim()
+    // next / previous of the last record (:nav = next | prev, :navid = its recid) — the nearest one
+    const nav = ['next', 'prev'].includes(req.body?.nav) ? req.body.nav : ''
+    const navid = nav ? String(req.body?.navid ?? '').replace(/[^0-9]/g, '') : ''
+    const last = !!req.body?.last || !!nav
+    const FILL = new Set(['record', 'records', 'no', 'no.', 'number', 'voucher', 'vouchers', 'entry', 'the', 'of', 'for', 'please', 'show', 'me', 'bill', 'bills', 'on', 'dated', 'in', 'rs', 'rupees'])
+    const me = req.user?.username || req.user?.uname || ''
+    const run = async (t, amt) => {
+      const toks = t.split(' ').filter(Boolean)
+      const code = [...toks].reverse().find(x => /\d/.test(x)) || ''
+      const numTok = /^\d+$/.test(code) ? code : ''
+      const cm = /^(.*?)(\d+)$/.exec(code)
+      const codepre = numTok ? '' : (cm ? cm[1] : code), codenum = numTok ? '' : (cm ? cm[2] : '')
+      const words = toks.filter(x => x !== code && !FILL.has(x.toLowerCase())).join(' ')
+      const { sql, values } = bindSql(dt, lSql, { ...(req.body?.params || {}), rest: t, num: numTok, code, codepre, codenum, words, screen,
+        last: last ? 'Y' : '', nav, navid, date_from: dateFrom, date_to: dateTo, amount: amt, username: me, uname: me })
+      return ((await appQuery(app, sql, values)).rows || []).map(r => {
+        const o = Object.fromEntries(Object.entries(r).map(([k, v]) => [k.toLowerCase(), v]))
+        // the other columns (as named in the SQL) = the record's details for "status of APAY/5"
+        const info = Object.fromEntries(Object.entries(r).filter(([k]) => !['screen', 'recid', 'label'].includes(k.toLowerCase()))
+          .map(([k, v]) => [k, v instanceof Date ? v.toISOString().slice(0, 10) : v]))
+        return { screen: String(o.screen || '').trim(), recid: o.recid != null ? String(o.recid) : '', label: String(o.label || o.recid || ''), info }
+      }).filter(r => r.screen && r.recid && (!screen || r.screen.toLowerCase() === screen.toLowerCase()))
+        // one record once (a voucher and its TDS entry post to the same record) — the first row's label wins
+        .filter((r, i, a) => a.findIndex(x => x.screen === r.screen && x.recid === r.recid) === i).slice(0, last ? 1 : 10)
+    }
+    let rows = await run(amount ? textNoAmt : text, amount)
+    // "record 1001": a bare number that is no amount → a voucher number
+    if (!rows.length && amountBare) { amount = ''; rows = await run(text, '') }
+    // nothing found: a code spoken in parts — "a pay 5" / "b pay/5" / "26-27/a pay/5" → "apay/5" … (longest first)
+    if (!rows.length && !amount) {
+      const toks = text.split(' ').filter(Boolean)
+      const ci = toks.length - 1 - [...toks].reverse().findIndex(x => /\d/.test(x))
+      if (ci === toks.length - 1 && ci > 0) {
+        const code = toks[ci], pre = []
+        for (let k = ci - 1; k >= 0 && pre.length < 3; k--) {
+          const p = toks[k]
+          if (!(/^[a-z]{1,4}$/i.test(p) || p.includes('/')) || FILL.has(p.toLowerCase())) break
+          pre.unshift(p)
+        }
+        for (let n = pre.length; n >= 1 && !rows.length; n--) {
+          const joined = pre.slice(pre.length - n).join('')
+          const cand = /^\d+$/.test(code) && !joined.endsWith('/') ? `${joined}/${code}` : joined + code
+          rows = await run([...toks.slice(0, ci - n), cand].join(' '), '')
+        }
+      }
+    }
+    res.json({ status: true, rows })
+  } catch (e) {
+    res.json({ status: false, message: e.message })
+  }
+})
+
+// ── POST /api/chatbot/:app/test ───────────────────────────────────────────────
+// css-admin "▶ Test": run a slot / sub query SQL with sample values, first 20 rows. Superadmin only; SELECT / WITH only.
+router.post('/:app/test', authenticate, requireSuperAdmin, async (req, res) => {
+  const app = req.params.app
+  try {
+    const { sql: raw = '', params = {} } = req.body || {}
+    const sql0 = String(raw || '').trim().replace(/;\s*$/, '')
+    if (!sql0) return res.json({ status: false, message: 'No SQL to test.' })
+    if (!/^\s*(SELECT|WITH)\b/i.test(sql0) || /;\s*\S/.test(sql0)) return res.json({ status: false, message: 'Only one SELECT / WITH query can be tested.' })
+    const today = iso(new Date())
+    const p = { login_company: '', login_branch: '', rest: '', from_date: '', to_date: today, ...params }
+    if (!/^\d{4}-\d{2}-\d{2}$/.test(String(p.to_date || ''))) p.to_date = today
+    if (p.from_date && !/^\d{4}-\d{2}-\d{2}$/.test(String(p.from_date))) p.from_date = ''
+    const me = req.user?.username || req.user?.uname || ''
+    const { sql, values } = bindSql(resolveDbType(app), sql0, { ...p, username: p.username || me, uname: p.uname || me })
+    const t0 = Date.now()
+    const r = await appQuery(app, sql, values)
+    const rows = r.rows || []
+    res.json({ status: true, rowCount: rows.length, rows: rows.slice(0, 20), ms: Date.now() - t0,
+      params: [...new Set([...sql0.matchAll(/(?<!:):([a-zA-Z_][a-zA-Z0-9_]*)/g)].map(m => m[1]))] })
+  } catch (e) {
+    res.json({ status: false, message: e.message })
+  }
+})
+
+// ── POST /api/chatbot/:app/suggest ────────────────────────────────────────────
+// Suggestions while typing the value an option asked for (ledger / party name or code): runs the sub query's
+// suggestSql with :rest = typed text. First column = value sent, second (optional) = label shown. Max 20.
+router.post('/:app/suggest', authenticate, async (req, res) => {
+  const app = req.params.app
+  try {
+    const { slotId, subId, text = '', params = {} } = req.body || {}
+    const dt = resolveDbType(app)
+    const cfgSql = dt === 'oracle'
+      ? `SELECT config FROM csschatbot WHERE appname = :b1 AND ROWNUM <= 1`
+      : `SELECT config FROM csschatbot WHERE appname = $1 LIMIT 1`
+    const cfgRow = await appQuery(app, cfgSql, [app])
+    const raw = cfgRow.rows?.[0]?.config ?? cfgRow.rows?.[0]?.CONFIG
+    if (!raw) return res.json({ status: true, items: [] })
+    const config = JSON.parse(typeof raw === 'object' && raw.getData ? await raw.getData() : String(raw))
+    if (!config.enabled) return res.json({ status: true, items: [] })
+    const slot = (config.slots || []).find(s => s.id === slotId)
+    if (!slot || !canUseSlot(slot, req.user)) return res.json({ status: true, items: [] })
+    const sub = slot.subs?.find(x => x.id === subId)
+    const sSql = String(sub?.suggestSql || '').trim()
+    if (!sSql) return res.json({ status: true, items: [] })
+    if (!/^\s*(SELECT|WITH)\b/i.test(sSql)) return res.json({ status: false, message: 'Only SELECT queries are allowed.' })
+    const me = req.user?.username || req.user?.uname || ''
+    const { sql, values } = bindSql(dt, sSql, { ...params, rest: String(text ?? '').trim().slice(0, 100), ...(me ? { username: me, uname: me } : {}) })
+    const r = await appQuery(app, sql, values)
+    const items = (r.rows || []).slice(0, 20).map(row => {
+      const vals = Object.values(row)
+      const value = String(vals[0] ?? '')
+      return { value, label: vals.length > 1 && vals[1] != null ? String(vals[1]) : value }
+    }).filter(x => x.value)
+    res.json({ status: true, items })
+  } catch (e) {
+    res.json({ status: false, message: e.message, items: [] })
+  }
+})
+
+// ── POST /api/chatbot/:app/query ──────────────────────────────────────────────
+// logged-in users only: without a token anyone could run every slot's SELECT on any app
+router.post('/:app/query', authenticate, async (req, res) => {
+  const app = req.params.app, t0 = Date.now()
+  const question = String(req.body?.keyword ?? '').slice(0, 300)
+  // Tamil words css-app could not turn into English ("காவேரி=kaveri") — kept with a question that was not understood
+  const taNote = (Array.isArray(req.body?.taUnknown) ? req.body.taUnknown : [])
+    .map(x => String(x ?? '').trim()).filter(x => /^[\u0B80-\u0BFF]{1,40}=[a-z]{0,60}$/.test(x)).slice(0, 10).join(', ')
+  try {
+    const r = await runChat(app, req)
+    if (r.json) {
+      // no match / options shown / error → logged too (no-match questions show what keywords are missing)
+      const j = r.json
+      logChat(app, req, { question, slot: j.slot || '', matched: j.guided ? 'G' : j.matched ? 'T' : j.status === false ? 'E' : 'F', ms: Date.now() - t0, rowcount: 0, period: j.period?.label || '', note: j.status === false ? j.message : (!j.matched && !j.guided && taNote ? `ta: ${taNote}` : '') })
+      return res.json(j)
+    }
+    const { slot, sub, rest, keyword, period, rows, compare } = r
+    logChat(app, req, { question, slot: slot.label, sub: sub?.label || '', matched: 'T', rowcount: rows.length, ms: Date.now() - t0, period: period?.label || '' })
     const kwTitle = keyword.trim().replace(/\b\w/g, ch => ch.toUpperCase())
-    res.json({ status: true, matched: true, slot: slot.label, keyword: kwTitle,
-      rows: result.rows, rowCount: result.rows?.length ?? 0 })
+    res.json({ status: true, matched: true, slot: sub ? `${slot.label} · ${sub.label || ''}` : slot.label,
+      slotId: slot.id, subId: sub?.id ?? null, rest, keyword: kwTitle, period, compare: !!compare,
+      // whether this answer offers "AI Insight" (slot / sub query has insight on and the server has an API key)
+      insight: !!(insightOf(slot, sub) && aiKey()),
+      rows, rowCount: rows.length })
+  } catch (e) {
+    logChat(app, req, { question, matched: 'E', ms: Date.now() - t0, note: e.message })
+    res.json({ status: false, message: e.message })
+  }
+})
+
+// ── Usage log (csschatbotlog) ──────────────────────────────────────────────────
+// One row per question: who, what, which slot / option, matched (T yes · F no match · G options shown · E error),
+// rows, time. Written after the answer, never blocks or fails it. Rows older than 90 days are removed now and then.
+const logReady = new Set()
+async function ensureLogTable(app) {
+  if (logReady.has(app)) return
+  const dt = resolveDbType(app)
+  if (dt === 'oracle') {
+    try { await appQuery(app, `SELECT 1 FROM csschatbotlog WHERE ROWNUM = 1`) }
+    catch (e) {
+      if (String(e.message).includes('ORA-00942')) await appQuery(app, `CREATE TABLE csschatbotlog (
+        id NUMBER(19) GENERATED BY DEFAULT AS IDENTITY PRIMARY KEY, username VARCHAR2(100), question VARCHAR2(300),
+        slot VARCHAR2(150), sub VARCHAR2(150), matched CHAR(1), rowcnt NUMBER(10), ms NUMBER(10), period VARCHAR2(60),
+        note VARCHAR2(400), createdon TIMESTAMP DEFAULT SYSTIMESTAMP)`)
+      else throw e
+    }
+  } else if (dt === 'mssql') {
+    await appQuery(app, `IF NOT EXISTS (SELECT * FROM sysobjects WHERE name='csschatbotlog' AND xtype='U')
+      CREATE TABLE csschatbotlog (id INT IDENTITY(1,1) PRIMARY KEY, username VARCHAR(100), question NVARCHAR(300),
+        slot NVARCHAR(150), sub NVARCHAR(150), matched CHAR(1), rowcnt INT, ms INT, period VARCHAR(60),
+        note NVARCHAR(400), createdon DATETIME DEFAULT GETDATE())`)
+  } else {
+    await appQuery(app, `CREATE TABLE IF NOT EXISTS csschatbotlog (id SERIAL PRIMARY KEY, username VARCHAR(100), question VARCHAR(300),
+      slot VARCHAR(150), sub VARCHAR(150), matched CHAR(1), rowcnt INT, ms INT, period VARCHAR(60),
+      note VARCHAR(400), createdon TIMESTAMPTZ DEFAULT NOW())`)
+  }
+  logReady.add(app)
+}
+function logChat(app, req, e) {
+  setImmediate(async () => {
+    try {
+      await ensureLogTable(app)
+      const dt = resolveDbType(app)
+      const v = [String(req.user?.username || req.user?.uname || '').slice(0, 100), String(e.question || '').slice(0, 300),
+        String(e.slot || '').slice(0, 150), String(e.sub || '').slice(0, 150), e.matched || 'F', e.rowcount ?? 0, e.ms ?? 0,
+        String(e.period || '').slice(0, 60), String(e.note || '').slice(0, 400)]
+      const ph = dt === 'oracle' ? v.map((_, i) => `:b${i + 1}`) : v.map((_, i) => `$${i + 1}`)
+      await appQuery(app, `INSERT INTO csschatbotlog (username, question, slot, sub, matched, rowcnt, ms, period, note) VALUES (${ph.join(', ')})`, v)
+      if (Math.random() < 0.02) {                            // tidy up old rows once in a while
+        const old = dt === 'oracle' ? `createdon < SYSTIMESTAMP - INTERVAL '90' DAY`
+          : dt === 'mssql' ? `createdon < DATEADD(day, -90, GETDATE())` : `createdon < NOW() - INTERVAL '90 days'`
+        await appQuery(app, `DELETE FROM csschatbotlog WHERE ${old}`)
+      }
+    } catch { /* logging must never affect the chat */ }
+  })
+}
+
+// ── GET /api/chatbot/:app/usage ───────────────────────────────────────────────
+// css-admin Usage: recent questions, no-match questions (to add keywords), most used slot / options. Superadmin only.
+router.get('/:app/usage', authenticate, requireSuperAdmin, async (req, res) => {
+  const app = req.params.app
+  try {
+    await ensureLogTable(app)
+    const dt = resolveDbType(app)
+    const days = Math.min(90, Math.max(1, parseInt(req.query.days, 10) || 30))
+    const since = dt === 'oracle' ? `createdon >= SYSTIMESTAMP - INTERVAL '${days}' DAY`
+      : dt === 'mssql' ? `createdon >= DATEADD(day, -${days}, GETDATE())` : `createdon >= NOW() - INTERVAL '${days} days'`
+    const top = (n, sql) => dt === 'oracle' ? `SELECT * FROM (${sql}) WHERE ROWNUM <= ${n}` : dt === 'mssql' ? sql.replace(/^SELECT/i, `SELECT TOP ${n}`) : `${sql} LIMIT ${n}`
+    const [recent, nomatch, slots, users, totals] = await Promise.all([
+      appQuery(app, top(200, `SELECT createdon, username, question, slot, sub, matched, rowcnt, ms, period, note FROM csschatbotlog WHERE ${since} ORDER BY createdon DESC`)),
+      appQuery(app, top(50, `SELECT lower(question) AS question, count(*) AS times, max(createdon) AS last FROM csschatbotlog WHERE ${since} AND matched = 'F' GROUP BY lower(question) ORDER BY count(*) DESC`)),
+      appQuery(app, top(30, `SELECT slot, sub, count(*) AS times, round(avg(ms)) AS avgms FROM csschatbotlog WHERE ${since} AND matched = 'T' GROUP BY slot, sub ORDER BY count(*) DESC`)),
+      appQuery(app, top(30, `SELECT username, count(*) AS times, max(createdon) AS last FROM csschatbotlog WHERE ${since} GROUP BY username ORDER BY count(*) DESC`)),
+      appQuery(app, `SELECT count(*) AS total, sum(CASE WHEN matched = 'T' THEN 1 ELSE 0 END) AS answered, sum(CASE WHEN matched = 'F' THEN 1 ELSE 0 END) AS nomatch,
+        sum(CASE WHEN matched = 'E' THEN 1 ELSE 0 END) AS errors, count(DISTINCT username) AS users FROM csschatbotlog WHERE ${since}`),
+    ])
+    const lower = rows => (rows || []).map(r => Object.fromEntries(Object.entries(r).map(([k, v]) => [k.toLowerCase(), v])))
+    // Tamil words of questions that were not understood ("ta: காவேரி=kaveri, …" in note), less the app's Tamil words already added
+    const taRows = lower((await appQuery(app, top(300, `SELECT note, count(*) AS times, max(createdon) AS last FROM csschatbotlog WHERE ${since} AND matched = 'F' AND note LIKE 'ta: %' GROUP BY note ORDER BY count(*) DESC`))).rows)
+    let have = new Set()
+    try {
+      const cr = (await appQuery(app, dt === 'oracle' ? `SELECT config FROM csschatbot WHERE appname = :b1 AND ROWNUM <= 1` : `SELECT config FROM csschatbot WHERE appname = $1 LIMIT 1`, [app])).rows?.[0]
+      const raw = cr?.config ?? cr?.CONFIG
+      const cfg = raw ? JSON.parse(typeof raw === 'object' && raw.getData ? await raw.getData() : String(raw)) : null
+      have = new Set((cfg?.tamilWords || []).map(w => String(w?.ta || '').trim()).filter(Boolean))
+    } catch { /* no config yet */ }
+    const taMap = new Map()
+    for (const r of taRows) {
+      for (const pair of String(r.note || '').slice(4).split(',')) {
+        const [ta, latin] = pair.trim().split('=')
+        if (!ta || have.has(ta) || [...have].some(h => !h.includes(' ') && h.length >= 3 && ta.startsWith(h))) continue
+        const e = taMap.get(ta) || { ta, latin: latin || '', times: 0, last: r.last }
+        e.times += Number(r.times) || 0
+        if (r.last && (!e.last || new Date(r.last) > new Date(e.last))) e.last = r.last
+        taMap.set(ta, e)
+      }
+    }
+    const tamilUnknown = [...taMap.values()].sort((a, b) => b.times - a.times).slice(0, 50)
+    res.json({ status: true, days, totals: lower(totals.rows)[0] || {}, recent: lower(recent.rows), nomatch: lower(nomatch.rows), slots: lower(slots.rows), users: lower(users.rows), tamilUnknown })
+  } catch (e) {
+    res.json({ status: false, message: e.message })
+  }
+})
+
+// ── POST /api/chatbot/:app/alerts ─────────────────────────────────────────────
+// Alert badge in css-app: slot / sub queries marked { alert: { enabled, label } } that this user may use; each runs
+// with today's date (body.params = app variables: login company / branch …) and its row count is the alert
+// ("Overdue Bills 8"). Zero-row alerts are left out.
+router.post('/:app/alerts', authenticate, async (req, res) => {
+  const app = req.params.app
+  try {
+    const dt = resolveDbType(app)
+    const cfgSql = dt === 'oracle' ? `SELECT config FROM csschatbot WHERE appname = :b1 AND ROWNUM <= 1` : `SELECT config FROM csschatbot WHERE appname = $1 LIMIT 1`
+    const raw = (await appQuery(app, cfgSql, [app])).rows?.[0]
+    const cfgRaw = raw?.config ?? raw?.CONFIG
+    if (!cfgRaw) return res.json({ status: true, alerts: [] })
+    const config = JSON.parse(typeof cfgRaw === 'object' && cfgRaw.getData ? await cfgRaw.getData() : String(cfgRaw))
+    if (!config.enabled) return res.json({ status: true, alerts: [] })
+    const me = req.user?.username || req.user?.uname || ''
+    const params = { ...(req.body?.params || {}), rest: '', from_date: '', to_date: iso(new Date()), username: me, uname: me }
+    const jobs = []
+    for (const s of (config.slots || []).filter(x => canUseSlot(x, req.user))) {
+      for (const t of [s, ...(s.subs || [])]) {
+        if (!t.alert?.enabled || !t.sql || !/^\s*(SELECT|WITH)\b/i.test(t.sql)) continue
+        const isSub = t !== s
+        jobs.push((async () => {
+          try {
+            const { sql, values } = bindSql(dt, t.sql, params)
+            const n = ((await appQuery(app, sql, values)).rows || []).length
+            return n ? { slotId: s.id, subId: isSub ? t.id : '__main__', label: t.alert.label || (isSub ? `${s.label} · ${t.label}` : s.label), count: n, level: t.alert.level || 'warn' } : null
+          } catch { return null }
+        })())
+      }
+    }
+    res.json({ status: true, alerts: (await Promise.all(jobs)).filter(Boolean) })
+  } catch (e) {
+    res.json({ status: false, message: e.message, alerts: [] })
+  }
+})
+
+// ── POST /api/chatbot/:app/summary ────────────────────────────────────────────
+// "today summary" in css-app: slot / sub queries marked { summary: { enabled, label, today } } that this user may use.
+// Each runs like an alert (to_date = today; from_date = today too when summary.today is on) and returns its row count
+// plus the totals of up to 2 amount columns (numeric, "46,52,070.00" too; not days / ids / codes / rates; amount-like names first). Zero rows are kept.
+// body.compare: each query also runs for yesterday (prevCount / prevTotals) — css-app shows ▲ / ▼ against it.
+// body.test (css-admin "Test summary", platform admin only): body.config = the config being edited (unsaved is fine), runs
+// even when the chatbot is off, and each item also returns ms and the SQL error in full.
+router.post('/:app/summary', authenticate, async (req, res) => {
+  const app = req.params.app
+  try {
+    const dt = resolveDbType(app)
+    const test = !!req.body?.test && isPlatformAdmin(req.user)
+    let config = test && req.body?.config && typeof req.body.config === 'object' ? req.body.config : null
+    if (!config) {
+      const cfgSql = dt === 'oracle' ? `SELECT config FROM csschatbot WHERE appname = :b1 AND ROWNUM <= 1` : `SELECT config FROM csschatbot WHERE appname = $1 LIMIT 1`
+      const raw = (await appQuery(app, cfgSql, [app])).rows?.[0]
+      const cfgRaw = raw?.config ?? raw?.CONFIG
+      if (!cfgRaw) return res.json({ status: true, items: [] })
+      config = JSON.parse(typeof cfgRaw === 'object' && cfgRaw.getData ? await cfgRaw.getData() : String(cfgRaw))
+    }
+    if (!config.enabled && !test) return res.json({ status: true, items: [] })
+    const me = req.user?.username || req.user?.uname || ''
+    const today = iso(new Date())
+    const yday = iso(new Date(Date.now() - 864e5))
+    const compare = !!req.body?.compare
+    const isNum = v => typeof v === 'number' || (typeof v === 'string' && /^-?[\d,]+(\.\d+)?$/.test(v.trim()))
+    const toN = v => typeof v === 'number' ? v : Number(String(v).replace(/,/g, ''))
+    const jobs = []
+    for (const s of (config.slots || []).filter(x => canUseSlot(x, req.user))) {
+      for (const t of [s, ...(s.subs || [])]) {
+        if (!t.summary?.enabled || !t.sql || !/^\s*(SELECT|WITH)\b/i.test(t.sql)) continue
+        const isSub = t !== s
+        const paramsFor = day => ({ ...(req.body?.params || {}), rest: '', from_date: t.summary.today ? day : '', to_date: day, username: me, uname: me })
+        // row count + amount totals of one run (day = today, or yesterday for the ▲ / ▼ comparison)
+        const runDay = async day => {
+            const { sql, values } = bindSql(dt, t.sql, paramsFor(day))
+            const rows = (await appQuery(app, sql, values)).rows || []
+            const totals = {}
+            if (rows.length) {
+              const keys = Object.keys(rows[0]).filter(k => !/day|\bno\b|no\.|code|\bid\b|recid|sno|rate|%|age|year|qty|count|nos/i.test(k))
+              const amtFirst = [...keys.filter(k => /amount|amt|total|value|balance|bal\b|debit|credit|due|net|payable|receivable|outstanding|paid/i.test(k)), ...keys]
+              for (const k of amtFirst.filter((x, i, a) => a.indexOf(x) === i)) {
+                if (Object.keys(totals).length >= 2) break
+                const vals = rows.map(r => r[k]).filter(v => v != null && v !== '')
+                if (vals.length && vals.every(isNum)) totals[k] = Math.round(vals.reduce((a, v) => a + toN(v), 0) * 100) / 100
+              }
+            }
+            return { count: rows.length, totals }
+        }
+        jobs.push((async () => {
+          const base = { slotId: s.id, subId: isSub ? t.id : '__main__', label: t.summary.label || (isSub ? `${s.label} · ${t.label}` : s.label), today: !!t.summary.today }
+          const t1 = Date.now()
+          try {
+            const [cur, prev] = await Promise.all([runDay(today), compare ? runDay(yday).catch(() => null) : null])
+            return { ...base, ...cur, ...(prev ? { prevCount: prev.count, prevTotals: prev.totals } : {}), ...(test ? { ms: Date.now() - t1 } : {}) }
+          } catch (e) { return { ...base, count: 0, totals: {}, error: e.message, ...(test ? { ms: Date.now() - t1 } : {}) } }
+        })())
+      }
+    }
+    res.json({ status: true, items: await Promise.all(jobs) })
+  } catch (e) {
+    res.json({ status: false, message: e.message, items: [] })
+  }
+})
+
+// ── AI insight ─────────────────────────────────────────────────────────────────
+// A slot / sub query turns it on with { insight: { enabled, prompt } } (a sub query's own setting wins).
+const aiKey = () => (process.env.ANTHROPIC_API_KEY || '').trim()
+const insightOf = (slot, sub) => (sub?.insight?.enabled ? sub.insight : null) || (slot?.insight?.enabled ? slot.insight : null)
+const AI_MODEL = () => (process.env.CHATBOT_AI_MODEL || 'claude-opus-5-5').trim()
+const MAX_INSIGHT_ROWS = 300
+
+// ── POST /api/chatbot/:app/insight ────────────────────────────────────────────
+// Re-runs the slot query on the server (never trusts rows from the browser — the API key must not become
+// a free prompt proxy) and asks Claude for a short business insight on the result.
+router.post('/:app/insight', authenticate, async (req, res) => {
+  try {
+    if (!aiKey()) return res.json({ status: false, message: 'AI insight is not set up (no Anthropic API key on the server).' })
+    const r = await runChat(req.params.app, req)
+    if (r.json) return res.json(r.json.status === false ? r.json : { status: false, message: r.json.message || 'No data to analyse.' })
+    const { slot, sub, rest, keyword, rows } = r
+    const ins = insightOf(slot, sub)
+    if (!ins) return res.json({ status: false, message: 'AI insight is not enabled for this query.' })
+    if (!rows.length) return res.json({ status: true, insight: 'No records — nothing to analyse.' })
+
+    const cols = Object.keys(rows[0])
+    const sample = rows.slice(0, MAX_INSIGHT_ROWS)
+    const table = [cols.join('\t'), ...sample.map(rw => cols.map(c => String(rw[c] ?? '').replace(/[\t\n\r]+/g, ' ')).join('\t'))].join('\n')
+    const title = sub ? `${slot.label} — ${sub.label || ''}` : slot.label
+    const system = 'You are a business analyst inside an ERP chatbot. You get one query result as a tab-separated table. ' +
+      'Write 3 to 5 short bullet points ("• ") with the most useful insights for a manager: totals and concentration ' +
+      '(who / what makes up most of it), risks such as overdue or negative balances, and one suggested action. ' +
+      'Use only the numbers in the table; amounts are in Indian format (lakh / crore), keep that format. ' +
+      'No headings, no preamble, no markdown tables. Plain text bullets only, under 120 words.'
+    const userMsg = [
+      `Query: ${title}`, `User asked: ${keyword}`, rest ? `Filter text: ${rest}` : '',
+      ins.prompt ? `Focus: ${String(ins.prompt).slice(0, 1000)}` : '',
+      `Rows: ${rows.length}${rows.length > sample.length ? ` (first ${sample.length} shown)` : ''}`,
+      '', table,
+    ].filter(x => x !== '').join('\n')
+
+    const resp = await fetch('https://api.anthropic.com/v1/messages', {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        'x-api-key': aiKey(),
+        'anthropic-version': '2023-06-01',
+        // a declined request is re-run on a fallback model in the same call
+        'anthropic-beta': 'server-side-fallback-2026-07-01',
+      },
+      body: JSON.stringify({
+        model: AI_MODEL(), max_tokens: 4000,
+        output_config: { effort: 'low' },            // a short summary — no deep reasoning needed
+        fallbacks: 'default',
+        system, messages: [{ role: 'user', content: userMsg }],
+      }),
+    })
+    const data = await resp.json().catch(() => ({}))
+    if (!resp.ok) return res.json({ status: false, message: `AI error: ${data?.error?.message || resp.status}` })
+    if (data.stop_reason === 'refusal') return res.json({ status: false, message: 'AI could not analyse this result.' })
+    const text = (data.content || []).filter(b => b.type === 'text').map(b => b.text).join('\n').trim()
+    res.json({ status: true, insight: text || 'No insight returned.', model: data.model })
   } catch (e) {
     res.json({ status: false, message: e.message })
   }
 })
 
 // ── GET /api/chatbot/:app/tables ──────────────────────────────────────────────
-router.get('/:app/tables', async (req, res) => {
+// superadmin only (lists the app's tables); Postgres: the app's own schema (current_schema()),
+// not 'public' — apps live in their own schema, so the list came back empty
+router.get('/:app/tables', authenticate, requireSuperAdmin, async (req, res) => {
   const app = req.params.app
   try {
     const dt = resolveDbType(app)
-    let sql, rows
+    let rows
     if (dt === 'oracle') {
       const r = await appQuery(app, `SELECT table_name, 'TABLE' AS table_type FROM user_tables ORDER BY table_name`)
       rows = (r.rows||[]).map(r => ({ table_name: r.table_name||r.TABLE_NAME, table_type: 'TABLE' }))
+    } else if (dt === 'mssql') {
+      const r = await appQuery(app, `SELECT table_name, table_type FROM information_schema.tables WHERE table_schema = $1 ORDER BY table_type, table_name`, ['dbo'])
+      rows = r.rows
     } else {
-      const schema = dt === 'mssql' ? 'dbo' : 'public'
-      const r = await appQuery(app, `SELECT table_name, table_type FROM information_schema.tables WHERE table_schema = $1 ORDER BY table_type, table_name`, [schema])
+      const r = await appQuery(app, `SELECT table_name, table_type FROM information_schema.tables WHERE table_schema = current_schema() ORDER BY table_type, table_name`)
       rows = r.rows
     }
     res.json({ status: true, tables: rows })
@@ -184,4 +910,4 @@ router.get('/:app/tables', async (req, res) => {
   }
 })
 
-module.exports = router
+module.exports = router

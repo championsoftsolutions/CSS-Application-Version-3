@@ -142,6 +142,8 @@ Any text, QR / barcode value, table title, watermark or page stamp can contain `
 | `{{sum:dc5.kgs}}` | Sum of a column of a specific table / DC | 987 |
 | `{{count}}` · `{{count:dc5}}` | Rows of the first table · of dc5 | 4 |
 | `{{today}}` | Today's date | 27-09-2026 |
+| `{{datetime}}` | Date and time now (24-hour) | 27-09-2026 14:35 |
+| `{{time}}` | Time now (24-hour) | 14:35 |
 | `{{printedBy}}` · `{{printedAt}}` | Logged-in user · print date and time | admin · 27-09-2026 16:00 |
 | `{{page}}` · `{{pages}}` | Page number · total pages — **page stamp only** | 1 · 3 |
 | `{{$label}}` | Running label number — labels mode | 17 |

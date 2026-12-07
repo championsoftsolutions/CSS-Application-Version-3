@@ -1,6 +1,7 @@
 import { useEffect, useRef, useState } from 'react'
 import { getLoginTime } from '../store/auth'
 import { appService } from '../services/AppService'
+import { getReadonlyBg, setReadonlyBg, READONLY_BG_SHADES } from '../utils/readonlyBg'
 
 interface Props {
   open: boolean
@@ -44,6 +45,8 @@ export default function UserMenu({
   menuSide = 'left', onMenuSideChange,
 }: Props) {
   const cardRef = useRef<HTMLDivElement>(null)
+  const [roBg, setRoBg] = useState(getReadonlyBg)
+  const pickRoBg = (c: string) => { setRoBg(c); setReadonlyBg(c) }
 
   // ── Full Screen ───────────────────────────────────────────────────────────
   // Browser fullscreen (same as F11) — the whole app, address bar and tabs hidden.
@@ -327,6 +330,38 @@ export default function UserMenu({
               </div>
             </div>
           )}
+
+          {/* Read-only / disabled field background — kept in this browser */}
+          <div style={{ marginTop: 12 }}>
+            <div style={{ fontSize: 10, color: '#6b7280', marginBottom: 5 }}>Read-only Field</div>
+            <div style={{ display: 'flex', alignItems: 'center', gap: 6 }}>
+              {READONLY_BG_SHADES.map(c => {
+                const on = roBg.toLowerCase() === c
+                return (
+                  <button key={c} type="button" title={c === READONLY_BG_SHADES[0] ? `${c} (default)` : c}
+                    aria-label={`Read-only field background ${c}`} aria-pressed={on}
+                    onClick={() => pickRoBg(c)}
+                    style={{
+                      width: 26, height: 22, borderRadius: 5, padding: 0, cursor: 'pointer', flexShrink: 0,
+                      background: c, border: on ? `2px solid ${primary}` : '1px solid #cbd5e1',
+                      boxShadow: on ? `0 0 0 1px #fff inset` : 'none',
+                    }} />
+                )
+              })}
+              {/* any other colour */}
+              <label title="Other colour" style={{ position: 'relative', width: 26, height: 22, flexShrink: 0, borderRadius: 5, cursor: 'pointer',
+                border: !READONLY_BG_SHADES.includes(roBg.toLowerCase()) ? `2px solid ${primary}` : '1px dashed #94a3b8',
+                background: !READONLY_BG_SHADES.includes(roBg.toLowerCase()) ? roBg : '#fff',
+                display: 'flex', alignItems: 'center', justifyContent: 'center', fontSize: 13, color: '#64748b' }}>
+                {READONLY_BG_SHADES.includes(roBg.toLowerCase()) && '+'}
+                <input type="color" value={roBg} onChange={e => pickRoBg(e.target.value)} aria-label="Other read-only field colour"
+                  style={{ position: 'absolute', inset: 0, opacity: 0, width: '100%', height: '100%', cursor: 'pointer', border: 'none', padding: 0 }} />
+              </label>
+            </div>
+            {/* how it looks */}
+            <div style={{ marginTop: 6, padding: '4px 8px', borderRadius: 5, border: '1px solid #cbd5e1', fontSize: 12, fontWeight: 500,
+              background: 'var(--pf-ro-bg, #f1f5f9)', color: 'var(--pf-ro-fg, #334155)' }}>Read-only value</div>
+          </div>
         </div>
       )}
 

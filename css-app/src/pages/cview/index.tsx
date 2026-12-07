@@ -3751,3 +3751,17 @@ function migrateViewContainers(v: any): any {
 }
 
 }
+// ══════════════════════════════════════════════════════════════════════════════
+// CViewPreview — show a cView that is not saved yet (AI Agent → Dashboard → Preview).
+// Runs the real viewer on the given view object under a throw-away viewid, and removes
+// that viewid's cached rows / layout from localStorage when the preview closes.
+// ══════════════════════════════════════════════════════════════════════════════
+export function CViewPreview({ view }: { view: CView }) {
+  const { app } = useAuthStore()
+  const [pv] = useState<CView>(() => ({ ...view, viewid: `__aipreview_${Date.now().toString(36)}` }))
+  useEffect(() => () => {
+    try { for (const k of Object.keys(localStorage)) if (k.endsWith(pv.viewid)) localStorage.removeItem(k) } catch { /* private mode */ }
+  }, [pv.viewid])
+  if (!app) return null
+  return <CViewTab view={pv} app={app} isActive />
+}

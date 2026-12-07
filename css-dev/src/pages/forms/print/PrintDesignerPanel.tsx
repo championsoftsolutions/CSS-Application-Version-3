@@ -4,7 +4,7 @@ import type {
   IPrintDesign, IPrintElement, IPrintBand, IPrintColumn, IPrintTable, ElementType,
   ValueFormat, Align, VAlign, PageSize, Orientation,
 } from './printTypes'
-import { newDesign, pageDims, uidP, normalizeDesign, sqlParamNames, tableRows, CUSTOM_MIN, CUSTOM_MAX, labelGrid, isVerticalLine, fitGrid } from './printTypes'
+import { newDesign, pageDims, uidP, normalizeDesign, sqlParamNames, tableRows, CUSTOM_MIN, CUSTOM_MAX, labelGrid, isVerticalLine, fitGrid, imageRadius } from './printTypes'
 import type { IGridElement, IGridCell, IPrintQuery, IWatermark, IPageStamp, ICrossTab, ILabelStyle, IPrintStyle } from './printTypes'
 import { qrSvg, barcodeSvg } from './printCodes'
 import PrintHelp from './PrintHelp'
@@ -78,7 +78,13 @@ function fitToPage(d: IPrintDesign): IPrintDesign {
 function fitTables(tables: IPrintTable[], cw: number): IPrintTable[] {
   const out = tables.map(t => ({ ...t }))
   for (const row of tableRows(out)) {
-    if (row.length === 1) { const t = out[row[0].i]; if (t.width && t.width > cw) t.width = undefined; continue }
+    if (row.length === 1) {
+      const t = out[row[0].i]
+      if (t.width && t.width > cw) t.width = undefined
+      // page got narrower: an X offset never pushes the table off the page
+      if (t.x) { const w = t.width || cw; t.x = Math.max(0, Math.min(t.x, +(cw - w).toFixed(1))) || undefined }
+      continue
+    }
     const gaps = row.slice(1).reduce((s, x) => s + (x.t.gapLeft ?? 4), 0)
     const widths = row.map(x => Math.min(cw, x.t.width || cw))
     const total = widths.reduce((s, w) => s + w, 0) + gaps
@@ -105,9 +111,39 @@ export default function PrintDesignerPanel({ form, onFormChange, docs }: Props) 
 
   const formRef = useRef(form); formRef.current = form
   const designsRef = useRef(designs); designsRef.current = designs
+  // ── Undo / Redo ── every committed change is one step: a drag commits once (on mouse-up), and
+  // commits less than 400 ms apart (typing, a width drag) merge into one step. Up to 100 steps.
+  const histRef = useRef<{ past: IPrintDesign[][]; future: IPrintDesign[][]; last: IPrintDesign[]; at: number }>(
+    { past: [], future: [], last: designs, at: 0 })
+  const [, setHistTick] = useState(0)          // re-render so the Undo / Redo buttons enable / disable
   const commit = useCallback((next: IPrintDesign[]) => {
+    const h = histRef.current
+    if (h.last !== next) {
+      const now = Date.now()
+      if (!h.past.length || now - h.at > 400) { h.past.push(h.last); if (h.past.length > 100) h.past.shift() }
+      h.future = []; h.last = next; h.at = now
+      setHistTick(t => t + 1)
+    }
     onFormChange({ ...formRef.current, printDesigns: next })
   }, [onFormChange])
+  const applyHistory = (list: IPrintDesign[]) => {
+    designsRef.current = list
+    setDesigns(list)
+    onFormChange({ ...formRef.current, printDesigns: list })
+    if (!list.some(d => d.id === activeId)) setActiveId(list[0]?.id ?? null)   // an undone "add design"
+    setMulti([]); setGridCell(null); setEditCell(null)
+    setHistTick(t => t + 1)
+  }
+  const undo = () => {
+    const h = histRef.current; if (!h.past.length) return
+    const prev = h.past.pop()!; h.future.push(h.last); h.last = prev; h.at = 0
+    applyHistory(prev)
+  }
+  const redo = () => {
+    const h = histRef.current; if (!h.future.length) return
+    const nx = h.future.pop()!; h.past.push(h.last); h.last = nx; h.at = 0
+    applyHistory(nx)
+  }
 
   const design = designs.find(d => d.id === activeId) ?? null
   const dims = design ? pageDims(design) : null
@@ -220,15 +256,18 @@ export default function PrintDesignerPanel({ form, onFormChange, docs }: Props) 
         const warnings: string[] = []
         const docNames = new Set((docs || []).map((d: any) => d.name))
         const headerNames = new Set(allHeaderFields.map((f: any) => f.name))
+        const idMap = new Map<string, string>()   // old design id → new one (bundles list design ids)
         const imported: IPrintDesign[] = valid.map(src => {
           const d: IPrintDesign = normalizeDesign(JSON.parse(JSON.stringify(src)))
+          const oldId = d.id
           reId(d)
+          if (oldId) idMap.set(oldId, d.id)
           let name = String(d.name || 'print').replace(/[^A-Za-z0-9_]/g, '_') || 'print'
           if (names.has(name)) { let i = 2; while (names.has(`${name}_${i}`)) i++; name = `${name}_${i}` }
           names.add(name); d.name = name
           // references that don't exist in THIS form (designs copied from another form)
           const miss = new Set<string>()
-          for (const t of d.tables) if (!t.dc.startsWith('sql:') && !docNames.has(t.dc)) miss.add(`table ${t.dc}`)
+          for (const t of d.tables) { const dc = String(t.dc ?? ''); if (!dc.startsWith('sql:') && !docNames.has(dc)) miss.add(`table ${dc || '(no DC)'}`) }
           const src2 = d.labelSheet?.source ?? ''
           if (d.mode === 'labels' && src2 && !src2.startsWith('sql:') && !docNames.has(src2)) miss.add(`label source ${src2}`)
           for (const el of [...d.header.elements, ...d.footer.elements] as any[])
@@ -236,6 +275,8 @@ export default function PrintDesignerPanel({ form, onFormChange, docs }: Props) 
           if (miss.size) warnings.push(`${d.caption || d.name}: ${[...miss].slice(0, 6).join(', ')}${miss.size > 6 ? ` +${miss.size - 6} more` : ''}`)
           return d
         })
+        // a bundle imported with its designs points at their NEW ids (else: "Design no longer exists")
+        for (const d of imported) if (Array.isArray(d.bundle)) d.bundle = d.bundle.map(id => idMap.get(id) ?? id)
         const next = [...designs, ...imported]
         setDesigns(next); commit(next); setActiveId(imported[0].id); setSel({ kind: 'page' })
         toast.success(`Imported ${imported.length} design${imported.length > 1 ? 's' : ''}${raw?.form && raw.form !== form?.name ? ` (from form "${raw.form}")` : ''} — press Save to keep`, { duration: 5000 })
@@ -389,7 +430,13 @@ export default function PrintDesignerPanel({ form, onFormChange, docs }: Props) 
   useEffect(() => {
     const onKey = (e: KeyboardEvent) => {
       const tag = (e.target as HTMLElement)?.tagName
-      if (tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SELECT' || (e.target as HTMLElement)?.isContentEditable) return
+      if (tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SELECT' || (e.target as HTMLElement)?.isContentEditable) return   // a box keeps its own undo
+      // Ctrl+Z = Undo · Ctrl+Y / Ctrl+Shift+Z = Redo
+      if ((e.ctrlKey || e.metaKey) && !e.altKey) {
+        const k = e.key.toLowerCase()
+        if (k === 'z' && !e.shiftKey) { e.preventDefault(); undo(); return }
+        if (k === 'y' || (k === 'z' && e.shiftKey)) { e.preventDefault(); redo(); return }
+      }
       if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 'a' && design && design[activeBand]?.elements.length) {
         e.preventDefault()
         const all = design[activeBand].elements.map(x => x.id)
@@ -513,13 +560,24 @@ export default function PrintDesignerPanel({ form, onFormChange, docs }: Props) 
   // ── Tables (several per design; tIdx = the one being edited) ──
   const [tIdx, setTIdx] = useState(0)
   const tables: IPrintTable[] = design?.tables ?? []
-  const tSel = tables[Math.min(tIdx, Math.max(0, tables.length - 1))] ?? null
+  // the table the editor shows — every edit uses this same index (the raw tIdx can point past the
+  // end after switching to a design with fewer tables: edits were lost, Fit columns said "No columns")
+  const tI = Math.min(tIdx, Math.max(0, tables.length - 1))
+  const tSel = tables[tI] ?? null
+  // Another design opened (dropdown, add, import, delete …): start on its first table, on the band its
+  // mode draws (labels → label, report → header) — else Add Text went into a band that is not shown —
+  // and with nothing multi-selected or cell-selected from the previous design
+  useEffect(() => {
+    setTIdx(0); setMulti([]); setGridCell(null); setEditCell(null)
+    const d = designsRef.current.find(x => x.id === activeId)
+    setActiveBand(d?.mode === 'labels' ? 'label' : 'header')
+  }, [activeId])  // eslint-disable-line react-hooks/exhaustive-deps
   const tableDoc = !tSel ? null
     : tSel.dc.startsWith('sql:')
       ? { name: tSel.dc, caption: tSel.dc, fields: (sqlResultsRef.current[tSel.dc.slice(4)]?.cols ?? tSel.columns.map(c => c.field)).map((c: string) => ({ name: c, caption: c })) }
       : tableDocs.find(d => d.name === tSel.dc)
   const updateTable = (fn: (t: IPrintTable) => IPrintTable | null) =>
-    updateDesign(d => ({ ...d, tables: (d.tables ?? []).map((x, i) => i === tIdx ? fn(x) : x).filter(Boolean) as IPrintTable[] }))
+    updateDesign(d => ({ ...d, tables: (d.tables ?? []).map((x, i) => i === tI ? fn(x) : x).filter(Boolean) as IPrintTable[] }))
   const addTable = (dcName: string) => {
     if (dcName === '__layout') {          // fixed rows × columns: text / header fields, no data rows
       if (!dims) return
@@ -584,14 +642,24 @@ export default function PrintDesignerPanel({ form, onFormChange, docs }: Props) 
     try {
       const params: Record<string, any> = {}
       for (const p of sqlParamNames(q.sql)) {
-        const v = q.sample?.[p] ?? ''
-        params[p] = v === '' ? null : (isNaN(Number(v)) ? v : Number(v))
+        const v = String(q.sample?.[p] ?? '').trim()
+        // a test date typed dd-mm-yyyy / dd/mm/yyyy / dd.mm.yyyy goes as yyyy-mm-dd: dd-mm-yyyy was sent
+        // as text (Postgres: "date >= varchar" error) and dd/mm/yyyy was read month-first (01/12 = 12 Jan)
+        const dm = /^(\d{1,2})[-/.](\d{1,2})[-/.](\d{4})$/.exec(v)
+        params[p] = v === '' ? null
+          : dm ? `${dm[3]}-${dm[2].padStart(2, '0')}-${dm[1].padStart(2, '0')}`
+          : (isNaN(Number(v)) ? v : Number(v))
       }
       const { data } = await runPrintSql(app, q.sql, params)
+      // the server answers an SQL error with status:false + message (HTTP 200) — show it, it used to read as "no rows"
+      if (data?.status === false) { setSqlError(data?.message || 'Query failed'); return }
       const rows: any[] = data?.rows ?? data?.data?.rows ?? []
-      const cols = rows.length ? Object.keys(rows[0]) : (data?.fields ?? []).map((f: any) => f.name ?? f)
+      // no rows: the column names come from the server's field list, so the columns can still be added
+      const cols = rows.length ? Object.keys(rows[0]) : (data?.fields ?? []).map((f: any) => f?.name ?? f).filter((n: any) => typeof n === 'string')
       setSqlResults(r => ({ ...r, [q.name]: { cols, rows } }))
-      if (!rows.length) setSqlError('Query ran, but returned no rows for these test values.')
+      if (!rows.length) setSqlError(cols.length
+        ? 'Query ran, but returned no rows for these test values — its columns are listed below and can still be added.'
+        : 'Query ran, but returned no rows for these test values.')
     } catch (e: any) {
       setSqlError(e?.response?.data?.message || e?.message || 'Query failed')
     } finally { setSqlBusy(false) }
@@ -626,18 +694,29 @@ export default function PrintDesignerPanel({ form, onFormChange, docs }: Props) 
   }
 
   const tableWidth = (t: IPrintTable) => +Math.min(dims?.contentW ?? 190, Math.max(10, t.width || (dims?.contentW ?? 190))).toFixed(1)
-  /** widest this table may be: content width minus the other tables (and gaps) in its row */
+  /** space left of a table: its gap to the table before it (same row), or its X from the left margin (first in its row) */
+  const leadOf = (t: IPrintTable) => t.sameRow ? (t.gapLeft ?? 4) : (t.x ?? 0)
+  /** widest this table may be: content width minus the other tables (and gaps / X) in its row */
   const maxTableWidth = (ti: number) => {
     const row = tableRows(tables).find(r => r.some(x => x.i === ti)) ?? []
-    const others = row.filter(x => x.i !== ti).reduce((s, x, k) => s + tableWidth(x.t) + (x.t.sameRow && k >= 0 ? (x.t.gapLeft ?? 4) : 0), 0)
-    const own = tables[ti]?.sameRow ? (tables[ti].gapLeft ?? 4) : 0
+    const others = row.filter(x => x.i !== ti).reduce((s, x) => s + tableWidth(x.t) + leadOf(x.t), 0)
+    const own = tables[ti] ? leadOf(tables[ti]) : 0
     return +Math.max(20, (dims?.contentW ?? 190) - others - own).toFixed(1)
   }
-  const tblResize = useRef<{ ti: number; x0: number; w0: number; max: number } | null>(null)
+  // right edge: width; left edge: X (or the gap to the table before) and width together — the right edge stays put
+  const tblResize = useRef<{ ti: number; x0: number; w0: number; max: number; edge?: 'left'; lead0?: number } | null>(null)
   useEffect(() => {
     const move = (e: MouseEvent) => {
       const r = tblResize.current; if (!r) return
-      const w = clamp(snap(r.w0 + (e.clientX - r.x0) / mm2px(1)), 20, r.max)
+      const dmm = (e.clientX - r.x0) / mm2px(1)
+      if (r.edge === 'left') {
+        const lead0 = r.lead0 ?? 0
+        const lead = clamp(snap(lead0 + dmm), 0, +(lead0 + r.w0 - 20).toFixed(1))
+        const w = +(r.w0 - (lead - lead0)).toFixed(1)
+        updateTableAt(r.ti, t => (t.sameRow ? { ...t, gapLeft: lead, width: w } : { ...t, x: lead || undefined, width: w }))
+        return
+      }
+      const w = clamp(snap(r.w0 + dmm), 20, r.max)
       updateTableAt(r.ti, t => ({ ...t, width: w }))
     }
     const up = () => { if (tblResize.current) { tblResize.current = null; document.body.style.cursor = '' } }
@@ -721,7 +800,7 @@ export default function PrintDesignerPanel({ form, onFormChange, docs }: Props) 
   // Column widths → real mm: scaled so they add up to this table's width (look stays the same)
   const [fitFlash, setFitFlash] = useState(0)
   const fitColumns = () => {
-    const t = tIdx >= 0 ? tables[tIdx] : null
+    const t = tSel
     if (!dims || !t || !t.columns.length) { toast.error('No columns to fit'); return }
     const avail = +(Math.min(dims.contentW, t.width || dims.contentW) - (t.showSerial ? 10 : 0)).toFixed(1)
     const sum = +t.columns.reduce((s, c) => s + (c.width || 20), 0).toFixed(1)
@@ -843,6 +922,9 @@ export default function PrintDesignerPanel({ form, onFormChange, docs }: Props) 
           <button style={S.btn} onClick={addDesign}>+ New</button>
           <button style={S.btn} onClick={addBundle}>📦 New bundle</button>
           <button style={{ ...S.btn, color: '#b91c1c' }} onClick={deleteDesign}>Delete</button>
+          {/* Undo / Redo (Ctrl+Z · Ctrl+Y) */}
+          <button style={{ ...S.btn, opacity: histRef.current.past.length ? 1 : 0.45 }} disabled={!histRef.current.past.length} onClick={undo} title="Undo (Ctrl+Z)" aria-label="Undo">↶ Undo</button>
+          <button style={{ ...S.btn, opacity: histRef.current.future.length ? 1 : 0.45 }} disabled={!histRef.current.future.length} onClick={redo} title="Redo (Ctrl+Y)" aria-label="Redo">↷ Redo</button>
         </div>
         <div style={{ padding: 16, overflowY: 'auto', maxWidth: 720 }}>
           <div style={{ fontSize: 15, fontWeight: 700, marginBottom: 4 }}>📦 Print bundle</div>
@@ -899,6 +981,7 @@ export default function PrintDesignerPanel({ form, onFormChange, docs }: Props) 
       height: Math.max(mm2px(el.h), el.type === 'line' && !isVerticalLine(el as any) ? 6 : 0),
       outline: isPrimary ? '2px solid #2563eb' : selected ? '2px solid #60a5fa' : '1px dashed rgba(37,99,235,.35)', outlineOffset: 0,
       cursor: 'move', boxSizing: 'border-box', overflow: 'hidden', userSelect: 'none',
+      ...((el.type === 'image' || (el.type === 'field' && el.format === 'image')) && imageRadius(el) ? { borderRadius: imageRadius(el) === '50%' ? '50%' : mm2px(imageRadius(el) as number) } : {}),
       fontSize: `${(st.fontSize ?? design.fontSize) * zoom}pt`, fontWeight: st.bold ? 700 : 400,
       fontStyle: st.italic ? 'italic' : 'normal', textDecoration: st.underline ? 'underline' : 'none',
       color: st.color || '#000', background: el.type === 'line' ? 'transparent' : (st.background || 'transparent'),
@@ -926,7 +1009,7 @@ export default function PrintDesignerPanel({ form, onFormChange, docs }: Props) 
     else if (el.type === 'image') inner = el.srcField
       ? <div style={{ fontSize: 11, color: '#2563eb', textAlign: 'center', marginTop: 4, overflow: 'hidden' }}>🖼 Image<br />{`{${el.srcField}}`}</div>
       : el.src
-      ? <img src={el.src} alt="" draggable={false} style={{ width: '100%', height: '100%', objectFit: 'contain', pointerEvents: 'none' }} />
+      ? <img src={el.src} alt="" draggable={false} style={{ width: '100%', height: '100%', objectFit: el.fit === 'cover' ? 'cover' : 'contain', pointerEvents: 'none' }} />
       : <div style={{ fontSize: 11, color: '#9ca3af', textAlign: 'center', marginTop: 4 }}>Image<br />(select → Upload or Field)</div>
     else if (el.type === 'qrcode') inner = <div style={{ width: '100%', height: '100%', pointerEvents: 'none' }}
       dangerouslySetInnerHTML={{ __html: qrSvg(el.value || ' ', el.level || 'M', st.color || '#000000') }} />
@@ -938,6 +1021,7 @@ export default function PrintDesignerPanel({ form, onFormChange, docs }: Props) 
     else if (el.type === 'grid') {
       const tg = { band, id: el.id }
       inner = <GridCanvas g={el} gkey={el.id} zoom={zoom} gridCell={gridCell} editCell={editCell}
+        rowPx={el.rowHeight && el.rowHeight > 0 ? mm2px(el.rowHeight) : undefined}
         onPick={(r, c) => setGridCell({ id: el.id, r, c })}
         onEdit={(r, c) => setEditCell({ id: el.id, r, c })}
         onText={(r, c, v) => { setGridText(tg, r, c, () => v); setEditCell(null) }}
@@ -1062,6 +1146,9 @@ export default function PrintDesignerPanel({ form, onFormChange, docs }: Props) 
         <button style={S.btn} onClick={addDesign}>+ New</button>
         <button style={S.btn} onClick={addBundle} title="One entry that prints several designs together as one document (e.g. Personal File)">📦 New bundle</button>
         <button style={S.btn} onClick={duplicateDesign}>Duplicate</button>
+        {/* Undo / Redo (Ctrl+Z · Ctrl+Y) */}
+        <button style={{ ...S.btn, opacity: histRef.current.past.length ? 1 : 0.45 }} disabled={!histRef.current.past.length} onClick={undo} title="Undo (Ctrl+Z)" aria-label="Undo">↶ Undo</button>
+        <button style={{ ...S.btn, opacity: histRef.current.future.length ? 1 : 0.45 }} disabled={!histRef.current.future.length} onClick={redo} title="Redo (Ctrl+Y)" aria-label="Redo">↷ Redo</button>
         <select value="" title="Download as a .json file (to another form, app or server)"
           onChange={e => { const v = e.target.value as 'one' | 'all'; e.target.value = ''; if (v) exportDesigns(v) }}
           style={{ ...S.btn, width: 'auto', paddingRight: 8, appearance: 'auto', WebkitAppearance: 'menulist' } as any}>
@@ -1098,7 +1185,7 @@ export default function PrintDesignerPanel({ form, onFormChange, docs }: Props) 
           {design.mode === 'labels' && (
             <>
               <div style={S.sectionTitle}>Row fields · {labelSrc || '—'} <span style={{ fontWeight: 400, textTransform: 'none' }}>(drag or click)</span></div>
-              <div style={{ overflowY: 'auto', flex: '1 1 30%', minHeight: 60, marginBottom: 10 }}>
+              <div style={{ overflowY: 'auto', flex: '0 0 auto', minHeight: 60, maxHeight: 240, marginBottom: 10 }}>
                 {!labelRowFields.length && <div style={{ fontSize: 11, color: '#9ca3af' }}>
                   {labelSrc.startsWith('sql:')
                     ? <>Test the SQL (<b>▶ Test</b>) — its columns will be listed here.</>
@@ -1119,7 +1206,9 @@ export default function PrintDesignerPanel({ form, onFormChange, docs }: Props) 
           )}
           <div style={S.sectionTitle}>Header fields <span style={{ fontWeight: 400, textTransform: 'none' }}>(drag or click)</span></div>
           <input placeholder="Filter…" value={fieldFilter} onChange={e => setFieldFilter(e.target.value)} style={{ ...S.input, marginBottom: 6 }} />
-          <div style={{ overflowY: 'auto', flex: '1 1 40%', minHeight: 80, marginBottom: 12 }}>
+          {/* lists keep a usable height (about 10 rows) and the whole left panel scrolls; with flex-shrink they were
+              squeezed to 3–4 rows each so that everything fitted the panel */}
+          <div style={{ overflowY: 'auto', flex: '0 0 auto', minHeight: 80, maxHeight: 280, marginBottom: 12 }}>
             {headerDocs.map(d => {
               const fs = (d.fields || []).filter((f: any) => f.name && f.name !== 'recid' &&
                 (!fieldFilter || `${f.name} ${f.caption}`.toLowerCase().includes(fieldFilter.toLowerCase())))
@@ -1145,10 +1234,10 @@ export default function PrintDesignerPanel({ form, onFormChange, docs }: Props) 
           <div style={{ ...S.sectionTitle, display: 'flex', alignItems: 'center', justifyContent: 'space-between' }}>
             Detail tables <span style={{ fontWeight: 400, textTransform: 'none', color: '#9ca3af' }}>{tables.length}</span>
           </div>
-          <div style={{ marginBottom: 6, overflowY: 'auto', flex: '0 1 auto', minHeight: tables.length ? 30 : 0, maxHeight: 150 }}>
+          <div style={{ marginBottom: 6, overflowY: 'auto', flex: '0 0 auto', minHeight: tables.length ? 30 : 0, maxHeight: 150 }}>
             {tables.map((tb, i) => (
               <div key={tb.id || i} onClick={() => { setTIdx(i); setSel({ kind: 'table', idx: i }) }}
-                style={{ ...S.fieldItem, cursor: 'pointer', background: i === tIdx ? '#dbeafe' : '#f9fafb', borderColor: i === tIdx ? '#2563eb' : '#e5e7eb' }}>
+                style={{ ...S.fieldItem, cursor: 'pointer', background: i === tI ? '#dbeafe' : '#f9fafb', borderColor: i === tI ? '#2563eb' : '#e5e7eb' }}>
                 <span style={{ overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>
                   {i + 1}. {tb.title || (tb.kind === 'layout' ? 'Layout table' : tableDocs.find(d => d.name === tb.dc)?.caption || tb.dc)}
                 </span>
@@ -1164,8 +1253,8 @@ export default function PrintDesignerPanel({ form, onFormChange, docs }: Props) 
           </select>
           {t && tableDoc && t.kind !== 'crosstab' && (
             <>
-              <div style={{ fontSize: 10, color: '#9ca3af', margin: '2px 0 4px' }}>Columns of table {tIdx + 1} ({t.dc})</div>
-              <div style={{ overflowY: 'auto', flex: '1 1 30%', minHeight: 60 }}>
+              <div style={{ fontSize: 10, color: '#9ca3af', margin: '2px 0 4px' }}>Columns of table {tI + 1} ({t.dc})</div>
+              <div style={{ overflowY: 'auto', flex: '0 0 auto', minHeight: 60, maxHeight: 240 }}>
                 {(tableDoc.fields || []).filter((f: any) => f.name && f.name !== 'recid').map((f: any) => (
                   <label key={f.name} style={{ display: 'flex', alignItems: 'center', gap: 6, fontSize: 12, padding: '2px 0', cursor: 'pointer', color: '#374151' }}>
                     <input type="checkbox" checked={t.columns.some(c => c.field === f.name)} onChange={() => toggleCol(f)} />
@@ -1179,7 +1268,7 @@ export default function PrintDesignerPanel({ form, onFormChange, docs }: Props) 
           <div style={{ ...S.sectionTitle, display: 'flex', alignItems: 'center', justifyContent: 'space-between', marginTop: 10 }}>
             SQL <span style={{ fontWeight: 400, textTransform: 'none', color: '#9ca3af' }}>{queries.length}</span>
           </div>
-          <div style={{ overflowY: 'auto', flex: '0 1 auto', minHeight: 40, maxHeight: 170 }}>
+          <div style={{ overflowY: 'auto', flex: '0 0 auto', minHeight: 40, maxHeight: 170 }}>
           {queries.map((q, i) => (
             <div key={q.id} onClick={() => { setSel({ kind: 'query', idx: i }); setSqlError(null) }}
               style={{ ...S.fieldItem, cursor: 'pointer', background: sel.kind === 'query' && sel.idx === i ? '#dbeafe' : '#f9fafb',
@@ -1232,7 +1321,7 @@ export default function PrintDesignerPanel({ form, onFormChange, docs }: Props) 
               onDragOver={e => { if (e.dataTransfer.types.includes('text/css-table')) { e.preventDefault(); setDragOver(`t${ti}`) } }}
               onDragLeave={() => setDragOver(null)}
               onDrop={e => { const from = e.dataTransfer.getData('text/css-table'); setDragOver(null); if (from !== '') moveTableTo(Number(from), ti) }}
-              style={{ position: 'relative', flex: '0 0 auto', marginLeft: rk ? mm2px(tb.gapLeft ?? 4) : 0,
+              style={{ position: 'relative', flex: '0 0 auto', marginLeft: mm2px(rk ? (tb.gapLeft ?? 4) : (tb.x ?? 0)),
                        boxShadow: dragOver === `t${ti}` ? '0 -3px 0 #2563eb' : undefined }}>
               <div draggable title="Drag to move this table up / down"
                 onDragStart={e => { e.dataTransfer.setData('text/css-table', String(ti)); e.dataTransfer.effectAllowed = 'move' }}
@@ -1250,6 +1339,17 @@ export default function PrintDesignerPanel({ form, onFormChange, docs }: Props) 
                     document.body.style.cursor = 'ew-resize'
                   }}
                   style={{ position: 'absolute', top: 0, right: -5, width: 10, height: '100%', cursor: 'ew-resize', zIndex: 4,
+                           background: selected ? 'linear-gradient(90deg,transparent 3px,#2563eb 3px,#2563eb 7px,transparent 7px)' : 'transparent' }} />
+                {/* left edge: drag to move where the table starts (X from the margin, or the gap to the
+                    table on its left) — the right edge stays where it is */}
+                <span title={`${rk ? 'Gap' : 'X'} ${rk ? (tb.gapLeft ?? 4) : (tb.x ?? 0)} mm — drag to move the left edge`}
+                  onMouseDown={e => {
+                    e.preventDefault(); e.stopPropagation()
+                    setTIdx(ti); setSel({ kind: 'table', idx: ti })
+                    tblResize.current = { ti, x0: e.clientX, w0: tW, max: maxTableWidth(ti), edge: 'left', lead0: leadOf(tb) }
+                    document.body.style.cursor = 'ew-resize'
+                  }}
+                  style={{ position: 'absolute', top: 0, left: -5, width: 10, height: '100%', cursor: 'ew-resize', zIndex: 4,
                            background: selected ? 'linear-gradient(90deg,transparent 3px,#2563eb 3px,#2563eb 7px,transparent 7px)' : 'transparent' }} />
                 {tb.title && (() => {
                   const b = tb.titleBorder || 'none', bc = tb.titleBorderColor || '#000', line = `1px solid ${bc}`
@@ -1414,11 +1514,15 @@ export default function PrintDesignerPanel({ form, onFormChange, docs }: Props) 
                 <button style={{ ...S.mini, color: '#b91c1c' }} onClick={() => removeQuery(qi)} title="Remove SQL">🗑</button>
               </div>
               <Row label="Name (use as {{name.column}} or table sql:name)">
-                <input value={q.name} style={S.input}
-                  onChange={e => {
-                    const v = e.target.value.replace(/[^A-Za-z0-9_]/g, '').replace(/^\d+/, '')
-                    if (!v) return
+                {/* renamed on Enter / leaving the box, never to another SQL's name: renaming per keystroke
+                    moved tables between queries (q12 → "q1" → q13 took q1's tables along) */}
+                <CommitInput value={q.name} style={S.input} title="Enter to rename"
+                  commit={raw => {
+                    const v = raw.replace(/[^A-Za-z0-9_]/g, '').replace(/^\d+/, '')
+                    if (!v) return 'Name: letters, digits and _ (not starting with a digit)'
+                    if (queries.some((x, i) => i !== qi && x.name === v)) return `Another SQL is already named "${v}"`
                     const old = q.name
+                    if (v === old) return
                     updateDesign(d => ({ ...d,
                       queries: (d.queries ?? []).map((x, i) => i === qi ? { ...x, name: v } : x),
                       tables: (d.tables ?? []).map(tb => tb.dc === `sql:${old}` ? { ...tb, dc: `sql:${v}` } : tb),
@@ -1450,7 +1554,7 @@ export default function PrintDesignerPanel({ form, onFormChange, docs }: Props) 
                   {params.map(p => (
                     <div key={p} style={{ display: 'flex', gap: 6, alignItems: 'center', marginBottom: 4 }}>
                       <span style={{ fontFamily: 'monospace', fontSize: 12, width: 90, flexShrink: 0, color: '#374151' }}>:{p}</span>
-                      <input value={q.sample?.[p] ?? ''} placeholder={p.toLowerCase() === 'recordid' ? 'record id' : 'value'}
+                      <input value={q.sample?.[p] ?? ''} placeholder={p.toLowerCase() === 'recordid' ? 'record id' : /date|_dt$/i.test(p) ? 'dd-mm-yyyy' : 'value'}
                         onChange={e => updateQuery(qi, { sample: { ...(q.sample ?? {}), [p]: e.target.value } })} style={S.input} />
                     </div>
                   ))}
@@ -1481,11 +1585,11 @@ export default function PrintDesignerPanel({ form, onFormChange, docs }: Props) 
           })() : sel.kind === 'table' && t ? (
             <div>
               <div style={{ ...S.sectionTitle, display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}>
-                Table {tIdx + 1} — {t.kind === 'layout' ? 'Layout table' : t.dc}
+                Table {tI + 1} — {t.kind === 'layout' ? 'Layout table' : t.dc}
                 <span style={{ display: 'flex', gap: 4 }}>
-                  <button style={S.mini} onClick={() => moveTable(tIdx, -1)} title="Move up" disabled={tIdx === 0}>▲</button>
-                  <button style={S.mini} onClick={() => moveTable(tIdx, 1)} title="Move down" disabled={tIdx >= tables.length - 1}>▼</button>
-                  <button style={{ ...S.mini, color: '#b91c1c' }} onClick={() => removeTable(tIdx)} title="Remove table">🗑</button>
+                  <button style={S.mini} onClick={() => moveTable(tI, -1)} title="Move up" disabled={tI === 0}>▲</button>
+                  <button style={S.mini} onClick={() => moveTable(tI, 1)} title="Move down" disabled={tI >= tables.length - 1}>▼</button>
+                  <button style={{ ...S.mini, color: '#b91c1c' }} onClick={() => removeTable(tI)} title="Remove table">🗑</button>
                 </span>
               </div>
               {t.kind !== 'layout' && <div style={{ display: 'flex', gap: 4, marginBottom: 8 }}>
@@ -1566,20 +1670,34 @@ export default function PrintDesignerPanel({ form, onFormChange, docs }: Props) 
               <div style={{ display: 'flex', gap: 8, alignItems: 'flex-end', marginBottom: 8 }}>
                 <div style={{ flex: 1 }}>
                   <div style={{ fontSize: 11, color: '#6b7280', marginBottom: 3 }}>Table width (mm) — or drag its right edge</div>
-                  <Num value={tableWidth(t)} onChange={v => updateTable(x => ({ ...x, width: clamp(v, 20, maxTableWidth(tIdx)) }))} />
+                  <Num value={tableWidth(t)} onChange={v => updateTable(x => ({ ...x, width: clamp(v, 20, maxTableWidth(tI)) }))} />
                 </div>
-                <button style={S.mini} title="Full width (or all the room left in its row)" onClick={() => updateTable(x => ({ ...x, width: maxTableWidth(tIdx) }))}>↔ Fill</button>
+                <button style={S.mini} title="Full width (or all the room left in its row)" onClick={() => updateTable(x => ({ ...x, width: maxTableWidth(tI) }))}>↔ Fill</button>
               </div>
-              {tIdx > 0 && (
+              {/* where the table starts: X from the left margin (first table of a row); the width shrinks
+                  when needed so the table stays on the page — also set by dragging the table's left edge */}
+              {!t.sameRow && (t.placement ?? 'body') !== 'footerAt' && (t.placement ?? 'body') !== 'footerSide' && (
+                <Row label="X from left margin (mm)">
+                  <Num value={t.x ?? 0} onChange={v => updateTable(x => {
+                    const cw = dims?.contentW ?? 190
+                    const nx = clamp(snap(v), 0, cw - 20)
+                    const w = Math.min(x.width || cw, +(cw - nx).toFixed(1))
+                    return { ...x, x: nx || undefined, width: w >= cw ? undefined : w }
+                  })} />
+                </Row>
+              )}
+              {/* only beside a table printed in the same place (body / footer …) — see tableRows() */}
+              {tI > 0 && (tables[tI - 1]?.placement ?? 'body') === (t.placement ?? 'body') && (
                 <div style={{ marginBottom: 8 }}>
-                  <Check label="Beside the previous table (same row)" v={!!t.sameRow} on={v => setSameRow(tIdx, v)} />
+                  <Check label="Beside the previous table (same row)" v={!!t.sameRow} on={v => setSameRow(tI, v)} />
                   {t.sameRow && (
                     <Row label="Space on the left (mm)"><Num value={t.gapLeft ?? 4} onChange={v => updateTable(x => ({ ...x, gapLeft: Math.max(0, v) }))} /></Row>
                   )}
                 </div>
               )}
-              {!t.sameRow && <Row label="Space above (mm)"><Num value={t.gapBefore ?? 4} onChange={v => updateTable(x => ({ ...x, gapBefore: Math.max(0, v) }))} /></Row>}
-              {tIdx > 0 && !t.sameRow && (t.placement ?? 'body') === 'body' && (
+              {/* default as printed: 1 mm above the first table, 4 mm above the others */}
+              {!t.sameRow && <Row label="Space above (mm)"><Num value={t.gapBefore ?? (tI === 0 ? 1 : 4)} onChange={v => updateTable(x => ({ ...x, gapBefore: Math.max(0, v) }))} /></Row>}
+              {tI > 0 && !t.sameRow && (t.placement ?? 'body') === 'body' && (
                 <div style={{ marginBottom: 8 }} title="The table (and everything after it) starts on a new page — e.g. a new section of a multi-page document">
                   <Check label="Start a new page before this table" v={!!t.pageBreakBefore} on={v => updateTable(x => ({ ...x, pageBreakBefore: v }))} />
                 </div>
@@ -1587,7 +1705,7 @@ export default function PrintDesignerPanel({ form, onFormChange, docs }: Props) 
               {t.kind === 'layout' && t.layout ? (<>
               <Row label="Row height (mm, minimum — grows with the text)"><Num value={t.rowHeight} onChange={v => updateTable(x => ({ ...x, rowHeight: Math.max(2, v) }))} /></Row>
               <div style={{ ...S.sectionTitle, marginTop: 10 }}>Layout table</div>
-              <GridProps g={t.layout} gkey={`tbl:${t.id ?? tIdx}`} width={tableWidth(t)}
+              <GridProps g={t.layout} gkey={`tbl:${t.id ?? tI}`} width={tableWidth(t)}
                 onChange={p => updateTable(x => ({ ...x, layout: { ...x.layout!, ...p } }))}
                 gridCell={gridCell} onGridCell={setGridCell} fieldToken={fieldToken} allHeaderFields={allHeaderFields} />
               </>) : (<>
@@ -1632,7 +1750,7 @@ export default function PrintDesignerPanel({ form, onFormChange, docs }: Props) 
                       const colHead = Math.max(5, (t.fontSize || design.fontSize) * ptToMm * 1.9)
                       const titleH = t.title ? ((t.titleFontSize || (t.fontSize || design.fontSize) + 1) * ptToMm * 1.6 + 1) : 0
                       const totalsH = t.showTotals && t.columns.some(c => c.total) ? t.rowHeight + (t.pageTotals ? t.rowHeight : 0) : 0
-                      const gap = tIdx === 0 ? 1 : (t.gapBefore ?? 4)
+                      const gap = t.gapBefore ?? (tI === 0 ? 1 : 4)   // the set value wins, as when printing
                       const fixed = design.header.height + gap + titleH + colHead + totalsH + design.footer.height + 1
                       const free = dims.contentH - fixed
                       const maxRows = Math.max(1, Math.floor(free / (t.rowHeight || 6)))
@@ -1762,7 +1880,8 @@ export default function PrintDesignerPanel({ form, onFormChange, docs }: Props) 
                     )
                   })()}
                   <div style={{ display: 'flex', gap: 4 }}>
-                    <Num value={c.width} onChange={v => updateCol(i, { width: v })} title="Width (mm)" />
+                    {/* at least 1 mm: 0 printed as 20 mm (renderer: width || 20) */}
+                    <Num value={c.width} onChange={v => updateCol(i, { width: Math.max(1, v) })} title="Width (mm)" />
                     <select value={c.align} onChange={e => updateCol(i, { align: e.target.value as Align })} style={S.input} title="Value align">
                       <option value="left">Left</option><option value="center">Center</option><option value="right">Right</option>
                     </select>
@@ -1771,6 +1890,14 @@ export default function PrintDesignerPanel({ form, onFormChange, docs }: Props) 
                     <span style={{ fontSize: 11, color: '#6b7280', whiteSpace: 'nowrap', minWidth: 70 }}>Header align</span>
                     <select value={c.headerAlign ?? ''} onChange={e => updateCol(i, { headerAlign: (e.target.value || undefined) as any })} style={S.input} title="Column caption align">
                       <option value="">Center (default)</option><option value="left">Left</option><option value="right">Right</option><option value="value">Same as value</option>
+                    </select>
+                  </div>
+                  <div style={{ display: 'flex', gap: 4, marginTop: 4, alignItems: 'center' }}>
+                    <span style={{ fontSize: 11, color: '#6b7280', whiteSpace: 'nowrap', minWidth: 70 }}
+                      title="The same value on the rows that follow: print it on every row, merge them into one cell, or print it only once">Same values</span>
+                    <select value={c.sameValue ?? ''} onChange={e => updateCol(i, { sameValue: (e.target.value || undefined) as any })} style={S.input}
+                      title="Merge = one cell over the rows with the same value · No Repeat = value on the first row only. Rows should come sorted by this column.">
+                      <option value="">Repeat (default)</option><option value="merge">Merge</option><option value="noRepeat">No Repeat</option>
                     </select>
                   </div>
                   <div style={{ display: 'flex', gap: 4, marginTop: 4, alignItems: 'center' }}>
@@ -1994,7 +2121,8 @@ export default function PrintDesignerPanel({ form, onFormChange, docs }: Props) 
               <div style={{ fontSize: 11, color: '#6b7280', lineHeight: 1.7, fontFamily: 'monospace' }}>
                 {'{{pono}}'} · {'{{podate|date}}'}<br />
                 {'{{netamount|amount}}'} · {'{{netamount|words}}'}<br />
-                {'{{sum:qty|number3}}'} · {'{{count}}'} · {'{{today}}'}<br />
+                {'{{sum:qty|number3}}'} · {'{{count}}'}<br />
+                {'{{today}}'} · {'{{datetime}}'} · {'{{time}}'}  (date · date + time · time)<br />
                 {'{{= netamt * 18 / 100 | amount}}'}  (calculation)<br />
                 {'{{ename.add1}}'} · {'{{ename.pincode}}'}  (column of a list field)
               </div>
@@ -2057,7 +2185,7 @@ function ElementProps({ el, onChange, onDelete, onDuplicate, onUpload, allHeader
           const toks: { key: string; fmt: string; i: number }[] = []
           let m: RegExpExecArray | null, i = 0
           while ((m = re.exec(el.text || ''))) toks.push({ key: m[1].trim(), fmt: (m[2] || '').toLowerCase(), i: i++ })
-          const fixed = new Set(['today', 'now', 'printedat', 'printedby', 'page', 'pages'])
+          const fixed = new Set(['today', 'datetime', 'time', 'now', 'printedat', 'printedby', 'page', 'pages'])
           const list = toks.filter(t => !fixed.has(t.key.toLowerCase()))
           if (!list.length) return null
           const setFmt = (idx: number, fmt: string) => {
@@ -2157,8 +2285,9 @@ function ElementProps({ el, onChange, onDelete, onDuplicate, onUpload, allHeader
             </div>
           )}
           <Row label="Format">
-            <select value={el.format} onChange={e => onChange({ format: e.target.value as ValueFormat } as any)} style={S.input}>
-              {FORMATS.map(f => <option key={f.v} value={f.v}>{f.l}</option>)}
+            <select value={el.expr !== undefined && el.format === 'text' ? 'number2' : el.format} onChange={e => onChange({ format: e.target.value as ValueFormat } as any)} style={S.input}>
+              {/* an ƒx expression is a number: the print shows 'Text' as 0.00, so it is not offered */}
+              {FORMATS.filter(f => el.expr === undefined || f.v !== 'text').map(f => <option key={f.v} value={f.v}>{f.l}</option>)}
             </select>
           </Row>
         </>
@@ -2233,6 +2362,37 @@ function ElementProps({ el, onChange, onDelete, onDuplicate, onUpload, allHeader
           )}
         </div>
       )}
+      {(el.type === 'image' || (el.type === 'field' && el.format === 'image' && el.expr === undefined)) && (
+        <div style={{ marginBottom: 10 }}>
+          <div style={{ ...S.sectionTitle, marginTop: 12 }}>Shape</div>
+          <div style={{ display: 'flex', gap: 4, marginBottom: 8 }}>
+            <Toggle on={!el.shape || el.shape === 'rect'} label="▭ Rectangle" onClick={() => onChange({ shape: undefined } as any)} />
+            <Toggle on={el.shape === 'rounded'} label="▢ Rounded" onClick={() => onChange({ shape: 'rounded' } as any)} />
+            <Toggle on={el.shape === 'circle'} label="◯ Circle" onClick={() => onChange({ shape: 'circle', fit: el.fit ?? 'cover' } as any)} />
+          </div>
+          {el.shape === 'rounded' && (
+            <Row label="Corner radius (mm)"><Num value={el.radius ?? 3} onChange={v => onChange({ radius: Math.max(0, v) } as any)} /></Row>
+          )}
+          {el.shape === 'circle' && Math.abs(el.w - el.h) > 0.5 && (
+            <div style={{ fontSize: 11, color: '#6b7280', marginBottom: 6 }}>
+              The box is not square, so it prints as an oval. <button style={S.mini} onClick={() => onChange({ h: el.w } as any)}>Make square</button>
+            </div>
+          )}
+          <Row label="Fit">
+            <select value={el.fit ?? 'contain'} onChange={e => onChange({ fit: e.target.value === 'cover' ? 'cover' : undefined } as any)} style={S.input}>
+              <option value="contain">Whole picture</option>
+              <option value="cover">Fill the shape (edges cropped)</option>
+            </select>
+          </Row>
+          <div style={{ display: 'flex', gap: 6, alignItems: 'center', marginBottom: 6 }}>
+            <Check label="Border" v={!!st.border} on={v => setStyle({ border: v })} />
+            {st.border && <>
+              <input type="color" value={st.borderColor || '#000000'} onChange={e => setStyle({ borderColor: e.target.value })} style={S.color} title="Border colour" />
+              <Num value={st.borderWidth ?? 1} onChange={v => setStyle({ borderWidth: Math.max(1, v) })} title="Border width (px)" />
+            </>}
+          </div>
+        </div>
+      )}
 
       {el.type === 'field' && el.showLabel && (() => {
         const ls = el.labelStyle || {}
@@ -2295,6 +2455,8 @@ function ElementProps({ el, onChange, onDelete, onDuplicate, onUpload, allHeader
             {el.type === 'box' && <>
               <span style={{ fontSize: 11, color: '#6b7280' }}>Fill</span>
               <input type="color" value={st.background || '#ffffff'} onChange={e => setStyle({ background: e.target.value })} style={S.color} />
+              {/* once picked, a fill (even white) hides what lies under the box — it can be removed again */}
+              {st.background && <button style={S.mini} onClick={() => setStyle({ background: undefined })} title="No fill">∅</button>}
             </>}
           </div>
           {el.type === 'line' && (() => {
@@ -2409,9 +2571,12 @@ function GridProps({ g: gIn, gkey, width, onChange, gridCell, onGridCell, fieldT
   const setStyle = (p: Partial<IPrintStyle>) => onChange({ style: { ...st, ...p } })
   const setG = (p: Partial<IGridElement>) => {
     const n = fitGrid({ ...g, ...p })
-    // more rows / a header → the box gets taller (≈ 6 mm a row) so nothing is cut off
-    const need = (n.rows + (n.showHeader ? 1 : 0)) * 6
-    onChange({ ...n, ...(fixedHeight && need > g.h && (p.rows !== undefined || p.showHeader !== undefined) ? { h: need } : {}) })
+    // more rows / a header → the box gets taller (≈ 6 mm a row, or the set Row height) so nothing is cut off;
+    // with a Row height the box is exactly rows × that height
+    const rh = n.rowHeight && n.rowHeight > 0 ? n.rowHeight : 0
+    const need = +((n.rows + (n.showHeader ? 1 : 0)) * (rh || 6)).toFixed(1)
+    const sizeChanged = p.rows !== undefined || p.showHeader !== undefined || p.rowHeight !== undefined
+    onChange({ ...n, ...(fixedHeight && sizeChanged && (rh ? need !== g.h : need > g.h) ? { h: need } : {}) })
   }
   const setCell = (r: number, c: number, p: Partial<IGridCell>) => {
     const cells = g.cells.map(row => row.slice()); cells[r][c] = { ...cells[r][c], ...p }; onChange({ cells })
@@ -2423,9 +2588,15 @@ function GridProps({ g: gIn, gkey, width, onChange, gridCell, onGridCell, fieldT
   const covered = (r: number, c: number) => g.cells[r].some((x, i) => i < c && i + Math.max(1, x.colSpan || 1) > c)
   const gc = gridCell && gridCell.id === gkey && gridCell.r < g.rows && gridCell.c < g.cols && (gridCell.r < 0 ? g.showHeader : !covered(gridCell.r, gridCell.c)) ? gridCell : null
   const pick = (r: number, c: number) => onGridCell?.({ id: gkey, r, c })
+  // committed on Enter / leaving the box: each keystroke used to resize the grid — typing "12" over "4"
+  // first made it 1 column and deleted the text of columns 2–4
   const intIn = (v: number, on: (n: number) => void, max: number, title: string) => (
-    <input type="number" min={1} max={max} step={1} value={v} title={title}
-      onChange={e => on(Math.max(1, Math.min(max, Math.round(Number(e.target.value) || 1))))}
+    <CommitInput type="number" min={1} max={max} value={v} title={`${title} — Enter to apply`}
+      commit={s => {
+        const n = Math.round(Number(s))
+        if (s.trim() === '' || !Number.isFinite(n) || n < 1) return `Enter a number from 1 to ${max}`
+        on(Math.min(max, n))
+      }}
       style={{ ...S.input, width: '100%', background: '#ffffff', color: '#111827' }} />
   )
   const cellIn = (r: number, c: number, text: string, extra: React.CSSProperties = {}) => (
@@ -2441,6 +2612,20 @@ function GridProps({ g: gIn, gkey, width, onChange, gridCell, onGridCell, fieldT
         <div><div style={{ fontSize: 10, color: '#9ca3af' }}>Columns</div>{intIn(g.cols, n => setG({ cols: n }), 30, 'Number of columns')}</div>
         <div><div style={{ fontSize: 10, color: '#9ca3af' }}>Rows</div>{intIn(g.rows, n => setG({ rows: n }), 60, 'Number of rows (without the header)')}</div>
       </div>
+      {/* header / footer table: its own row height (a body layout table uses the table's Row height) */}
+      {fixedHeight && (
+        <div style={{ marginBottom: 8 }}>
+          <div style={{ fontSize: 10, color: '#9ca3af' }}>Row height (mm) — empty = rows share the box height</div>
+          <CommitInput type="number" min={2} max={100} value={g.rowHeight ?? ''} title="Row height in mm — Enter to apply, empty to clear"
+            commit={s => {
+              if (s.trim() === '') { setG({ rowHeight: undefined }); return }
+              const n = Number(s)
+              if (!Number.isFinite(n) || n < 2) return 'Row height: 2 mm or more'
+              setG({ rowHeight: +Math.min(100, n).toFixed(1) })
+            }}
+            style={{ ...S.input, width: '100%', background: '#ffffff', color: '#111827' }} />
+        </div>
+      )}
       <div style={{ display: 'flex', gap: 6, alignItems: 'center', marginBottom: 6 }}>
         <span style={{ fontSize: 11, color: '#6b7280', minWidth: 48 }}>Borders</span>
         <select value={g.borders || 'all'} onChange={e => setG({ borders: e.target.value as any })} style={{ ...S.input, background: '#ffffff', color: '#111827' }}>
@@ -2531,9 +2716,49 @@ function GridProps({ g: gIn, gkey, width, onChange, gridCell, onGridCell, fieldT
 }
 
 // ── Small inputs ─────────────────────────────────────────────────────────────
+/** Number box. While it has the focus it shows what is being typed: the design still updates on every
+ *  complete number, but a caller that clamps (min page width 30 …) no longer overwrites a half-typed
+ *  value ("100" used to become 1 → 30 → 300). Empty / "-" / "." = no change yet (a negative angle can be
+ *  typed). Leaving the box shows the value that was actually stored. */
 function Num({ value, onChange, title }: { value: number; onChange: (v: number) => void; title?: string }) {
-  return <input type="number" step={0.5} value={Number.isFinite(value) ? value : 0} title={title}
-    onChange={e => onChange(Number(e.target.value) || 0)} style={{ ...styles.input, width: '100%', minWidth: 52 }} />
+  const shown = Number.isFinite(value) ? String(value) : '0'
+  const [draft, setDraft] = useState<string | null>(null)
+  return <input type="number" step={0.5} value={draft ?? shown} title={title}
+    onFocus={() => setDraft(shown)}
+    onChange={e => {
+      const s = e.target.value
+      setDraft(s)
+      const n = Number(s)
+      if (s.trim() !== '' && s !== '-' && s !== '.' && Number.isFinite(n)) onChange(n)
+    }}
+    onBlur={() => setDraft(null)}
+    onKeyDown={e => { if (e.key === 'Enter') (e.currentTarget as HTMLInputElement).blur() }}
+    style={{ ...styles.input, width: '100%', minWidth: 52 }} />
+}
+
+/** Text / number box that commits only on Enter or leaving it — for values where a half-typed value
+ *  does damage (a grid shrunk to 1 column loses its cells; a SQL name that briefly equals another one).
+ *  commit() returns an error message to refuse the value (the box goes back to the stored value). */
+function CommitInput({ value, commit, type = 'text', min, max, title, style }: {
+  value: string | number; commit: (v: string) => string | void
+  type?: 'text' | 'number'; min?: number; max?: number; title?: string; style?: React.CSSProperties
+}) {
+  const [draft, setDraft] = useState<string | null>(null)
+  const done = (el: HTMLInputElement) => {
+    if (draft === null || draft === String(value)) { setDraft(null); return }
+    const err = commit(draft)
+    if (err) { toast.error(err); el.select?.() }
+    setDraft(null)
+  }
+  return <input type={type} min={min} max={max} step={type === 'number' ? 1 : undefined} title={title}
+    value={draft ?? String(value)}
+    onChange={e => setDraft(e.target.value)}
+    onBlur={e => done(e.currentTarget)}
+    onKeyDown={e => {
+      if (e.key === 'Enter') { e.preventDefault(); done(e.currentTarget) }
+      else if (e.key === 'Escape') { e.preventDefault(); setDraft(null) }
+    }}
+    style={style} />
 }
 function Row({ label, children }: { label: string; children: React.ReactNode }) {
   return <div style={{ marginBottom: 8 }}><div style={{ fontSize: 11, color: '#6b7280', marginBottom: 3 }}>{label}</div>{children}</div>
@@ -2649,7 +2874,7 @@ function PageStampProps({ ps, onChange, margin, onMargin }: {
   const S = styles
   const v: IPageStamp = ps ?? { enabled: false, position: 'bottom', left: 'Printed by {{printedBy}}', center: 'Page {{page}} of {{pages}}', right: '{{printedAt}}', fontSize: 8, color: '#374151' }
   const set = (p: Partial<IPageStamp>) => onChange({ ...v, ...p })
-  const tokens = ['{{page}}', '{{pages}}', '{{printedBy}}', '{{printedAt}}', '{{today}}']
+  const tokens = ['{{page}}', '{{pages}}', '{{printedBy}}', '{{printedAt}}', '{{today}}', '{{datetime}}', '{{time}}']
   const slot = (key: 'left' | 'center' | 'right', label: string) => (
     <Row label={label}>
       <input value={v[key]} onChange={e => set({ [key]: e.target.value } as any)} style={S.input} placeholder="(empty)" />

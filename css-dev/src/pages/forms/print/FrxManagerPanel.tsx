@@ -108,7 +108,13 @@ export default function FrxManagerPanel({ formName, formCaption }: { formName: s
   const download = async (f: FrxFile) => {
     setBusy(f.name)
     try { const { data } = await frxDownload(app, formName, f.name); saveBlob(data, f.file) }
-    catch (e: any) { toast.error(e?.response?.data?.message || 'Download failed') }
+    catch (e: any) {
+      // responseType 'blob': the server's error JSON arrives as a Blob — read it for the real reason
+      let msg = e?.response?.data?.message
+      const body = e?.response?.data
+      if (!msg && body instanceof Blob) { try { msg = JSON.parse(await body.text())?.message } catch { /* not JSON */ } }
+      toast.error(msg || 'Download failed')
+    }
     finally { setBusy(null) }
   }
 

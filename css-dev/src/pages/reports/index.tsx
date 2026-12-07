@@ -345,10 +345,10 @@ export default function ReportsPage() {
     <div style={{ display: 'flex', flexDirection: 'column', height: '100%', fontFamily: "'Outfit', sans-serif" }}>
 
       {/* Toolbar */}
-      <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', marginBottom: 16 }}>
-        <h2 style={{ fontWeight: 700, fontSize: 20, color: '#111827', margin: 0 }}>Report List</h2>
-        <div style={{ display: 'flex', gap: 8, alignItems: 'center' }}>
-          <div style={{ position: 'relative' }}>
+      <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', flexWrap: 'wrap', gap: 10, marginBottom: 16 }}>
+        <h2 style={{ fontWeight: 700, fontSize: 20, color: '#111827', margin: 0, whiteSpace: 'nowrap' }}>Report List</h2>
+        <div className="reports-tb" style={{ display: 'flex', gap: 8, alignItems: 'center', flexWrap: 'wrap' }}>
+          <div className="reports-tb-search" style={{ position: 'relative' }}>
             <span style={{ position: 'absolute', left: 10, top: '50%', transform: 'translateY(-50%)', color: '#9ca3af', fontSize: 13 }}>🔍</span>
             <input
               value={searchInput}
@@ -490,6 +490,12 @@ export default function ReportsPage() {
 
       <style>{`
         @keyframes spin { to { transform: rotate(360deg) } }
+        /* phones: toolbar wraps — full-width search, then the buttons */
+        @media (max-width: 767px) {
+          .reports-tb { width: 100%; }
+          .reports-tb-search { flex: 1 1 100%; }
+          .reports-tb-search input { width: 100% !important; box-sizing: border-box; }
+        }
       `}</style>
     </div>
   )

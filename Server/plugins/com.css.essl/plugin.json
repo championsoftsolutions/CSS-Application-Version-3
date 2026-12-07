@@ -53,8 +53,8 @@
     },
     {
       "action": "ESSL.SUMMARY",
-      "param": { "app": "", "from_date": "", "to_date": "", "emp_id": "" },
-      "description": "Daily first-in / last-out summary per employee for a date range"
+      "param": { "app": "", "from_date": "", "to_date": "", "emp_id": "", "device_id": "", "dup_minutes": 2 },
+      "description": "Daily summary per employee for a date range (IST days): first in / last out, every punch, In→Out pairs in time order (repeats within dup_minutes ignored), worked and break hours"
     },
     {
       "action": "ESSL.DELETE_LOGS",

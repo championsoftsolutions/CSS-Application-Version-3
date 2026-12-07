@@ -272,6 +272,7 @@ export interface IDocumentData {
   rowEntry?: 'grid' | 'popup' | 'both'
   rowEntryCols?: number    // popup form columns (1-4, default 2)
   rowEntryWidth?: number   // popup width in px (default 720)
+  mobileCols?: number      // mobile view (< 768px): Row Entry popup columns (1-4, default 1)
   groups: ContainerType[]
   styles?: string
   uniqueFields?: string[]  // field names whose combination must be unique across grid rows
@@ -437,8 +438,13 @@ export const defaultField = (tScreen: string, dcname: string): IField => ({
   status: 'new',
 })
 
+// Group id unique across designer sessions — uid() restarts at 1 on every page
+// load, so a group added later could get the id of an existing group (two
+// groups sharing one id are drawn mixed up in the designer).
+export const groupId = () => `g_${Date.now().toString(36)}${Math.random().toString(36).slice(2, 6)}`
+
 export const defaultGroup = (): ContainerType => ({
-  id: `g_${uid()}`, title: 'Default Group',
+  id: groupId(), title: 'Default Group',
   showTitle: true, collapsible: true, items: [], type: 'group',
   cols: 2,
 })

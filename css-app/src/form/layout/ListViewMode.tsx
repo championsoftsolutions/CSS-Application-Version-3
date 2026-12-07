@@ -211,6 +211,27 @@ function buildListQuery(schema: any, appVars: Record<string, any> = {}): { sql: 
   const cols: ColDef[] = []
   let joinIdx = 1
 
+  // A header DC kept in another table (einve: dc4 → shipdet) is a 1:1 row whose own
+  // PK (<table>id) holds the master id (server saveExtraHeaderTables) — LEFT JOIN it,
+  // so its fields are read from there instead of breaking the query on t1.
+  const srcOf = new Map<string, string>()          // field name (lc) → table alias
+  {
+    const aliasOfTbl = new Map<string, string>()
+    nonGridDocs.forEach((doc: any) => {
+      const t = String(doc.tableName || '').trim().toLowerCase()
+      if (!t || t === tbl || doc.asPopGrid) return
+      if (!aliasOfTbl.has(t)) {
+        const a = `x${aliasOfTbl.size + 1}`
+        aliasOfTbl.set(t, a)
+        joinParts.push(`LEFT JOIN "${t}" ${a} ON ${a}."${t}id" = t1."${pkCol}"`)
+      }
+      for (const f of doc.fields || []) if (f?.name && !srcOf.has(f.name.toLowerCase())) srcOf.set(f.name.toLowerCase(), aliasOfTbl.get(t)!)
+    })
+    // a field that also exists in the master DC stays on t1
+    for (const f of (masterDoc.fields || [])) if (f?.name) srcOf.delete(f.name.toLowerCase())
+  }
+  const src = (name: string) => srcOf.get(String(name).toLowerCase()) ?? 't1'
+
   for (const f of fields) {
     const isImg = f.modeOfEntry === 'Image' || f.isImage || f.imgUpload
 
@@ -234,11 +255,11 @@ function buildListQuery(schema: any, appVars: Record<string, any> = {}): { sql: 
       const joinTable = isCrossSchema
         ? `${refTable} ${alias}`
         : `"${refTable}" ${alias}`
-      joinParts.push(`LEFT JOIN ${joinTable} ON t1."${f.name}" = ${alias}."${refPK}"`)
+      joinParts.push(`LEFT JOIN ${joinTable} ON ${src(f.name)}."${f.name}" = ${alias}."${refPK}"`)
       selectParts.push(`${alias}."${displayField}" AS "${f.name}"`)
     } else {
-      // Image fields and plain fields are always fetched from t1
-      selectParts.push(`t1."${f.name}" AS "${f.name}"`)
+      // Image fields and plain fields are fetched from their DC's table (t1 = master)
+      selectParts.push(`${src(f.name)}."${f.name}" AS "${f.name}"`)
     }
 
     cols.push({
@@ -368,7 +389,7 @@ function buildListQuery(schema: any, appVars: Record<string, any> = {}): { sql: 
       if (alreadySelected.has(lc)) continue
       const fSchema = allDocFields.find((f: any) => f.name?.toLowerCase() === lc && f.saveControl)
       if (!fSchema) continue
-      selectParts.push(`t1."${fSchema.name}" AS "${fSchema.name}"`)
+      selectParts.push(`${src(fSchema.name)}."${fSchema.name}" AS "${fSchema.name}"`)
       alreadySelected.add(lc)
     }
   }

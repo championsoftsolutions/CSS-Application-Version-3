@@ -4,6 +4,7 @@ import toast from 'react-hot-toast'
 import { getApps, loginApp, redeemDevHandoff } from '../api'
 import { useAuthStore } from '../store/auth'
 import CSSLogo from '../components/CSSLogo'
+import { NexGenWord, PRODUCT_MAKER, PRODUCT_TAGLINE } from '../components/NexGenBrand'
 import MfaStep, { type MfaChallenge } from './MfaStep'
 
 interface App { lable: string; schema: string; status: string }
@@ -189,12 +190,22 @@ export default function Login() {
     )
   }
 
+  // Light theme for the login page only: the app's CSS variables are the dark theme, so the login page
+  // sets its own values here (MfaStep inside inherits them too)
+  const lightTheme = {
+    '--text': '#0f172a', '--text2': '#475569', '--text3': '#64748b',
+    '--bg2': '#ffffff', '--bg3': '#f8fafc', '--bg4': '#ffffff',
+    '--border': '#d9dfeb', '--blue-dim': 'rgba(7,71,189,.12)',
+    colorScheme: 'light',
+  } as React.CSSProperties
+
   return (
-    <div style={{ display: 'flex', minHeight: '100vh', background: 'var(--bglogin)' }}>
+    <div style={{ ...lightTheme, display: 'flex', minHeight: '100vh', background: 'var(--bglogin)', color: 'var(--text)' }}>
 
       {/* ── Left brand panel ───────────────────────────────────────────── */}
-      <div style={{
+      <div className="login-brand" style={{
         flex: 1, position: 'relative', overflow: 'hidden',
+        background: 'linear-gradient(160deg, #f7f9fd 0%, #e6ecf8 100%)',
         display: 'flex', flexDirection: 'column',
         alignItems: 'center', justifyContent: 'center',
         borderRight: '1px solid var(--border)',
@@ -219,20 +230,15 @@ export default function Login() {
             <CSSLogo size={100} />
           </div>
 
-          <div style={{ fontFamily: 'var(--font)', fontWeight: 800, fontSize: 36, letterSpacing: '-1px', marginBottom: 8 }}>
-            <span style={{ color: 'var(--blue)' }}>Champion</span>
-            <span style={{
-              background: 'linear-gradient(135deg, #0747bd, #ca0c45)',
-              WebkitBackgroundClip: 'text', WebkitTextFillColor: 'transparent',
-            }}> Soft Solutions</span>
+          {/* NexGen wordmark (same artwork as css-app) */}
+          <div style={{ marginBottom: 22 }}>
+            <NexGenWord color="#0d5eaa" size={46} />
           </div>
-
-          <div style={{
-            fontFamily: 'var(--mono)', fontSize: 11,
-            color: 'var(--text3)', letterSpacing: '0.15em',
-            textTransform: 'uppercase', marginBottom: 40,
-          }}>
-            Enterprise ERP Platform
+          <div style={{ fontSize: 14, color: 'var(--text2)', marginBottom: 4 }}>
+            by <span style={{ fontWeight: 700, color: 'var(--text)' }}>{PRODUCT_MAKER}</span>
+          </div>
+          <div style={{ fontSize: 13, fontStyle: 'italic', color: '#0d5eaa', opacity: .85, marginBottom: 40 }}>
+            {PRODUCT_TAGLINE}
           </div>
 
           <div style={{ display: 'flex', flexDirection: 'column', gap: 10, alignItems: 'center' }}>
@@ -245,6 +251,7 @@ export default function Login() {
                 display: 'flex', alignItems: 'center', gap: 10,
                 padding: '8px 18px', borderRadius: 100,
                 background: 'var(--bg2)', border: '1px solid var(--border)',
+                boxShadow: '0 1px 2px rgba(15,23,42,.06)',
                 fontSize: 12, color: 'var(--text2)',
                 animation: `fadeUp .5s ease ${i * .1 + .3}s both`,
               }}>
@@ -265,10 +272,11 @@ export default function Login() {
       </div>
 
       {/* ── Right login panel ──────────────────────────────────────────── */}
-      <div style={{
-        width: 460, display: 'flex', flexDirection: 'column',
+      <div className="login-panel" style={{
+        width: 460, maxWidth: '100%', display: 'flex', flexDirection: 'column',
         alignItems: 'center', justifyContent: 'center',
-        padding: '40px 48px', background: 'var(--bglogin)',
+        padding: '40px 48px', background: '#ffffff',
+        boxShadow: '-1px 0 0 var(--border), -12px 0 32px rgba(15,23,42,.04)',
       }}>
         <div style={{ width: '100%', animation: 'fadeUp .5s ease .1s both' }}>
 
@@ -348,7 +356,7 @@ export default function Login() {
                 <div style={{
                   fontSize: 12, color: 'var(--text2)', fontFamily: 'var(--mono)',
                   lineHeight: 1.6, padding: '8px 10px', borderRadius: 6,
-                  background: 'rgba(0,0,0,.1)', border: '1px solid rgba(202,12,69,.15)',
+                  background: 'rgba(202,12,69,.04)', border: '1px solid rgba(202,12,69,.15)',
                   wordBreak: 'break-word',
                 }}>
                   {licenceError.message}
@@ -548,8 +556,11 @@ export default function Login() {
           <div style={{
             marginTop: 32, paddingTop: 24, borderTop: '1px solid var(--border)', textAlign: 'center',
           }}>
-            <div style={{ fontSize: 11, color: 'var(--text3)', fontFamily: 'var(--mono)', letterSpacing: '0.06em' }}>
-              CHAMPION SOFT SOLUTIONS  ·  CSS WEB DEV v3.1
+            <div style={{ fontSize: 12, color: 'var(--text2)', display: 'flex', alignItems: 'baseline', justifyContent: 'center', gap: 4, flexWrap: 'wrap' }}>
+              © {new Date().getFullYear()} {PRODUCT_MAKER} · <NexGenWord color="currentColor" size="1.15em" />
+            </div>
+            <div style={{ fontSize: 10, color: 'var(--text3)', fontFamily: 'var(--mono)', letterSpacing: '0.06em', marginTop: 10 }}>
+              DEVELOPER STUDIO v3.1
             </div>
             <div style={{ fontSize: 11, color: 'var(--text3)', marginTop: 4 }}>
               Contact admin if you cannot access your account
@@ -564,7 +575,12 @@ export default function Login() {
           0%, 100% { transform: translateY(0px); }
           50%       { transform: translateY(-8px); }
         }
-        select option { background: #141720; color: #edf0f7; }
+        select option { background: #ffffff; color: #0f172a; }
+        input::placeholder { color: #94a3b8; }
+        @media (max-width: 860px) {
+          .login-brand { display: none !important; }
+          .login-panel { width: 100% !important; padding: 32px 24px !important; }
+        }
         @keyframes fadeUp {
           from { opacity: 0; transform: translateY(16px); }
           to   { opacity: 1; transform: translateY(0); }

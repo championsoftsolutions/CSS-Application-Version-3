@@ -427,6 +427,9 @@ function PdfPopup({ p, onClose }: { p: PdfPopupState; onClose: () => void }) {
   )
 }
 
+/** At or below this width a grid / side-by-side composite page stacks its containers (phones) */
+const PHONE_W = 768
+
 // ── One container (div) ───────────────────────────────────────────────────────
 function ContainerView({ c, extra, onCellClick, onLink, feed, onAction, slot, onValues, external }: { c: Container; extra?: React.CSSProperties; onCellClick?: (cname: string, row: any, isLink?: boolean) => boolean | void; onLink?: (info: LinkClickInfo) => void; feed?: ScreenFeed; onAction?: (script: string) => void; slot?: Slot; onValues?: (values: Record<string, any>) => void; external?: boolean }) {
   const hasFixedH = !!(c.height && c.height.trim() && c.height.trim() !== 'auto')
@@ -483,7 +486,7 @@ function ContainerView({ c, extra, onCellClick, onLink, feed, onAction, slot, on
     // plain container — its components, plus any dynamically-placed screen/report
     body = <>{(c.components || []).map((m, i) => <ComponentView key={i} m={m} onAction={onAction} />)}{slotPane}</>
   }
-  return <div style={style}>{body}</div>
+  return <div data-page-container={c.name} style={style}>{body}</div>
 }
 const ContainerViewMemo = React.memo(ContainerView)
 
@@ -596,6 +599,10 @@ function V2Page({ config, onExternalLink }: { config: CompositeConfig; onExterna
     })
     if (Object.keys(feedUpd).length) setFeeds(prev => ({ ...prev, ...feedUpd }))
     if (Object.keys(slotUpd).length) setSlots(prev => ({ ...prev, ...slotUpd }))
+    // phone: the containers are stacked — bring the one that just got its print / screen into view
+    const shown = Object.keys(slotUpd)[0] ?? Object.keys(feedUpd)[0]
+    if (shown && window.innerWidth <= PHONE_W)
+      setTimeout(() => document.querySelector<HTMLElement>(`[data-page-container="${CSS.escape(shown)}"]`)?.scrollIntoView({ behavior: 'smooth', block: 'start' }), 80)
     return consumed
   }, [])
 
@@ -834,15 +841,33 @@ function V2Page({ config, onExternalLink }: { config: CompositeConfig; onExterna
     })
     return h
   }, [containers, masterNames, onMasterCell])
+  // Phone (≤ PHONE_W px): a grid / side-by-side page stacks its containers full width, in the grid's
+  // reading order — side by side they got ~120 px each (the print showed as unreadable thumbnails).
+  // A print (iFrame) container then takes most of the screen height.
+  const [phone, setPhone] = useState(() => window.innerWidth <= PHONE_W)
+  useEffect(() => {
+    const h = () => setPhone(window.innerWidth <= PHONE_W)
+    window.addEventListener('resize', h)
+    return () => window.removeEventListener('resize', h)
+  }, [])
+  const stack = phone && (layout === 'custom' || layout === 'column')
+  const stackOrder = useMemo(() => {
+    if (!stack) return containers
+    const areas = String((config.page as any)?.gridTemplateAreas ?? '')
+    const rank = new Map<string, number>()
+    for (const n of areas.replace(/["']/g, ' ').split(/\s+/)) if (n && n !== '.' && !rank.has(n)) rank.set(n, rank.size)
+    return [...containers].sort((a, b) => (rank.get(a.name) ?? 1e9) - (rank.get(b.name) ?? 1e9))
+  }, [stack, containers, config.page])
   const extras = useMemo(() => {
     const e: Record<string, React.CSSProperties> = {}
     containers.forEach(c => {
-      e[c.name] = layout === 'custom' ? { gridArea: c.name }
+      e[c.name] = stack ? { width: '100%', minWidth: 0, ...(c.kind === 'iframe' ? { minHeight: '78vh' } : {}) }
+        : layout === 'custom' ? { gridArea: c.name }
         : layout === 'column' ? { flex: '1 1 0', minWidth: 0 }
         : { width: '100%' }
     })
     return e
-  }, [containers, layout])
+  }, [containers, layout, stack])
 
   const renderContainer = useCallback((c: Container) => (
     <ContainerViewMemo c={c} extra={extras[c.name]} onCellClick={handlers[c.name]} onLink={linkHandlers[c.name] || routeLink} feed={feeds[c.name]} onAction={runAction} slot={slots[c.name]} onValues={valueHandlers[c.name]} external={detailNames.has(c.name)} />
@@ -857,7 +882,11 @@ function V2Page({ config, onExternalLink }: { config: CompositeConfig; onExterna
 
   // custom / row / column → one flow container
   const wrap: React.CSSProperties = { ...root, height: (root as any).height || '100%' }
-  if (layout === 'custom') {
+  if (stack) {
+    // phone: one column, natural height (the page scrolls); the grid template is ignored
+    delete (wrap as any).gridTemplateAreas; delete (wrap as any).gridTemplateColumns; delete (wrap as any).gridTemplateRows
+    wrap.display = 'flex'; wrap.flexDirection = 'column'; wrap.height = 'auto'; wrap.gap = (root as any).gap ?? 8
+  } else if (layout === 'custom') {
     if (wrap.display !== 'grid' && wrap.display !== 'inline-grid') wrap.display = 'grid'
   } else if (layout === 'row') {
     wrap.display = 'flex'; wrap.flexDirection = 'column'
@@ -869,7 +898,7 @@ function V2Page({ config, onExternalLink }: { config: CompositeConfig; onExterna
     <PageVars.Provider value={pageVarsCtx}>
     <div style={{ flex: 1, overflow: 'auto', height: '100%' }}>
       <div style={wrap}>
-        {containers.map((c, i) => <React.Fragment key={i}>{renderContainer(c)}</React.Fragment>)}
+        {stackOrder.map(c => <React.Fragment key={c.name}>{renderContainer(c)}</React.Fragment>)}
       </div>
       {pdfPop}
     </div>

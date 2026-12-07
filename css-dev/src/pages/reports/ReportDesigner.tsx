@@ -418,6 +418,8 @@ export interface SubReportData {
   /** true = opens when its column is clicked · false = always under the row */
   collapsed?: boolean
   hideEmpty?: boolean
+  /** Show When — condition on the master row (e.g. punches > 2); false = no chip / detail for that row */
+  showWhen?: string
   /**
    * Run the query when a row is opened instead of once for the whole page.
    * Needs `collapsed`. The master row's link values go out as parameters named
@@ -956,9 +958,9 @@ export default function ReportDesigner({ initialData, onClose, onSave, onRemove 
     <div style={{ position: 'fixed', inset: 0, zIndex: 2000, background: '#f0f2f7', display: 'flex', flexDirection: 'column', fontFamily: "'Outfit', sans-serif" }}>
 
       {/* Top bar */}
-      <div style={{ height: 52, background: '#fff', borderBottom: '1px solid #e5e8f0', display: 'flex', alignItems: 'center', padding: '0 20px', gap: 16, flexShrink: 0, boxShadow: '0 1px 4px rgba(0,0,0,.06)' }}>
-        <div style={{ flex: 1, fontWeight: 700, fontSize: 16, color: '#111827' }}>{report.rcaption || 'No Title'}</div>
-        <div style={{ display: 'flex', gap: 8 }}>
+      <div className="rd-top" style={{ height: 52, background: '#fff', borderBottom: '1px solid #e5e8f0', display: 'flex', alignItems: 'center', padding: '0 20px', gap: 16, flexShrink: 0, boxShadow: '0 1px 4px rgba(0,0,0,.06)' }}>
+        <div style={{ flex: 1, minWidth: 0, fontWeight: 700, fontSize: 16, color: '#111827', whiteSpace: 'nowrap', overflow: 'hidden', textOverflow: 'ellipsis' }}>{report.rcaption || 'No Title'}</div>
+        <div style={{ display: 'flex', gap: 8, flexShrink: 0 }}>
           <TopBtn icon="+" label="New" onClick={() => { setReport(defaultView()); setTab('Basic') }} />
           <TopBtn icon={editLock.readOnly ? '🔒' : '💾'} label="Save" primary onClick={handleSave} loading={saving} disabled={editLock.readOnly} title={editLock.message} />
           {isEdit && <TopBtn icon="🗑" label="Remove" danger onClick={handleRemove} disabled={editLock.readOnly} title={editLock.message} />}
@@ -966,19 +968,19 @@ export default function ReportDesigner({ initialData, onClose, onSave, onRemove 
             setReport(r => ({ ...r, iviewId: undefined, rname: r.rname + '_copy', rcaption: r.rcaption + ' (Copy)' }))
             toast('Edited as copy — click Save to store', { icon: 'ℹ️' })
           }} />
-          <button onClick={onClose} style={{ padding: '6px 14px', borderRadius: 7, border: '1px solid #e5e7eb', background: '#fff', color: '#6b7280', fontSize: 13, cursor: 'pointer', fontFamily: "'Outfit', sans-serif" }}
+          <button onClick={onClose} aria-label="Close" style={{ padding: '6px 14px', borderRadius: 7, border: '1px solid #e5e7eb', background: '#fff', color: '#6b7280', fontSize: 13, cursor: 'pointer', fontFamily: "'Outfit', sans-serif" }}
             onMouseEnter={e => e.currentTarget.style.background = '#f9fafb'}
             onMouseLeave={e => e.currentTarget.style.background = '#fff'}
-          >✕ Close</button>
+          >✕<span className="rd-btnlabel"> Close</span></button>
         </div>
       </div>
       <EditLockBanner lock={editLock} />
 
       {/* Body */}
-      <div style={{ flex: 1, display: 'flex', overflow: 'hidden' }}>
+      <div className="rd-body" style={{ flex: 1, display: 'flex', overflow: 'hidden' }}>
 
-        {/* Sidebar */}
-        <aside style={{ width: 152, background: '#fff', borderRight: '1px solid #e5e8f0', display: 'flex', flexDirection: 'column', padding: '12px 0', flexShrink: 0 }}>
+        {/* Sidebar (phones: a scrollable tab strip) */}
+        <aside className="rd-side" style={{ width: 152, background: '#fff', borderRight: '1px solid #e5e8f0', display: 'flex', flexDirection: 'column', padding: '12px 0', flexShrink: 0 }}>
           {TABS.map(t => {
             const isActive = tab === t
             let badge = ''
@@ -988,7 +990,7 @@ export default function ReportDesigner({ initialData, onClose, onSave, onRemove 
             if (t === 'Pivot')     badge = `(${report.pivot.length})`
             if (t === 'Task')      badge = `(${report.tasks.length})`
             return (
-              <button key={t} onClick={() => setTab(t)} style={{
+              <button key={t} className="rd-sidebtn" data-active={isActive ? '1' : '0'} onClick={() => setTab(t)} style={{
                 width: '100%', textAlign: 'left', padding: '9px 20px', border: 'none',
                 background: 'none', cursor: 'pointer', fontSize: 13.5,
                 fontFamily: "'Outfit', sans-serif", fontWeight: isActive ? 700 : 400,
@@ -1006,7 +1008,7 @@ export default function ReportDesigner({ initialData, onClose, onSave, onRemove 
         </aside>
 
         {/* Main content */}
-        <main style={{ flex: 1, overflow: 'auto', padding: '24px 28px', paddingBottom: 100 }}>
+        <main className="rd-main" style={{ flex: 1, overflow: 'auto', padding: '24px 28px', paddingBottom: 100 }}>
           {tab === 'Basic' && (
             <BasicTab report={report} nameError={nameError} captionError={captionError}
               executing={executing}
@@ -1057,7 +1059,7 @@ export default function ReportDesigner({ initialData, onClose, onSave, onRemove 
           )}
 
           {/* Fixed bottom-right buttons */}
-          <div style={{ position: 'fixed', bottom: 28, right: 32, display: 'flex', flexDirection: 'column', gap: 10, alignItems: 'flex-end' }}>
+          <div className="rd-fab" style={{ position: 'fixed', bottom: 28, right: 32, display: 'flex', flexDirection: 'column', gap: 10, alignItems: 'flex-end' }}>
             {tab === 'Basic' && (
               <button onClick={handleExecute} disabled={executing} style={{
                 padding: '10px 28px', borderRadius: 8, border: 'none',
@@ -1130,7 +1132,27 @@ export default function ReportDesigner({ initialData, onClose, onSave, onRemove 
         </div>
       )}
 
-      <style>{`@keyframes spin { to { transform: rotate(360deg) } } @keyframes popIn { from { opacity:0; transform:scale(.95) translateY(-8px) } to { opacity:1; transform:scale(1) translateY(0) } }`}</style>
+      <style>{`@keyframes spin { to { transform: rotate(360deg) } } @keyframes popIn { from { opacity:0; transform:scale(.95) translateY(-8px) } to { opacity:1; transform:scale(1) translateY(0) } }
+        @media (max-width: 767px) {
+          .rd-top { padding: 0 10px !important; gap: 8px !important; }
+          .rd-btnlabel { display: none; }
+          .rd-top button { padding: 6px 10px !important; }
+          .rd-body { flex-direction: column; }
+          .rd-side { width: 100% !important; flex-direction: row !important; overflow-x: auto; padding: 0 6px !important; border-right: none !important; border-bottom: 1px solid #e5e8f0; }
+          .rd-sidebtn { width: auto !important; white-space: nowrap; padding: 10px 12px !important; border-left: none !important; border-bottom: 3px solid transparent !important; flex-shrink: 0; }
+          .rd-sidebtn[data-active="1"] { border-bottom-color: #0747bd !important; }
+          .rd-main { padding: 14px 12px 110px !important; }
+          .rd-fab { bottom: 16px !important; right: 12px !important; }
+          /* tab bodies: the list sits above the editor */
+          .rd-split { flex-direction: column !important; height: auto !important; min-height: 0 !important; }
+          .rd-split > * { min-width: 0; }
+          .rd-list { width: 100% !important; max-height: 220px; flex-shrink: 0; overflow-y: auto !important;
+                     border-right: none !important; border-bottom: 1px solid #e5e7eb; border-radius: 8px 8px 0 0 !important; }
+          .rd-split > .rd-list + * { min-height: 420px; }
+          .rd-grid1 { grid-template-columns: 1fr !important; }
+          .rd-wrap { flex-wrap: wrap; row-gap: 10px !important; }
+          .rd-wrap > * { flex: 1 1 100% !important; min-width: 0 !important; margin-right: 0 !important; }
+        }`}</style>
     </div>
   )
 }
@@ -1588,10 +1610,10 @@ function ParameterTab({ params, onChange }: { params: ParamData[]; onChange: (p:
   }
 
   return (
-    <div style={{ display: 'flex', gap: 0, height: 'calc(100vh - 200px)', minHeight: 400 }}>
+    <div className="rd-split" style={{ display: 'flex', gap: 0, height: 'calc(100vh - 200px)', minHeight: 400 }}>
 
       {/* Left: param list */}
-      <div style={{ width: 200, flexShrink: 0, background: '#fff', border: '1px solid #e5e7eb', borderRadius: '8px 0 0 8px', display: 'flex', flexDirection: 'column', overflow: 'hidden' }}>
+      <div className="rd-list" style={{ width: 200, flexShrink: 0, background: '#fff', border: '1px solid #e5e7eb', borderRadius: '8px 0 0 8px', display: 'flex', flexDirection: 'column', overflow: 'hidden' }}>
         {/* List header */}
         <div style={{ padding: '10px 14px', borderBottom: '1px solid #e5e7eb', background: '#f9fafb', display: 'flex', alignItems: 'center', justifyContent: 'space-between' }}>
           <div style={{ display: 'flex', alignItems: 'center', gap: 7 }}>
@@ -1668,7 +1690,7 @@ function ParameterTab({ params, onChange }: { params: ParamData[]; onChange: (p:
         ) : (
           <div>
             {/* Row 1: Name + Caption */}
-            <div style={{ display: 'grid', gridTemplateColumns: '200px 1fr', gap: 16, marginBottom: 16 }}>
+            <div className="rd-grid1" style={{ display: 'grid', gridTemplateColumns: '200px 1fr', gap: 16, marginBottom: 16 }}>
               <div>
                 <FieldLabel required>Name:</FieldLabel>
                 {/* Name is read-only for SQL params (auto-extracted from the query) */}
@@ -1728,7 +1750,7 @@ function ParameterTab({ params, onChange }: { params: ParamData[]; onChange: (p:
             </div>
 
             {/* Row 3: Mode Of Entry + Default Value + Expression */}
-            <div style={{ display: 'grid', gridTemplateColumns: '180px 160px 1fr', gap: 16, marginBottom: 20 }}>
+            <div className="rd-grid1" style={{ display: 'grid', gridTemplateColumns: '180px 160px 1fr', gap: 16, marginBottom: 20 }}>
               <div>
                 <FieldLabel required>Mode Of Entry:</FieldLabel>
                 <CssSelect value={sel.paramModeOfEntry} onChange={v => upd({ paramModeOfEntry: v as any })} options={[
@@ -1815,8 +1837,30 @@ function ParameterTab({ params, onChange }: { params: ParamData[]; onChange: (p:
                       />
                     </div>
                     <div style={{ marginTop: 6, fontSize: 11, color: '#6b7280', lineHeight: 1.5 }}>
-                      Available: <code style={{ background:'#f3f4f6', padding:'1px 4px', borderRadius:3 }}>setParamValue(name, value)</code> · <code style={{ background:'#f3f4f6', padding:'1px 4px', borderRadius:3 }}>getParamValue(name)</code> · <code style={{ background:'#f3f4f6', padding:'1px 4px', borderRadius:3 }}>applyParams()</code>
+                      Available: <code style={{ background:'#f3f4f6', padding:'1px 4px', borderRadius:3 }}>setParamValue(name, value)</code> · <code style={{ background:'#f3f4f6', padding:'1px 4px', borderRadius:3 }}>getParamValue(name)</code> · <code style={{ background:'#f3f4f6', padding:'1px 4px', borderRadius:3 }}>applyParams()</code> · <code style={{ background:'#f3f4f6', padding:'1px 4px', borderRadius:3 }}>setParamHidden(name, true|false)</code>
                     </div>
+                    {/* Param hidden: add a setParamHidden line for a parameter */}
+                    {(() => {
+                      const others = params.filter((x, i) => i !== selectedIdx && x.paramName)
+                      if (!others.length) return null
+                      const add = (hidden: boolean) => {
+                        const el = document.getElementById('pbtn-hide-param') as HTMLSelectElement | null
+                        const nm = el?.value; if (!nm) return
+                        const cur = sel.paramButtonAction || ''
+                        upd({ paramButtonAction: (cur && !cur.endsWith('\n') ? cur + '\n' : cur) + `setParamHidden('${nm}', ${hidden})\n` })
+                      }
+                      return (
+                        <div style={{ marginTop: 8, display: 'flex', alignItems: 'center', gap: 6 }}>
+                          <span style={{ fontSize: 11, fontWeight: 600, color: '#374151', whiteSpace: 'nowrap' }}>Param Hidden</span>
+                          <select id="pbtn-hide-param" aria-label="Parameter to hide or show" defaultValue={others[0].paramName}
+                            style={{ flex: 1, minWidth: 0, padding: '4px 6px', border: '1px solid #d1d5db', borderRadius: 5, fontSize: 12 }}>
+                            {others.map(x => <option key={x.paramName} value={x.paramName}>{x.paramName}{x.paramCaption ? ` — ${x.paramCaption}` : ''}</option>)}
+                          </select>
+                          <button type="button" onClick={() => add(true)} style={snippetBtn('#059669')}>Hide</button>
+                          <button type="button" onClick={() => add(false)} style={snippetBtn('#059669')}>Show</button>
+                        </div>
+                      )
+                    })()}
                     {/* Button colours: background = a custom colour or the app theme colour (default #0747bd),
                         text colour, and conditional colours (the first true rule wins) */}
                     {(() => {
@@ -2374,10 +2418,10 @@ function ColumnTab({ columns, onChange, app, params, actions }: { columns: Colum
   const DETAIL_TABS = ['Column', 'Link', 'Conditional Format'] as const
 
   return (
-    <div style={{ display: 'flex', gap: 0, height: 'calc(100vh - 200px)', minHeight: 420 }}>
+    <div className="rd-split" style={{ display: 'flex', gap: 0, height: 'calc(100vh - 200px)', minHeight: 420 }}>
 
       {/* Left: column list */}
-      <div style={{ width: 210, flexShrink: 0, background: '#fff', border: '1px solid #e5e7eb', borderRadius: '8px 0 0 8px', display: 'flex', flexDirection: 'column', overflow: 'hidden' }}>
+      <div className="rd-list" style={{ width: 210, flexShrink: 0, background: '#fff', border: '1px solid #e5e7eb', borderRadius: '8px 0 0 8px', display: 'flex', flexDirection: 'column', overflow: 'hidden' }}>
         {/* Header */}
         <div style={{ padding: '10px 14px', borderBottom: '1px solid #e5e7eb', background: '#f9fafb', display: 'flex', alignItems: 'center', justifyContent: 'space-between', flexShrink: 0 }}>
           <div style={{ display: 'flex', alignItems: 'center', gap: 7 }}>
@@ -2533,7 +2577,7 @@ function ColumnTab({ columns, onChange, app, params, actions }: { columns: Colum
               {detailTab === 'Column' && (
                 <div>
                   {/* Row 1: Name + Caption */}
-                  <div style={{ display: 'grid', gridTemplateColumns: '200px 1fr', gap: 16, marginBottom: 16 }}>
+                  <div className="rd-grid1" style={{ display: 'grid', gridTemplateColumns: '200px 1fr', gap: 16, marginBottom: 16 }}>
                     <div>
                       <FieldLabel required>Name</FieldLabel>
                       <input value={sel.cname} onChange={e => upd({ cname: e.target.value })}
@@ -2973,7 +3017,7 @@ function ColumnTab({ columns, onChange, app, params, actions }: { columns: Colum
                       {/* Edit Mode (Input / Select) — Editable Cell on only */}
                       {sel.editableCell && (
                         <div style={{ marginTop: 14, display: 'grid', gap: 12 }}>
-                          <div style={{ display: 'grid', gridTemplateColumns: '180px 180px', gap: 16 }}>
+                          <div className="rd-grid1" style={{ display: 'grid', gridTemplateColumns: '180px 180px', gap: 16 }}>
                             <div>
                               <FieldLabel>Edit Mode</FieldLabel>
                               <CssSelect value={sel.cellEditMode ?? 'input'} onChange={v => upd(v === 'select' ? { cellEditMode: 'select', cellListType: sel.cellListType ?? 'list' } : { cellEditMode: 'input' })} options={[
@@ -3391,9 +3435,9 @@ function PivotTab({ pivots, columns, onChange }: {
   }
 
   return (
-    <div style={{ display: 'flex', gap: 0, height: 'calc(100vh - 230px)', minHeight: 360, border: '1px solid #d1d5db', borderRadius: 8, overflow: 'hidden', background: '#fff' }}>
+    <div className="rd-split" style={{ display: 'flex', gap: 0, height: 'calc(100vh - 230px)', minHeight: 360, border: '1px solid #d1d5db', borderRadius: 8, overflow: 'hidden', background: '#fff' }}>
       {/* Left: field selector */}
-      <div style={{ width: 240, borderRight: '1px solid #e5e7eb', overflowY: 'auto', padding: '14px 12px', flexShrink: 0, background: '#fafafa' }}>
+      <div className="rd-list" style={{ width: 240, borderRight: '1px solid #e5e7eb', overflowY: 'auto', padding: '14px 12px', flexShrink: 0, background: '#fafafa' }}>
         <div style={{ fontSize: 10, fontWeight: 700, color: '#9ca3af', textTransform: 'uppercase', letterSpacing: '.06em', marginBottom: 8 }}>Dimension</div>
         {dimCols.map(c => <ColItem key={c.cname} c={c} isDim={true} />)}
         <div style={{ fontSize: 10, fontWeight: 700, color: '#9ca3af', textTransform: 'uppercase', letterSpacing: '.06em', margin: '14px 0 8px' }}>Measure</div>
@@ -3444,10 +3488,10 @@ function GroupTab({ groups, columns, onChange, label }: { groups: GroupData[]; c
   const tgInp: React.CSSProperties = { ...inp, height: 32, padding: '4px 8px', fontSize: 12 }
 
   return (
-    <div style={{ display: 'flex', height: 'calc(100vh - 230px)', minHeight: 400, border: '1px solid #d1d5db', borderRadius: 8, overflow: 'hidden', background: '#f3f4f6' }}>
+    <div className="rd-split" style={{ display: 'flex', height: 'calc(100vh - 230px)', minHeight: 400, border: '1px solid #d1d5db', borderRadius: 8, overflow: 'hidden', background: '#f3f4f6' }}>
 
       {/* Left: group list */}
-      <div style={{ width: 200, flexShrink: 0, background: '#e5e7eb', borderRight: '1px solid #d1d5db', display: 'flex', flexDirection: 'column' }}>
+      <div className="rd-list" style={{ width: 200, flexShrink: 0, background: '#e5e7eb', borderRight: '1px solid #d1d5db', display: 'flex', flexDirection: 'column' }}>
         <div style={{ padding: '8px 12px', background: '#d1d5db', borderBottom: '1px solid #c4c4c4', display: 'flex', alignItems: 'center', justifyContent: 'space-between' }}>
           <span style={{ fontSize: 13, fontWeight: 700 }}>{label}</span>
           <button onClick={add} style={{ width: 22, height: 22, borderRadius: 4, border: '1px solid #9ca3af', background: '#fff', cursor: 'pointer', fontSize: 14, fontWeight: 700, display: 'flex', alignItems: 'center', justifyContent: 'center' }}>+</button>
@@ -3880,6 +3924,19 @@ function HelperSidebar({ columns, params, onInsert }: {
               <span style={{ flex: 1, fontSize: 11, color: '#374151', overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>{p.paramName}</span>
               <button onClick={() => onInsert(`setParamValue('${p.paramName}', value)`)}
                 style={snippetBtn('#0747bd')}>set</button>
+            </div>
+          ))
+        }
+      </HelperSection>
+
+      <HelperSection title="Param Hidden" color="#059669">
+        {params.length === 0
+          ? <div style={{ padding: '6px 10px', fontSize: 11, color: '#9ca3af', fontStyle: 'italic' }}>No parameters defined</div>
+          : params.map(p => (
+            <div key={p.paramName} style={{ padding: '4px 10px', display: 'flex', gap: 6 }}>
+              <span style={{ flex: 1, fontSize: 11, color: '#374151', overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>{p.paramName}</span>
+              <button onClick={() => onInsert(`setParamHidden('${p.paramName}', true)`)} style={snippetBtn('#059669')}>hide</button>
+              <button onClick={() => onInsert(`setParamHidden('${p.paramName}', false)`)} style={snippetBtn('#059669')}>show</button>
             </div>
           ))
         }
@@ -4662,10 +4719,10 @@ function ActionTab({ actions, columns, params, app, onChange, viewCfgs, subNames
   }
 
   return (
-    <div style={{ display: 'flex', height: 'calc(100vh - 230px)', minHeight: 400, border: '1px solid #d1d5db', borderRadius: 8, overflow: 'hidden' }}>
+    <div className="rd-split" style={{ display: 'flex', height: 'calc(100vh - 230px)', minHeight: 400, border: '1px solid #d1d5db', borderRadius: 8, overflow: 'hidden' }}>
 
       {/* Col 1: Actions list */}
-      <div style={{ width: 200, flexShrink: 0, borderRight: '1px solid #d1d5db', display: 'flex', flexDirection: 'column', background: '#fafafa' }}>
+      <div className="rd-list" style={{ width: 200, flexShrink: 0, borderRight: '1px solid #d1d5db', display: 'flex', flexDirection: 'column', background: '#fafafa' }}>
         <div style={{ padding: '8px 12px', borderBottom: '1px solid #d1d5db', display: 'flex', alignItems: 'center', justifyContent: 'space-between', background: '#f3f4f6' }}>
           <span style={{ fontSize: 13, fontWeight: 700, color: '#111827' }}>Actions</span>
           <button onClick={addAction} style={{ width: 22, height: 22, borderRadius: 4, border: '1px solid #d1d5db', background: '#fff', cursor: 'pointer', fontSize: 16, fontWeight: 700, color: '#374151', display: 'flex', alignItems: 'center', justifyContent: 'center' }}>+</button>
@@ -4719,7 +4776,7 @@ function ActionTab({ actions, columns, params, app, onChange, viewCfgs, subNames
         <div style={{ flex: 1, display: 'flex', flexDirection: 'column', overflow: 'hidden' }}>
 
           {/* Header: NAME | CAPTION | EVENT | TARGET FIELD */}
-          <div style={{ display: 'flex', gap: 0, borderBottom: '1px solid #e5e7eb', padding: '10px 16px', flexShrink: 0, background: '#fff' }}>
+          <div className="rd-wrap" style={{ display: 'flex', gap: 0, borderBottom: '1px solid #e5e7eb', padding: '10px 16px', flexShrink: 0, background: '#fff' }}>
             <div style={{ flex: '0 0 160px', marginRight: 16 }}>
               <div style={{ fontSize: 10, fontWeight: 700, color: '#6b7280', textTransform: 'uppercase', letterSpacing: '0.05em', marginBottom: 4 }}>Name</div>
               <input value={act.name} onChange={e => updAction({ name: e.target.value })} style={inp} placeholder="action_name"
@@ -4780,10 +4837,10 @@ function ActionTab({ actions, columns, params, app, onChange, viewCfgs, subNames
           </div>
 
           {/* Commands + Editor */}
-          <div style={{ flex: 1, display: 'flex', overflow: 'hidden' }}>
+          <div className="rd-split" style={{ flex: 1, display: 'flex', overflow: 'hidden' }}>
 
             {/* Commands list */}
-            <div style={{ width: 220, flexShrink: 0, borderRight: '1px solid #e5e7eb', display: 'flex', flexDirection: 'column', background: '#fafafa' }}>
+            <div className="rd-list" style={{ width: 220, flexShrink: 0, borderRight: '1px solid #e5e7eb', display: 'flex', flexDirection: 'column', background: '#fafafa' }}>
               <div style={{ padding: '8px 12px', borderBottom: '1px solid #e5e7eb', display: 'flex', alignItems: 'center', justifyContent: 'space-between', background: '#f3f4f6' }}>
                 <span style={{ fontSize: 13, fontWeight: 700, color: '#111827' }}>Commands</span>
                 {/* Add dropdown */}
@@ -5419,10 +5476,10 @@ function TaskTab({ tasks, actions, onChange }: {
   const label_: React.CSSProperties = { fontSize: 13, color: '#ca0c45', marginBottom: 6, display: 'block' }
 
   return (
-    <div style={{ display: 'flex', height: 'calc(100vh - 230px)', minHeight: 360, border: '1px solid #d1d5db', borderRadius: 8, overflow: 'hidden' }}>
+    <div className="rd-split" style={{ display: 'flex', height: 'calc(100vh - 230px)', minHeight: 360, border: '1px solid #d1d5db', borderRadius: 8, overflow: 'hidden' }}>
 
       {/* Left: task list */}
-      <div style={{ width: 200, flexShrink: 0, background: '#e5e7eb', borderRight: '1px solid #d1d5db', display: 'flex', flexDirection: 'column' }}>
+      <div className="rd-list" style={{ width: 200, flexShrink: 0, background: '#e5e7eb', borderRight: '1px solid #d1d5db', display: 'flex', flexDirection: 'column' }}>
         <div style={{ padding: '8px 12px', display: 'flex', alignItems: 'center', justifyContent: 'space-between', background: '#d1d5db', borderBottom: '1px solid #c4c4c4' }}>
           <span style={{ fontSize: 13, fontWeight: 700, color: '#111827' }}>Task List</span>
           <button onClick={add} style={{ width: 22, height: 22, borderRadius: 4, border: '1px solid #9ca3af', background: '#fff', cursor: 'pointer', fontSize: 14, fontWeight: 700, color: '#374151', display: 'flex', alignItems: 'center', justifyContent: 'center' }}>+</button>
@@ -6367,6 +6424,22 @@ function SubReportTab({ app, reportName, masterCols, params, value, onChange, on
                         color: !!sr.collapsed === v ? '#0747bd' : '#374151', fontFamily: "'Outfit',sans-serif" }}>{l}</button>
                   ))}
                 </div>
+                {/* Show When — per-row condition on the master row */}
+                <div style={{ maxWidth: 620, marginBottom: 12 }}>
+                  <FieldLabel>Show When</FieldLabel>
+                  <input value={sr.showWhen ?? ''} onChange={e => upd({ showWhen: e.target.value || undefined })}
+                    placeholder="e.g. punches > 2   ·   amount > 0 && status == 'Open'" aria-label="Sub report Show When condition"
+                    style={{ ...inputStyle(false), fontFamily: "'JetBrains Mono',monospace", fontSize: 12.5 }}
+                    onFocus={e => e.currentTarget.style.borderColor = '#0747bd'}
+                    onBlur={e => e.currentTarget.style.borderColor = '#e5e7eb'} />
+                  <div style={{ marginTop: 5, fontSize: 11.5, color: '#6b7280', lineHeight: 1.5 }}>
+                    Condition on the master row, written like a Conditional Format (master column names).
+                    When it is false that row gets no ▸ chip and no detail — works with Load on click too.
+                    Empty = every row.
+                    {masterCols.length > 0 && <> Columns: <span style={{ fontFamily: "'JetBrains Mono',monospace" }}>
+                      {masterCols.slice(0, 12).map(c => c.cname).join(', ')}{masterCols.length > 12 ? ', …' : ''}</span></>}
+                  </div>
+                </div>
                 {sr.collapsed && (
                   <div style={{ maxWidth: 420 }}>
                     <FieldLabel required>Opened by column</FieldLabel>
@@ -7194,12 +7267,12 @@ function TopBtn({ icon, label, primary, danger, loading, onClick, disabled, titl
   const color = primary ? '#fff' : danger ? '#ca0c45' : '#374151'
   const border = primary ? 'none' : danger ? '1px solid #fca5a5' : '1px solid #e5e7eb'
   return (
-    <button onClick={onClick} disabled={loading || disabled} title={title || undefined} style={{ opacity: disabled ? 0.45 : 1, padding: '6px 16px', borderRadius: 7, border, background: bg, color, fontSize: 13, fontWeight: 600, cursor: loading ? 'wait' : disabled ? 'not-allowed' : 'pointer', fontFamily: "'Outfit', sans-serif", display: 'flex', alignItems: 'center', gap: 6, boxShadow: primary ? '0 1px 6px rgba(7,71,189,.25)' : 'none', transition: 'all .12s' }}
+    <button onClick={onClick} disabled={loading || disabled} title={title || label} aria-label={label} style={{ opacity: disabled ? 0.45 : 1, padding: '6px 16px', borderRadius: 7, border, background: bg, color, fontSize: 13, fontWeight: 600, cursor: loading ? 'wait' : disabled ? 'not-allowed' : 'pointer', fontFamily: "'Outfit', sans-serif", display: 'flex', alignItems: 'center', gap: 6, boxShadow: primary ? '0 1px 6px rgba(7,71,189,.25)' : 'none', transition: 'all .12s' }}
       onMouseEnter={e => e.currentTarget.style.background = primary ? '#0636a0' : danger ? '#fff5f5' : '#f9fafb'}
       onMouseLeave={e => e.currentTarget.style.background = bg}
     >
       {loading ? <Spinner light={primary} /> : <span style={{ fontSize: 14 }}>{icon}</span>}
-      {label}
+      <span className={primary ? undefined : 'rd-btnlabel'}>{label}</span>
     </button>
   )
 }

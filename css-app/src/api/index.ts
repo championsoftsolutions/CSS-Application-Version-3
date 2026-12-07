@@ -106,13 +106,36 @@ export const getAppProps = (app: string) =>
 const _queryInflight = new Map<string, Promise<any>>()
 // params in a stable key order (the same params built in another order are still the same request)
 const _sortedJson = (o: Record<string, any>) => JSON.stringify(Object.keys(o).sort().reduce((a: any, k) => { a[k] = o[k]; return a }, {}))
-export const queryData = (app: string, sql: string, params?: Record<string, any>, paramTypes?: Record<string, string>, extra?: { search?: string; searchCols?: string[]; limit?: number; fieldname?: string; noCache?: boolean; _svrQuery?: string }) => {
+/** queryData extra for a form field's OWN SQL (its list options): the server reads the SQL from the saved
+ *  form, so it is not sent. formName = the open screen (falls back to the field's tScreen). */
+export const fieldSqlRef = (formName: any, field: { name?: string; tScreen?: string } | null | undefined): { formname?: string; fieldname?: string } => {
+  const formname = String(formName || field?.tScreen || '').trim()
+  return formname && field?.name ? { formname, fieldname: field.name } : {}
+}
+/** FNV-1a of the trimmed SQL — the server compares it with the saved field's SQL (same function there). */
+export const sqlHash = (s: string) => { let h = 0x811c9dc5; for (const ch of String(s ?? '').trim()) { h ^= ch.codePointAt(0)!; h = Math.imul(h, 0x01000193) >>> 0 } return h.toString(16) }
+export const queryData = (app: string, sql: string, params?: Record<string, any>, paramTypes?: Record<string, string>, extra?: { search?: string; searchCols?: string[]; limit?: number; fieldname?: string; formname?: string; noCache?: boolean; _svrQuery?: string }) => {
+  // formname + fieldname (a list field of a saved form): the SQL is NOT sent — the server reads it from the
+  // form. When the saved form has no / another SQL for the field (unsaved preview, form changed since the
+  // screen opened) the server says so and the request goes again with the SQL.
+  const url = `/api/app-users/${app}/query`
+  // _svrQuery names the field too (SVR-expression query) — then fieldname is not added (it would mask PII)
+  const byRef = !!(extra?.formname && (extra?.fieldname || extra?._svrQuery) && sql?.trim())
+  const post = (body: Record<string, any>) => {
+    if (!byRef) { const { formname: _f, ...b } = body; return apiInstance.post(url, { sql, ...b }) }
+    return apiInstance.post(url, { ...body, formname: extra!.formname, ...(extra!.fieldname ? { fieldname: extra!.fieldname } : {}), sqlhash: sqlHash(sql) })
+      .catch(e => {
+        const code = e?.response?.data?.code
+        if (code === 'FIELD_SQL_NOT_FOUND' || code === 'FIELD_SQL_CHANGED') { const { formname: _f, ...b } = body; return apiInstance.post(url, { sql, ...b }) }
+        throw e
+      })
+  }
   // noCache: the same SQL asked twice must really be asked twice — a sequence
   // query (MAX(no)+1) run once per imported record would otherwise be served
   // the first record's answer and every record would get the same number.
   if (extra?.noCache) {
     const { noCache: _nc, ...rest } = extra
-    return apiInstance.post(`/api/app-users/${app}/query`, { sql, params: params ?? {}, paramTypes: paramTypes ?? {}, ...rest })
+    return post({ params: params ?? {}, paramTypes: paramTypes ?? {}, ...rest })
   }
   // Dedup identical selects — also when extra only names the field (fieldname: logging, not a different query);
   // live search (search / searchCols / limit) must always fire.
@@ -122,12 +145,12 @@ export const queryData = (app: string, sql: string, params?: Record<string, any>
     const key = app + '|' + sql.trim() + '|' + _sortedJson(params ?? {})
     const inflight = _queryInflight.get(key)
     if (inflight) return inflight
-    const promise = apiInstance.post(`/api/app-users/${app}/query`, { sql, params: params ?? {}, paramTypes: paramTypes ?? {}, ...(onlyName ? { fieldname: extra!.fieldname } : {}) })
+    const promise = post({ params: params ?? {}, paramTypes: paramTypes ?? {}, ...(onlyName ? { fieldname: extra!.fieldname } : {}) })
     _queryInflight.set(key, promise)
     promise.finally(() => setTimeout(() => _queryInflight.delete(key), 500))
     return promise
   }
-  return apiInstance.post(`/api/app-users/${app}/query`, { sql, params: params ?? {}, paramTypes: paramTypes ?? {}, ...(extra ?? {}) })
+  return post({ params: params ?? {}, paramTypes: paramTypes ?? {}, ...(extra ?? {}) })
 }
 
 // ── Session validity check — polled every 60s to detect kick/deactivation ────
